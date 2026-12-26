@@ -1,0 +1,41 @@
+/// Unit tests for compact fixed-point 2.5D heightfield live IPW (`clearnc_core.ipw25d`).
+namespace clearnc_core.ipw25d
+
+test "LiveIpw25D caps cell budget, carves circle/segment/arc, and queries height" {
+    // Huge plate still respects <= 65,536 cells budget.
+    let big = LiveIpw25D.new(-1000.0, 1000.0, -800.0, 800.0, 0.0, 40.0)
+    assert big.cell_count() <= IPW_MAX_CELLS
+    assert big.carved_cell_count() == 0
+
+    let ipw = LiveIpw25D.new(-50.0, 50.0, -40.0, 40.0, 0.0, 25.0)
+    assert (ipw.height_at(0.0, 0.0)).abs() < 0.02
+    assert ipw.has_stock_in_box(-10.0, 10.0, -10.0, 10.0, -5.0)
+
+    // Carve a slot along X from -25 to +25 with R=6mm down to Z=-8mm.
+    ipw.carve_segment(-25.0, 0.0, 25.0, 0.0, 6.0, -8.0)
+    assert ipw.carved_cell_count() > 50
+    assert (ipw.height_at(0.0, 0.0) - (-8.0)).abs() < 0.05
+    // Outside slot remains untouched at Z=0.
+    assert (ipw.height_at(0.0, 20.0)).abs() < 0.05
+
+    // Carve a circular boss pocket arc and verify height update.
+    ipw.carve_arc(15.0, 0.0, -15.0, 0.0, 0.0, 0.0, false, 4.0, -5.0)
+    assert (ipw.height_at(0.0, 15.0) - (-5.0)).abs() < 0.05
+}
+
+test "LiveIpw25D estimates full-slot vs partial-stepover radial engagement accurately" {
+    let ipw = LiveIpw25D.new(-40.0, 40.0, -40.0, 40.0, 0.0, 20.0)
+    // Solid stock: full-slot engagement for Ø10mm (r=5mm) should be close to 10mm.
+    let full_ae = ipw.estimate_radial_engagement(-20.0, 0.0, 20.0, 0.0, -5.0, 5.0)
+    assert full_ae >= 8.5
+
+    // Carve out the slot and test a side stepover 2mm into uncut stock.
+    ipw.carve_segment(-25.0, 0.0, 25.0, 0.0, 5.0, -5.0)
+    // Re-running over already cleared slot -> ~0mm engagement!
+    let air_ae = ipw.estimate_radial_engagement(-15.0, 0.0, 15.0, 0.0, -5.0, 5.0)
+    assert air_ae < 1.0
+
+    // Side-peel shifted +2.5mm in Y -> partial engagement around ~2.5mm (well below full 10mm).
+    let partial_ae = ipw.estimate_radial_engagement(-15.0, 2.5, 15.0, 2.5, -5.0, 5.0)
+    assert partial_ae > 1.0 && partial_ae < 5.0
+}

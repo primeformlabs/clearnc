@@ -1,0 +1,237 @@
+/// Setup-Level Engagement-Aware Feed Modulation powered by `LiveIpw25D`.
+/// Queries local radial engagement `ae` against the live 2.5D heightfield along each
+/// lateral cutting move:
+/// - Overload deceleration: slows feed proportionally (down to 0.55x) when `ae > 1.25 * nominal_ae`.
+/// - Bounded Radial Chip Thinning (RCT) boost: boosts feed up to 1.50x when light engagement
+///   (`0.02*D < ae < 0.35*D`) is detected and `allow_rct_boost` is enabled.
+namespace clearnc_core.setup_opt
+
+pub const MIN_ENGAGEMENT_FEED_SCALE: f64 = 0.55
+pub const MAX_RCT_BOOST_SCALE: f64 = 1.50
+pub const OVERLOAD_AE_RATIO: f64 = 1.25
+pub const RCT_MAX_AE_FRAC: f64 = 0.35
+pub const MIN_ENGAGED_AE_FRAC: f64 = 0.02
+
+/// Detailed engagement modulation telemetry.
+@derive(Copy, Default, Eq, Show)
+pub struct EngagementModulationReport {
+    pub cutting_moves_evaluated: u64 = 0,
+    pub moves_decelerated: u64 = 0,
+    pub moves_boosted_rct: u64 = 0,
+    pub min_feed_scale: f64 = 1.0,
+    pub max_feed_scale: f64 = 1.0,
+    pub peak_engagement_mm: f64 = 0.0,
+}
+
+pub fn EngagementModulationReport.accumulate(
+    mut rep: EngagementModulationReport,
+    other: EngagementModulationReport,
+) {
+    if other.cutting_moves_evaluated == 0 { return }
+    rep.cutting_moves_evaluated += other.cutting_moves_evaluated
+    rep.moves_decelerated += other.moves_decelerated
+    rep.moves_boosted_rct += other.moves_boosted_rct
+    if other.min_feed_scale < rep.min_feed_scale {
+        rep.min_feed_scale = other.min_feed_scale
+    }
+    if other.max_feed_scale > rep.max_feed_scale {
+        rep.max_feed_scale = other.max_feed_scale
+    }
+    if other.peak_engagement_mm > rep.peak_engagement_mm {
+        rep.peak_engagement_mm = other.peak_engagement_mm
+    }
+}
+
+/// Converts detailed modulation telemetry into the Layer-0 IR `EngagementModulationStats`.
+pub fn EngagementModulationReport.to_ir_stats(
+    r: EngagementModulationReport,
+    tool_dia: f64,
+) -> clearnc_core.ir.EngagementModulationStats {
+    let ratio = if tool_dia > 1e-4 { (r.peak_engagement_mm / tool_dia).clamp(0.0, 1.0) } else { 0.0 }
+    clearnc_core.ir.EngagementModulationStats {
+        modulated_moves: r.moves_decelerated + r.moves_boosted_rct,
+        max_engagement_ratio: (ratio * 1000.0).round() / 1000.0,
+        min_feed_scale: (r.min_feed_scale * 1000.0).round() / 1000.0,
+    }
+}
+
+/// Radial chip-thinning multiplier `1 / sqrt(1 - (1 - 2*ae/D)^2)` clamped to `[1.0, 1.6]`.
+pub fn rct_multiplier(ae_mm: f64, tool_dia: f64) -> f64 {
+    if tool_dia <= 1e-6 || ae_mm <= 1e-6 || ae_mm >= 0.5 * tool_dia {
+        return 1.0
+    }
+    let u = 1.0 - (2.0 * ae_mm / tool_dia)
+    let sin_theta = (1.0 - u * u).max(1e-6).sqrt()
+    (1.0 / sin_theta).clamp(1.0, 1.6)
+}
+
+priv fn estimate_arc_radial_engagement(
+    ipw: clearnc_core.ipw25d.LiveIpw25D,
+    fx: f64,
+    fy: f64,
+    tx: f64,
+    ty: f64,
+    cx: f64,
+    cy: f64,
+    cw: bool,
+    z: f64,
+    tool_rad: f64,
+) -> f64 {
+    let (r, a0, sw) = clearnc_core.rest_stock2d.arc_angles(fx, fy, cx, cy, tx, ty, !cw)
+    if r <= 1e-4 {
+        return ipw.estimate_radial_engagement(fx, fy, tx, ty, z, tool_rad)
+    }
+    let raw_n = (r * sw.abs() / (tool_rad * 0.75).max(1.5)).ceil().to_u64()
+    let n = if raw_n < 2 { 2 } else if raw_n > 12 { 12 } else { raw_n }
+    let peak: f64 = 0.0
+    let px = fx
+    let py = fy
+    for k in 1..=n {
+        let (nx, ny) = if k == n {
+            (tx, ty)
+        } else {
+            let ang = a0 + sw * (k.to_f64() / n.to_f64())
+            (cx + r * ang.cos(), cy + r * ang.sin())
+        }
+        let ae = ipw.estimate_radial_engagement(px, py, nx, ny, z, tool_rad)
+        if ae > peak { peak = ae }
+        px = nx
+        py = ny
+    }
+    peak
+}
+
+/// Modulates cutting feeds in `moves` according to local radial engagement queried from `ipw`.
+/// Uses a fast heightfield-only clone so sequential passes see earlier cuts without mutating `ipw`.
+pub fn modulate_engagement_feeds(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    ipw: clearnc_core.ipw25d.LiveIpw25D,
+    tool_dia: f64,
+    nominal_ae: f64,
+    max_feed: f64,
+    allow_rct_boost: bool,
+) -> EngagementModulationReport {
+    let stats = EngagementModulationReport {}
+    if moves.is_empty() || tool_dia <= 1e-4 || nominal_ae <= 1e-4 || max_feed <= 1e-4 {
+        return stats
+    }
+
+    let tool_rad = tool_dia * 0.5
+    let local_ipw = ipw.clone_heightfield()
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    for i in 0..moves.len() {
+        if moves[i].x is .Some(x) {
+            cur_x = x
+            break
+        }
+    }
+    for i in 0..moves.len() {
+        if moves[i].y is .Some(y) {
+            cur_y = y
+            break
+        }
+    }
+    let cur_z = ipw.initial_z + 25.0
+
+    for i in 0..moves.len() {
+        let kind = moves[i].kind
+        if kind == "rapid" {
+            if moves[i].x is .Some(x) { cur_x = x }
+            if moves[i].y is .Some(y) { cur_y = y }
+            if moves[i].z is .Some(z) { cur_z = z }
+        } else if kind == "linear" || kind == "arc_cw" || kind == "arc_ccw" {
+            let nx = moves[i].x ?? cur_x
+            let ny = moves[i].y ?? cur_y
+            let nz = moves[i].z ?? cur_z
+            let is_arc = kind == "arc_cw" || kind == "arc_ccw"
+            let xy_len = (nx - cur_x).hypot(ny - cur_y)
+            let is_plunge_or_ramp = nz < cur_z - 1e-4
+            let z_cut = cur_z.min(nz)
+
+            if (xy_len >= 1e-3 || is_arc) && !is_plunge_or_ramp {
+                if moves[i].feed is .Some(base_feed) {
+                    if base_feed.is_finite() && base_feed > 1.0 {
+                        let ae = if is_arc {
+                            let acx = cur_x + (moves[i].i ?? 0.0)
+                            let acy = cur_y + (moves[i].j ?? 0.0)
+                            estimate_arc_radial_engagement(
+                                local_ipw,
+                                cur_x,
+                                cur_y,
+                                nx,
+                                ny,
+                                acx,
+                                acy,
+                                kind == "arc_cw",
+                                z_cut,
+                                tool_rad,
+                            )
+                        } else {
+                            local_ipw.estimate_radial_engagement(cur_x, cur_y, nx, ny, z_cut, tool_rad)
+                        }
+
+                        stats.cutting_moves_evaluated += 1
+                        if ae > stats.peak_engagement_mm {
+                            stats.peak_engagement_mm = ae
+                        }
+
+                        let overload_thresh = OVERLOAD_AE_RATIO * nominal_ae
+                        if ae > overload_thresh {
+                            let raw_scale = (overload_thresh / ae).clamp(MIN_ENGAGEMENT_FEED_SCALE, 0.96)
+                            let new_feed = ((base_feed * raw_scale).min(max_feed) * 10.0).round() / 10.0
+                            if new_feed < base_feed - 0.5 {
+                                let actual_scale = new_feed / base_feed
+                                moves[i].feed = .Some(new_feed)
+                                stats.moves_decelerated += 1
+                                if actual_scale < stats.min_feed_scale {
+                                    stats.min_feed_scale = actual_scale
+                                }
+                            }
+                        } else if allow_rct_boost
+                            && ae > MIN_ENGAGED_AE_FRAC * tool_dia
+                            && ae < RCT_MAX_AE_FRAC * tool_dia
+                        {
+                            let rct = rct_multiplier(ae, tool_dia).min(MAX_RCT_BOOST_SCALE)
+                            let new_feed = ((base_feed * rct).min(max_feed) * 10.0).round() / 10.0
+                            if new_feed > base_feed + 0.5 {
+                                let actual_scale = new_feed / base_feed
+                                moves[i].feed = .Some(new_feed)
+                                stats.moves_boosted_rct += 1
+                                if actual_scale > stats.max_feed_scale {
+                                    stats.max_feed_scale = actual_scale
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if z_cut <= local_ipw.initial_z + 0.05 {
+                if is_arc {
+                    let acx = cur_x + (moves[i].i ?? 0.0)
+                    let acy = cur_y + (moves[i].j ?? 0.0)
+                    local_ipw.carve_arc(cur_x, cur_y, nx, ny, acx, acy, kind == "arc_cw", tool_rad, z_cut)
+                } else if xy_len >= 1e-4 {
+                    local_ipw.carve_segment(cur_x, cur_y, nx, ny, tool_rad, z_cut)
+                } else {
+                    local_ipw.carve_circle(nx, ny, tool_rad, z_cut)
+                }
+            }
+
+            cur_x = nx
+            cur_y = ny
+            cur_z = nz
+        } else if kind == "cycle_drill" || kind == "cycle_peck" || kind == "cycle_bore" || kind == "cycle_ream" || kind == "cycle_tap" {
+            let nx = moves[i].x ?? cur_x
+            let ny = moves[i].y ?? cur_y
+            if moves[i].z is .Some(zb) {
+                local_ipw.carve_circle(nx, ny, tool_rad, zb)
+            }
+            cur_x = nx
+            cur_y = ny
+        }
+    }
+
+    stats
+}

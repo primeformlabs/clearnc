@@ -1,0 +1,347 @@
+/// Unit & end-to-end tests for `clearnc_core.compiler_lathe` and `clearnc_core.lathe_opt`:
+/// full lathe compilation of `drive_shaft_lathe`, `hb401_threaded_body_id_lathe`,
+/// `tailstock_shaft_lathe`, wide-groove plunge-and-turn optimization, `bar_pull`,
+/// and sealed linear `compile_lathe_unverified` (`UnverifiedPlan` -> `VerifiedGCode`).
+namespace clearnc_core.compiler_lathe
+
+priv fn drive_shaft_src() -> str {
+    "clearnc v1
+program \"Drive_Shaft_Op1\" {
+  flavor:   lathe
+  units:    metric
+  material: \"EN8\" (180 HB)
+  author:   auto_cam
+}
+params {
+  bar_dia        = 45mm
+  part_len       = 85mm
+  face_allow     = 1.5mm
+  finish_dia_alw = 0.5mm
+  finish_z_alw   = 0.15mm
+  groove_pitch   = 12mm
+}
+stock {
+  form:       round_bar
+  dia:        bar_dia
+  stick_out:  part_len + face_allow + 12mm
+}
+tools {
+  tool od_rough   { type: od_turn,     insert: \"CNMG120408\", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish  { type: od_turn,     insert: \"VNMG160404\", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove  { type: od_groove,   width: 3.0mm, max_depth: 10mm }
+  tool od_thread  { type: od_thread,   form: \"ISO_60\", pitch_range: 1.0mm..3.0mm }
+  tool drill_14   { type: twist_drill, dia: 14mm, max_depth: 95mm }
+  tool bore_bar   { type: id_bore,     min_bore: 13mm, max_reach: 50mm, nose_rad: 0.4mm }
+  tool cutoff     { type: part_off,    width: 3.0mm, max_dia: 50mm }
+}
+profile od_shaft (side: od) {
+  start dia 0mm,    z 0mm
+  line  dia 24mm,   z 0mm    chamfer 1.5mm
+  line  dia 24mm,   z -26mm
+  line  dia 34mm,   z -26mm  fillet rad 1.5mm
+  line  dia 34mm,   z -58mm  chamfer 1.0mm
+  line  dia 42mm,   z -58mm
+  line  dia 42mm,   z -part_len
+}
+profile id_bearing_seat (side: id) {
+  start dia 18mm,   z 0mm    chamfer 1.0mm
+  line  dia 18mm,   z -32mm
+  line  dia 14mm,   z -32mm
+}
+macro seal_groove(at_z, root_dia, width) {
+  groove {
+    tool:          od_groove
+    side:          od
+    z_start:       at_z
+    width:         width
+    to_dia:        root_dia
+    peck:          1.5mm
+    edge_chamfer:  0.3mm
+    speed:         110 m/min
+    feed:          0.08 mm/rev
+    coolant:       flood
+  }
+}
+setup \"Op 1 - Main Turning\" {
+  workholding {
+    chuck:      hard_3jaw
+    grip_len:   25mm
+    jaw_face_z: -(part_len + 10mm)
+  }
+  datum { z_zero: finished_front_face }
+  safety {
+    safe_index:    (dia 180mm, z 50mm)
+    clearance_rad: 2mm
+    clearance_z:   2mm
+    max_spindle:   2500 rpm
+  }
+  step \"Face raw bar end to Z0\" {
+    face { tool: od_rough, from_z: face_allow, to_z: 0mm, doc: 1.0mm, speed: 180 m/min, feed: 0.22 mm/rev, coolant: flood }
+  }
+  step \"Rough turn OD profile\" {
+    turn_rough { tool: od_rough, profile: od_shaft, doc: 2.0mm, leave_dia: finish_dia_alw, leave_z: finish_z_alw, speed: 180 m/min, feed: 0.28 mm/rev, coolant: flood }
+  }
+  step \"Finish turn OD profile\" {
+    turn_finish { tool: od_finish, profile: od_shaft, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+  }
+  step \"Cut thread undercut and seal grooves\" {
+    seal_groove(at_z: -23mm, root_dia: dia 21.5mm, width: 3.0mm)
+    repeat 2 times as i {
+      seal_groove(at_z: -36mm - (i * groove_pitch), root_dia: dia 29.0mm, width: 3.5mm)
+    }
+  }
+  step \"Cut M24x1.5 external thread\" {
+    thread {
+      tool: od_thread, side: od, spec: \"M24x1.5\", class: \"6g\",
+      z_start: -1.5mm, z_end: -23mm, infeed: flank_29deg,
+      first_pass: 0.28mm, min_pass: 0.06mm, spring_passes: 2,
+      speed: 900 rpm, coolant: flood
+    }
+  }
+  step \"Drill center through-hole and finish bearing bore\" {
+    drill { tool: drill_14, depth: part_len + 4mm, peck: 6mm, speed: 1100 rpm, feed: 0.16 mm/rev, coolant: flood }
+    bore_rough { tool: bore_bar, profile: id_bearing_seat, doc: 1.0mm, leave_dia: 0.3mm, speed: 140 m/min, feed: 0.16 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: id_bearing_seat, speed: 170 m/min, feed: 0.09 mm/rev, coolant: flood }
+  }
+  step \"Part off finished shaft\" {
+    part_off { tool: cutoff, at_z: -part_len, to_dia: dia 12mm, back_chamfer: 0.5mm, slow_feed_below: dia 18mm, speed: 120 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+}
+"
+}
+
+priv fn hb401_id_src() -> str {
+    "clearnc v1
+program \"HB401_Threaded_Body_ID_M24x2\" {
+  flavor:   lathe
+  units:    metric
+  material: \"EN8\" (180 HB)
+  author:   engineer
+}
+params {
+  bar_dia      = 45mm
+  body_od      = 42.0mm
+  pre_bore_dia = 21.95mm
+  relief_dia   = 24.40mm
+  thread_len   = 40.0mm
+  relief_width = 5.0mm
+  bore_depth   = 48.0mm
+  face_allow   = 1.0mm
+  part_len     = 58.0mm
+}
+stock { form: round_bar, dia: bar_dia, stick_out: part_len + face_allow + 12mm }
+tools {
+  tool od_rough   { type: od_turn,      insert: \"CNMG120408\", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish  { type: od_turn,      insert: \"VNMG160404\", hand: right, nose_rad: 0.4mm, approach: 93deg, tip_direction: 3, nose_comp: true }
+  tool cdrill_4   { type: center_drill, dia: 4.0mm, body_dia: 10.0mm, pilot_len: 4.0mm, max_depth: 10mm }
+  tool drill_18   { type: twist_drill,  dia: 18.0mm, max_depth: 70mm }
+  tool bore_bar   { type: id_bore,      insert: \"DCMT11T304\", hand: right, min_bore: 16mm, max_reach: 55mm, nose_rad: 0.4mm, tip_direction: 2, nose_comp: true }
+  tool id_groove  { type: id_groove,    width: 3.0mm, max_depth: 6mm, min_bore: 18mm, max_reach: 55mm }
+  tool id_thread  { type: id_thread,    form: \"ISO_60\", pitch_range: 1.5mm..3.0mm, tip_offset: 4.0mm, min_bore: 18mm, max_reach: 55mm, hand: right }
+}
+profile body_od_prof (side: od) {
+  start dia 0mm,            z 0mm
+  line  dia body_od - 2mm,  z 0mm
+  line  dia body_od,        z -1.0mm
+  line  dia body_od,        z -part_len
+}
+profile body_id_bore (side: id) {
+  start dia pre_bore_dia + 4.0mm, z 0mm
+  line  dia pre_bore_dia,         z -2.0mm
+  line  dia pre_bore_dia,         z -bore_depth
+  line  dia 18.0mm,               z -bore_depth
+}
+setup \"Op 1 - HB-401 Threaded Body\" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -(part_len + 10mm) }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 160mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step \"Face\" {
+    face { tool: od_rough, from_z: face_allow, to_z: 0mm, doc: 1.0mm, speed: 180 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step \"Turn OD\" {
+    turn_rough { tool: od_rough, profile: body_od_prof, doc: 1.5mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 180 m/min, feed: 0.25 mm/rev, coolant: flood }
+    turn_finish { tool: od_finish, profile: body_od_prof, speed: 220 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+  step \"Drill\" {
+    center_drill { tool: cdrill_4, depth: 4.5mm, speed: 1200 rpm, feed: 0.08 mm/rev, coolant: flood }
+    drill { tool: drill_18, depth: bore_depth + 4.0mm, peck: 6.0mm, speed: 900 rpm, feed: 0.15 mm/rev, coolant: flood }
+  }
+  step \"Bore ID\" {
+    bore_rough { tool: bore_bar, profile: body_id_bore, doc: 0.8mm, leave_dia: 0.3mm, speed: 140 m/min, feed: 0.14 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: body_id_bore, speed: 170 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+  step \"ID Relief Groove\" {
+    groove { tool: id_groove, side: id, z_start: -thread_len, width: relief_width, to_dia: dia relief_dia, peck: 0.6mm, speed: 95 m/min, feed: 0.06 mm/rev, coolant: flood }
+  }
+  step \"Internal M24x2 Thread\" {
+    thread {
+      tool: id_thread, side: id, spec: \"M24x2\", class: \"6H\", cycle: g76,
+      z_start: 0mm, z_end: -thread_len, run_in: 6.0mm, infeed: flank_29deg,
+      first_pass: 0.26mm, min_pass: 0.05mm, finish_allowance: 0.04mm,
+      spring_passes: 2, chamfer: 0, speed: 700 rpm, coolant: flood
+    }
+  }
+}
+"
+}
+
+priv fn tailstock_shaft_src() -> str {
+    "clearnc v1
+program \"Slender Driven Shaft\" {
+  flavor:   lathe
+  units:    metric
+  material: \"4140 Alloy Steel\" (220 HB)
+  author:   engineer
+}
+machine {
+  turret:        rear_slant
+  tool_mounting: upright
+  headstock:     left
+}
+params {
+  bar_dia        = 40mm
+  part_len       = 135mm
+  face_allow     = 1.5mm
+  finish_dia_alw = 0.5mm
+  finish_z_alw   = 0.15mm
+}
+stock { form: round_bar, dia: bar_dia, stick_out: part_len + face_allow + 15mm }
+tools {
+  tool od_rough  { type: od_turn,      insert: \"CNMG120408\", hand: left, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish { type: od_turn,      insert: \"VNMG160404\", hand: left, nose_rad: 0.4mm, approach: 93deg }
+  tool center_3  { type: center_drill, dia: 3.15mm, body_dia: 8mm, angle: 60deg, max_depth: 12mm }
+  tool od_groove { type: od_groove,    width: 3.0mm, max_depth: 10mm }
+  tool od_thread { type: od_thread,    form: \"ISO_60\", pitch_range: 1.0mm..3.0mm }
+  tool cutoff    { type: part_off,     width: 3.0mm, max_dia: 50mm }
+}
+profile slender_shaft (side: od) {
+  start dia 10mm, z 0mm
+  line  dia 20mm, z 0mm    chamfer 1.5mm
+  line  dia 20mm, z -28mm
+  line  dia 28mm, z -28mm  fillet rad 1.5mm
+  line  dia 28mm, z -88mm  chamfer 1.0mm
+  line  dia 36mm, z -88mm
+  line  dia 36mm, z -part_len
+}
+setup \"Op 1 - Slender Shaft\" {
+  workholding { chuck: hard_3jaw, grip_len: 28mm, jaw_face_z: -(part_len + 12mm) }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 160mm, z 60mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2800 rpm, jaw_margin: 3mm }
+  step \"Face\" {
+    face { tool: od_rough, from_z: face_allow, to_z: 0mm, doc: 0.75mm, speed: 180 m/min, feed: 0.20 mm/rev, coolant: flood }
+  }
+  step \"Center drill\" {
+    center_drill { tool: center_3, depth: 5.0mm, speed: 1400 rpm, feed: 0.08 mm/rev, coolant: flood }
+  }
+  step \"Engage tailstock\" {
+    tailstock { action: engage, center_z: 8mm }
+  }
+  step \"Turn OD\" {
+    turn_rough { tool: od_rough, profile: slender_shaft, doc: 2.0mm, leave_dia: finish_dia_alw, leave_z: finish_z_alw, speed: 180 m/min, feed: 0.26 mm/rev, coolant: flood }
+    turn_finish { tool: od_finish, profile: slender_shaft, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+  }
+  step \"Retract tailstock\" {
+    tailstock { action: retract }
+  }
+  step \"Part off\" {
+    part_off { tool: cutoff, at_z: -part_len, to_dia: dia 0mm, back_chamfer: 0.5mm, slow_feed_below: dia 14mm, speed: 110 m/min, feed: 0.08 mm/rev, coolant: flood }
+  }
+}
+"
+}
+
+test "compile drive_shaft_lathe emits all turning, boring, grooving, threading, drilling and parting moves" {
+    let parsed = clearnc_core.expander.parse_and_expand(drive_shaft_src())
+    assert parsed.1.ok()
+    let .Some(prog) = parsed.0 else { assert false; return }
+
+    let unverified = compile_lathe_unverified(prog)
+    let plan = unverified.plan_view().to_owned()
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+
+    assert plan.setups.len() == 1
+    assert plan.tools_used.len() == 7
+    let moves = plan.setups[0].moves
+    assert moves.len() > 60
+
+    let has_arc = false
+    let has_peck = false
+    let has_thread = false
+    let has_part_off = false
+    for m in moves {
+        if m.kind == "arc_cw" || m.kind == "arc_ccw" { has_arc = true }
+        if m.kind == "cycle_peck" { has_peck = true }
+        if m.kind == "cycle_thread" { has_thread = true }
+        if m.op_kind == "part_off" { has_part_off = true }
+    }
+    assert has_arc && has_peck && has_thread && has_part_off
+}
+
+test "compile hb401_threaded_body_id_lathe handles wide ID relief groove and G76 internal thread" {
+    let parsed = clearnc_core.expander.parse_and_expand(hb401_id_src())
+    assert parsed.1.ok()
+    let .Some(prog) = parsed.0 else { assert false; return }
+
+    let plan = compile_lathe(prog)
+    assert plan.setups.len() == 1
+    let found_id_thread = false
+    let found_wide_groove_linear = false
+    for m in plan.setups[0].moves {
+        if m.kind == "cycle_thread" {
+            if m.meta.extra_str.get_view("side") is .Some(s) && s == "id" {
+                if m.meta.extra_str.get_view("cycle") is .Some(c) && c == "g76" {
+                    found_id_thread = true
+                }
+            }
+        }
+        if m.op_kind == "groove" && m.kind == "linear" {
+            found_wide_groove_linear = true
+        }
+    }
+    assert found_id_thread && found_wide_groove_linear
+}
+
+test "compile tailstock_shaft_lathe emits ccw spindle for upright rear_slant and tailstock engage/retract" {
+    let parsed = clearnc_core.expander.parse_and_expand(tailstock_shaft_src())
+    assert parsed.1.ok()
+    let .Some(prog) = parsed.0 else { assert false; return }
+
+    let plan = compile_lathe(prog)
+    let ts_engage = false
+    let ts_retract = false
+    let has_ccw = false
+    for m in plan.setups[0].moves {
+        if m.kind == "tailstock" {
+            if m.meta.action is .Some("engage") { ts_engage = true }
+            if m.meta.action is .Some("retract") { ts_retract = true }
+        }
+        if m.kind == "spindle" && m.spindle_dir is .Some("ccw") {
+            has_ccw = true
+        }
+    }
+    assert ts_engage && ts_retract && has_ccw
+}
+
+test "lathe_opt wide groove threshold and profile taper/fillet detection" {
+    assert !clearnc_core.lathe_opt.is_wide_groove(3.0, 3.0)
+    assert !clearnc_core.lathe_opt.is_wide_groove(4.05, 3.0)
+    assert clearnc_core.lathe_opt.is_wide_groove(4.1, 3.0)
+    assert clearnc_core.lathe_opt.is_wide_groove(12.0, 3.0)
+
+    let straight = clearnc_core.ir.EvaluatedProfile {
+        name: "s",
+        side: "od",
+        segments: [
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "start", dia_mm: 0.0, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 20.0, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 20.0, z_mm: -25.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 30.0, z_mm: -25.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 30.0, z_mm: -50.0 },
+        ],
+    }
+    assert !clearnc_core.lathe_opt.profile_has_taper_chamfer_or_fillet(straight)
+
+    let with_fillet = straight.clone()
+    with_fillet.segments[2].fillet_mm = .Some(1.5)
+    assert clearnc_core.lathe_opt.profile_has_taper_chamfer_or_fillet(with_fillet)
+}

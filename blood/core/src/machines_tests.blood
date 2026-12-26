@@ -1,0 +1,201 @@
+/// Tests for `clearnc_core.machines` (59-machine catalog, dialects, validation, and MachineRegistry service).
+namespace clearnc_core.machines
+
+test "controller dialect metadata and default tape percent" {
+    assert ControllerDialect.MitsubishiM80.as_str() == "mitsubishi_m80"
+    assert !ControllerDialect.MitsubishiM80.default_include_tape_percent()
+    assert ControllerDialect.MitsubishiM80.resolve_include_tape_percent(.Some(true))
+    assert !ControllerDialect.MitsubishiM80.resolve_include_tape_percent(.None)
+
+    assert ControllerDialect.FanucIso.as_str() == "fanuc_iso"
+    assert ControllerDialect.FanucIso.default_include_tape_percent()
+    assert ControllerDialect.FanucIso.file_extension() == ".nc"
+
+    assert ControllerDialect.HaasNgc.as_str() == "haas_ngc"
+    assert ControllerDialect.HaasNgc.default_include_tape_percent()
+
+    assert ControllerDialect.Siemens840d.file_extension() == ".mpf"
+    assert !ControllerDialect.Siemens840d.default_include_tape_percent()
+
+    assert ControllerDialect.OkumaOsp.file_extension() == ".min"
+    assert !ControllerDialect.OkumaOsp.default_include_tape_percent()
+
+    assert ControllerDialect.BrotherSpeedio.display_name() == "Brother CNC-D00"
+    assert ControllerDialect.MazakEia.as_str() == "mazak_eia"
+    assert ControllerDialect.SyntecMill.as_str() == "syntec_mill"
+    assert ControllerDialect.SyntecTurn.as_str() == "syntec_turn"
+}
+
+test "all 59 built-in machines (26 + 18 + 12 + 3) validate cleanly with unique IDs" {
+    let m3 = mill3_machines()
+    let m5 = mill5_machines()
+    let lt = lathe_machines()
+    let mt = millturn_machines()
+    assert m3.len() == 26
+    assert m5.len() == 18
+    assert lt.len() == 12
+    assert mt.len() == 3
+
+    let all = builtin_machines()
+    assert all.len() == 59
+    assert all.len() == m3.len() + m5.len() + lt.len() + mt.len()
+
+    let seen_ids: Set<str> = Set.new()
+    for m in all {
+        validate_machine_profile(m)?
+        assert seen_ids.insert(m.id.clone())
+    }
+    assert seen_ids.len() == 59
+}
+
+test "key 3-axis, 5-axis, lathe, and mill-turn profiles match oracle specs" {
+    provide { BuiltinMachines } {
+        assert MachineRegistry.machines_for_flavor("mill_3axis").len() == 26
+        assert MachineRegistry.machines_for_flavor("mill_5axis").len() == 18
+        assert MachineRegistry.machines_for_flavor("lathe").len() == 12
+        assert MachineRegistry.machines_for_flavor("mill_turn").len() == 3
+
+        let .Some(m80) = MachineRegistry.resolve("mitsubishi_m80") else {
+            assert false
+            return
+        }
+        assert m80.dialect == .MitsubishiM80
+        assert m80.options.emit_g52_reset
+        assert m80.options.rigid_tap_style == .MitsubishiCommaR1
+        assert m80.kinematics.max_spindle_rpm == 12000
+
+        let .Some(vf2) = MachineRegistry.resolve("haas_vf2") else {
+            assert false
+            return
+        }
+        assert vf2.dialect == .HaasNgc
+        assert vf2.kinematics.max_spindle_rpm == 8100
+        assert vf2.kinematics.tool_capacity == .Some(20)
+        assert vf2.options.safe_home_style == .HaasG53Z0
+        assert vf2.options.air_on_mcode == .Some("M83")
+        assert vf2.options.air_off_mcode == .Some("M84")
+        assert vf2.options.tsc_on_mcode == .Some("M88")
+        assert vf2.options.tsc_off_mcode == .Some("M89")
+
+        let .Some(vf2ss) = MachineRegistry.resolve("HAAS_VF2SS") else {
+            assert false
+            return
+        }
+        assert vf2ss.options.prestage_next_tool
+        assert vf2ss.options.air_on_mcode == .Some("M83")
+        assert vf2ss.options.air_off_mcode == .Some("M84")
+
+        let .Some(vf4ss) = MachineRegistry.resolve("haas_vf4ss") else {
+            assert false
+            return
+        }
+        assert vf4ss.options.air_on_mcode == .Some("M83")
+        assert vf4ss.options.air_off_mcode == .Some("M84")
+
+        // 5-axis Haas UMC-750SS, UMC-500SS, and trunnion_ab VF+TR160-2
+        let umc750 = MachineRegistry.resolve_for_flavor("haas_umc750ss", "mill_5axis")?
+        assert umc750.dialect == .HaasNgc
+        assert umc750.options.air_on_mcode == .Some("M83")
+        assert umc750.options.air_off_mcode == .Some("M84")
+
+        let umc500 = MachineRegistry.resolve_for_flavor("haas_umc500ss", "mill_5axis")?
+        assert umc500.dialect == .HaasNgc
+        assert umc500.options.air_on_mcode == .Some("M83")
+        assert umc500.options.air_off_mcode == .Some("M84")
+
+        let tr160 = MachineRegistry.resolve_for_flavor("haas_vf_tr160_2", "mill_5axis")?
+        assert tr160.kinematics.archetype == "trunnion_ab"
+        assert tr160.kinematics.a_limits_deg.is_some()
+        assert tr160.kinematics.b_limits_deg.is_some()
+        assert tr160.kinematics.c_limits_deg.is_none()
+        assert tr160.options.air_on_mcode == .Some("M83")
+        assert tr160.options.air_off_mcode == .Some("M84")
+
+        // Lathe & Mill-Turn defaults
+        let syntec = MachineRegistry.resolve_for_flavor("syntec_22ta", "lathe")?
+        assert syntec.dialect == .SyntecTurn
+        assert syntec.options.headstock_side == .Left
+        assert syntec.options.turret_position == .RearSlant
+
+        let integrex = MachineRegistry.resolve_for_flavor("mazak_integrex_i200st", "mill_turn")?
+        assert integrex.dialect == .MazakEia
+        assert integrex.kinematics.has_sub_spindle
+    }
+}
+
+test "validate_machine_profile catches unpaired options, trunnion_ab limits, and bad bounds" {
+    let bad_air = profile_haas_vf2()
+    bad_air.options.air_off_mcode = .None
+    let errs_air = validate_machine_profile_errors(bad_air)
+    assert errs_air.len() == 1
+    assert errs_air[0].contains("air_on_mcode")
+
+    let bad_tsc = profile_haas_vf2()
+    bad_tsc.options.tsc_off_mcode = .None
+    let errs_tsc = validate_machine_profile_errors(bad_tsc)
+    assert errs_tsc.len() == 1
+    assert errs_tsc[0].contains("tsc_on_mcode")
+
+    let bad_sm = profile_haas_vf2()
+    bad_sm.options.smoothing_off = .None
+    let errs_sm = validate_machine_profile_errors(bad_sm)
+    assert errs_sm.len() == 1
+    assert errs_sm[0].contains("smoothing_on")
+
+    let bad_rpm = profile_haas_vf2()
+    bad_rpm.kinematics.max_spindle_rpm = 0
+    let res = try validate_machine_profile(bad_rpm)
+    assert res.is_err()
+
+    // trunnion_ab requires both A and B limits
+    let .Some(bad_tr160) = resolve_builtin_machine("haas_vf_tr160_2") else {
+        assert false
+        return
+    }
+    bad_tr160.kinematics.b_limits_deg = .None
+    let errs_ab = validate_machine_profile_errors(bad_tr160)
+    assert errs_ab.len() == 1
+    assert errs_ab[0].contains("a_limits_deg and b_limits_deg")
+
+    let m80 = profile_mitsubishi_m80()
+    let (kw_low, tq_low) = m80.available_spindle_envelope(900.0)
+    assert (tq_low - 79.6).abs() < 0.01
+    assert kw_low < 15.0
+    let (kw_high, tq_high) = m80.available_spindle_envelope(6000.0)
+    assert (kw_high - 15.0).abs() < 0.01
+    assert tq_high < 79.6
+}
+
+test "custom machines layer overlays shop machine without global locks" {
+    let custom = MachineProfile {
+        id: "shop_vf2_custom",
+        name: "Shop VF-2 Custom",
+        manufacturer: "Haas",
+        model: "VF-2 Custom",
+        controller_display: "Haas NGC",
+        flavor: "mill_3axis",
+        dialect: .HaasNgc,
+        kinematics: MachineKinematics {
+            archetype: "vmc_3axis",
+            x_travel_mm: 762.0,
+            y_travel_mm: 406.0,
+            z_travel_mm: 508.0,
+            max_spindle_rpm: 10000,
+            taper: "CAT40",
+        },
+        options: MachineOptions {
+            rigid_tap_style: .HaasDirectG84,
+            safe_home_style: .HaasG53Z0,
+        },
+    }
+    validate_machine_profile(custom)?
+
+    let extras: Vec<MachineProfile> = [custom]
+    provide { BuiltinMachines, CustomMachines(move extras) } {
+        let m = MachineRegistry.resolve_for_flavor("shop_vf2_custom", "mill_3axis")?
+        assert m.kinematics.max_spindle_rpm == 10000
+        assert MachineRegistry.all_machines().len() == 60
+        let wrong = try MachineRegistry.resolve_for_flavor("mitsubishi_m80", "lathe")
+        assert wrong.is_err()
+    }
+}

@@ -1,0 +1,1087 @@
+/// Shared Layer-0 Intermediate Representation breaking Rust's cyclic module graph:
+/// evaluated values, expanded program IR, 2D contour primitives, controller-neutral
+/// `MotionPlan`, typed `MoveMeta`, `SourceMap`, compile/post options, and sealed
+/// `linear` verification pipeline tokens (`UnverifiedPlan` -> `VerifiedGCode`).
+namespace clearnc_core.ir
+
+pub const MAX_LOOP_ITERATIONS: u64 = 1000
+pub const MAX_MACRO_DEPTH: u64 = 16
+
+/// 3D point/vector in millimeters (copyable, JSON-serializable).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Point3 {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub z: f64 = 0.0,
+}
+
+pub fn Point3.new(x: f64, y: f64, z: f64) -> Point3 {
+    Point3 { x, y, z }
+}
+
+/// 2D polyline vertex with optional DXF-style outgoing arc bulge (`tan(sweep / 4)`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct PolyVertex {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+    pub bulge: f64 = 0.0,
+}
+
+pub fn PolyVertex.new(x: f64, y: f64) -> PolyVertex {
+    PolyVertex { x, y, bulge: 0.0 }
+}
+
+pub fn PolyVertex.with_bulge(x: f64, y: f64, bulge: f64) -> PolyVertex {
+    PolyVertex { x, y, bulge }
+}
+
+/// Named 2D contour representation (vertices + optional bulges).
+@derive(Eq, Show, std.Json)
+pub struct Contour2D {
+    pub name: str,
+    pub vertices: Vec<PolyVertex> = [],
+    pub closed: bool = true,
+    pub pre_offset: bool = false,
+}
+
+/// Decoupled controller tool assignment `(T, H, D)`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ToolSlot {
+    pub tool_number: u64,
+    @std.Json(alias: "length_offset", omit_empty: true)
+    pub length_offset_number: Option<u64> = .None,
+    @std.Json(alias: "diameter_offset", omit_empty: true)
+    pub diameter_offset_number: Option<u64> = .None,
+}
+
+pub fn ToolSlot.simple(tool_number: u64) -> ToolSlot {
+    ToolSlot { tool_number }
+}
+
+pub fn ToolSlot.new(
+    tool_number: u64,
+    length_offset_number: Option<u64>,
+    diameter_offset_number: Option<u64>,
+) -> ToolSlot {
+    ToolSlot { tool_number, length_offset_number, diameter_offset_number }
+}
+
+pub fn ToolSlot.h_offset(s: ToolSlot) -> u64 {
+    s.length_offset_number ?? s.tool_number
+}
+
+pub fn ToolSlot.d_offset(s: ToolSlot) -> u64 {
+    s.diameter_offset_number ?? s.tool_number
+}
+
+/// Evaluated expression value produced by the deterministic ClearNC expander.
+@derive(Eq, Show)
+pub enum EvalVal {
+    Qty { value: clearnc_core.units.Quantity },
+    Str { value: str },
+    Bool { value: bool },
+    Ident { value: str },
+    Tuple { items: Vec<EvalVal> },
+    List { items: Vec<EvalVal> },
+    Range { start: Box<EvalVal>, end: Box<EvalVal> },
+    LinePath { start_x: f64, start_y: f64, end_x: f64, end_y: f64 },
+    Call { name: str, args: Vec<EvalVal>, kwargs: Map<str, EvalVal> },
+}
+
+pub fn EvalVal.as_qty(v: EvalVal) -> Option<clearnc_core.units.Quantity> {
+    match v {
+        .Qty(q) => .Some(q),
+        _ => .None,
+    }
+}
+
+pub fn EvalVal.as_f64(v: EvalVal) -> Option<f64> {
+    match v {
+        .Qty(q) => .Some(q.value),
+        _ => .None,
+    }
+}
+
+pub fn EvalVal.as_str(v: EvalVal) -> Option<str> {
+    match v {
+        .Str(s) => .Some(s.clone()),
+        .Ident(s) => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+pub fn EvalVal.as_bool(v: EvalVal) -> Option<bool> {
+    match v {
+        .Bool(b) => .Some(b),
+        _ => .None,
+    }
+}
+
+pub fn EvalVal.as_xy(v: EvalVal) -> Option<(f64, f64)> {
+    match v {
+        .Tuple(items) => {
+            if items.len() < 2 { return .None }
+            let .Some(xq) = items[0].as_qty() else { return .None }
+            let .Some(yq) = items[1].as_qty() else { return .None }
+            .Some((xq.value, yq.value))
+        }
+        _ => .None,
+    }
+}
+
+/// 2D affine transform plus Z delta carried by expanded operations (`grid`, `mirror_x/y`, `rotate`, etc.).
+@derive(Eq, Show, std.Json)
+pub struct Transform2D {
+    pub a: f64 = 1.0,
+    pub b: f64 = 0.0,
+    pub tx: f64 = 0.0,
+    pub c: f64 = 0.0,
+    pub d: f64 = 1.0,
+    pub ty: f64 = 0.0,
+    pub dz: f64 = 0.0,
+    pub label: str = "",
+}
+
+pub fn Transform2D.identity() -> Transform2D {
+    Transform2D {}
+}
+
+pub fn Transform2D.is_reflected(t: Transform2D) -> bool {
+    (t.a * t.d - t.b * t.c) < 0.0
+}
+
+pub fn Transform2D.apply_xy(t: Transform2D, x: f64, y: f64) -> (f64, f64) {
+    (t.a * x + t.b * y + t.tx, t.c * x + t.d * y + t.ty)
+}
+
+pub fn Transform2D.compose(t: Transform2D, other: Transform2D) -> Transform2D {
+    let lbl = if t.label.is_empty() {
+        other.label.clone()
+    } else if other.label.is_empty() {
+        t.label.clone()
+    } else {
+        "${t.label}+${other.label}"
+    }
+    Transform2D {
+        a: t.a * other.a + t.b * other.c,
+        b: t.a * other.b + t.b * other.d,
+        tx: t.a * other.tx + t.b * other.ty + t.tx,
+        c: t.c * other.a + t.d * other.c,
+        d: t.c * other.b + t.d * other.d,
+        ty: t.c * other.tx + t.d * other.ty + t.ty,
+        dz: t.dz + other.dz,
+        label: lbl,
+    }
+}
+
+/// Evaluated lathe profile segment.
+@derive(Eq, Show)
+pub struct EvaluatedProfileSeg {
+    pub kind: str,
+    pub dia_mm: f64,
+    pub z_mm: f64,
+    pub radius_mm: Option<f64> = .None,
+    pub chamfer_mm: Option<f64> = .None,
+    pub fillet_mm: Option<f64> = .None,
+    pub direction: Option<str> = .None,
+}
+
+/// Evaluated lathe profile.
+@derive(Eq, Show)
+pub struct EvaluatedProfile {
+    pub name: str,
+    pub side: str,
+    pub segments: Vec<EvaluatedProfileSeg> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Evaluated item inside a 2D contour declaration.
+@derive(Eq, Show)
+pub struct EvaluatedContourItem {
+    pub kind: str,
+    pub fields: Map<str, EvalVal> = Map.new(),
+}
+
+/// Evaluated 2D contour declaration.
+@derive(Eq, Show)
+pub struct EvaluatedContour {
+    pub name: str,
+    pub items: Vec<EvaluatedContourItem> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// 5-axis 3+2 tilted work-plane specification.
+@derive(Eq, Show, std.Json)
+pub struct WorkPlaneSpec {
+    pub name: str,
+    pub tilt_a_deg: f64 = 0.0,
+    pub tilt_b_deg: f64 = 0.0,
+    pub rotate_c_deg: f64 = 0.0,
+    pub origin_mm: Point3 = Point3 {},
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Evaluated tool definition inside `ExpandedProgram`.
+@derive(Eq, Show)
+pub struct ToolDef {
+    pub name: str,
+    pub fields: Map<str, EvalVal> = Map.new(),
+    pub slot: Option<ToolSlot> = .None,
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Fully expanded operation ready for validation, optimization, and CAM lowering.
+@derive(Eq, Show)
+pub struct ExpandedOp {
+    pub kind: str,
+    pub fields: Map<str, EvalVal> = Map.new(),
+    pub setup_title: str = "",
+    pub step_title: str = "",
+    pub step_index: u64 = 0,
+    pub op_index: u64 = 0,
+    pub transform: Transform2D = Transform2D {},
+    pub work_plane: Option<WorkPlaneSpec> = .None,
+    pub macro_trace: Vec<str> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Fully expanded step containing evaluated operations.
+@derive(Eq, Show)
+pub struct ExpandedStep {
+    pub index: u64,
+    pub title: str,
+    pub order: Option<str> = .None,
+    pub already_done: bool = false,
+    pub ops: Vec<ExpandedOp> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Fully expanded setup containing workholding, datum, safety, and steps.
+@derive(Eq, Show)
+pub struct ExpandedSetup {
+    pub index: u64,
+    pub title: str,
+    pub orientation: str = "+Z",
+    pub workholding: Map<str, EvalVal> = Map.new(),
+    pub datum: Map<str, EvalVal> = Map.new(),
+    pub safety: Map<str, EvalVal> = Map.new(),
+    pub steps: Vec<ExpandedStep> = [],
+    pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
+}
+
+/// Fully expanded ClearNC program IR shared across validator, optimizer, compilers, and posts.
+@derive(Eq, Show)
+pub struct ExpandedProgram {
+    pub spec_version: str = "1.0",
+    pub name: str = "",
+    pub flavor: str = "",
+    pub units: str = "mm",
+    pub material: str = "",
+    pub hardness_hb: Option<f64> = .None,
+    pub author: str = "",
+    pub tool_order: Option<str> = .None,
+    pub params: Map<str, EvalVal> = Map.new(),
+    pub machine: Map<str, EvalVal> = Map.new(),
+    pub stock: Map<str, EvalVal> = Map.new(),
+    pub tools: Map<str, ToolDef> = Map.new(),
+    pub tools_declared: Vec<str> = [],
+    pub tool_declared_slots: Map<str, ToolSlot> = Map.new(),
+    pub profiles: Map<str, EvaluatedProfile> = Map.new(),
+    pub contours: Map<str, EvaluatedContour> = Map.new(),
+    pub points: Map<str, Vec<(f64, f64)>> = Map.new(),
+    pub setups: Vec<ExpandedSetup> = [],
+}
+
+pub fn ExpandedProgram.empty() -> ExpandedProgram {
+    ExpandedProgram {}
+}
+
+/// Strongly typed move metadata replacing Rust's untyped `serde_json::Value` bag on `Move.meta`.
+@derive(Default, Eq, Show, std.Json)
+pub struct MoveMeta {
+    @std.Json(omit_empty: true)
+    pub r_plane_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub z_bottom_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub depth_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub retract_z_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub return_plane: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub peck_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub peck_mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub cycle_code: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub pitch_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub dwell_seconds: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub seconds: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub passes: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub length_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub crc: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub comp_mode: Option<str> = .None,
+    pub force_xy: bool = false,
+    pub already_done: bool = false,
+    pub next_hop_obstructed: bool = false,
+    pub setup_pre_cut_pause: bool = false,
+    pub g68_active: bool = false,
+    @std.Json(omit_empty: true)
+    pub pass_kind: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub contour: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub checkpoint: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub action: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub stage_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub checklist: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub install_clamps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub remove_clamps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub work_offset_num: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub arc_center: Option<Point3> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_type: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub dia_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub probe_cycle: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub extra_str: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub extra_num: Map<str, f64> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub extra_bool: Map<str, bool> = Map.new(),
+}
+
+/// One controller-neutral CNC motion, spindle, coolant, cycle, or setup event.
+@derive(Default, Eq, Show, std.Json)
+pub struct Move {
+    pub kind: str = "",
+    @std.Json(omit_empty: true)
+    pub x: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub y: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub z: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub a: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub b: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub c: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub tx: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub ty: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub tz: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub work_plane: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub work_offset: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub dia: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub i: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub j: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub r: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub feed: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub feed_mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub spindle_rpm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub surface_speed_m_min: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub max_rpm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub spindle_dir: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub coolant: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub meta: MoveMeta = MoveMeta {},
+    pub setup_title: str = "",
+    pub step_index: u64 = 0,
+    pub step_title: str = "",
+    pub op_kind: str = "",
+    pub source_line: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub gcode_line: Option<u64> = .None,
+    pub transform_label: str = "",
+}
+
+/// Optional soft-jaw pocket sub-program specification attached to a milling setup.
+@derive(Eq, Show, std.Json)
+pub struct SoftJawSpec {
+    pub contour_name: str,
+    pub pocket_points: Vec<PolyVertex> = [],
+    pub pocket_depth_mm: f64,
+    pub step_down_mm: f64 = 2.5,
+    pub retract_z_mm: f64 = 25.0,
+    pub clearance_z_mm: f64 = 2.0,
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub spindle_rpm: f64 = 6000.0,
+    pub feed_mm_min: f64 = 1000.0,
+}
+
+/// Summary statistics for optional engagement-aware feed modulation.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct EngagementModulationStats {
+    pub modulated_moves: u64 = 0,
+    pub max_engagement_ratio: f64 = 0.0,
+    pub min_feed_scale: f64 = 1.0,
+}
+
+/// Controller-neutral motion plan for one physical machine setup.
+@derive(Eq, Show, std.Json)
+pub struct SetupMotion {
+    pub index: u64,
+    pub title: str,
+    pub orientation: str = "+Z",
+    pub work_offset: str = "G54",
+    @std.Json(omit_empty: true)
+    pub work_offsets: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub station_order: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub g52_shift: Option<Point3> = .None,
+    @std.Json(omit_empty: true)
+    pub datum_comments: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub soft_jaw: Option<SoftJawSpec> = .None,
+    pub flipped: bool = false,
+    @std.Json(omit_empty: true)
+    pub setup_pause: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub engagement_opt: Option<EngagementModulationStats> = .None,
+    pub moves: Vec<Move> = [],
+}
+
+/// Controller-neutral motion plan for an entire ClearNC program.
+@derive(Eq, Show, std.Json)
+pub struct MotionPlan {
+    pub program_name: str = "",
+    pub flavor: str = "",
+    pub material: str = "",
+    pub tools_used: Vec<str> = [],
+    pub tools_declared: Vec<str> = [],
+    pub tool_declared_slots: Map<str, ToolSlot> = Map.new(),
+    pub setups: Vec<SetupMotion> = [],
+}
+
+/// Resolves canonical `(T, H, D)` tool slots with ClearNC's strict 3-tier precedence:
+/// 1. Explicit source `station`/`pocket` (`tool_declared_slots`),
+/// 2. External `tooling_map` override (when not colliding with an explicit source pocket),
+/// 3. 1-based `tools_declared` order (then `tools_used`), skipping claimed pockets.
+pub fn MotionPlan.resolve_tool_slot_map(
+    plan: MotionPlan,
+    tooling_map: Option<Map<str, ToolSlot>>,
+) -> Map<str, ToolSlot> {
+    let out: Map<str, ToolSlot> = Map.new()
+    let claimed: Set<u64> = Set.new()
+    let declared_claimed: Set<u64> = Set.new()
+
+    // Pass 1a: explicit source declarations.
+    for tname in plan.tools_declared {
+        if !out.contains(tname) {
+            if plan.tool_declared_slots.get_view(tname) is .Some(slot) {
+                let s = ToolSlot {
+                    tool_number: slot.tool_number,
+                    length_offset_number: slot.length_offset_number,
+                    diameter_offset_number: slot.diameter_offset_number,
+                }
+                let _ = declared_claimed.insert(s.tool_number)
+                let _ = claimed.insert(s.tool_number)
+                out.insert(tname.clone(), s)
+            }
+        }
+    }
+    for tname in plan.tools_used {
+        if !out.contains(tname) {
+            if plan.tool_declared_slots.get_view(tname) is .Some(slot) {
+                let s = ToolSlot {
+                    tool_number: slot.tool_number,
+                    length_offset_number: slot.length_offset_number,
+                    diameter_offset_number: slot.diameter_offset_number,
+                }
+                let _ = declared_claimed.insert(s.tool_number)
+                let _ = claimed.insert(s.tool_number)
+                out.insert(tname.clone(), s)
+            }
+        }
+    }
+
+    // Pass 1b: external tooling_map overrides (non-colliding with explicit declarations).
+    if tooling_map is .Some(tmap) {
+        for tname in plan.tools_declared {
+            if !out.contains(tname) {
+                if tmap.get_view(tname) is .Some(slot) {
+                    if !declared_claimed.contains(slot.tool_number) {
+                        let s = ToolSlot {
+                            tool_number: slot.tool_number,
+                            length_offset_number: slot.length_offset_number,
+                            diameter_offset_number: slot.diameter_offset_number,
+                        }
+                        let _ = claimed.insert(s.tool_number)
+                        out.insert(tname.clone(), s)
+                    }
+                }
+            }
+        }
+        for tname in plan.tools_used {
+            if !out.contains(tname) {
+                if tmap.get_view(tname) is .Some(slot) {
+                    if !declared_claimed.contains(slot.tool_number) {
+                        let s = ToolSlot {
+                            tool_number: slot.tool_number,
+                            length_offset_number: slot.length_offset_number,
+                            diameter_offset_number: slot.diameter_offset_number,
+                        }
+                        let _ = claimed.insert(s.tool_number)
+                        out.insert(tname.clone(), s)
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 2: 1-based declaration order.
+    let next_free: u64 = 1
+    for i in 0..plan.tools_declared.len() {
+        let tname = plan.tools_declared[i]
+        if out.contains(tname) { continue }
+        let preferred = i + 1
+        let chosen = if !claimed.contains(preferred) {
+            preferred
+        } else {
+            while claimed.contains(next_free) {
+                next_free += 1
+            }
+            let n = next_free
+            next_free += 1
+            n
+        }
+        let _ = claimed.insert(chosen)
+        out.insert(tname.clone(), ToolSlot.simple(chosen))
+    }
+
+    // Pass 3: synthetic plans populating tools_used without tools_declared.
+    for tname in plan.tools_used {
+        if out.contains(tname) { continue }
+        while claimed.contains(next_free) {
+            next_free += 1
+        }
+        let chosen = next_free
+        next_free += 1
+        let _ = claimed.insert(chosen)
+        out.insert(tname.clone(), ToolSlot.simple(chosen))
+    }
+
+    out
+}
+
+/// Computes circular/helical arc length in millimeters for an `arc_cw` or `arc_ccw` move.
+pub fn estimate_arc_length_mm(
+    mv: Move,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    nx: f64,
+    ny: f64,
+    nz: f64,
+) -> f64 {
+    let dx = nx - cx
+    let dy = ny - cy
+    let dz = nz - cz
+    let chord_3d = (dx * dx + dy * dy + dz * dz).sqrt()
+    let cw = mv.kind == "arc_cw"
+
+    if mv.dia.is_some() {
+        if mv.r is .Some(r_raw) {
+            let r_abs = r_raw.abs()
+            let chord_2d = dx.hypot(dz)
+            if r_abs > 1e-6 && chord_2d > 1e-6 {
+                let half = (chord_2d * 0.5).min(r_abs)
+                let minor = 2.0 * (half / r_abs).asin()
+                let theta = if r_raw < 0.0 { std.f64.TAU - minor } else { minor }
+                return r_abs * theta
+            }
+        }
+        return chord_3d
+    }
+
+    if mv.i.is_some() || mv.j.is_some() {
+        let iv = mv.i ?? 0.0
+        let jv = mv.j ?? 0.0
+        let rad = iv.hypot(jv)
+        if rad > 1e-6 {
+            let acx = cx + iv
+            let acy = cy + jv
+            let same_xy = dx.hypot(dy) < 1e-4
+            let sweep = if same_xy {
+                std.f64.TAU
+            } else {
+                let a0 = (cy - acy).atan2(cx - acx)
+                let a1 = (ny - acy).atan2(nx - acx)
+                let d = a1 - a0
+                if cw {
+                    while d >= -1e-6 { d -= std.f64.TAU }
+                } else {
+                    while d <= 1e-6 { d += std.f64.TAU }
+                }
+                d.abs()
+            }
+            return (rad * sweep).hypot(dz)
+        }
+    }
+
+    if mv.r is .Some(r_raw) {
+        let r_abs = r_raw.abs()
+        let chord_xy = dx.hypot(dy)
+        if r_abs > 1e-6 && chord_xy > 1e-6 {
+            let half = (chord_xy * 0.5).min(r_abs)
+            let minor = 2.0 * (half / r_abs).asin()
+            let theta = if r_raw < 0.0 { std.f64.TAU - minor } else { minor }
+            return (r_abs * theta).hypot(dz)
+        }
+    }
+
+    if mv.meta.arc_center is .Some(ac) {
+        let r0x = cx - ac.x
+        let r0y = cy - ac.y
+        let r0z = cz - ac.z
+        let r1x = nx - ac.x
+        let r1y = ny - ac.y
+        let r1z = nz - ac.z
+        let l0 = (r0x * r0x + r0y * r0y + r0z * r0z).sqrt()
+        let l1 = (r1x * r1x + r1y * r1y + r1z * r1z).sqrt()
+        if l0 > 1e-6 && l1 > 1e-6 {
+            let theta = if chord_3d < 1e-4 {
+                std.f64.TAU
+            } else {
+                let dot = ((r0x * r1x + r0y * r1y + r0z * r1z) / (l0 * l1)).clamp(-1.0, 1.0)
+                dot.acos()
+            }
+            return l0 * theta
+        }
+    }
+
+    chord_3d
+}
+
+/// Estimates execution time (seconds) and resulting `(next_x, next_y, next_z)` for one `Move`.
+pub fn estimate_move_seconds(
+    mv: Move,
+    cx: f64,
+    cy: f64,
+    cz: f64,
+    cur_feed: f64,
+    cur_rpm: f64,
+    rapid_mm_min: f64,
+    tool_change_s: f64,
+) -> (f64, f64, f64, f64) {
+    if mv.kind == "tool_change" {
+        return (tool_change_s, cx, cy, cz)
+    }
+    if mv.kind == "dwell" {
+        let secs = (mv.meta.seconds ?? 0.0).max(0.0)
+        return (secs, cx, cy, cz)
+    }
+    let nx = match mv.dia {
+        .Some(d) => d / 2.0,
+        .None => mv.x ?? cx,
+    }
+    let ny = mv.y ?? cy
+    let nz = mv.z ?? cz
+    let feed = cur_feed.max(1.0)
+    let rapid = rapid_mm_min.max(1.0)
+    let dx = nx - cx
+    let dy = ny - cy
+    let dz = nz - cz
+
+    match mv.kind {
+        "rapid" => {
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            ((dist / rapid) * 60.0, nx, ny, nz)
+        }
+        "linear" => {
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            ((dist / feed) * 60.0, nx, ny, nz)
+        }
+        "arc_cw" | "arc_ccw" => {
+            let arc_len = estimate_arc_length_mm(mv, cx, cy, cz, nx, ny, nz)
+            ((arc_len / feed) * 60.0, nx, ny, nz)
+        }
+        "probe" => {
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt()
+            ((dist / 1500.0) * 60.0 + 0.5, nx, ny, nz)
+        }
+        "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+            let xy_rapid = dx.hypot(dy)
+            let r_plane = mv.meta.r_plane_mm
+            let z_bot: Option<f64> = match mv.meta.z_bottom_mm {
+                .Some(zb) => .Some(zb),
+                .None => mv.z,
+            }
+            let cut_depth = match (r_plane, z_bot) {
+                (.Some(rp), .Some(zb)) => (rp - zb).abs(),
+                _ => (mv.meta.depth_mm ?? 10.0).abs(),
+            }
+            let is_g99 = match mv.meta.return_plane {
+                .Some(rp_s) => rp_s == "G99",
+                .None => false,
+            }
+            let return_z = if is_g99 {
+                r_plane ?? cz
+            } else {
+                match mv.meta.retract_z_mm {
+                    .Some(rz) => rz,
+                    .None => r_plane ?? cz,
+                }
+            }
+            let z_pre_rapid = match r_plane {
+                .Some(rp) => (cz - rp).abs(),
+                .None => 0.0,
+            }
+            let retract_dist = match z_bot {
+                .Some(zb) => (return_z - zb).abs(),
+                .None => cut_depth,
+            }
+            let cycle_s = if mv.kind == "cycle_tap" {
+                let extra_ret = (return_z - (r_plane ?? return_z)).abs()
+                ((xy_rapid + z_pre_rapid + extra_ret) / rapid) * 60.0 + (2.0 * cut_depth / feed) * 60.0
+            } else if mv.kind == "cycle_peck" {
+                let peck = mv.meta.peck_mm ?? 0.0
+                let is_g73 = match mv.meta.cycle_code {
+                    .Some(c) => c == "G73",
+                    .None => false,
+                }
+                let is_cb = match mv.meta.peck_mode {
+                    .Some(m) => m == "chip_break",
+                    .None => false,
+                }
+                let is_chip_break = is_g73 || is_cb
+                let peck_rapid_mm = retract_dist
+                if peck > 0.1 && cut_depth > peck + 1e-4 {
+                    let n_pecks = (cut_depth / peck).ceil().to_u64()
+                    if is_chip_break {
+                        if n_pecks > 1 {
+                            peck_rapid_mm += (n_pecks - 1).to_f64() * 2.0
+                        }
+                    } else {
+                        for k in 1..n_pecks {
+                            peck_rapid_mm += 2.0 * k.to_f64() * peck
+                        }
+                    }
+                }
+                ((xy_rapid + z_pre_rapid + peck_rapid_mm) / rapid) * 60.0 + (cut_depth / feed) * 60.0
+            } else {
+                ((xy_rapid + z_pre_rapid + retract_dist) / rapid) * 60.0 + (cut_depth / feed) * 60.0
+            }
+            (cycle_s, nx, ny, return_z)
+        }
+        "cycle_thread" => {
+            let passes = (mv.meta.passes ?? 6).to_f64()
+            let len = (mv.meta.length_mm ?? 20.0).abs()
+            let pitch = mv.meta.pitch_mm ?? 1.5
+            let tfeed = (cur_rpm * pitch).max(1.0)
+            (passes * ((len / tfeed) * 60.0 + 0.4), nx, ny, nz)
+        }
+        _ => (0.0, nx, ny, nz),
+    }
+}
+
+/// Estimates total cycle time in seconds across all setups, rounded to 0.01s.
+pub fn MotionPlan.estimate_cycle_seconds(
+    plan: MotionPlan,
+    rapid_mm_min: f64,
+    tool_change_s: f64,
+) -> f64 {
+    let total_s: f64 = 0.0
+    for setup in plan.setups {
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        let cz: f64 = 0.0
+        let cur_feed: f64 = 300.0
+        let cur_rpm: f64 = 1000.0
+        for mv in setup.moves {
+            if mv.kind == "spindle" {
+                if mv.spindle_rpm is .Some(rpm) {
+                    cur_rpm = rpm
+                } else if mv.surface_speed_m_min.is_some() {
+                    cur_rpm = (mv.max_rpm ?? 2500.0).min(1200.0)
+                }
+                continue
+            }
+            if mv.feed is .Some(f) {
+                let is_mm_rev = match mv.feed_mode {
+                    .Some(fm) => fm == "mm_rev",
+                    .None => false,
+                }
+                cur_feed = if is_mm_rev { f * cur_rpm } else { f }
+            }
+            let (dt, nx, ny, nz) = estimate_move_seconds(
+                mv,
+                cx,
+                cy,
+                cz,
+                cur_feed,
+                cur_rpm,
+                rapid_mm_min,
+                tool_change_s,
+            )
+            total_s += dt
+            cx = nx
+            cy = ny
+            cz = nz
+        }
+    }
+    (total_s * 100.0).round() / 100.0
+}
+
+/// Bidirectional trace mapping a ClearNC step/source line to emitted G-code line ranges.
+@derive(Eq, Show, std.Json)
+pub struct TraceEntry {
+    pub setup_index: u64,
+    pub setup_title: str,
+    pub step_index: u64,
+    pub step_title: str,
+    pub source_line: u64,
+    pub gcode_start_line: u64,
+    pub gcode_end_line: u64,
+    pub tools: Vec<str> = [],
+}
+
+/// Source map linking emitted controller G-code back to ClearNC setups and steps.
+@derive(Default, Eq, Show, std.Json)
+pub struct SourceMap {
+    pub program_name: str = "",
+    pub controller: str = "",
+    pub entries: Vec<TraceEntry> = [],
+}
+
+pub fn SourceMap.step_for_gcode_line(sm: SourceMap, gcode_line: u64) -> Option<TraceEntry> {
+    for e in sm.entries {
+        if gcode_line >= e.gcode_start_line && gcode_line <= e.gcode_end_line {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+/// Per-stage recovery override for multi-stage 3-axis milling.
+@derive(Default, Eq, Show, std.Json)
+pub struct StageRecoveryOverride {
+    pub stage: str = "",
+    pub skip_facing: bool = false,
+    pub skip_all_ops: bool = false,
+    @std.Json(omit_empty: true)
+    pub already_at_z_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub from_z_mm: Option<f64> = .None,
+}
+
+/// Production post-processor options for 3-axis VMC controllers.
+@derive(Default, Eq, Show, std.Json)
+pub struct Mill3PostOptions {
+    pub g52_shifts: Map<str, Point3> = Map.new(),
+    pub work_offsets: Map<str, str> = Map.new(),
+    pub datum_comments: Map<str, Vec<str>> = Map.new(),
+    pub prestage_next_tool: bool = false,
+    pub flip_arcs_on_neg_z: bool = false,
+    pub emit_soft_jaw_subprograms: bool = false,
+    pub emit_diameter_offset_comment: bool = true,
+    pub optional_stop_on_tool_change: bool = false,
+    pub safe_restart_blocks: bool = false,
+    pub prove_mode: bool = false,
+    @std.Json(omit_empty: true)
+    pub only_stage: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub resume_from_stage: Option<str> = .None,
+    pub stage_overrides: Vec<StageRecoveryOverride> = [],
+    @std.Json(omit_empty: true)
+    pub include_tape_percent: Option<bool> = .None,
+}
+
+/// Lathe threading G-code cycle format.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadCycleMode {
+    G92,
+    G76TwoLine,
+    G76OneLine,
+}
+
+/// Production post-processor options for Lathe controllers.
+@derive(Default, Eq, Show, std.Json)
+pub struct LathePostOptions {
+    @std.Json(omit_empty: true)
+    pub thread_cycle: Option<ThreadCycleMode> = .None,
+    pub tailstock_engage_code: str = "M21",
+    pub tailstock_retract_code: str = "M22",
+    pub split_setups: bool = false,
+    pub use_g28_home: bool = false,
+    pub prove_mode: bool = false,
+    pub safe_restart: bool = false,
+}
+
+/// Production post-processor options for 5-axis milling controllers.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Mill5PostOptions {
+    pub prove_mode: bool = false,
+    pub safe_restart: bool = false,
+    @std.Json(omit_empty: true)
+    pub include_tape_percent: Option<bool> = .None,
+}
+
+/// Production post-processor options for mill-turn controllers.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct MillTurnPostOptions {
+    pub prove_mode: bool = false,
+    pub safe_restart: bool = false,
+}
+
+/// Companion one-time tool touch-off setup G-code options.
+@derive(Default, Eq, Show, std.Json)
+pub struct ToolSetupOptions {
+    pub include_all_tools: bool = false,
+    pub tool_referenced_overrides: Map<str, bool> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub include_tape_percent: Option<bool> = .None,
+}
+
+/// Unified compile configuration across ClearNC pipeline stages.
+@derive(Default, Eq, Show, std.Json)
+pub struct CompileOptions {
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tooling_map: Option<Map<str, ToolSlot>> = .None,
+    @std.Json(omit_empty: true)
+    pub program_number: Option<u32> = .None,
+    @std.Json(omit_empty: true)
+    pub optimize_tool_changes: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub resolution: Option<str> = .None,
+    pub mill3_post: Mill3PostOptions = Mill3PostOptions {},
+    pub lathe_post: LathePostOptions = LathePostOptions {},
+    pub mill5_post: Mill5PostOptions = Mill5PostOptions {},
+    pub millturn_post: MillTurnPostOptions = MillTurnPostOptions {},
+    pub tool_setup: ToolSetupOptions = ToolSetupOptions {},
+}
+
+// ============================================================================
+// Sealed linear CNC safety pipeline tokens (`UnverifiedPlan` -> `VerifiedGCode`)
+// ============================================================================
+
+/// Raised when verification fails and refuses to mint a `VerifiedGCode`.
+@derive(Eq, Show, std.Json)
+pub struct VerificationFailed {
+    pub message: str,
+    pub report: clearnc_core.diagnostics.ValidationReport,
+}
+
+/// A compiled motion plan that has NOT yet passed post-G-code verification.
+/// Because it is `linear`, callers cannot silently drop it: they must either pass it through
+/// `UnverifiedPlan.into_verified(...)` (producing a sealed `VerifiedGCode`) or explicitly
+/// `UnverifiedPlan.discard(move p)`.
+pub linear struct UnverifiedPlan {
+    priv plan: MotionPlan,
+}
+
+/// Wraps a freshly compiled `MotionPlan` as an unverified linear pipeline token.
+pub fn UnverifiedPlan.wrap(move plan: MotionPlan) -> UnverifiedPlan {
+    UnverifiedPlan { plan }
+}
+
+/// Borrows the underlying `MotionPlan` without consuming the linear token (e.g. for post-processing).
+pub fn UnverifiedPlan.plan_view(p: UnverifiedPlan) -> view MotionPlan {
+    p.plan
+}
+
+/// Explicitly discards an unverified plan (e.g. after upstream errors or in unit tests).
+pub fn UnverifiedPlan.discard(move p: UnverifiedPlan) {
+    let UnverifiedPlan { plan: _ } = p
+}
+
+/// Consumes an `UnverifiedPlan` together with emitted G-code, source map, and verification report.
+/// Mints a sealed `VerifiedGCode` iff `report.ok()`; otherwise fails `VerificationFailed`.
+pub fn UnverifiedPlan.into_verified(
+    move p: UnverifiedPlan,
+    controller: str,
+    gcode: str,
+    move source_map: SourceMap,
+    move report: clearnc_core.diagnostics.ValidationReport,
+) -> VerifiedGCode fails { VerificationFailed } {
+    let UnverifiedPlan { plan } = p
+    if !report.ok() {
+        let msg = report.format_human()
+        fail VerificationFailed { message: msg, report }
+    }
+    VerifiedGCode {
+        controller: controller.clone(),
+        gcode: gcode.clone(),
+        source_map,
+        plan,
+        report,
+    }
+}
+
+/// Sealed proof-carrying container holding G-code that passed verification with zero errors.
+/// Private fields prevent external construction outside `clearnc_core.ir`.
+@derive(Eq, Show)
+pub struct VerifiedGCode {
+    priv controller: str,
+    priv gcode: str,
+    priv source_map: SourceMap,
+    priv plan: MotionPlan,
+    priv report: clearnc_core.diagnostics.ValidationReport,
+}
+
+pub fn VerifiedGCode.controller(v: VerifiedGCode) -> view str {
+    v.controller
+}
+
+pub fn VerifiedGCode.gcode(v: VerifiedGCode) -> view str {
+    v.gcode
+}
+
+pub fn VerifiedGCode.source_map(v: VerifiedGCode) -> view SourceMap {
+    v.source_map
+}
+
+pub fn VerifiedGCode.plan(v: VerifiedGCode) -> view MotionPlan {
+    v.plan
+}
+
+pub fn VerifiedGCode.report(v: VerifiedGCode) -> view clearnc_core.diagnostics.ValidationReport {
+    v.report
+}
+
+pub fn VerifiedGCode.into_gcode(move v: VerifiedGCode) -> str {
+    v.gcode
+}

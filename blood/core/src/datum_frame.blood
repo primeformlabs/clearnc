@@ -1,0 +1,3653 @@
+/// Native Corner G54/G55 Datum Frame, 3D Setup Orientation Helpers, Multi-Vise
+/// Work Offsets, Rough Visual Mode, and Two-Hole / Edge-Angle G68 Pickup for
+/// 3-Axis Milling (`mill_3axis`).
+namespace clearnc_core.datum_frame
+
+// ============================================================================
+// Part A: 3D Setup Orientation & Signed-Permutation Matrix Helpers
+// (Ported from `src/motion.rs` lines 766-1320)
+// ============================================================================
+
+/// 3x3 identity signed-permutation rotation matrix (`det = +1`).
+pub const MAT3I_IDENTITY: [[i8; 3]; 3] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+/// All 10 canonical plain-English 6-sided setup `flip` values covering all 6 block faces
+/// plus flat in-vise spins.
+pub const CANONICAL_FLIP_MODES: [str; 10] = [
+    "none",
+    "flip_front_to_back",
+    "flip_left_to_right",
+    "stand_right_up",
+    "stand_left_up",
+    "stand_front_up",
+    "stand_back_up",
+    "turn_90_cw",
+    "turn_90_ccw",
+    "turn_180",
+]
+
+/// Canonical plain-English `orient` values specifying which Op 1 canonical part face points UP (`+Z` spindle).
+pub const CANONICAL_ORIENT_MODES: [str; 6] = [
+    "+x_up",
+    "-x_up",
+    "+y_up",
+    "-y_up",
+    "+z_up",
+    "-z_up",
+]
+
+/// Normalize a canonical plain-English `flip` value or legacy angle alias into its
+/// canonical plain-English identifier. Returns `.None` for unrecognized/typo values.
+pub fn normalize_flip_mode(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "none" => .Some("none"),
+        "flip_front_to_back" | "180deg_about_x" | "flip_180_x" => .Some("flip_front_to_back"),
+        "flip_left_to_right" | "180deg_about_y" | "flip_180_y" => .Some("flip_left_to_right"),
+        "stand_right_up" | "-90deg_about_y" => .Some("stand_right_up"),
+        "stand_left_up" | "90deg_about_y" | "+90deg_about_y" => .Some("stand_left_up"),
+        // Right-hand rule, like the Y and Z aliases: +90 deg about X lifts +Y (the back) to +Z.
+        "stand_front_up" | "-90deg_about_x" => .Some("stand_front_up"),
+        "stand_back_up" | "90deg_about_x" | "+90deg_about_x" => .Some("stand_back_up"),
+        "turn_90_cw" | "-90deg_about_z" => .Some("turn_90_cw"),
+        "turn_90_ccw" | "90deg_about_z" | "+90deg_about_z" | "rotate_90_z" => .Some("turn_90_ccw"),
+        "turn_180" | "180deg_about_z" | "flip_180_z" => .Some("turn_180"),
+        _ => .None,
+    }
+}
+
+/// Normalize a `flip` string, falling back to `"flip_front_to_back"` when omitted or unrecognized.
+pub fn normalize_flip_mode_or_default(raw: Option<str>) -> str {
+    if raw is .Some(s) {
+        normalize_flip_mode(s) ?? "flip_front_to_back"
+    } else {
+        "flip_front_to_back"
+    }
+}
+
+/// True when `raw` normalizes to `"flip_left_to_right"` (180 deg about Y: `x -> -x, y -> y`).
+pub fn is_flip_about_y(raw: str) -> bool {
+    normalize_flip_mode(raw) == .Some("flip_left_to_right")
+}
+
+/// Transform a 2D XY coordinate from the prior setup into the current setup for planar flips
+/// (`flip_front_to_back`, `flip_left_to_right`) and flat table spins (`none`, `turn_90_cw`,
+/// `turn_90_ccw`, `turn_180`).
+pub fn transform_xy_for_flip(x: f64, y: f64, raw_flip: str) -> (f64, f64) {
+    let mode = normalize_flip_mode(raw_flip) ?? "flip_front_to_back"
+    match mode {
+        "none" => (x, y),
+        "flip_left_to_right" => (-x, y),
+        "flip_front_to_back" => (x, -y),
+        "turn_90_cw" => (y, -x),
+        "turn_90_ccw" => (-y, x),
+        "turn_180" => (-x, -y),
+        _ => (x, y),
+    }
+}
+
+/// Inverse of `transform_xy_for_flip`: maps a current-setup `(x, y)` coordinate back to the
+/// prior setup's `(x, y)` frame (used when sampling Op 1 heightfields from Op 2).
+pub fn inverse_transform_xy_for_flip(x: f64, y: f64, raw_flip: str) -> (f64, f64) {
+    let mode = normalize_flip_mode(raw_flip) ?? "flip_front_to_back"
+    match mode {
+        "none" => (x, y),
+        "flip_left_to_right" => (-x, y),
+        "flip_front_to_back" => (x, -y),
+        "turn_90_cw" => (-y, x),
+        "turn_90_ccw" => (y, -x),
+        "turn_180" => (-x, -y),
+        _ => (x, y),
+    }
+}
+
+/// Normalize a `workholding.orient` value into its canonical `±x_up` / `±y_up` / `±z_up` form.
+pub fn normalize_orient_mode(raw: str) -> Option<str> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "+x_up" | "x_up" | "+x" | "right_up" => .Some("+x_up"),
+        "-x_up" | "-x" | "left_up" => .Some("-x_up"),
+        "+y_up" | "y_up" | "+y" | "rear_up" | "back_up" => .Some("+y_up"),
+        "-y_up" | "-y" | "front_up" => .Some("-y_up"),
+        "+z_up" | "z_up" | "+z" | "top_up" => .Some("+z_up"),
+        "-z_up" | "-z" | "bottom_up" => .Some("-z_up"),
+        _ => .None,
+    }
+}
+
+/// Map a `workholding.orient` value to the canonical part axis (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) pointing UP.
+pub fn orient_to_axis(raw: str) -> Option<str> {
+    let .Some(norm) = normalize_orient_mode(raw) else { return .None }
+    match norm {
+        "+x_up" => .Some("+X"),
+        "-x_up" => .Some("-X"),
+        "+y_up" => .Some("+Y"),
+        "-y_up" => .Some("-Y"),
+        "+z_up" => .Some("+Z"),
+        "-z_up" => .Some("-Z"),
+        _ => .None,
+    }
+}
+
+/// Normalize an axis label (`+Z`, `Z`, `-X`, etc.) into one of `"+X"`, `"-X"`, `"+Y"`, `"-Y"`, `"+Z"`, `"-Z"`.
+pub fn normalize_axis_label(raw: str) -> str {
+    match std.text.ascii_upper_str(raw.trim()) {
+        "+X" | "X" => "+X",
+        "-X" => "-X",
+        "+Y" | "Y" => "+Y",
+        "-Y" => "-Y",
+        "-Z" => "-Z",
+        _ => "+Z",
+    }
+}
+
+/// True when `axis` is a 3-axis side-face setup (`+X`, `-X`, `+Y`, or `-Y`).
+pub fn is_side_axis(axis: str) -> bool {
+    match normalize_axis_label(axis) {
+        "+X" | "-X" | "+Y" | "-Y" => true,
+        _ => false,
+    }
+}
+
+/// Map a canonical axis string (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) to its unit vector.
+pub fn axis_to_vec(axis: str) -> [i8; 3] {
+    match normalize_axis_label(axis) {
+        "+X" => [1, 0, 0],
+        "-X" => [-1, 0, 0],
+        "+Y" => [0, 1, 0],
+        "-Y" => [0, -1, 0],
+        "-Z" => [0, 0, -1],
+        _ => [0, 0, 1],
+    }
+}
+
+/// Map a unit axis vector to its canonical label.
+pub fn vec_to_axis_label(v: [i8; 3]) -> str {
+    if v[0] == 1 && v[1] == 0 && v[2] == 0 {
+        "+X"
+    } else if v[0] == -1 && v[1] == 0 && v[2] == 0 {
+        "-X"
+    } else if v[0] == 0 && v[1] == 1 && v[2] == 0 {
+        "+Y"
+    } else if v[0] == 0 && v[1] == -1 && v[2] == 0 {
+        "-Y"
+    } else if v[0] == 0 && v[1] == 0 && v[2] == -1 {
+        "-Z"
+    } else {
+        "+Z"
+    }
+}
+
+/// True when two setup axes are exact 180 deg opposites (`+Z <-> -Z`, `+X <-> -X`, `+Y <-> -Y`).
+pub fn is_opposite_axis(a: str, b: str) -> bool {
+    let va = axis_to_vec(a)
+    let vb = axis_to_vec(b)
+    va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] == -1
+}
+
+/// True when two setup axes point along the exact same face (`+Z == +Z`, `-X == -X`, etc.).
+pub fn is_same_axis(a: str, b: str) -> bool {
+    let va = axis_to_vec(a)
+    let vb = axis_to_vec(b)
+    va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] == 1
+}
+
+/// Exact right-handed 3x3 rotation matrix (`det = +1`) for all 10 canonical `flip` moves.
+/// Maps **new setup local `(sx, sy, sz)`** into **prior setup local `(px, py, pz)`** via `p = R * s`.
+pub fn flip_rotation_matrix(raw_flip: str) -> [[i8; 3]; 3] {
+    let mode = normalize_flip_mode(raw_flip) ?? "none"
+    match mode {
+        // Identity: (sx, sy, sz) -> (sx, sy, sz)
+        "none" => [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        // 180 deg about local X: (sx, sy, sz) -> (sx, -sy, -sz)
+        "flip_front_to_back" => [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
+        // 180 deg about local Y: (sx, sy, sz) -> (-sx, sy, -sz)
+        "flip_left_to_right" => [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+        // -90 deg about local Y: old +X -> new +Z, old +Z -> new -X, +Y stays +Y: (sz, sy, -sx)
+        "stand_right_up" => [[0, 0, 1], [0, 1, 0], [-1, 0, 0]],
+        // +90 deg about local Y: old -X -> new +Z, old +Z -> new +X, +Y stays +Y: (-sz, sy, sx)
+        "stand_left_up" => [[0, 0, -1], [0, 1, 0], [1, 0, 0]],
+        // +90 deg about local X: old -Y -> new +Z, old +Z -> new +Y, +X stays +X: (sx, -sz, sy)
+        "stand_front_up" => [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+        // -90 deg about local X: old +Y -> new +Z, old +Z -> new -Y, +X stays +X: (sx, sz, -sy)
+        "stand_back_up" => [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+        // -90 deg about local Z (part spun 90 deg CW): s = (py, -px, pz) => p = (-sy, sx, sz)
+        "turn_90_cw" => [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+        // +90 deg about local Z (part spun 90 deg CCW): s = (-py, px, pz) => p = (sy, -sx, sz)
+        "turn_90_ccw" => [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+        // 180 deg about local Z: (-sx, -sy, sz)
+        "turn_180" => [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+        _ => MAT3I_IDENTITY,
+    }
+}
+
+/// Extents `(x, y, z)` of an axis-aligned block of size `dims` (Op 1 part frame) as a setup with
+/// orientation `rot` (setup-local -> part) sees it.
+pub fn setup_local_extents(rot: [[i8; 3]; 3], dims: (f64, f64, f64)) -> (f64, f64, f64) {
+    let d: [f64; 3] = [dims.0, dims.1, dims.2]
+    let ax0 = rot[0][0].to_f64().abs() * d[0] + rot[1][0].to_f64().abs() * d[1] + rot[2][0].to_f64().abs() * d[2]
+    let ax1 = rot[0][1].to_f64().abs() * d[0] + rot[1][1].to_f64().abs() * d[1] + rot[2][1].to_f64().abs() * d[2]
+    let ax2 = rot[0][2].to_f64().abs() * d[0] + rot[1][2].to_f64().abs() * d[1] + rot[2][2].to_f64().abs() * d[2]
+    (ax0, ax1, ax2)
+}
+
+/// Extract revolved-blank bounding-box dimensions `(Lx, Ly, Lz)` directly from `prog.stock` + `prog.profiles`.
+priv fn revolved_stock_bounding_box(prog: clearnc_core.ir.ExpandedProgram) -> Option<(f64, f64, f64)> {
+    let form = match prog.stock.get_view("form") {
+        .Some(v) => std.text.ascii_lower_str((v.as_str() ?? "").trim()),
+        .None => "",
+    }
+    let is_rev_form = match form {
+        "revolved" | "turned_blank" | "turned" | "stepped_bar" | "stepped_cylinder" | "pre_turned" | "lathe_blank" => true,
+        _ => false,
+    }
+    let prof_name_opt: Option<str> = match prog.stock.get_view("profile") {
+        .Some(v) => v.as_str(),
+        .None => match prog.stock.get_view("od_profile") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        },
+    }
+    if !is_rev_form && prof_name_opt.is_none() {
+        return .None
+    }
+    let .Some(pname) = prof_name_opt else { return .None }
+    let .Some(od_prof) = prog.profiles.get_view(pname) else { return .None }
+    if od_prof.segments.is_empty() {
+        return .None
+    }
+    let min_z: f64 = std.f64.INFINITY
+    let max_z: f64 = -std.f64.INFINITY
+    let max_od: f64 = 0.0
+    for seg in od_prof.segments {
+        if seg.z_mm < min_z { min_z = seg.z_mm }
+        if seg.z_mm > max_z { max_z = seg.z_mm }
+        let d = seg.dia_mm.abs()
+        if d > max_od { max_od = d }
+    }
+    let l = (max_z - min_z).abs().max(1.0)
+    let d = max_od.max(1.0)
+    let axis_ch: u8 = if prog.stock.get_view("axis") is .Some(av) {
+        if av.as_str() is .Some(s) {
+            let t = std.text.ascii_lower_str(s.trim())
+            if !t.is_empty() { t.byte(0) } else { 'x' }
+        } else {
+            'x'
+        }
+    } else if prog.stock.get_view("orientation") is .Some(ov) {
+        if ov.as_str() is .Some(o) {
+            let lo = std.text.ascii_lower_str(o)
+            if lo.contains("_y") { 'y' } else if lo.contains("_z") { 'z' } else { 'x' }
+        } else {
+            'x'
+        }
+    } else {
+        'x'
+    }
+    if axis_ch == 'y' {
+        .Some((d, l, d))
+    } else if axis_ch == 'z' {
+        .Some((d, d, l))
+    } else {
+        .Some((l, d, d))
+    }
+}
+
+/// Single source-of-truth helper returning rotated `(Lx, Ly, Lz)` block stock dimensions in
+/// `setup`'s local machine coordinates. When `setup_rot` is `.None`, resolves it via
+/// `resolve_setup_orientations`.
+pub fn setup_stock_dims(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    setup_rot: Option<[[i8; 3]; 3]>,
+) -> Option<(f64, f64, f64)> {
+    let raw: (f64, f64, f64) = if prog.stock.get_view("size") is .Some(sv) {
+        match sv {
+            .Tuple(t) => {
+                if t.len() != 3 { return .None }
+                let .Some(q0) = t[0].as_qty() else { return .None }
+                let .Some(q1) = t[1].as_qty() else { return .None }
+                let .Some(q2) = t[2].as_qty() else { return .None }
+                (q0.value, q1.value, q2.value)
+            }
+            _ => {
+                let .Some(rb) = revolved_stock_bounding_box(prog) else { return .None }
+                rb
+            }
+        }
+    } else {
+        let .Some(rb) = revolved_stock_bounding_box(prog) else { return .None }
+        rb
+    }
+
+    let rot = match setup_rot {
+        .Some(r) => r,
+        .None => {
+            let oris = resolve_setup_orientations(prog.setups)
+            let found = default_rotation_for_axis(setup.orientation)
+            for o in oris {
+                if o.setup_index == setup.index {
+                    found = o.rot
+                    break
+                }
+            }
+            found
+        }
+    }
+    .Some(setup_local_extents(rot, raw))
+}
+
+/// Exact mapping of canonical Op 1 part faces (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) onto a setup's
+/// physical machine directions (spindle UP `+Z`, parallels `-Z`, fixed jaw `+Y`, movable jaw `-Y`,
+/// right `+X`, left `-X`).
+@derive(Eq, Show)
+pub struct SetupFaceMapping {
+    pub up: str,
+    pub down: str,
+    pub fixed_jaw: str,
+    pub movable_jaw: str,
+    pub right: str,
+    pub left: str,
+}
+
+pub fn SetupFaceMapping.from_rot(rot: [[i8; 3]; 3]) -> SetupFaceMapping {
+    let right_v: [i8; 3] = [rot[0][0], rot[1][0], rot[2][0]]
+    let fixed_v: [i8; 3] = [rot[0][1], rot[1][1], rot[2][1]]
+    let up_v: [i8; 3] = [rot[0][2], rot[1][2], rot[2][2]]
+    SetupFaceMapping {
+        up: vec_to_axis_label(up_v),
+        down: vec_to_axis_label([-up_v[0], -up_v[1], -up_v[2]]),
+        fixed_jaw: vec_to_axis_label(fixed_v),
+        movable_jaw: vec_to_axis_label([-fixed_v[0], -fixed_v[1], -fixed_v[2]]),
+        right: vec_to_axis_label(right_v),
+        left: vec_to_axis_label([-right_v[0], -right_v[1], -right_v[2]]),
+    }
+}
+
+pub fn SetupFaceMapping.face_name(axis: str) -> str {
+    match normalize_axis_label(axis) {
+        "+X" => "+X (RIGHT)",
+        "-X" => "-X (LEFT)",
+        "+Y" => "+Y (REAR)",
+        "-Y" => "-Y (FRONT)",
+        "-Z" => "-Z (BOTTOM)",
+        _ => "+Z (TOP)",
+    }
+}
+
+pub fn mat3i_mul(a: [[i8; 3]; 3], b: [[i8; 3]; 3]) -> [[i8; 3]; 3] {
+    let out: [[i8; 3]; 3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+        }
+    }
+    out
+}
+
+pub fn mat3i_transpose(m: [[i8; 3]; 3]) -> [[i8; 3]; 3] {
+    [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ]
+}
+
+pub fn mat3i_apply_f64(m: [[i8; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0].to_f64() * v[0] + m[0][1].to_f64() * v[1] + m[0][2].to_f64() * v[2],
+        m[1][0].to_f64() * v[0] + m[1][1].to_f64() * v[1] + m[1][2].to_f64() * v[2],
+        m[2][0].to_f64() * v[0] + m[2][1].to_f64() * v[1] + m[2][2].to_f64() * v[2],
+    ]
+}
+
+pub fn mat3i_apply_i8(m: [[i8; 3]; 3], v: [i8; 3]) -> [i8; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+/// Return the canonical Op 1 face (`+X`, `-X`, `+Y`, `-Y`, `+Z`, `-Z`) pointing UP along
+/// the setup's local `+Z` spindle axis (`R * [0, 0, 1]`).
+pub fn mat3i_up_axis_label(r: [[i8; 3]; 3]) -> str {
+    vec_to_axis_label([r[0][2], r[1][2], r[2][2]])
+}
+
+/// Default canonical `flip` name relative to Op 1 (`+Z`) for a given setup axis.
+pub fn default_flip_for_axis(axis: str) -> str {
+    match normalize_axis_label(axis) {
+        "-Z" => "flip_front_to_back",
+        "+X" => "stand_right_up",
+        "-X" => "stand_left_up",
+        "-Y" => "stand_front_up",
+        "+Y" => "stand_back_up",
+        _ => "none",
+    }
+}
+
+/// Default Op 1-relative 3x3 rotation matrix for a declared setup axis.
+pub fn default_rotation_for_axis(axis: str) -> [[i8; 3]; 3] {
+    flip_rotation_matrix(default_flip_for_axis(axis))
+}
+
+/// Find a canonical `flip` move that rotates from `r_from` to bring `target_axis` up to `+Z`.
+pub fn find_flip_between(r_from: [[i8; 3]; 3], target_axis: str) -> str {
+    let target = normalize_axis_label(target_axis)
+    let from_axis = mat3i_up_axis_label(r_from)
+    if from_axis == target {
+        return "none"
+    }
+    if is_opposite_axis(from_axis, target) {
+        return "flip_front_to_back"
+    }
+    for i in 0..10 {
+        let f = CANONICAL_FLIP_MODES[i]
+        let cand = mat3i_mul(r_from, flip_rotation_matrix(f))
+        if mat3i_up_axis_label(cand) == target {
+            return f.clone()
+        }
+    }
+    default_flip_for_axis(target)
+}
+
+@derive(Eq, Show)
+pub struct SetupFlipAxisMismatch {
+    pub declared_axis: str,
+    pub computed_axis: str,
+    pub from_setup: u64,
+    pub from_axis: str,
+    pub flip: str,
+    pub suggested_from_setup: Option<(u64, str)>,
+    pub suggested_flip_from_base: str,
+}
+
+@derive(Eq, Show)
+pub struct ResolvedSetupOrientation {
+    pub setup_index: u64,
+    /// Resolved 1-based reference setup index for `flip` (`.None` for Setup 1; defaults to `.Some(1)` for Setup >= 2 when omitted).
+    pub from_setup: Option<u64>,
+    /// True when the user explicitly wrote `from_setup: K` in `workholding`.
+    pub explicit_from_setup: bool,
+    /// Set when the user explicitly wrote an out-of-range `from_setup` (e.g. `0` or `>= setup_index`).
+    pub invalid_from_setup: Option<u64>,
+    /// Canonical `flip` mode (`"none"`, `"stand_left_up"`, `"flip_front_to_back"`, etc.).
+    pub flip_mode: str,
+    /// Declared axis normalized to `+X`/`-X`/`+Y`/`-Y`/`+Z`/`-Z`.
+    pub declared_axis: str,
+    /// Effective 3x3 orientation matrix `R_S` mapping Setup `S` local `(sx, sy, sz)` -> canonical Op 1 part `(px, py, pz)`.
+    pub rot: [[i8; 3]; 3],
+    /// Set when the user's explicit `flip` relative to `from_setup` yields a different up-axis than the declared `(axis: ...)`.
+    pub flip_axis_mismatch: Option<SetupFlipAxisMismatch>,
+}
+
+/// Resolve exact 6-sided orientations and `from_setup` references for all setups in a program.
+pub fn resolve_setup_orientations(
+    setups: [clearnc_core.ir.ExpandedSetup],
+) -> Vec<ResolvedSetupOrientation> {
+    let resolved: Vec<ResolvedSetupOrientation> = Vec.with_capacity(setups.len())
+    let by_index_rot: Map<u64, [[i8; 3]; 3]> = Map.new()
+    let by_index_axis: Map<u64, str> = Map.new()
+
+    for setup in setups {
+        let declared_axis = normalize_axis_label(setup.orientation)
+        let norm_flip_opt: Option<str> = match setup.workholding.get_view("flip") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => normalize_flip_mode(s),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let norm_orient_opt: Option<str> = match setup.workholding.get_view("orient") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => normalize_orient_mode(s),
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        if setup.index <= 1 {
+            let rot = default_rotation_for_axis(declared_axis)
+            let flip_mode = norm_flip_opt ?? "none"
+            let mismatch: Option<SetupFlipAxisMismatch> = match norm_orient_opt {
+                .Some(no) => {
+                    let oa = orient_to_axis(no) ?? declared_axis.clone()
+                    if oa == declared_axis {
+                        .None
+                    } else {
+                        .Some(SetupFlipAxisMismatch {
+                            declared_axis: declared_axis.clone(),
+                            computed_axis: oa,
+                            from_setup: 1,
+                            from_axis: "+Z",
+                            flip: no,
+                            suggested_from_setup: .None,
+                            suggested_flip_from_base: default_flip_for_axis(declared_axis),
+                        })
+                    }
+                }
+                .None => .None,
+            }
+            by_index_rot.insert(setup.index, rot)
+            by_index_axis.insert(setup.index, declared_axis.clone())
+            resolved.push(ResolvedSetupOrientation {
+                setup_index: setup.index,
+                from_setup: .None,
+                explicit_from_setup: false,
+                invalid_from_setup: .None,
+                flip_mode,
+                declared_axis,
+                rot,
+                flip_axis_mismatch: mismatch,
+            })
+            continue
+        }
+
+        let explicit_raw: Option<i64> = match setup.workholding.get_view("from_setup") {
+            .Some(v) => match v.as_qty() {
+                .Some(q) => .Some(q.value.round().to_i64()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        let from_idx: u64 = 1
+        let explicit_from_setup = false
+        let invalid_from_setup: Option<u64> = .None
+        if explicit_raw is .Some(k) {
+            explicit_from_setup = true
+            if k >= 1 && k.to_u64() < setup.index && by_index_rot.contains(k.to_u64()) {
+                from_idx = k.to_u64()
+            } else {
+                from_idx = 1
+                let clamped = if k < 0 { 0u64 } else { k.to_u64() }
+                invalid_from_setup = .Some(clamped)
+            }
+        }
+
+        let r_from = by_index_rot.lookup(from_idx) ?? MAT3I_IDENTITY
+        let from_axis = match by_index_axis.get_view(from_idx) {
+            .Some(a) => a.to_owned(),
+            .None => "+Z",
+        }
+
+        let rot: [[i8; 3]; 3] = MAT3I_IDENTITY
+        let flip_mode: str = "none"
+        let mismatch: Option<SetupFlipAxisMismatch> = .None
+
+        if norm_flip_opt is .Some(nf) {
+            let r_cand = mat3i_mul(r_from, flip_rotation_matrix(nf))
+            let cand_axis = mat3i_up_axis_label(r_cand)
+            if cand_axis == declared_axis {
+                rot = r_cand
+                flip_mode = nf
+                mismatch = .None
+            } else {
+                let suggested_from: Option<(u64, str)> = .None
+                for prev in resolved {
+                    if prev.setup_index == from_idx { continue }
+                    let alt_cand = mat3i_mul(prev.rot, flip_rotation_matrix(nf))
+                    if mat3i_up_axis_label(alt_cand) == declared_axis {
+                        suggested_from = .Some((prev.setup_index, mat3i_up_axis_label(prev.rot)))
+                    }
+                }
+                let suggested_flip = find_flip_between(r_from, declared_axis)
+                rot = default_rotation_for_axis(declared_axis)
+                flip_mode = nf.clone()
+                mismatch = .Some(SetupFlipAxisMismatch {
+                    declared_axis: declared_axis.clone(),
+                    computed_axis: cand_axis,
+                    from_setup: from_idx,
+                    from_axis,
+                    flip: nf,
+                    suggested_from_setup: suggested_from,
+                    suggested_flip_from_base: suggested_flip,
+                })
+            }
+        } else if norm_orient_opt is .Some(no) {
+            let orient_axis = orient_to_axis(no) ?? declared_axis.clone()
+            let canonical_rot = default_rotation_for_axis(declared_axis)
+            let inferred_flip = find_flip_between(r_from, declared_axis)
+            rot = canonical_rot
+            flip_mode = inferred_flip.clone()
+            if orient_axis != declared_axis {
+                mismatch = .Some(SetupFlipAxisMismatch {
+                    declared_axis: declared_axis.clone(),
+                    computed_axis: orient_axis,
+                    from_setup: from_idx,
+                    from_axis,
+                    flip: no,
+                    suggested_from_setup: .None,
+                    suggested_flip_from_base: inferred_flip,
+                })
+            }
+        } else {
+            let inferred_flip = find_flip_between(r_from, declared_axis)
+            let r_cand = mat3i_mul(r_from, flip_rotation_matrix(inferred_flip))
+            let canonical_rot = default_rotation_for_axis(declared_axis)
+            let e_cand = setup_local_extents(r_cand, (1.0, 2.0, 4.0))
+            let e_canon = setup_local_extents(canonical_rot, (1.0, 2.0, 4.0))
+            let same_extents = (e_cand.0 - e_canon.0).abs() < 1e-9
+                && (e_cand.1 - e_canon.1).abs() < 1e-9
+                && (e_cand.2 - e_canon.2).abs() < 1e-9
+            rot = if mat3i_up_axis_label(r_cand) == declared_axis
+                && (!is_side_axis(declared_axis) || same_extents)
+            {
+                r_cand
+            } else {
+                canonical_rot
+            }
+            flip_mode = inferred_flip
+            mismatch = .None
+        }
+
+        by_index_rot.insert(setup.index, rot)
+        by_index_axis.insert(setup.index, declared_axis.clone())
+        resolved.push(ResolvedSetupOrientation {
+            setup_index: setup.index,
+            from_setup: .Some(from_idx),
+            explicit_from_setup,
+            invalid_from_setup,
+            flip_mode,
+            declared_axis,
+            rot,
+            flip_axis_mismatch: mismatch,
+        })
+    }
+
+    resolved
+}
+
+// ============================================================================
+// Part B: Native Corner G54/G55 Datum Frame & Multi-Vise Work Offsets
+// (Ported from `src/datum_frame.rs`)
+// ============================================================================
+
+/// Default visual positioning uncertainty margin when `pickup: rough_visual` is enabled.
+pub const DEFAULT_VISUAL_MARGIN_MM: f64 = 3.0
+/// Extra safety buffer above `visual_margin` required on all 4 sides of raw stock for `rough_visual`.
+pub const ROUGH_VISUAL_EXTRA_ALLOWANCE_MM: f64 = 2.0
+/// Advisory warning threshold (mm) for raw-stock corner zero without finished-wall datum transfer.
+pub const RAW_CORNER_WARN_ALLOWANCE_MM: f64 = 3.0
+
+@derive(Copy, Eq, Show)
+pub enum XZeroKind {
+    StockCenter,
+    StockLeft,
+    StockRight,
+    PartLeft,
+    PartRight,
+}
+
+pub fn XZeroKind.is_raw_stock_edge(k: XZeroKind) -> bool {
+    k is .StockLeft | .StockRight
+}
+
+pub fn XZeroKind.is_part_wall(k: XZeroKind) -> bool {
+    k is .PartLeft | .PartRight
+}
+
+pub fn XZeroKind.is_non_center(k: XZeroKind) -> bool {
+    k != .StockCenter
+}
+
+pub fn XZeroKind.canonical_str(k: XZeroKind) -> str {
+    match k {
+        .StockCenter => "stock_center",
+        .StockLeft => "stock_left",
+        .StockRight => "stock_right",
+        .PartLeft => "part_left",
+        .PartRight => "part_right",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum YZeroKind {
+    StockCenter,
+    StockFront,
+    StockRear,
+    PartFront,
+    PartRear,
+}
+
+pub fn YZeroKind.is_raw_stock_edge(k: YZeroKind) -> bool {
+    k is .StockFront | .StockRear
+}
+
+pub fn YZeroKind.is_part_wall(k: YZeroKind) -> bool {
+    k is .PartFront | .PartRear
+}
+
+pub fn YZeroKind.is_non_center(k: YZeroKind) -> bool {
+    k != .StockCenter
+}
+
+pub fn YZeroKind.canonical_str(k: YZeroKind) -> str {
+    match k {
+        .StockCenter => "stock_center",
+        .StockFront => "stock_front",
+        .StockRear => "stock_rear",
+        .PartFront => "part_front",
+        .PartRear => "part_rear",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DatumPickupMode {
+    Standard,
+    RoughVisual,
+}
+
+/// Set of workpiece faces declared as already machined prior to this program or setup.
+/// Indexed by axis `(0: X, 1: Y, 2: Z)` and side (`min`: `-X`/`-Y`/`-Z`, `max`: `+X`/`+Y`/`+Z`).
+@derive(Copy, Default, Eq, Show)
+pub struct PreMachinedFaces {
+    /// `[left (-X), front (-Y), bottom (-Z)]`
+    pub min: [bool; 3] = [false, false, false],
+    /// `[right (+X), rear (+Y), top (+Z)]`
+    pub max: [bool; 3] = [false, false, false],
+}
+
+pub fn PreMachinedFaces.all() -> PreMachinedFaces {
+    PreMachinedFaces {
+        min: [true, true, true],
+        max: [true, true, true],
+    }
+}
+
+pub fn PreMachinedFaces.any(f: PreMachinedFaces) -> bool {
+    f.min[0] || f.min[1] || f.min[2] || f.max[0] || f.max[1] || f.max[2]
+}
+
+/// Apply a single face token (case-insensitive) to this face set.
+pub fn PreMachinedFaces.apply_token(mut f: PreMachinedFaces, raw: str) -> Result<(), str> {
+    let tok = std.text.ascii_lower_str(raw.trim())
+    match tok {
+        "left" | "-x" | "x_min" => f.min[0] = true,
+        "right" | "+x" | "x_max" => f.max[0] = true,
+        "front" | "-y" | "y_min" => f.min[1] = true,
+        "rear" | "back" | "+y" | "y_max" => f.max[1] = true,
+        "top" | "+z" | "z_max" => f.max[2] = true,
+        "bottom" | "-z" | "z_min" => f.min[2] = true,
+        "xy" | "sides" => {
+            f.min[0] = true
+            f.max[0] = true
+            f.min[1] = true
+            f.max[1] = true
+        }
+        "all" => {
+            f.min = [true, true, true]
+            f.max = [true, true, true]
+        }
+        "none" => {}
+        _ => return .Err(tok),
+    }
+    .Ok(())
+}
+
+/// Project canonical Op 1 pre-machined faces through a setup's `Mat3i` rotation matrix into
+/// local XY edge flags `[left (-X), right (+X), front (-Y), rear (+Y)]`.
+pub fn PreMachinedFaces.project_local_xy(f: PreMachinedFaces, rot: [[i8; 3]; 3]) -> [bool; 4] {
+    let (ax, sgn) = rot_axes(rot)
+    let a0 = ax[0]
+    let (left, right) = if sgn[0] > 0 {
+        (f.min[a0], f.max[a0])
+    } else {
+        (f.max[a0], f.min[a0])
+    }
+    let a1 = ax[1]
+    let (front, rear) = if sgn[1] > 0 {
+        (f.min[a1], f.max[a1])
+    } else {
+        (f.max[a1], f.min[a1])
+    }
+    [left, right, front, rear]
+}
+
+/// Extract setup-local XY edge flags `[left (-X), right (+X), front (-Y), rear (+Y)]`
+/// directly without canonical rotation (for `datum.pre_machined`).
+pub fn PreMachinedFaces.local_xy(f: PreMachinedFaces) -> [bool; 4] {
+    [f.min[0], f.max[0], f.min[1], f.max[1]]
+}
+
+/// Parse a `pre_machined` field value (`true`/`false`, single face token, or list of face tokens).
+/// Returns `.Err(bad_tokens)` listing every unrecognized token or invalid value type.
+pub fn parse_pre_machined_val(val: clearnc_core.ir.EvalVal) -> Result<PreMachinedFaces, Vec<str>> {
+    let faces = PreMachinedFaces {}
+    match val {
+        .Bool(true) => .Ok(PreMachinedFaces.all()),
+        .Bool(false) => .Ok(faces),
+        .Str(s) | .Ident(s) => {
+            match faces.apply_token(s) {
+                .Ok(_) => .Ok(faces),
+                .Err(bad) => .Err([bad]),
+            }
+        }
+        .List(items) => {
+            let bad: Vec<str> = []
+            for item in items {
+                match item {
+                    .Str(s) | .Ident(s) => {
+                        if faces.apply_token(s) is .Err(tok) {
+                            bad.push(tok)
+                        }
+                    }
+                    _ => bad.push("<non-identifier>"),
+                }
+            }
+            if !bad.is_empty() {
+                return .Err(bad)
+            }
+            .Ok(faces)
+        }
+        _ => .Err(["<invalid value>"]),
+    }
+}
+
+/// Resolve setup-local `[left, right, front, rear]` pre-machined face flags for `setup`.
+priv fn resolve_local_pre_machined_xy(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> [bool; 4] {
+    if setup.datum.get_view("pre_machined") is .Some(local_val) {
+        return match parse_pre_machined_val(local_val) {
+            .Ok(f) => f.local_xy(),
+            .Err(_) => [false, false, false, false],
+        }
+    }
+    if prog.stock.get_view("pre_machined") is .Some(stock_val) {
+        let faces = match parse_pre_machined_val(stock_val) {
+            .Ok(f) => f,
+            .Err(_) => return [false, false, false, false],
+        }
+        if !faces.any() {
+            return [false, false, false, false]
+        }
+        let resolved_oris = resolve_setup_orientations(prog.setups)
+        let cur_rot = lookup_setup_rot(resolved_oris, setup)
+        return faces.project_local_xy(cur_rot)
+    }
+    [false, false, false, false]
+}
+
+priv fn lookup_setup_rot(
+    resolved_oris: [ResolvedSetupOrientation],
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> [[i8; 3]; 3] {
+    for o in resolved_oris {
+        if o.setup_index == setup.index {
+            return o.rot
+        }
+    }
+    default_rotation_for_axis(setup.orientation)
+}
+
+/// Per-edge resolved finished part walls in a setup's internal stock-center XY frame.
+@derive(Copy, Default, Eq, Show)
+pub struct ResolvedPartEdges {
+    /// Finished `-X` (left) wall coordinate in setup-local stock-center frame.
+    pub x_min: Option<f64> = .None,
+    /// Finished `+X` (right) wall coordinate in setup-local stock-center frame.
+    pub x_max: Option<f64> = .None,
+    /// Finished `-Y` (front) wall coordinate in setup-local stock-center frame.
+    pub y_min: Option<f64> = .None,
+    /// Finished `+Y` (rear) wall coordinate in setup-local stock-center frame.
+    pub y_max: Option<f64> = .None,
+}
+
+pub fn ResolvedPartEdges.any_resolved(e: ResolvedPartEdges) -> bool {
+    e.x_min.is_some() || e.x_max.is_some() || e.y_min.is_some() || e.y_max.is_some()
+}
+
+pub fn ResolvedPartEdges.all_resolved(e: ResolvedPartEdges) -> bool {
+    e.x_min.is_some() && e.x_max.is_some() && e.y_min.is_some() && e.y_max.is_some()
+}
+
+/// Merge resolved finished edges with `raw_stock` for any unresolved edge.
+/// Returns `.None` if no edges were resolved.
+pub fn ResolvedPartEdges.merged_with_raw(e: ResolvedPartEdges, raw_stock: [f64; 4]) -> Option<[f64; 4]> {
+    if !e.any_resolved() {
+        return .None
+    }
+    .Some([
+        e.x_min ?? raw_stock[0],
+        e.x_max ?? raw_stock[1],
+        e.y_min ?? raw_stock[2],
+        e.y_max ?? raw_stock[3],
+    ])
+}
+
+/// Description of a requested `part_left` / `part_right` / `part_front` / `part_rear` datum edge
+/// whose finished wall cannot be resolved from any prior setup's machined geometry.
+@derive(Eq, Show)
+pub struct UnresolvedPartDatumEdge {
+    /// Datum field name (`"x_zero"` or `"y_zero"`).
+    pub field: str,
+    /// Requested datum edge keyword (`"part_left"`, `"part_right"`, `"part_front"`, or `"part_rear"`).
+    pub edge: str,
+    /// Canonical Op 1 stock face corresponding to this local edge (e.g. `"+Z (TOP)"`, `"+Y (REAR)"`).
+    pub canonical_face: str,
+}
+
+/// Resolved XY datum coordinate frame & pickup mode for a `mill_3axis` setup.
+@derive(Eq)
+pub struct Mill3DatumFrame {
+    pub x_zero: XZeroKind = .StockCenter,
+    pub y_zero: YZeroKind = .StockCenter,
+    pub corner_name: Option<str> = .None,
+    /// Translation added to internal stock-center coordinates to obtain machine G54/G55 coordinates.
+    pub shift_x: f64 = 0.0,
+    pub shift_y: f64 = 0.0,
+    /// Raw stock XY bounds `[x_min, x_max, y_min, y_max]` in internal stock-center frame.
+    pub raw_stock_bounds: [f64; 4] = [-50.0, 50.0, -50.0, 50.0],
+    /// Finished part outer XY bounds `[x_min, x_max, y_min, y_max]` in internal stock-center frame.
+    pub part_bounds: Option<[f64; 4]> = .None,
+    /// Per-edge finished walls resolved from prior setups' machined 3D planes / outer profiles.
+    pub resolved_part_edges: ResolvedPartEdges = ResolvedPartEdges {},
+    /// Optional single-setup finished-wall contour name declared via `datum { part_ref: ... }`.
+    pub part_ref: Option<str> = .None,
+    pub pickup_mode: DatumPickupMode = .Standard,
+    /// Visual margin in mm (`0.0` unless `pickup: rough_visual`).
+    pub visual_margin_mm: f64 = 0.0,
+}
+
+pub fn Mill3DatumFrame.default_frame() -> Mill3DatumFrame {
+    Mill3DatumFrame {}
+}
+
+pub fn Mill3DatumFrame.is_shifted(f: Mill3DatumFrame) -> bool {
+    f.shift_x.abs() > 1e-9 || f.shift_y.abs() > 1e-9
+}
+
+pub fn Mill3DatumFrame.is_corner(f: Mill3DatumFrame) -> bool {
+    f.x_zero.is_non_center() || f.y_zero.is_non_center()
+}
+
+pub fn Mill3DatumFrame.is_rough_visual(f: Mill3DatumFrame) -> bool {
+    f.pickup_mode == .RoughVisual
+}
+
+pub fn Mill3DatumFrame.uses_raw_stock_edge(f: Mill3DatumFrame) -> bool {
+    f.x_zero.is_raw_stock_edge() || f.y_zero.is_raw_stock_edge()
+}
+
+pub fn Mill3DatumFrame.uses_part_wall(f: Mill3DatumFrame) -> bool {
+    f.x_zero.is_part_wall() || f.y_zero.is_part_wall()
+}
+
+/// True if this datum frame requests a `part_*` wall that was NOT resolved from any prior setup.
+pub fn Mill3DatumFrame.has_unresolved_part_edge(f: Mill3DatumFrame) -> bool {
+    let bad_x = match f.x_zero {
+        .PartLeft => f.resolved_part_edges.x_min.is_none(),
+        .PartRight => f.resolved_part_edges.x_max.is_none(),
+        _ => false,
+    }
+    let bad_y = match f.y_zero {
+        .PartFront => f.resolved_part_edges.y_min.is_none(),
+        .PartRear => f.resolved_part_edges.y_max.is_none(),
+        _ => false,
+    }
+    bad_x || bad_y
+}
+
+pub fn Mill3DatumFrame.to_machine_xy(f: Mill3DatumFrame, x: f64, y: f64) -> (f64, f64) {
+    (x + f.shift_x, y + f.shift_y)
+}
+
+pub fn Mill3DatumFrame.to_internal_xy(f: Mill3DatumFrame, x: f64, y: f64) -> (f64, f64) {
+    (x - f.shift_x, y - f.shift_y)
+}
+
+/// Human-readable description of the corner/edge location (e.g. `"front-left raw corner"`).
+pub fn Mill3DatumFrame.corner_description(f: Mill3DatumFrame) -> str {
+    let x_word: Option<str> = match f.x_zero {
+        .StockLeft | .PartLeft => .Some("left"),
+        .StockRight | .PartRight => .Some("right"),
+        .StockCenter => .None,
+    }
+    let y_word: Option<str> = match f.y_zero {
+        .StockFront | .PartFront => .Some("front"),
+        .StockRear | .PartRear => .Some("rear"),
+        .StockCenter => .None,
+    }
+    let surface_kind = if f.uses_part_wall() && !f.uses_raw_stock_edge() {
+        "finished-wall"
+    } else if f.uses_raw_stock_edge() && !f.uses_part_wall() {
+        "raw"
+    } else {
+        "stock/part"
+    }
+    match (y_word, x_word) {
+        (.Some(y), .Some(x)) => "${y}-${x} ${surface_kind} corner",
+        (.None, .Some(x)) => "${x} ${surface_kind} edge (Y center)",
+        (.Some(y), .None) => "${y} ${surface_kind} edge (X center)",
+        (.None, .None) => "stock center",
+    }
+}
+
+/// Short corner label for 3D markers and chips (e.g. `"Front-Left"`, `"Rear-Left"`).
+pub fn Mill3DatumFrame.short_corner_label(f: Mill3DatumFrame) -> str {
+    let x_word: Option<str> = match f.x_zero {
+        .StockLeft | .PartLeft => .Some("Left"),
+        .StockRight | .PartRight => .Some("Right"),
+        .StockCenter => .None,
+    }
+    let y_word: Option<str> = match f.y_zero {
+        .StockFront | .PartFront => .Some("Front"),
+        .StockRear | .PartRear => .Some("Rear"),
+        .StockCenter => .None,
+    }
+    match (y_word, x_word) {
+        (.Some(y), .Some(x)) => "${y}-${x}",
+        (.None, .Some(x)) => "${x} Edge",
+        (.Some(y), .None) => "${y} Edge",
+        (.None, .None) => "Center",
+    }
+}
+
+/// Primary 10-second operator setup instruction for Rough Visual mode or 2-edge corner pickup.
+pub fn Mill3DatumFrame.operator_pickup_instruction(f: Mill3DatumFrame, work_offset: str) -> Option<str> {
+    if f.is_rough_visual() {
+        let corner_desc = if f.is_corner() {
+            f.corner_description()
+        } else {
+            "stock center"
+        }
+        let vm = std.text.fmt_f64_fixed(f.visual_margin_mm, 1)
+        return .Some("ROUGH VISUAL CORNER PICKUP (±${vm}mm): Jog spindle visually near ${corner_desc} and set ${work_offset} X0 Y0 — no edge finder required.")
+    }
+    if !f.is_corner() {
+        return .None
+    }
+    let x_desc = match f.x_zero {
+        .StockLeft => "left (-X) raw stock wall",
+        .StockRight => "right (+X) raw stock wall",
+        .PartLeft => "finished left (-X) part wall",
+        .PartRight => "finished right (+X) part wall",
+        .StockCenter => "stock X center",
+    }
+    let y_desc = match f.y_zero {
+        .StockFront => "front (-Y) raw stock wall",
+        .StockRear => "rear (+Y) raw stock wall",
+        .PartFront => "finished front (-Y) part wall",
+        .PartRear => "finished rear (+Y) part wall",
+        .StockCenter => "stock Y center",
+    }
+    if f.x_zero.is_non_center() && f.y_zero.is_non_center() {
+        let cdesc = f.corner_description()
+        .Some("2-EDGE CORNER PICKUP: Touch ${x_desc} -> ${work_offset} X0 and ${y_desc} -> ${work_offset} Y0 (${cdesc}).")
+    } else {
+        .Some("EDGE DATUM PICKUP: Set ${work_offset} X0 = ${x_desc}, ${work_offset} Y0 = ${y_desc}.")
+    }
+}
+
+/// Header comment lines emitted into `SetupMotion.datum_comments` for corner/rough-visual setups.
+pub fn Mill3DatumFrame.header_comments(f: Mill3DatumFrame, work_offset: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.operator_pickup_instruction(work_offset) is .Some(instr) {
+        out.push(instr)
+    }
+    if f.part_ref is .Some(ref_name) {
+        let offsets: Vec<str> = []
+        match f.x_zero {
+            .PartLeft => {
+                if f.resolved_part_edges.x_min is .Some(x) {
+                    let d = x - f.raw_stock_bounds[0]
+                    let dir = if d >= 0.0 { "inside" } else { "outside" }
+                    let ds = std.text.fmt_f64_fixed(d.abs(), 2)
+                    offsets.push("${ds}mm ${dir} raw -X")
+                }
+            }
+            .PartRight => {
+                if f.resolved_part_edges.x_max is .Some(x) {
+                    let d = f.raw_stock_bounds[1] - x
+                    let dir = if d >= 0.0 { "inside" } else { "outside" }
+                    let ds = std.text.fmt_f64_fixed(d.abs(), 2)
+                    offsets.push("${ds}mm ${dir} raw +X")
+                }
+            }
+            _ => {}
+        }
+        match f.y_zero {
+            .PartFront => {
+                if f.resolved_part_edges.y_min is .Some(y) {
+                    let d = y - f.raw_stock_bounds[2]
+                    let dir = if d >= 0.0 { "inside" } else { "outside" }
+                    let ds = std.text.fmt_f64_fixed(d.abs(), 2)
+                    offsets.push("${ds}mm ${dir} raw -Y")
+                }
+            }
+            .PartRear => {
+                if f.resolved_part_edges.y_max is .Some(y) {
+                    let d = f.raw_stock_bounds[3] - y
+                    let dir = if d >= 0.0 { "inside" } else { "outside" }
+                    let ds = std.text.fmt_f64_fixed(d.abs(), 2)
+                    offsets.push("${ds}mm ${dir} raw +Y")
+                }
+            }
+            _ => {}
+        }
+        if !offsets.is_empty() {
+            let joined = std.text.join(offsets, ", ")
+            out.push("FINISHED-WALL DATUM REF (part_ref=${ref_name}): ${work_offset} origin is ${joined}.")
+        }
+    }
+    if f.is_rough_visual() {
+        let vm = std.text.fmt_f64_fixed(f.visual_margin_mm, 1)
+        out.push("ROUGH VISUAL SAFETY MARGIN: +${vm}mm added to clamp clearance and outer roughing approach.")
+    }
+    out
+}
+
+/// Shift a compiled `Move` (and its embedded `meta.extra_num` datum markers)
+/// from ClearNC's internal stock-center frame into the active machine G54/G55 frame.
+/// Incremental arc center offsets (`i`, `j`) are invariant under pure translation.
+pub fn Mill3DatumFrame.shift_move_in_place(f: Mill3DatumFrame, mut mv: clearnc_core.ir.Move) {
+    if !f.is_shifted() {
+        return
+    }
+    let dx = f.shift_x
+    let dy = f.shift_y
+    if mv.x is .Some(xv) {
+        mv.x = .Some(xv + dx)
+    }
+    if mv.y is .Some(yv) {
+        mv.y = .Some(yv + dy)
+    }
+    let x_keys: [str; 2] = ["datum_x", "datum_x2"]
+    let y_keys: [str; 2] = ["datum_y", "datum_y2"]
+    for i in 0..2 {
+        let kx = x_keys[i]
+        let ky = y_keys[i]
+        if mv.meta.extra_num.get_view(kx) is .Some(vx) {
+            let shifted_x = r2(vx + dx)
+            mv.meta.extra_num.insert(kx.clone(), shifted_x)
+        }
+        if mv.meta.extra_num.get_view(ky) is .Some(vy) {
+            let shifted_y = r2(vy + dy)
+            mv.meta.extra_num.insert(ky.clone(), shifted_y)
+        }
+    }
+}
+
+priv fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+priv fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn r4(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+priv fn fmt_signed_f64(v: f64, decimals: u64) -> str {
+    let clean = if v.abs() < 1e-9 { 0.0 } else { v }
+    let s = std.text.fmt_f64_fixed(clean, decimals)
+    if clean >= 0.0 {
+        "+${s}"
+    } else {
+        s
+    }
+}
+
+/// Parse `datum.corner` shorthand into `(canonical_name, is_left, is_front)`.
+pub fn parse_corner_shorthand(raw: str) -> Option<(str, bool, bool)> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "front_left" | "bottom_left" => .Some(("front_left", true, true)),
+        "rear_left" | "top_left" => .Some(("rear_left", true, false)),
+        "front_right" | "bottom_right" => .Some(("front_right", false, true)),
+        "rear_right" | "top_right" => .Some(("rear_right", false, false)),
+        _ => .None,
+    }
+}
+
+/// Parse explicit `datum.x_zero` identifier for `mill_3axis`.
+pub fn parse_x_zero_mill3(raw: str) -> Option<XZeroKind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "stock_center" | "center" | "part_center" | "datum_bore" | "touch_center" => .Some(.StockCenter),
+        "stock_left" => .Some(.StockLeft),
+        "stock_right" => .Some(.StockRight),
+        "part_left" => .Some(.PartLeft),
+        "part_right" => .Some(.PartRight),
+        _ => .None,
+    }
+}
+
+/// Parse explicit `datum.y_zero` identifier for `mill_3axis`.
+pub fn parse_y_zero_mill3(raw: str) -> Option<YZeroKind> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "stock_center" | "center" | "part_center" | "datum_bore" | "touch_center" => .Some(.StockCenter),
+        "stock_front" => .Some(.StockFront),
+        "stock_rear" => .Some(.StockRear),
+        "part_front" => .Some(.PartFront),
+        "part_rear" => .Some(.PartRear),
+        _ => .None,
+    }
+}
+
+/// Parse `datum.pickup` and optional `datum.visual_margin`.
+pub fn parse_pickup_mode(setup: clearnc_core.ir.ExpandedSetup) -> Result<(DatumPickupMode, f64), str> {
+    let .Some(raw_val) = setup.datum.get_view("pickup") else {
+        return .Ok((.Standard, 0.0))
+    }
+    let .Some(raw_str) = raw_val.as_str() else {
+        return .Err("non-string pickup value")
+    }
+    let lower = std.text.ascii_lower_str(raw_str.trim())
+    match lower {
+        "rough_visual" => {
+            let margin = match eval_mm_map(setup.datum, "visual_margin") {
+                .Some(m) => m.max(0.0),
+                .None => DEFAULT_VISUAL_MARGIN_MM,
+            }
+            .Ok((.RoughVisual, margin))
+        }
+        "standard" | "edge_finder" | "probe" | "precision" | "manual" => .Ok((.Standard, 0.0)),
+        _ => .Err(lower),
+    }
+}
+
+/// Convenience helper returning the active rough-visual margin in mm (`0.0` if not in `rough_visual` mode).
+pub fn rough_visual_margin_mm(setup: clearnc_core.ir.ExpandedSetup) -> f64 {
+    match parse_pickup_mode(setup) {
+        .Ok((.RoughVisual, m)) => m.max(0.0),
+        _ => 0.0,
+    }
+}
+
+priv fn eval_mm_val(v: clearnc_core.ir.EvalVal) -> Option<f64> {
+    let .Some(q) = v.as_qty() else { return .None }
+    if q.dimension == .Length {
+        .Some(q.value)
+    } else {
+        .None
+    }
+}
+
+priv fn eval_mm_map(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    eval_mm_val(v)
+}
+
+priv fn has_block_or_poly_stock(prog: clearnc_core.ir.ExpandedProgram) -> bool {
+    if prog.stock.get_view("size") is .Some(sv) {
+        if sv is .Tuple(t) && t.len() >= 2 {
+            return true
+        }
+    }
+    prog.stock.contains("points")
+        || prog.stock.contains("vertices")
+        || prog.stock.contains("contour")
+        || revolved_stock_bounding_box(prog).is_some()
+}
+
+/// Extract `(canon_axis, canon_sign)` from a signed-permutation rotation matrix `rot`
+/// mapping setup-local vector `s` -> canonical Op 1 vector `p = rot * s`.
+priv fn rot_axes(rot: [[i8; 3]; 3]) -> ([u64; 3], [i8; 3]) {
+    let canon_axis: [u64; 3] = [0, 0, 0]
+    let canon_sign: [i8; 3] = [1, 1, 1]
+    for k in 0..3 {
+        for r in 0..3 {
+            if rot[r][k] != 0 {
+                canon_axis[k] = r
+                canon_sign[k] = rot[r][k]
+                break
+            }
+        }
+    }
+    (canon_axis, canon_sign)
+}
+
+/// Raw canonical Op 1 centered 3D stock bounds `(min[3], max[3])`.
+priv fn raw_canonical_stock_bounds(prog: clearnc_core.ir.ExpandedProgram) -> Option<([f64; 3], [f64; 3])> {
+    if prog.stock.get_view("size") is .Some(sv) {
+        if sv is .Tuple(t) && t.len() >= 2 {
+            let sx = (eval_mm_val(t[0]) ?? 100.0).abs().max(1.0)
+            let sy = (eval_mm_val(t[1]) ?? 100.0).abs().max(1.0)
+            let sz = if t.len() >= 3 {
+                (eval_mm_val(t[2]) ?? 20.0).abs().max(1.0)
+            } else {
+                20.0
+            }
+            return .Some(([-sx * 0.5, -sy * 0.5, -sz * 0.5], [sx * 0.5, sy * 0.5, sz * 0.5]))
+        }
+    }
+    if revolved_stock_bounding_box(prog) is .Some(dims) {
+        let (sx, sy, sz) = dims
+        return .Some(([-sx * 0.5, -sy * 0.5, -sz * 0.5], [sx * 0.5, sy * 0.5, sz * 0.5]))
+    }
+    if prog.stock.get_view("contour") is .Some(cv) {
+        if cv.as_str() is .Some(cname) {
+            if prog.contours.get_view(cname) is .Some(c) {
+                if clearnc_core.geom2d.contour_to_polygon(c) is .Some(pts) {
+                    if clearnc_core.geom2d.polygon_bounds(pts) is .Some(bb) {
+                        let sz_raw = eval_mm_map(prog.stock, "thickness")
+                            ?? (eval_mm_map(prog.stock, "height") ?? 25.0)
+                        let sz = sz_raw.abs().max(1.0)
+                        return .Some(([bb.x_min, bb.y_min, -sz * 0.5], [bb.x_max, bb.y_max, sz * 0.5]))
+                    }
+                }
+            }
+        }
+    }
+    let poly_raw: Option<clearnc_core.ir.EvalVal> = match prog.stock.get_cloned("points") {
+        .Some(v) => .Some(v),
+        .None => prog.stock.get_cloned("vertices"),
+    }
+    if poly_raw.is_some() {
+        let bulges_raw = prog.stock.get_cloned("bulges")
+        let verts = clearnc_core.geom2d.parse_eval_vertices(poly_raw, bulges_raw)
+        let pts = clearnc_core.geom2d.tessellate_loop(verts, clearnc_core.geom2d.DEFAULT_ARC_SEGS)
+        if clearnc_core.geom2d.polygon_bounds(pts) is .Some(bb) {
+            let sz_raw = eval_mm_map(prog.stock, "thickness")
+                ?? (eval_mm_map(prog.stock, "height") ?? 25.0)
+            let sz = sz_raw.abs().max(1.0)
+            return .Some(([bb.x_min, bb.y_min, -sz * 0.5], [bb.x_max, bb.y_max, sz * 0.5]))
+        }
+    }
+    .None
+}
+
+/// Cumulative 3D canonical face-plane state across prior setups in Op 1 centered coordinates.
+priv struct CanonicalMachinedPlanes {
+    raw_min: [f64; 3],
+    raw_max: [f64; 3],
+    cur_min: [f64; 3],
+    cur_max: [f64; 3],
+    min_machined: [bool; 3],
+    max_machined: [bool; 3],
+    min_face_milled: [bool; 3],
+    max_face_milled: [bool; 3],
+}
+
+priv fn new_canonical_planes(raw_min: [f64; 3], raw_max: [f64; 3]) -> CanonicalMachinedPlanes {
+    CanonicalMachinedPlanes {
+        raw_min,
+        raw_max,
+        cur_min: raw_min,
+        cur_max: raw_max,
+        min_machined: [false, false, false],
+        max_machined: [false, false, false],
+        min_face_milled: [false, false, false],
+        max_face_milled: [false, false, false],
+    }
+}
+
+priv fn planes_raw_local_xy(p: CanonicalMachinedPlanes, rot: [[i8; 3]; 3]) -> [f64; 4] {
+    let (ax, sgn) = rot_axes(rot)
+    let a0 = ax[0]
+    let (x0, x1) = if sgn[0] > 0 { (p.raw_min[a0], p.raw_max[a0]) } else { (-p.raw_max[a0], -p.raw_min[a0]) }
+    let a1 = ax[1]
+    let (y0, y1) = if sgn[1] > 0 { (p.raw_min[a1], p.raw_max[a1]) } else { (-p.raw_max[a1], -p.raw_min[a1]) }
+    [x0, x1, y0, y1]
+}
+
+priv fn planes_current_local_xy(p: CanonicalMachinedPlanes, rot: [[i8; 3]; 3]) -> [f64; 4] {
+    let (ax, sgn) = rot_axes(rot)
+    let a0 = ax[0]
+    let (x0, x1) = if sgn[0] > 0 { (p.cur_min[a0], p.cur_max[a0]) } else { (-p.cur_max[a0], -p.cur_min[a0]) }
+    let a1 = ax[1]
+    let (y0, y1) = if sgn[1] > 0 { (p.cur_min[a1], p.cur_max[a1]) } else { (-p.cur_max[a1], -p.cur_min[a1]) }
+    [x0, x1, y0, y1]
+}
+
+priv fn planes_project_machined_xy(
+    p: CanonicalMachinedPlanes,
+    rot: [[i8; 3]; 3],
+) -> (ResolvedPartEdges, [bool; 4]) {
+    let (ax, sgn) = rot_axes(rot)
+    let a0 = ax[0]
+    let x_min: Option<f64> = if sgn[0] > 0 {
+        if p.min_machined[a0] { .Some(p.cur_min[a0]) } else { .None }
+    } else {
+        if p.max_machined[a0] { .Some(-p.cur_max[a0]) } else { .None }
+    }
+    let x_max: Option<f64> = if sgn[0] > 0 {
+        if p.max_machined[a0] { .Some(p.cur_max[a0]) } else { .None }
+    } else {
+        if p.min_machined[a0] { .Some(-p.cur_min[a0]) } else { .None }
+    }
+    let fm_xl = if sgn[0] > 0 { p.min_face_milled[a0] } else { p.max_face_milled[a0] }
+    let fm_xr = if sgn[0] > 0 { p.max_face_milled[a0] } else { p.min_face_milled[a0] }
+
+    let a1 = ax[1]
+    let y_min: Option<f64> = if sgn[1] > 0 {
+        if p.min_machined[a1] { .Some(p.cur_min[a1]) } else { .None }
+    } else {
+        if p.max_machined[a1] { .Some(-p.cur_max[a1]) } else { .None }
+    }
+    let y_max: Option<f64> = if sgn[1] > 0 {
+        if p.max_machined[a1] { .Some(p.cur_max[a1]) } else { .None }
+    } else {
+        if p.min_machined[a1] { .Some(-p.cur_min[a1]) } else { .None }
+    }
+    let fm_yf = if sgn[1] > 0 { p.min_face_milled[a1] } else { p.max_face_milled[a1] }
+    let fm_yr = if sgn[1] > 0 { p.max_face_milled[a1] } else { p.min_face_milled[a1] }
+    (ResolvedPartEdges { x_min, x_max, y_min, y_max }, [fm_xl, fm_xr, fm_yf, fm_yr])
+}
+
+priv struct ProfileSideEntry {
+    area: f64,
+    sides: [Option<(f64, f64)>; 4],
+}
+
+priv fn transform_polygon_bbox(
+    poly: [clearnc_core.geom2d.Vec2],
+    xform: clearnc_core.ir.Transform2D,
+) -> Option<clearnc_core.geom2d.BBox2> {
+    let pts: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(poly.len())
+    for pt in poly {
+        let (tx, ty) = xform.apply_xy(pt.x, pt.y)
+        pts.push(clearnc_core.geom2d.Vec2.new(tx, ty))
+    }
+    clearnc_core.geom2d.polygon_bounds(pts)
+}
+
+priv fn planes_apply_prior_setup(
+    mut p: CanonicalMachinedPlanes,
+    prog: clearnc_core.ir.ExpandedProgram,
+    prev_setup: clearnc_core.ir.ExpandedSetup,
+    prev_rot: [[i8; 3]; 3],
+) {
+    let (ax, sgn) = rot_axes(prev_rot)
+    let raw_xy = planes_raw_local_xy(p, prev_rot)
+    let cur_xy = planes_current_local_xy(p, prev_rot)
+
+    // 1. Collect island contour names in `prev_setup` so internal bosses are never treated
+    //    as the outer workpiece perimeter.
+    let prev_islands: Set<str> = Set.new()
+    for st in prev_setup.steps {
+        for op in st.ops {
+            if op.kind == "pocket" || op.kind == "rest_pocket" {
+                if op.fields.get_view("islands") is .Some(iv) {
+                    if iv is .List(isls) {
+                        for it in isls {
+                            if it.as_str() is .Some(s) {
+                                let _ = prev_islands.insert(s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan `profile_outside` ops in `prev_setup`, grouped by contour name with per-side
+    //    minimum `leave_wall` tracking (honoring `sides: x_ends | left | right | y_ends | front | rear`).
+    let by_contour: Map<str, ProfileSideEntry> = Map.new()
+    for st in prev_setup.steps {
+        for op in st.ops {
+            if op.kind != "profile_outside" { continue }
+            let .Some(cv) = op.fields.get_view("contour") else { continue }
+            let .Some(cname) = cv.as_str() else { continue }
+            if prev_islands.contains(cname) { continue }
+            let .Some(cont) = prog.contours.get_view(cname) else { continue }
+            let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { continue }
+            let .Some(bb) = transform_polygon_bbox(poly, op.transform) else { continue }
+            let area = (bb.x_max - bb.x_min).max(0.0) * (bb.y_max - bb.y_min).max(0.0)
+            if area <= 1e-6 { continue }
+            let leave_w = (eval_mm_map(op.fields, "leave_wall") ?? 0.0).max(0.0)
+            let sides_str = match op.fields.get_view("sides") {
+                .Some(sv) => std.text.ascii_lower_str((sv.as_str() ?? "").trim()),
+                .None => "",
+            }
+            let (cut_l, cut_r, cut_f, cut_b) = match sides_str {
+                "x_ends" => (true, true, false, false),
+                "left" => (true, false, false, false),
+                "right" => (false, true, false, false),
+                "y_ends" => (false, false, true, true),
+                "front" => (false, false, true, false),
+                "rear" => (false, false, false, true),
+                _ => (true, true, true, true),
+            }
+            let entry = match by_contour.get_view(cname) {
+                .Some(existing) => ProfileSideEntry {
+                    area: if area > existing.area { area } else { existing.area },
+                    sides: existing.sides,
+                },
+                .None => ProfileSideEntry {
+                    area,
+                    sides: [.None, .None, .None, .None],
+                },
+            }
+            let flags: [bool; 4] = [cut_l, cut_r, cut_f, cut_b]
+            let coords: [f64; 4] = [
+                bb.x_min - leave_w,
+                bb.x_max + leave_w,
+                bb.y_min - leave_w,
+                bb.y_max + leave_w,
+            ]
+            for idx in 0..4 {
+                if !flags[idx] { continue }
+                let replace = match entry.sides[idx] {
+                    .None => true,
+                    .Some((prev_lw, _)) => leave_w < prev_lw - 1e-9,
+                }
+                if replace {
+                    entry.sides[idx] = .Some((leave_w, coords[idx]))
+                }
+            }
+            by_contour.insert(cname, entry)
+        }
+    }
+
+    let best_area: f64 = -1.0
+    let best_profile_sides: Option<[Option<(f64, f64)>; 4]> = .None
+    for ent in by_contour.values_view() {
+        if ent.area > best_area {
+            best_area = ent.area
+            best_profile_sides = .Some(ent.sides)
+        }
+    }
+
+    // Effective XY footprint of the workpiece in `prev_setup` (used to decide whether a
+    // bounded `face_mill` covers the full workpiece face or only a local partial pad/boss).
+    let eff_face_xy: [f64; 4] = [cur_xy[0], cur_xy[1], cur_xy[2], cur_xy[3]]
+    if best_profile_sides is .Some(sides) {
+        if sides[0] is .Some((_, lx)) { eff_face_xy[0] = eff_face_xy[0].max(lx) }
+        if sides[1] is .Some((_, rx)) { eff_face_xy[1] = eff_face_xy[1].min(rx) }
+        if sides[2] is .Some((_, fy)) { eff_face_xy[2] = eff_face_xy[2].max(fy) }
+        if sides[3] is .Some((_, ry)) { eff_face_xy[3] = eff_face_xy[3].min(ry) }
+    }
+
+    // 3. Scan full-face `face_mill` ops in `prev_setup` and advance the canonical up-face plane.
+    let fm_max_from_z: Option<f64> = match eval_mm_map(prev_setup.workholding, "_ms_max_initial_stock_z") {
+        .Some(z) if z > 0.0 => .Some(z),
+        _ => .None,
+    }
+    let fm_min_to_z: Option<f64> = .None
+    let has_full_face_mill = false
+
+    for st in prev_setup.steps {
+        for op in st.ops {
+            if op.kind != "face_mill" { continue }
+            if op.fields.contains("boundary") || op.fields.contains("contour") {
+                let .Some((bx0, bx1, by0, by1)) =
+                    clearnc_core.workholding_stages.face_mill_boundary_bounds(prog, op, "climb")
+                else {
+                    continue
+                }
+                let covers_full = bx0 <= eff_face_xy[0] + 0.5
+                    && bx1 >= eff_face_xy[1] - 0.5
+                    && by0 <= eff_face_xy[2] + 0.5
+                    && by1 >= eff_face_xy[3] - 0.5
+                if !covers_full { continue }
+            }
+
+            let op_fz = eval_mm_map(op.fields, "from_z") ?? 0.0
+            let op_tz = eval_mm_map(op.fields, "to_z") ?? 0.0
+            if op.fields.get_view("stage_z") is .Some(szv) {
+                if szv is .List(stage_items) {
+                    for it in stage_items {
+                        if it is .Call { name: _, args: _, kwargs } {
+                            let is_skip = match kwargs.get_view("skip") {
+                                .Some(skv) => skv.as_bool() ?? false,
+                                .None => false,
+                            }
+                            if is_skip {
+                                if eval_mm_map(kwargs, "already_at_z") is .Some(az) {
+                                    fm_min_to_z = match fm_min_to_z {
+                                        .Some(m) => .Some(m.min(az)),
+                                        .None => .Some(az),
+                                    }
+                                    has_full_face_mill = true
+                                }
+                            } else {
+                                let sfz = eval_mm_map(kwargs, "from_z") ?? op_fz
+                                let stz = eval_mm_map(kwargs, "to_z") ?? op_tz
+                                if sfz >= stz - 1e-6 {
+                                    fm_max_from_z = match fm_max_from_z {
+                                        .Some(m) => .Some(m.max(sfz)),
+                                        .None => .Some(sfz),
+                                    }
+                                    fm_min_to_z = match fm_min_to_z {
+                                        .Some(m) => .Some(m.min(stz)),
+                                        .None => .Some(stz),
+                                    }
+                                    has_full_face_mill = true
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+            }
+            if op_fz >= op_tz - 1e-6 {
+                fm_max_from_z = match fm_max_from_z {
+                    .Some(m) => .Some(m.max(op_fz)),
+                    .None => .Some(op_fz),
+                }
+                fm_min_to_z = match fm_min_to_z {
+                    .Some(m) => .Some(m.min(op_tz)),
+                    .None => .Some(op_tz),
+                }
+                has_full_face_mill = true
+            }
+        }
+    }
+
+    if has_full_face_mill {
+        if fm_min_to_z is .Some(tz) {
+            let initial_top_z = (fm_max_from_z ?? 0.0).max(0.0)
+            let removed = (initial_top_z - tz).max(0.0)
+            let up_axis = ax[2]
+            if sgn[2] > 0 {
+                let base = if p.max_face_milled[up_axis] {
+                    p.cur_max[up_axis]
+                } else {
+                    p.raw_max[up_axis]
+                }
+                p.cur_max[up_axis] = (base - removed)
+                    .min(p.cur_max[up_axis])
+                    .max(p.cur_min[up_axis])
+                p.max_machined[up_axis] = true
+                p.max_face_milled[up_axis] = true
+            } else {
+                let base = if p.min_face_milled[up_axis] {
+                    p.cur_min[up_axis]
+                } else {
+                    p.raw_min[up_axis]
+                }
+                p.cur_min[up_axis] = (base + removed)
+                    .max(p.cur_min[up_axis])
+                    .min(p.cur_max[up_axis])
+                p.min_machined[up_axis] = true
+                p.min_face_milled[up_axis] = true
+            }
+        }
+    }
+
+    // 4. Project `prev_setup`'s outer `profile_outside` walls into canonical planes.
+    if best_profile_sides is .Some(sides) {
+        if sides[0] is .Some((_, lx)) {
+            if lx >= raw_xy[0] - 0.5 && lx < raw_xy[1] {
+                let a = ax[0]
+                if sgn[0] > 0 {
+                    p.cur_min[a] = p.cur_min[a].max(lx).min(p.cur_max[a])
+                    p.min_machined[a] = true
+                } else {
+                    p.cur_max[a] = p.cur_max[a].min(-lx).max(p.cur_min[a])
+                    p.max_machined[a] = true
+                }
+            }
+        }
+        if sides[1] is .Some((_, rx)) {
+            if rx <= raw_xy[1] + 0.5 && rx > raw_xy[0] {
+                let a = ax[0]
+                if sgn[0] > 0 {
+                    p.cur_max[a] = p.cur_max[a].min(rx).max(p.cur_min[a])
+                    p.max_machined[a] = true
+                } else {
+                    p.cur_min[a] = p.cur_min[a].max(-rx).min(p.cur_max[a])
+                    p.min_machined[a] = true
+                }
+            }
+        }
+        if sides[2] is .Some((_, fy)) {
+            if fy >= raw_xy[2] - 0.5 && fy < raw_xy[3] {
+                let a = ax[1]
+                if sgn[1] > 0 {
+                    p.cur_min[a] = p.cur_min[a].max(fy).min(p.cur_max[a])
+                    p.min_machined[a] = true
+                } else {
+                    p.cur_max[a] = p.cur_max[a].min(-fy).max(p.cur_min[a])
+                    p.max_machined[a] = true
+                }
+            }
+        }
+        if sides[3] is .Some((_, ry)) {
+            if ry <= raw_xy[3] + 0.5 && ry > raw_xy[2] {
+                let a = ax[1]
+                if sgn[1] > 0 {
+                    p.cur_max[a] = p.cur_max[a].min(ry).max(p.cur_min[a])
+                    p.max_machined[a] = true
+                } else {
+                    p.cur_min[a] = p.cur_min[a].max(-ry).min(p.cur_max[a])
+                    p.min_machined[a] = true
+                }
+            }
+        }
+    }
+}
+
+priv fn infer_prior_machined_part_edges_with_flags(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> (ResolvedPartEdges, [bool; 4]) {
+    let .Some((raw_min, raw_max)) = raw_canonical_stock_bounds(prog) else {
+        return (ResolvedPartEdges {}, [false, false, false, false])
+    }
+    let resolved_oris = resolve_setup_orientations(prog.setups)
+
+    // Collect indices into `prog.setups` for prior setups sorted by `setup.index`.
+    let prior_indices: Vec<(u64, u64)> = []
+    for i in 0..prog.setups.len() {
+        if prog.setups[i].index < setup.index {
+            prior_indices.push((prog.setups[i].index, i))
+        }
+    }
+    prior_indices.sort_by { a, b => a.0.cmp(b.0) }
+
+    let planes = new_canonical_planes(raw_min, raw_max)
+    for pair in prior_indices {
+        let prev = prog.setups[pair.1]
+        let prev_rot = lookup_setup_rot(resolved_oris, prev)
+        planes_apply_prior_setup(mut planes, prog, prev, prev_rot)
+    }
+
+    let cur_rot = lookup_setup_rot(resolved_oris, setup)
+    planes_project_machined_xy(planes, cur_rot)
+}
+
+/// Public per-edge query returning finished part walls in `setup`'s internal stock-center frame
+/// established by all prior setups (`face_mill` 3D planes and `profile_outside` walls).
+pub fn infer_setup_prior_part_edges(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> ResolvedPartEdges {
+    let (edges, _) = infer_prior_machined_part_edges_with_flags(prog, setup)
+    edges
+}
+
+/// Return any requested `part_left` / `part_right` / `part_front` / `part_rear` datum edges in
+/// `setup` that CANNOT be resolved from any prior setup's machined 3D planes or outer profiles.
+pub fn unresolved_part_datum_edges(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Vec<UnresolvedPartDatumEdge> {
+    if prog.flavor != "mill_3axis" || !has_block_or_poly_stock(prog) {
+        return []
+    }
+    let frame = resolve_mill3_xy_datum(prog, setup)
+    let resolved_oris = resolve_setup_orientations(prog.setups)
+    let rot = lookup_setup_rot(resolved_oris, setup)
+    let faces = SetupFaceMapping.from_rot(rot)
+
+    let out: Vec<UnresolvedPartDatumEdge> = []
+    match frame.x_zero {
+        .PartLeft => {
+            if frame.resolved_part_edges.x_min.is_none() {
+                out.push(UnresolvedPartDatumEdge {
+                    field: "x_zero",
+                    edge: "part_left",
+                    canonical_face: SetupFaceMapping.face_name(faces.left),
+                })
+            }
+        }
+        .PartRight => {
+            if frame.resolved_part_edges.x_max.is_none() {
+                out.push(UnresolvedPartDatumEdge {
+                    field: "x_zero",
+                    edge: "part_right",
+                    canonical_face: SetupFaceMapping.face_name(faces.right),
+                })
+            }
+        }
+        _ => {}
+    }
+    match frame.y_zero {
+        .PartFront => {
+            if frame.resolved_part_edges.y_min.is_none() {
+                out.push(UnresolvedPartDatumEdge {
+                    field: "y_zero",
+                    edge: "part_front",
+                    canonical_face: SetupFaceMapping.face_name(faces.movable_jaw),
+                })
+            }
+        }
+        .PartRear => {
+            if frame.resolved_part_edges.y_max.is_none() {
+                out.push(UnresolvedPartDatumEdge {
+                    field: "y_zero",
+                    edge: "part_rear",
+                    canonical_face: SetupFaceMapping.face_name(faces.fixed_jaw),
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Infer finished outer part XY bounds `[x_min, x_max, y_min, y_max]` in `setup`'s internal center frame.
+pub fn infer_setup_part_xy_bounds(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    wp_bounds: clearnc_core.workholding_stages.WorkpieceXyBounds,
+) -> Option<[f64; 4]> {
+    let prior_edges = infer_setup_prior_part_edges(prog, setup)
+    if prior_edges.all_resolved() {
+        return prior_edges.merged_with_raw(wp_bounds.raw_stock)
+    }
+
+    if wp_bounds.reduced_from_prior {
+        return .Some([
+            prior_edges.x_min ?? wp_bounds.effective[0],
+            prior_edges.x_max ?? wp_bounds.effective[1],
+            prior_edges.y_min ?? wp_bounds.effective[2],
+            prior_edges.y_max ?? wp_bounds.effective[3],
+        ])
+    }
+
+    let island_names: Set<str> = Set.new()
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "pocket" || op.kind == "rest_pocket" {
+                if op.fields.get_view("islands") is .Some(iv) {
+                    if iv is .List(isls) {
+                        for it in isls {
+                            if it.as_str() is .Some(s) {
+                                let _ = island_names.insert(s)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let best_cur_area: f64 = -1.0
+    let best_cur: Option<[f64; 4]> = .None
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind != "profile_outside" { continue }
+            let .Some(cv) = op.fields.get_view("contour") else { continue }
+            let .Some(cname) = cv.as_str() else { continue }
+            if island_names.contains(cname) { continue }
+            let .Some(cont) = prog.contours.get_view(cname) else { continue }
+            let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { continue }
+            if transform_polygon_bbox(poly, op.transform) is .Some(bb) {
+                let area = (bb.x_max - bb.x_min) * (bb.y_max - bb.y_min)
+                if best_cur.is_none() || area > best_cur_area {
+                    best_cur_area = area
+                    best_cur = .Some([bb.x_min, bb.x_max, bb.y_min, bb.y_max])
+                }
+            }
+        }
+    }
+
+    if prior_edges.any_resolved() {
+        let fallback = best_cur ?? wp_bounds.raw_stock
+        return .Some([
+            prior_edges.x_min ?? fallback[0],
+            prior_edges.x_max ?? fallback[1],
+            prior_edges.y_min ?? fallback[2],
+            prior_edges.y_max ?? fallback[3],
+        ])
+    }
+
+    best_cur
+}
+
+/// Compute stock allowance `[left_mm, right_mm, front_mm, rear_mm]` between the raw stock perimeter
+/// and the setup's machined part/feature envelope.
+pub fn setup_stock_side_allowances(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Option<[f64; 4]> {
+    if !has_block_or_poly_stock(prog) {
+        return .None
+    }
+    let wp_bounds = clearnc_core.workholding_stages.setup_workpiece_xy_bounds(prog, setup)
+    let raw = wp_bounds.raw_stock
+
+    if infer_setup_part_xy_bounds(prog, setup, wp_bounds) is .Some(pb) {
+        return .Some([
+            pb[0] - raw[0],
+            raw[1] - pb[1],
+            pb[2] - raw[2],
+            raw[3] - pb[3],
+        ])
+    }
+
+    let min_x = std.f64.INFINITY
+    let max_x = -std.f64.INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = -std.f64.INFINITY
+    let any = false
+
+    for st in setup.steps {
+        for op in st.ops {
+            let cname_opt: Option<str> = match op.fields.get_view("boundary") {
+                .Some(v) => v.as_str(),
+                .None => match op.fields.get_view("contour") {
+                    .Some(v) => v.as_str(),
+                    .None => .None,
+                },
+            }
+            if cname_opt is .Some(cname) {
+                if prog.contours.get_view(cname) is .Some(cont) {
+                    if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                        if transform_polygon_bbox(poly, op.transform) is .Some(bb) {
+                            min_x = min_x.min(bb.x_min)
+                            max_x = max_x.max(bb.x_max)
+                            min_y = min_y.min(bb.y_min)
+                            max_y = max_y.max(bb.y_max)
+                            any = true
+                        }
+                    }
+                }
+            }
+            let is_hole_op = match op.kind {
+                "drill" | "spot_drill" | "tap" | "ream" | "bore" | "counterbore" | "countersink" | "thread_mill" => true,
+                _ => false,
+            }
+            if is_hole_op {
+                let dia = match eval_mm_map(op.fields, "dia") {
+                    .Some(d) => d,
+                    .None => {
+                        let tool_dia = 0.0
+                        if op.fields.get_view("tool") is .Some(tv) {
+                            if tv.as_str() is .Some(tn) {
+                                if prog.tools.get_view(tn) is .Some(tdef) {
+                                    if tdef.fields.get_view("dia") is .Some(dv) {
+                                        if dv.as_qty() is .Some(q) {
+                                            tool_dia = q.value
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tool_dia
+                    }
+                }
+                let rad = dia * 0.5
+                let pts = clearnc_core.validator.resolve_op_points(op, prog)
+                for pt in pts {
+                    min_x = min_x.min(pt.0 - rad)
+                    max_x = max_x.max(pt.0 + rad)
+                    min_y = min_y.min(pt.1 - rad)
+                    max_y = max_y.max(pt.1 + rad)
+                    any = true
+                }
+            }
+        }
+    }
+
+    if !any {
+        return .None
+    }
+
+    .Some([
+        min_x - raw[0],
+        raw[1] - max_x,
+        min_y - raw[2],
+        raw[3] - max_y,
+    ])
+}
+
+/// Resolve the active XY datum coordinate frame for a `mill_3axis` setup.
+pub fn resolve_mill3_xy_datum(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Mill3DatumFrame {
+    let pickup_mode = DatumPickupMode.Standard
+    let visual_margin_mm: f64 = 0.0
+    if parse_pickup_mode(setup) is .Ok((pm, vm)) {
+        pickup_mode = pm
+        visual_margin_mm = vm
+    }
+
+    if prog.flavor != "mill_3axis" || !has_block_or_poly_stock(prog) {
+        return Mill3DatumFrame {
+            pickup_mode,
+            visual_margin_mm,
+        }
+    }
+
+    let wp_bounds = clearnc_core.workholding_stages.setup_workpiece_xy_bounds(prog, setup)
+    let raw_stock_bounds = wp_bounds.raw_stock
+    let (resolved_part_edges, prior_face_milled) =
+        infer_prior_machined_part_edges_with_flags(prog, setup)
+    let part_bounds = infer_setup_part_xy_bounds(prog, setup, wp_bounds)
+    let local_pre_machined = resolve_local_pre_machined_xy(prog, setup)
+
+    // Optional single-setup finished-wall contour reference (`datum { part_ref: <contour> }`).
+    let part_ref: Option<str> = .None
+    let part_ref_bounds: Option<[f64; 4]> = .None
+    if setup.datum.get_view("part_ref") is .Some(rv) {
+        if rv.as_str() is .Some(ref_name) {
+            if prog.contours.get_view(ref_name) is .Some(cont) {
+                if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(pts) {
+                    if clearnc_core.geom2d.polygon_bounds(pts) is .Some(bb) {
+                        part_ref = .Some(ref_name)
+                        part_ref_bounds = .Some([bb.x_min, bb.x_max, bb.y_min, bb.y_max])
+                    }
+                }
+            }
+        }
+    }
+    if part_ref_bounds is .Some(rb) {
+        if resolved_part_edges.x_min.is_none() { resolved_part_edges.x_min = .Some(rb[0]) }
+        if resolved_part_edges.x_max.is_none() { resolved_part_edges.x_max = .Some(rb[1]) }
+        if resolved_part_edges.y_min.is_none() { resolved_part_edges.y_min = .Some(rb[2]) }
+        if resolved_part_edges.y_max.is_none() { resolved_part_edges.y_max = .Some(rb[3]) }
+        if part_bounds.is_none() { part_bounds = .Some(rb) }
+    }
+    let has_part_ref = part_ref_bounds.is_some()
+
+    // Apply declared `pre_machined` faces for any edge NOT already resolved from an earlier setup.
+    let fallback_pre_bounds = part_bounds ?? raw_stock_bounds
+    if local_pre_machined[0] && resolved_part_edges.x_min.is_none() {
+        resolved_part_edges.x_min = .Some(fallback_pre_bounds[0])
+    }
+    if local_pre_machined[1] && resolved_part_edges.x_max.is_none() {
+        resolved_part_edges.x_max = .Some(fallback_pre_bounds[1])
+    }
+    if local_pre_machined[2] && resolved_part_edges.y_min.is_none() {
+        resolved_part_edges.y_min = .Some(fallback_pre_bounds[2])
+    }
+    if local_pre_machined[3] && resolved_part_edges.y_max.is_none() {
+        resolved_part_edges.y_max = .Some(fallback_pre_bounds[3])
+    }
+
+    let x_zero = XZeroKind.StockCenter
+    let y_zero = YZeroKind.StockCenter
+    let corner_name: Option<str> = .None
+
+    if setup.datum.get_view("corner") is .Some(cv) {
+        if cv.as_str() is .Some(raw_corner) {
+            if parse_corner_shorthand(raw_corner) is .Some((canon, is_left, is_front)) {
+                corner_name = .Some(canon)
+                let use_part_x = if is_left {
+                    (wp_bounds.reduced_from_prior && resolved_part_edges.x_min.is_some())
+                        || prior_face_milled[0]
+                        || local_pre_machined[0]
+                        || has_part_ref
+                } else {
+                    (wp_bounds.reduced_from_prior && resolved_part_edges.x_max.is_some())
+                        || prior_face_milled[1]
+                        || local_pre_machined[1]
+                        || has_part_ref
+                }
+                let use_part_y = if is_front {
+                    (wp_bounds.reduced_from_prior && resolved_part_edges.y_min.is_some())
+                        || prior_face_milled[2]
+                        || local_pre_machined[2]
+                        || has_part_ref
+                } else {
+                    (wp_bounds.reduced_from_prior && resolved_part_edges.y_max.is_some())
+                        || prior_face_milled[3]
+                        || local_pre_machined[3]
+                        || has_part_ref
+                }
+                x_zero = match (is_left, use_part_x) {
+                    (true, true) => .PartLeft,
+                    (true, false) => .StockLeft,
+                    (false, true) => .PartRight,
+                    (false, false) => .StockRight,
+                }
+                y_zero = match (is_front, use_part_y) {
+                    (true, true) => .PartFront,
+                    (true, false) => .StockFront,
+                    (false, true) => .PartRear,
+                    (false, false) => .StockRear,
+                }
+            }
+        }
+    }
+
+    if setup.datum.get_view("x_zero") is .Some(xv) {
+        if xv.as_str() is .Some(raw_x) {
+            if parse_x_zero_mill3(raw_x) is .Some(xk) {
+                x_zero = xk
+            }
+        }
+    }
+    if setup.datum.get_view("y_zero") is .Some(yv) {
+        if yv.as_str() is .Some(raw_y) {
+            if parse_y_zero_mill3(raw_y) is .Some(yk) {
+                y_zero = yk
+            }
+        }
+    }
+
+    if corner_name.is_none() && x_zero.is_non_center() && y_zero.is_non_center() {
+        let is_left = x_zero is .StockLeft | .PartLeft
+        let is_front = y_zero is .StockFront | .PartFront
+        corner_name = .Some(match (is_left, is_front) {
+            (true, true) => "front_left",
+            (true, false) => "rear_left",
+            (false, true) => "front_right",
+            (false, false) => "rear_right",
+        })
+    }
+
+    let shift_x = match x_zero {
+        .StockCenter => 0.0,
+        .StockLeft => -raw_stock_bounds[0],
+        .StockRight => -raw_stock_bounds[1],
+        .PartLeft => -(resolved_part_edges.x_min ?? raw_stock_bounds[0]),
+        .PartRight => -(resolved_part_edges.x_max ?? raw_stock_bounds[1]),
+    }
+    let shift_y = match y_zero {
+        .StockCenter => 0.0,
+        .StockFront => -raw_stock_bounds[2],
+        .StockRear => -raw_stock_bounds[3],
+        .PartFront => -(resolved_part_edges.y_min ?? raw_stock_bounds[2]),
+        .PartRear => -(resolved_part_edges.y_max ?? raw_stock_bounds[3]),
+    }
+
+    Mill3DatumFrame {
+        x_zero,
+        y_zero,
+        corner_name,
+        shift_x,
+        shift_y,
+        raw_stock_bounds,
+        part_bounds,
+        resolved_part_edges,
+        part_ref,
+        pickup_mode,
+        visual_margin_mm,
+    }
+}
+
+/// Multi-vise / multi-station execution order inside a single `mill_3axis` setup.
+@derive(Copy, Eq, Show)
+pub enum StationOrder {
+    /// Default: run each tool across all active stations (`G54 -> G55 -> ...`) before tool change.
+    ByTool,
+    /// Run the entire setup at `G54`, retract safely, switch to `G55`, run full setup, etc.
+    ByStation,
+}
+
+pub fn StationOrder.as_str(s: StationOrder) -> str {
+    match s {
+        .ByTool => "by_tool",
+        .ByStation => "by_station",
+    }
+}
+
+/// Maximum number of stations supported in a single multi-vise `datum.work_offsets` list.
+pub const MAX_MULTI_VISE_STATIONS: u64 = 6
+/// Minimum number of stations in `datum.work_offsets` (single-station setups use `work_offset`).
+pub const MIN_MULTI_VISE_STATIONS: u64 = 2
+
+priv fn is_all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse and canonicalize a work coordinate offset string (`G54`..`G59` or extended `G54.1 P1`..`P300`).
+pub fn normalize_work_offset(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let up = std.text.ascii_upper_str(trimmed)
+    match up {
+        "G54" | "G55" | "G56" | "G57" | "G58" | "G59" => return .Some(up),
+        _ => {}
+    }
+    if up.starts_with("G54.1") {
+        let rest_view: view str = up[5..]
+        let rest = rest_view.trim()
+        if rest.starts_with("P") {
+            let p_view: view str = rest[1..]
+            let p_digits = p_view.trim()
+            if is_all_ascii_digits(p_digits) {
+                if (try std.num.parse_u64(p_digits)).ok() is .Some(p_num) {
+                    if p_num >= 1 && p_num <= 300 {
+                        return .Some("G54.1 P${p_num}")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Parse `datum.station_order` (`by_tool` default | `by_station`).
+pub fn parse_station_order(setup: clearnc_core.ir.ExpandedSetup) -> Result<Option<StationOrder>, str> {
+    let .Some(val) = setup.datum.get_view("station_order") else {
+        return .Ok(.None)
+    }
+    let .Some(raw) = val.as_str() else {
+        return .Err("<non-string>")
+    }
+    let lower = std.text.ascii_lower_str(raw.trim())
+    match lower {
+        "by_tool" => .Ok(.Some(.ByTool)),
+        "by_station" => .Ok(.Some(.ByStation)),
+        _ => .Err(lower),
+    }
+}
+
+/// Resolve effective `StationOrder` for a setup (defaults to `StationOrder.ByTool`).
+pub fn resolve_station_order(setup: clearnc_core.ir.ExpandedSetup) -> StationOrder {
+    match parse_station_order(setup) {
+        .Ok(.Some(ord)) => ord,
+        _ => .ByTool,
+    }
+}
+
+/// Resolve canonicalized multi-vise work offsets from `datum.work_offsets` (returns empty `Vec`
+/// when `work_offsets` is absent or invalid/single-station).
+pub fn resolve_setup_work_offsets(setup: clearnc_core.ir.ExpandedSetup) -> Vec<str> {
+    let .Some(val) = setup.datum.get_view("work_offsets") else {
+        return []
+    }
+    let .List(items) = val else {
+        return []
+    }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for it in items {
+        let .Some(raw) = it.as_str() else {
+            return []
+        }
+        let .Some(norm) = normalize_work_offset(raw) else {
+            return []
+        }
+        if !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    if out.len() >= MIN_MULTI_VISE_STATIONS && out.len() <= MAX_MULTI_VISE_STATIONS {
+        out
+    } else {
+        []
+    }
+}
+
+/// Convert canonical ISO work offset (`G54`..`G59`, `G54.1 P1`..`P194`) to native Okuma OSP `G15 H<n>`.
+pub fn okuma_wcs_from_iso(wo: str) -> str {
+    let up = std.text.ascii_upper_str(wo.trim())
+    if up.starts_with("G15") {
+        return up
+    }
+    if normalize_work_offset(up) is .Some(norm) {
+        let h_num: u64 = match norm {
+            "G54" => 1,
+            "G55" => 2,
+            "G56" => 3,
+            "G57" => 4,
+            "G58" => 5,
+            "G59" => 6,
+            _ => {
+                if norm.starts_with("G54.1 P") {
+                    let p_view: view str = norm[7..]
+                    let p_val = (try std.num.parse_u64(p_view)).ok() ?? 1
+                    6 + p_val
+                } else {
+                    1
+                }
+            }
+        }
+        return "G15 H${h_num}"
+    }
+    "G15 H1"
+}
+
+/// Convert Okuma OSP `G15 H<n>` register number back to canonical ISO work offset string.
+pub fn iso_wcs_from_okuma_h(h: i64) -> str {
+    match h {
+        1 => "G54",
+        2 => "G55",
+        3 => "G56",
+        4 => "G57",
+        5 => "G58",
+        6 => "G59",
+        n if n >= 7 && n <= 200 => "G54.1 P${n - 6}",
+        other => "G15 H${other}",
+    }
+}
+
+// ============================================================================
+// Part C: Touch Probe Spec, PickupMode & Two-Hole / Edge-Angle G68 Pickup
+// (Ported from `src/compiler_mill3.rs` lines 27-306, 1201-2920)
+// ============================================================================
+
+pub const PROBE_PROTOCOLS: [str; 7] = [
+    "auto",
+    "renishaw",
+    "mitsubishi",
+    "fanuc",
+    "haas",
+    "heidenhain",
+    "siemens",
+]
+
+pub const DATUM_PICKUP_METHODS: [str; 4] = [
+    "auto",
+    "guided_macro",
+    "manual",
+    "probe",
+]
+
+@derive(Copy, Eq, Show)
+pub enum PickupMode {
+    Auto,
+    Manual,
+    GuidedMacro,
+    Probe,
+}
+
+pub fn PickupMode.resolve(pickup_mode: Option<str>, has_probe: Option<bool>) -> PickupMode {
+    if pickup_mode is .Some(s) {
+        match std.text.ascii_lower_str(s.trim()) {
+            "auto" => return .Auto,
+            "probe" | "with_probe" | "auto_probe" => return .Probe,
+            "guided_macro" | "guided" | "macro" => return .GuidedMacro,
+            "manual" | "manual_pickup" => return .Manual,
+            _ => {}
+        }
+    }
+    if has_probe ?? false {
+        .Probe
+    } else {
+        .Manual
+    }
+}
+
+/// Parsed specifications of a declared `type: touch_probe` tool.
+@derive(Eq, Show)
+pub struct TouchProbeSpec {
+    pub tool_name: str,
+    pub stylus_dia_mm: f64,
+    pub stylus_len_mm: Option<f64>,
+    pub probe_protocol: str,
+    pub approach_feed_mm_min: f64,
+    pub approach_feed_explicit: bool,
+    pub measure_feed_mm_min: Option<f64>,
+    pub overtravel_mm: Option<f64>,
+    pub repeatability_mm: Option<f64>,
+}
+
+priv fn qty_pos_map(tf: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = tf.get_view(key) else { return .None }
+    let .Some(q) = v.as_qty() else { return .None }
+    if q.value > 0.0 { .Some(q.value) } else { .None }
+}
+
+pub fn TouchProbeSpec.from_tool(
+    tool_name: str,
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+) -> TouchProbeSpec {
+    let stylus_dia_mm = qty_pos_map(tf, "stylus_dia")
+        ?? (qty_pos_map(tf, "tip_dia")
+            ?? (qty_pos_map(tf, "dia") ?? 6.0))
+    let stylus_len_mm: Option<f64> = match qty_pos_map(tf, "stylus_len") {
+        .Some(v) => .Some(v),
+        .None => match qty_pos_map(tf, "reach") {
+            .Some(v) => .Some(v),
+            .None => qty_pos_map(tf, "length"),
+        },
+    }
+    let proto_raw: Option<str> = match tf.get_view("probe_protocol") {
+        .Some(v) => v.as_str(),
+        .None => match tf.get_view("macro_family") {
+            .Some(v) => v.as_str(),
+            .None => .None,
+        },
+    }
+    let probe_protocol = match proto_raw {
+        .Some(s) => {
+            let l = std.text.ascii_lower_str(s.trim())
+            if l.is_empty() { "auto" } else { l }
+        }
+        .None => "auto",
+    }
+    let approach_feed_mm_min: f64 = 3000.0
+    let approach_feed_explicit = false
+    if qty_pos_map(tf, "approach_feed") is .Some(f) {
+        approach_feed_mm_min = f
+        approach_feed_explicit = true
+    }
+    let measure_feed_mm_min = qty_pos_map(tf, "measure_feed")
+    let overtravel_mm = qty_pos_map(tf, "overtravel")
+    let repeatability_mm = qty_pos_map(tf, "repeatability")
+    TouchProbeSpec {
+        tool_name: tool_name.clone(),
+        stylus_dia_mm,
+        stylus_len_mm,
+        probe_protocol,
+        approach_feed_mm_min,
+        approach_feed_explicit,
+        measure_feed_mm_min,
+        overtravel_mm,
+        repeatability_mm,
+    }
+}
+
+pub fn TouchProbeSpec.from_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_name: str,
+) -> TouchProbeSpec {
+    if prog.tools.get_view(tool_name) is .Some(tdef) {
+        TouchProbeSpec.from_tool(tool_name, tdef.fields)
+    } else {
+        let empty: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        TouchProbeSpec.from_tool(tool_name, empty)
+    }
+}
+
+pub fn TouchProbeSpec.inject_meta(spec: TouchProbeSpec, mut meta: clearnc_core.ir.MoveMeta) {
+    meta.extra_str.insert("probe_tool", spec.tool_name.clone())
+    meta.extra_num.insert("stylus_dia_mm", r3(spec.stylus_dia_mm))
+    meta.extra_str.insert("probe_protocol", spec.probe_protocol.clone())
+    meta.extra_num.insert("approach_feed_mm_min", r2(spec.approach_feed_mm_min))
+    if spec.stylus_len_mm is .Some(sl) {
+        meta.extra_num.insert("stylus_len_mm", r3(sl))
+    }
+    if spec.measure_feed_mm_min is .Some(mf) {
+        meta.extra_num.insert("measure_feed_mm_min", r2(mf))
+    }
+    if spec.overtravel_mm is .Some(ot) {
+        meta.extra_num.insert("overtravel_mm", r3(ot))
+    }
+    if spec.repeatability_mm is .Some(rep) {
+        meta.extra_num.insert("repeatability_mm", r4(rep))
+    }
+}
+
+pub fn TouchProbeSpec.summary_note(spec: TouchProbeSpec) -> str {
+    let parts: Vec<str> = ["stylus D${std.text.fmt_f64_fixed(spec.stylus_dia_mm, 2)}mm"]
+    if spec.stylus_len_mm is .Some(sl) {
+        parts.push("length ${std.text.fmt_f64_fixed(sl, 1)}mm")
+    }
+    if spec.probe_protocol != "auto" {
+        parts.push("protocol ${spec.probe_protocol}")
+    }
+    if spec.approach_feed_explicit {
+        parts.push("approach ${std.text.fmt_f64_fixed(spec.approach_feed_mm_min, 0)} mm/min")
+    }
+    if spec.measure_feed_mm_min is .Some(mf) {
+        parts.push("measure ${std.text.fmt_f64_fixed(mf, 0)} mm/min")
+    }
+    if spec.overtravel_mm is .Some(ot) {
+        parts.push("overtravel ${std.text.fmt_f64_fixed(ot, 2)}mm")
+    }
+    if spec.repeatability_mm is .Some(rep) {
+        parts.push("repeatability ${std.text.fmt_f64_fixed(rep, 4)}mm")
+    }
+    let joined = std.text.join(parts, ", ")
+    "Touch probe '${spec.tool_name}': ${joined}"
+}
+
+priv fn is_touch_probe_tool(tdef: clearnc_core.ir.ToolDef) -> bool {
+    match tdef.fields.get_view("type") {
+        .Some(v) => v.as_str() == .Some("touch_probe"),
+        .None => false,
+    }
+}
+
+/// Find the first declared `type: touch_probe` tool in program declaration order.
+pub fn first_touch_probe_tool(prog: clearnc_core.ir.ExpandedProgram) -> Option<str> {
+    for name in prog.tools_declared {
+        if prog.tools.get_view(name) is .Some(tdef) {
+            if is_touch_probe_tool(tdef) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    let names: Vec<str> = []
+    for k in prog.tools.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    for name in names {
+        if prog.tools.get_view(name) is .Some(tdef) {
+            if is_touch_probe_tool(tdef) {
+                return .Some(name.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_lang_pickup_method(val: Option<view clearnc_core.ir.EvalVal>) -> Option<PickupMode> {
+    let .Some(v) = val else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    match std.text.ascii_lower_str(s.trim()) {
+        "manual" => .Some(.Manual),
+        "guided_macro" => .Some(.GuidedMacro),
+        "probe" => .Some(.Probe),
+        _ => .None,
+    }
+}
+
+/// Resolve the effective datum pickup mode (`Manual` | `GuidedMacro` | `Probe`) and bound probe tool
+/// for a `locate_datum` / `datum_pickup` operation.
+pub fn resolve_op_datum_pickup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    requested_mode: PickupMode,
+) -> (PickupMode, str) {
+    let explicit_probe_tool = match op.fields.get_view("probe_tool") {
+        .Some(v) => (v.as_str() ?? "").trim(),
+        .None => "",
+    }
+    let auto_probe_tool: Option<str> = if !explicit_probe_tool.is_empty() {
+        .Some(explicit_probe_tool.clone())
+    } else {
+        first_touch_probe_tool(prog)
+    }
+
+    match requested_mode {
+        .Manual => (.Manual, explicit_probe_tool),
+        .GuidedMacro => (.GuidedMacro, explicit_probe_tool),
+        .Probe => match auto_probe_tool {
+            .Some(pt) => (.Probe, pt),
+            .None => (.Manual, ""),
+        },
+        .Auto => {
+            let lang_override: Option<PickupMode> = match parse_lang_pickup_method(op.fields.get_view("method")) {
+                .Some(m) => .Some(m),
+                .None => parse_lang_pickup_method(setup.safety.get_view("datum_pickup")),
+            }
+            match lang_override {
+                .Some(.Manual) => (.Manual, ""),
+                .Some(.GuidedMacro) => (.GuidedMacro, ""),
+                .Some(.Probe) => match auto_probe_tool {
+                    .Some(pt) => (.Probe, pt),
+                    .None => (.Manual, ""),
+                },
+                .Some(.Auto) | .None => match auto_probe_tool {
+                    .Some(pt) => (.Probe, pt),
+                    .None => (.GuidedMacro, ""),
+                },
+            }
+        }
+    }
+}
+
+/// Inject `TouchProbeSpec` metadata & optional explicit approach/measure feeds onto probe/pause moves.
+pub fn apply_probe_spec_to_moves(mut moves: Vec<clearnc_core.ir.Move>, spec: TouchProbeSpec) {
+    for mv in mut moves {
+        if mv.kind == "probe" {
+            spec.inject_meta(mut mv.meta)
+            let cyc = mv.meta.probe_cycle ?? ""
+            let is_approach = match cyc {
+                "on" | "protected" | "protected_xy" | "coarse_outer" | "off" => true,
+                _ => false,
+            }
+            if is_approach {
+                if spec.approach_feed_explicit {
+                    mv.feed = .Some(r2(spec.approach_feed_mm_min))
+                }
+            } else if spec.measure_feed_mm_min is .Some(mf) {
+                mv.feed = .Some(r2(mf))
+            }
+        } else if mv.kind == "pause" && mv.meta.mode == .Some("probe") {
+            spec.inject_meta(mut mv.meta)
+        }
+    }
+}
+
+/// Collect published `(rot, cx, cy)` datum-tag coordinates from prior setups (`s.index < before_setup_index`).
+pub fn collect_published_datum_xy(
+    prog: clearnc_core.ir.ExpandedProgram,
+    before_setup_index: u64,
+) -> Map<str, ([[i8; 3]; 3], f64, f64)> {
+    let out: Map<str, ([[i8; 3]; 3], f64, f64)> = Map.new()
+    let oris = resolve_setup_orientations(prog.setups)
+    for stp in prog.setups {
+        if stp.index >= before_setup_index { continue }
+        let srot = lookup_setup_rot(oris, stp)
+        for st in stp.steps {
+            for op in st.ops {
+                let .Some(tv) = op.fields.get_view("datum_tag") else { continue }
+                let .Some(tag) = tv.as_str() else { continue }
+                if tag.is_empty() { continue }
+                if op.fields.get_view("contour") is .Some(cv) {
+                    if cv.as_str() is .Some(cname) {
+                        if prog.contours.get_view(cname) is .Some(cont) {
+                            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                                if transform_polygon_bbox(poly, op.transform) is .Some(bb) {
+                                    let c = bb.center()
+                                    out.insert(tag, (srot, c.x, c.y))
+                                    continue
+                                }
+                            }
+                        }
+                    }
+                }
+                if op.fields.get_view("path") is .Some(pv) {
+                    if pv is .LinePath { start_x, start_y, end_x, end_y } {
+                        let p0 = op.transform.apply_xy(start_x, start_y)
+                        let p1 = op.transform.apply_xy(end_x, end_y)
+                        out.insert(tag, (srot, (p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5))
+                        continue
+                    }
+                }
+                let pts = clearnc_core.validator.resolve_op_points(op, prog)
+                if !pts.is_empty() {
+                    out.insert(tag, (srot, pts[0].0, pts[0].1))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parsed specification for a two-hole / two-boss or edge-angle `G68` coordinate-rotation datum pickup.
+@derive(Eq, Show)
+pub struct TwoHoleG68Spec {
+    pub work_offset: str,
+    pub work_offset_num: u64,
+    pub p_num: u64,
+    pub is_two_feature: bool,
+    pub is_boss: bool,
+    pub xy_kind: str,
+    pub rot_kind: str,
+    pub z_kind: str,
+    pub seed_kind: str,
+    pub seed_feature: str,
+    pub seed_note: str,
+    pub datum_a: str,
+    pub datum_b: str,
+    pub rot_datum: str,
+    pub origin_mode: str,
+    pub hole_a_xy: (f64, f64),
+    pub hole_b_xy: (f64, f64),
+    pub dia_a_mm: f64,
+    pub dia_b_mm: f64,
+    pub tol_mm: f64,
+    pub nominal_span_mm: f64,
+    pub edge_y_mm: f64,
+    pub edge_span_mm: f64,
+    pub rect_w_mm: f64,
+    pub z_surface_mm: f64,
+    pub z_offset_mm: f64,
+    pub z_tol_mm: f64,
+    pub z_at_xy: Option<(f64, f64)>,
+    pub retract_z_mm: f64,
+    pub coarse_w_mm: f64,
+    pub coarse_h_mm: f64,
+    pub manual_method: str,
+    pub manual_note: str,
+    pub probe_tool: str,
+    pub pickup_mode: PickupMode,
+    pub g68_active: bool,
+}
+
+priv fn parse_work_offset_num(wo: str, setup_index: u64) -> u64 {
+    let up = std.text.ascii_upper_str(wo.trim())
+    let body = if up.starts_with("G") {
+        let tail: view str = up[1..]
+        tail.to_owned()
+    } else {
+        up
+    }
+    (try std.num.parse_u64(body)).ok() ?? (53 + setup_index)
+}
+
+priv fn wo_p_num(wo_num: u64) -> u64 {
+    let raw = if wo_num > 53 { wo_num - 53 } else { 1 }
+    if raw < 1 { 1 } else if raw > 6 { 6 } else { raw }
+}
+
+priv fn call_field_kind(op: clearnc_core.ir.ExpandedOp, key: str, fallback: str) -> str {
+    match op.fields.get_view(key) {
+        .Some(.Call { name, args: _, kwargs: _ }) => name.clone(),
+        .Some(v) => v.as_str() ?? fallback.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn call_kw_str(op: clearnc_core.ir.ExpandedOp, field: str, kw: str) -> Option<str> {
+    let .Some(fv) = op.fields.get_view(field) else { return .None }
+    let .Call { name: _, args: _, kwargs } = fv else { return .None }
+    let .Some(v) = kwargs.get_view(kw) else { return .None }
+    v.as_str()
+}
+
+priv fn call_kw_qty(op: clearnc_core.ir.ExpandedOp, field: str, kw: str) -> Option<f64> {
+    let .Some(fv) = op.fields.get_view(field) else { return .None }
+    let .Call { name: _, args: _, kwargs } = fv else { return .None }
+    let .Some(v) = kwargs.get_view(kw) else { return .None }
+    v.as_f64()
+}
+
+priv fn call_kw_xy(op: clearnc_core.ir.ExpandedOp, field: str, kw: str) -> Option<(f64, f64)> {
+    let .Some(fv) = op.fields.get_view(field) else { return .None }
+    let .Call { name: _, args: _, kwargs } = fv else { return .None }
+    let .Some(v) = kwargs.get_view(kw) else { return .None }
+    v.as_xy()
+}
+
+/// Parse a `locate_datum` operation into a structured `TwoHoleG68Spec` covering both
+/// two-hole/two-boss G68 pickups and two-point edge/slot angle G68 pickups.
+pub fn parse_two_hole_g68_spec(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    requested_mode: PickupMode,
+    published_datum_xy: Map<str, ([[i8; 3]; 3], f64, f64)>,
+) -> TwoHoleG68Spec {
+    let setup_wo = match setup.datum.get_view("work_offset") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.is_empty() { "G54" } else { s }
+        }
+        .None => "G54",
+    }
+    let work_offset = match op.fields.get_view("work_offset") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.is_empty() { setup_wo.clone() } else { s }
+        }
+        .None => setup_wo.clone(),
+    }
+    let work_offset_num = parse_work_offset_num(work_offset, setup.index)
+    let p_num = wo_p_num(work_offset_num)
+    let (resolved_pickup, probe_tool) = resolve_op_datum_pickup(prog, setup, op, requested_mode)
+
+    let manual_method = match op.fields.get_view("manual_method") {
+        .Some(v) => v.as_str() ?? "manual_datum_locate",
+        .None => "manual_datum_locate",
+    }
+    let manual_note = match op.fields.get_view("manual_note") {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+
+    let seed_kind = call_field_kind(op, "seed", "known_rough")
+    let xy_kind = call_field_kind(op, "xy", "bore")
+    let rot_kind = call_field_kind(op, "rotation", "fixed_jaw")
+    let z_kind = call_field_kind(op, "z", "fresh_faced_top")
+
+    let sx: f64 = 100.0
+    let sy: f64 = 100.0
+    if setup_stock_dims(prog, setup, .None) is .Some((lx, ly, _)) {
+        sx = lx
+        sy = ly
+    }
+    let retract_z_mm = eval_mm_map(setup.safety, "retract_z") ?? 25.0
+
+    let oris = resolve_setup_orientations(prog.setups)
+    let cur_rot = lookup_setup_rot(oris, setup)
+    let cur_rot_inv = mat3i_transpose(cur_rot)
+    let flip_mode = match setup.workholding.get_view("flip") {
+        .Some(v) => v.as_str() ?? "flip_front_to_back",
+        .None => "flip_front_to_back",
+    }
+
+    let datum_a = call_kw_str(op, "xy", "datum")
+        ?? (call_kw_str(op, "xy", "x_datum")
+            ?? (call_kw_str(op, "xy", "datum_a")
+                ?? (call_kw_str(op, "xy", "contour") ?? "")))
+    let datum_b = call_kw_str(op, "xy", "datum_b")
+        ?? (call_kw_str(op, "rotation", "datum_b") ?? "")
+    let rot_datum = call_kw_str(op, "rotation", "datum")
+        ?? (call_kw_str(op, "rotation", "datum_a")
+            ?? (call_kw_str(op, "rotation", "contour") ?? ""))
+
+    let is_two_feature = (xy_kind == "two_holes" || xy_kind == "two_bosses")
+        || (rot_kind == "two_bores" || rot_kind == "two_bosses" || rot_kind == "two_features")
+    let is_boss = xy_kind == "two_bosses" || rot_kind == "two_bosses"
+
+    let default_dia = if is_two_feature { 16.0 } else { 32.0 }
+    let dia_a_mm = call_kw_qty(op, "xy", "dia_a")
+        ?? (call_kw_qty(op, "xy", "dia")
+            ?? (match call_kw_qty(op, "xy", "rad") {
+                .Some(r) => r * 2.0,
+                .None => default_dia,
+            }))
+    let dia_b_mm = call_kw_qty(op, "xy", "dia_b")
+        ?? (call_kw_qty(op, "xy", "dia") ?? dia_a_mm)
+    let tol_mm = call_kw_qty(op, "xy", "tol") ?? 0.05
+    let origin_mode = call_kw_str(op, "xy", "origin") ?? "midpoint"
+
+    let rect_w_mm = call_kw_qty(op, "xy", "w")
+        ?? (call_kw_qty(op, "xy", "width")
+            ?? (call_kw_qty(op, "xy", "slot_w") ?? (sx * 0.5).max(30.0)))
+
+    let edge_span_mm = call_kw_qty(op, "rotation", "span") ?? (sx * 0.6).max(60.0)
+    let is_parallels_z = z_kind == "parallels" || z_kind == "parallels_top" || z_kind == "parallels_z"
+    let parallels_part_h = call_kw_qty(op, "z", "part_thickness")
+        ?? (call_kw_qty(op, "z", "height")
+            ?? (match call_kw_qty(op, "z", "top_z") {
+                .Some(v) => v.abs(),
+                .None => match call_kw_qty(op, "z", "z") {
+                    .Some(v) => v.abs(),
+                    .None => eval_mm_map(setup.datum, "part_thickness")
+                        ?? (match eval_mm_map(setup.workholding, "parallels_top_z") {
+                            .Some(v) => v.abs(),
+                            .None => 0.0,
+                        }),
+                },
+            }))
+    let z_surface_mm = if is_parallels_z {
+        call_kw_qty(op, "z", "top_z") ?? (call_kw_qty(op, "z", "z") ?? -parallels_part_h)
+    } else {
+        call_kw_qty(op, "z", "z") ?? (call_kw_qty(op, "z", "expected_z") ?? 0.0)
+    }
+    let z_offset_mm = if is_parallels_z {
+        parallels_part_h
+    } else {
+        call_kw_qty(op, "z", "height")
+            ?? (call_kw_qty(op, "z", "z") ?? (call_kw_qty(op, "z", "expected_z") ?? 0.0))
+    }
+    let z_tol_mm = call_kw_qty(op, "z", "tol") ?? 0.2
+    let z_at_xy = call_kw_xy(op, "z", "at")
+
+    let hole_a_xy: (f64, f64) = if published_datum_xy.get_view(datum_a) is .Some(ent) {
+        let rel = mat3i_mul(cur_rot_inv, ent.0)
+        let v = mat3i_apply_f64(rel, [ent.1, ent.2, 0.0])
+        (v[0], v[1])
+    } else if is_two_feature {
+        (-sx * 0.25, 0.0)
+    } else {
+        (0.0, 0.0)
+    }
+    let hole_b_xy: (f64, f64) = if !datum_b.is_empty() {
+        if published_datum_xy.get_view(datum_b) is .Some(ent) {
+            let rel = mat3i_mul(cur_rot_inv, ent.0)
+            let v = mat3i_apply_f64(rel, [ent.1, ent.2, 0.0])
+            (v[0], v[1])
+        } else {
+            (sx * 0.25, 0.0)
+        }
+    } else if is_two_feature {
+        (sx * 0.25, 0.0)
+    } else {
+        hole_a_xy
+    }
+    let dx = hole_b_xy.0 - hole_a_xy.0
+    let dy = hole_b_xy.1 - hole_a_xy.1
+    let nominal_span_mm = (dx * dx + dy * dy).sqrt().max(1.0)
+
+    let edge_y_mm = if published_datum_xy.get_view(rot_datum) is .Some(ent) {
+        if ent.2.abs() > 1.0 {
+            let rel = mat3i_mul(cur_rot_inv, ent.0)
+            let v = mat3i_apply_f64(rel, [ent.1, ent.2, 0.0])
+            v[1]
+        } else {
+            -sy / 2.0
+        }
+    } else {
+        let raw_ry = sy / 2.0
+        if raw_ry.abs() > 1.0 {
+            let fp = transform_xy_for_flip(0.0, raw_ry, flip_mode)
+            fp.1
+        } else {
+            -sy / 2.0
+        }
+    }
+
+    let use_probe = resolved_pickup == .Probe && !probe_tool.is_empty()
+    let use_guided = resolved_pickup == .GuidedMacro
+    let rot_wants_g68 = rot_kind == "edge_two_point"
+        || rot_kind == "slot_angle"
+        || rot_kind == "two_bores"
+        || rot_kind == "two_bosses"
+        || rot_kind == "two_features"
+    let g68_active = (use_probe || use_guided) && (is_two_feature || rot_wants_g68)
+
+    let from_datum = if !datum_a.is_empty() { datum_a.clone() } else { rot_datum.clone() }
+    let seed_feature = call_kw_str(op, "seed", "feature")
+        ?? (if !from_datum.is_empty() { from_datum } else { "FIRST_FEATURE" })
+    let seed_note = call_kw_str(op, "seed", "note")
+        ?? "Jog probe stylus roughly over first datum feature (+-2mm) then press Cycle Start"
+    let coarse_w_mm = call_kw_qty(op, "seed", "w") ?? (call_kw_qty(op, "seed", "width") ?? sx)
+    let coarse_h_mm = call_kw_qty(op, "seed", "h") ?? (call_kw_qty(op, "seed", "height") ?? sy)
+
+    TwoHoleG68Spec {
+        work_offset,
+        work_offset_num,
+        p_num,
+        is_two_feature,
+        is_boss,
+        xy_kind,
+        rot_kind,
+        z_kind,
+        seed_kind,
+        seed_feature,
+        seed_note,
+        datum_a,
+        datum_b,
+        rot_datum,
+        origin_mode,
+        hole_a_xy,
+        hole_b_xy,
+        dia_a_mm,
+        dia_b_mm,
+        tol_mm,
+        nominal_span_mm,
+        edge_y_mm,
+        edge_span_mm,
+        rect_w_mm,
+        z_surface_mm,
+        z_offset_mm,
+        z_tol_mm,
+        z_at_xy,
+        retract_z_mm,
+        coarse_w_mm,
+        coarse_h_mm,
+        manual_method,
+        manual_note,
+        probe_tool,
+        pickup_mode: resolved_pickup,
+        g68_active,
+    }
+}
+
+priv fn make_base_move(
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    kind: str,
+) -> clearnc_core.ir.Move {
+    clearnc_core.ir.Move {
+        kind: kind.clone(),
+        setup_title: setup.title.clone(),
+        step_index: op.step_index,
+        step_title: op.step_title.clone(),
+        op_kind: op.kind.clone(),
+        source_line: op.span.line,
+        transform_label: op.transform.label.clone(),
+    }
+}
+
+priv fn make_probe_move(
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    probe_tool: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    feed: f64,
+    probe_cycle: str,
+    wo_num: Option<u64>,
+) -> clearnc_core.ir.Move {
+    let mv = make_base_move(setup, op, "probe")
+    mv.x = .Some(r2(x))
+    mv.y = .Some(r2(y))
+    mv.z = .Some(r2(z))
+    mv.feed = .Some(feed)
+    mv.feed_mode = .Some("mm_min")
+    mv.tool_name = .Some(probe_tool.clone())
+    mv.meta.probe_cycle = .Some(probe_cycle.clone())
+    mv.meta.work_offset_num = wo_num
+    mv
+}
+
+priv struct DatumPauseMetaInput {
+    mode: str,
+    action: str,
+    checkpoint: str,
+    flip_note: str,
+    g68_flag: bool,
+    checklist: Vec<str>,
+    reason: str,
+}
+
+priv fn populate_datum_pause_meta(
+    mut meta: clearnc_core.ir.MoveMeta,
+    spec: TwoHoleG68Spec,
+    move info: DatumPauseMetaInput,
+) {
+    meta.mode = .Some(info.mode)
+    meta.action = .Some(info.action)
+    meta.checkpoint = .Some(info.checkpoint)
+    meta.g68_active = info.g68_flag
+    meta.work_offset_num = .Some(spec.work_offset_num)
+    meta.checklist = info.checklist
+    meta.reason = .Some(info.reason)
+
+    let from_datum = if !spec.datum_a.is_empty() { spec.datum_a.clone() } else { spec.rot_datum.clone() }
+    meta.extra_str.insert("seed_kind", spec.seed_kind.clone())
+    meta.extra_str.insert("seed_feature", spec.seed_feature.clone())
+    meta.extra_str.insert("work_offset", spec.work_offset.clone())
+    meta.extra_str.insert("from_datum", from_datum)
+    meta.extra_str.insert("datum_b", spec.datum_b.clone())
+    meta.extra_str.insert("origin_mode", spec.origin_mode.clone())
+    meta.extra_str.insert("flip_note", info.flip_note)
+    meta.extra_str.insert("manual_method", spec.manual_method.clone())
+    meta.extra_str.insert("manual_note", spec.manual_note.clone())
+    meta.extra_str.insert("xy_kind", spec.xy_kind.clone())
+    meta.extra_str.insert("rot_kind", spec.rot_kind.clone())
+    meta.extra_str.insert("z_kind", spec.z_kind.clone())
+
+    meta.extra_num.insert("p_num", spec.p_num.to_f64())
+    meta.extra_num.insert("nominal_span_mm", r2(spec.nominal_span_mm))
+    meta.extra_num.insert("datum_x", r2(spec.hole_a_xy.0))
+    meta.extra_num.insert("datum_y", r2(spec.hole_a_xy.1))
+    meta.extra_num.insert("datum_dia", r2(spec.dia_a_mm))
+    meta.extra_num.insert("datum_x2", r2(spec.hole_b_xy.0))
+    meta.extra_num.insert("datum_y2", r2(spec.hole_b_xy.1))
+    meta.extra_num.insert("datum_dia2", r2(spec.dia_b_mm))
+    meta.extra_num.insert("edge_y", r2(spec.edge_y_mm))
+    meta.extra_num.insert("edge_span", r2(spec.edge_span_mm))
+    meta.extra_num.insert("z_offset_mm", r2(spec.z_offset_mm))
+
+    meta.extra_bool.insert("two_feature_mode", spec.is_two_feature)
+}
+
+/// Emit Fanuc/Haas Custom Macro B lines (`#101..#106`, `#111..#115`, `#189=ATAN`, `G10 L2`, `G68`/`G69`)
+/// for a `guided_macro` two-hole or edge-angle G68 datum pickup.
+pub fn emit_guided_macro_b_g68_lines(
+    spec: TwoHoleG68Spec,
+    prior_g68_active: bool,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    if prior_g68_active {
+        lines.push("G69 (CANCEL PRIOR COORD ROTATION)")
+    }
+    let feat_a = if spec.datum_a.is_empty() { "FEATURE A" } else { spec.datum_a.clone() }
+    let feat_b = if spec.datum_b.is_empty() { "FEATURE B" } else { spec.datum_b.clone() }
+    if spec.is_two_feature {
+        lines.push("#3006=1 (JOG TO ${feat_a} CENTER THEN CYCLE START)")
+        lines.push("#104=#5021 (FEATURE A MACHINE X)")
+        lines.push("#105=#5022 (FEATURE A MACHINE Y)")
+        lines.push("#111=#104")
+        lines.push("#112=#105")
+        lines.push("#3006=1 (JOG TO ${feat_b} CENTER THEN CYCLE START)")
+        lines.push("#113=#5021 (FEATURE B MACHINE X)")
+        lines.push("#114=#5022 (FEATURE B MACHINE Y)")
+        lines.push("#3006=1 (TOUCH Z DATUM SURFACE THEN CYCLE START)")
+        if spec.z_offset_mm.abs() > 1e-4 {
+            let zos = std.text.fmt_f64_fixed(spec.z_offset_mm, 3)
+            lines.push("#103=#5023+${zos} (CAPTURE MACHINE Z + OFFSET)")
+        } else {
+            lines.push("#103=#5023 (CAPTURE MACHINE Z)")
+        }
+        lines.push("#115=SQRT[[#113-#111]*[#113-#111]+[#114-#112]*[#114-#112]]")
+        let nss = std.text.fmt_f64_fixed(spec.nominal_span_mm, 3)
+        lines.push("IF [ABS[#115-${nss}] GT 0.3] THEN #3000=3 (TWO-FEATURE SPAN MISMATCH)")
+        if spec.origin_mode == "hole_a" || spec.origin_mode == "boss_a" {
+            lines.push("#101=#111 (ORIGIN AT FEATURE A X)")
+            lines.push("#102=#112 (ORIGIN AT FEATURE A Y)")
+        } else {
+            lines.push("#101=[#111+#113]/2. (MIDPOINT ORIGIN X)")
+            lines.push("#102=[#112+#114]/2. (MIDPOINT ORIGIN Y)")
+        }
+        lines.push("#106=ATAN[#114-#112]/[#113-#111]")
+        lines.push("#189=#106")
+        lines.push("IF [ABS[#189] GT 5.0] THEN #3000=2 (PART TWIST EXCEEDS 5 DEG)")
+        lines.push("G10 L2 P${spec.p_num} X#101 Y#102 Z#103")
+        lines.push(spec.work_offset.clone())
+        lines.push("G68 X0. Y0. R#189 (ENABLE TWO-FEATURE COORD ROTATION)")
+    } else {
+        let from_d = if !spec.datum_a.is_empty() { spec.datum_a.clone() } else { spec.rot_datum.clone() }
+        lines.push("#3006=1 (JOG TO ${from_d} XY CENTER THEN CYCLE START)")
+        lines.push("#101=#5021 (CAPTURE MACHINE X)")
+        lines.push("#102=#5022 (CAPTURE MACHINE Y)")
+        lines.push("#3006=1 (TOUCH Z DATUM SURFACE THEN CYCLE START)")
+        if spec.z_offset_mm.abs() > 1e-4 {
+            let zos = std.text.fmt_f64_fixed(spec.z_offset_mm, 3)
+            lines.push("#103=#5023+${zos} (CAPTURE MACHINE Z + OFFSET)")
+        } else {
+            lines.push("#103=#5023 (CAPTURE MACHINE Z)")
+        }
+        if spec.g68_active {
+            lines.push("#3006=1 (JOG TO EDGE PT 1 LEFT END THEN CYCLE START)")
+            lines.push("#104=#5021 (EDGE PT 1 X)")
+            lines.push("#105=#5022 (EDGE PT 1 Y)")
+            lines.push("#111=#104")
+            lines.push("#112=#105")
+            lines.push("#3006=1 (JOG TO EDGE PT 2 RIGHT END THEN CYCLE START)")
+            lines.push("#113=#5021 (EDGE PT 2 X)")
+            lines.push("#114=#5022 (EDGE PT 2 Y)")
+            lines.push("#115=SQRT[[#113-#111]*[#113-#111]+[#114-#112]*[#114-#112]]")
+            let min_span = std.text.fmt_f64_fixed((spec.edge_span_mm * 0.4).max(15.0), 3)
+            lines.push("IF [#115 LT ${min_span}] THEN #3000=1 (EDGE SPAN TOO SHORT)")
+            lines.push("#106=ATAN[#114-#112]/[#113-#111]")
+            lines.push("#189=#106")
+            lines.push("IF [ABS[#189] GT 5.0] THEN #3000=2 (PART TWIST EXCEEDS 5 DEG)")
+        } else {
+            lines.push("IF [ABS[#101]+ABS[#102]+ABS[#103] LT 0.001] THEN #3000=1 (DATUM NOT CAPTURED)")
+        }
+        lines.push("G10 L2 P${spec.p_num} X#101 Y#102 Z#103")
+        lines.push(spec.work_offset.clone())
+        if spec.g68_active {
+            lines.push("G68 X0. Y0. R#189 (ENABLE GUIDED COORD ROTATION)")
+        }
+    }
+    lines
+}
+
+priv fn append_z_probe_and_off(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    spec: TwoHoleG68Spec,
+    sx: f64,
+    z_clear: f64,
+) {
+    let (cx, cy) = spec.hole_a_xy
+    let (cx2, cy2) = spec.hole_b_xy
+    let sx_z: f64 = 0.0
+    let sy_z: f64 = 0.0
+    if spec.z_at_xy is .Some(pt) {
+        sx_z = pt.0
+        sy_z = pt.1
+    } else if spec.is_two_feature {
+        sx_z = (cx + cx2) * 0.5
+        sy_z = (cy + cy2) * 0.5
+    } else if spec.xy_kind == "bore" || spec.xy_kind == "boss" {
+        sx_z = (cx + spec.dia_a_mm / 2.0 + 14.0)
+            .clamp(-sx / 2.0 + 10.0, sx / 2.0 - 10.0)
+        sy_z = cy
+    }
+    let is_parallels_z = spec.z_kind == "parallels"
+        || spec.z_kind == "parallels_top"
+        || spec.z_kind == "parallels_z"
+    let z_cycle = if spec.z_kind == "shelf" {
+        "shelf_z"
+    } else if is_parallels_z {
+        "parallels_z"
+    } else {
+        "surface_z"
+    }
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, sx_z, sy_z, z_clear, 3000.0, "protected_xy",
+        .Some(spec.work_offset_num),
+    ))
+    let z_mv = make_probe_move(
+        setup, op, spec.probe_tool, sx_z, sy_z, spec.z_surface_mm, 600.0, z_cycle,
+        .Some(spec.work_offset_num),
+    )
+    z_mv.meta.extra_num.insert("z_surface_mm", r2(spec.z_surface_mm))
+    z_mv.meta.extra_num.insert("tol_mm", r2(spec.z_tol_mm))
+    moves.push(z_mv)
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, sx_z, sy_z, z_clear, 3000.0, "visual", .None,
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, sx_z, sy_z, spec.retract_z_mm, 3000.0, "off",
+        .Some(spec.work_offset_num),
+    ))
+}
+
+/// Compile a two-hole / two-boss `G68` coordinate rotation pickup into its exact `Move` sequence
+/// for `PickupMode.Probe`, `PickupMode.GuidedMacro`, or `PickupMode.Manual`.
+///
+/// Returns `(moves, g68_enabled_after)`.
+pub fn compile_two_hole_g68_pickup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    spec: TwoHoleG68Spec,
+    prior_g68_active: bool,
+) -> (Vec<clearnc_core.ir.Move>, bool) {
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let use_probe = spec.pickup_mode == .Probe && !spec.probe_tool.is_empty()
+    let use_guided = spec.pickup_mode == .GuidedMacro
+
+    let feat_a = if spec.datum_a.is_empty() { "Feature A" } else { spec.datum_a.clone() }
+    let feat_b = if spec.datum_b.is_empty() { "Feature B" } else { spec.datum_b.clone() }
+    let z_kind_sp = spec.z_kind.replace("_", " ")
+    let z_off_sfx = if spec.z_offset_mm.abs() > 1e-4 {
+        "+${std.text.fmt_f64_fixed(spec.z_offset_mm, 2)}"
+    } else {
+        ""
+    }
+
+    if use_guided {
+        if prior_g68_active {
+            moves.push(make_base_move(setup, op, "g69_cancel"))
+        }
+        let checklist: Vec<str> = [
+            "1. #3006=1: Jog indicator/edge-finder to ${feat_a} center -> captures #111=#5021, #112=#5022",
+            "2. #3006=1: Jog indicator/edge-finder to ${feat_b} center -> captures #113=#5021, #114=#5022",
+            "3. #3006=1: Touch Z reference (${z_kind_sp}) -> captures #103=#5023${z_off_sfx}",
+            "4. Controller verifies span (${std.text.fmt_f64_fixed(spec.nominal_span_mm, 2)}mm -> #3000=3), computes ${spec.origin_mode} origin + #189=ATAN -> G10 L2 P${spec.p_num} (${spec.work_offset}) + G68",
+        ]
+        let reason = "GUIDED MACRO CAPTURE -> ${spec.work_offset} (G10 L2 P${spec.p_num})"
+        let mv = make_base_move(setup, op, "pause")
+        populate_datum_pause_meta(
+            mut mv.meta,
+            spec,
+            DatumPauseMetaInput {
+                mode: "guided_macro",
+                action: "guided_macro_capture",
+                checkpoint: "guided_capture",
+                flip_note: "Guided Macro Capture (#5021-#5023 -> G10 L2 P${spec.p_num})",
+                g68_flag: true,
+                checklist,
+                reason,
+            },
+        )
+        let macro_lines = emit_guided_macro_b_g68_lines(spec, prior_g68_active)
+        mv.meta.extra_str.insert("macro_b", std.text.join(macro_lines, "\n"))
+        moves.push(mv)
+        return (moves, true)
+    }
+
+    if !use_probe {
+        let xy_kind_sp = spec.xy_kind.replace("_", " ")
+        let checklist: Vec<str> = [
+            "1. XY: Pick up ${feat_a} (${xy_kind_sp}) & ${feat_b} centers (span ${std.text.fmt_f64_fixed(spec.nominal_span_mm, 2)}mm) -> set ${spec.work_offset} XY (${spec.origin_mode})",
+            "2. Indicate ${feat_a} & ${feat_b} (span ${std.text.fmt_f64_fixed(spec.nominal_span_mm, 1)}mm) to align X-axis angle",
+            "3. Set ${spec.work_offset} Z0 (${z_kind_sp}) and verify ${spec.work_offset} active before Cycle Start",
+        ]
+        let trimmed_note = spec.manual_note.trim()
+        if !trimmed_note.is_empty() {
+            let already = false
+            for item in checklist {
+                if item.contains(trimmed_note) { already = true }
+            }
+            if !already {
+                let idx = checklist.len() + 1
+                checklist.push("${idx}. NOTE: ${trimmed_note}")
+            }
+        }
+        let reason = "CONFIRM ${spec.work_offset} DATUM LOCATED BEFORE CUTTING OP ${setup.index}"
+        let mv = make_base_move(setup, op, "pause")
+        populate_datum_pause_meta(
+            mut mv.meta,
+            spec,
+            DatumPauseMetaInput {
+                mode: "manual",
+                action: spec.manual_method.clone(),
+                checkpoint: "locate_datum",
+                flip_note: "XY: ${spec.xy_kind} · Rot: ${spec.rot_kind} · Z: ${spec.z_kind}",
+                g68_flag: false,
+                checklist,
+                reason,
+            },
+        )
+        moves.push(mv)
+        return (moves, prior_g68_active)
+    }
+
+    // Probe mode (Renishaw G65 P9814 two_hole_a + two_hole_b + protected/visual + Z probe + off).
+    let probe_spec = TouchProbeSpec.from_program(prog, spec.probe_tool)
+    let is_op_seed = spec.seed_kind == "operator_seed"
+    let from_d = if !spec.datum_a.is_empty() { spec.datum_a.clone() } else { spec.xy_kind.clone() }
+    let checklist: Vec<str> = []
+    if is_op_seed {
+        checklist.push("1. ${spec.seed_note}")
+        checklist.push("2. Press Cycle Start: controller captures seed (#121/#122) then auto-probes ${from_d} -> ${spec.work_offset}")
+    } else if spec.seed_kind == "coarse_outer_then_fine" {
+        checklist.push("1. Confirm workpiece is clamped securely and spindle/probe path is unobstructed")
+        checklist.push("2. Press Cycle Start: coarse outer web search (Q10.) -> fine ${spec.xy_kind.replace("_", " ")} probe -> ${spec.work_offset}")
+    } else {
+        checklist.push("1. Confirm workpiece is clamped securely and spindle/probe path is unobstructed")
+        checklist.push("2. Press Cycle Start to auto-probe ${from_d} (${spec.xy_kind.replace("_", " ")}) -> ${spec.work_offset}")
+    }
+    checklist.push("3. Probe measures ${feat_a} & ${feat_b}, validates ${std.text.fmt_f64_fixed(spec.nominal_span_mm, 1)}mm span (#3000=3), sets ${spec.origin_mode} origin + G68 rotation")
+
+    let reason = if is_op_seed {
+        "SEED PROBE OVER ${spec.seed_feature} THEN CYCLE START (${spec.work_offset})"
+    } else {
+        "CONFIRM WORKPIECE READY THEN CYCLE START TO AUTO-PROBE ${spec.work_offset}"
+    }
+    let cp_kind = if is_op_seed { "operator_seed" } else { "locate_datum" }
+    let cp_action = if is_op_seed { "operator_seed" } else { "auto_probe" }
+
+    let pause_mv = make_base_move(setup, op, "pause")
+    populate_datum_pause_meta(
+        mut pause_mv.meta,
+        spec,
+        DatumPauseMetaInput {
+            mode: "probe",
+            action: cp_action,
+            checkpoint: cp_kind,
+            flip_note: "Auto-Probe (${spec.seed_kind}) XY: ${spec.xy_kind} · Rot: ${spec.rot_kind} · Z: ${spec.z_kind}",
+            g68_flag: true,
+            checklist,
+            reason,
+        },
+    )
+    moves.push(pause_mv)
+
+    if prior_g68_active {
+        moves.push(make_base_move(setup, op, "g69_cancel"))
+    }
+    let tc = make_base_move(setup, op, "tool_change")
+    tc.tool_name = .Some(spec.probe_tool.clone())
+    moves.push(tc)
+
+    let z_clear = (spec.z_surface_mm + 18.0).max(15.0).min(spec.retract_z_mm)
+    let z_probe = (spec.z_surface_mm - 5.0).min(-3.5)
+    let tip_rad = probe_spec.stylus_dia_mm / 2.0
+    let (cx, cy) = spec.hole_a_xy
+    let (cx2, cy2) = spec.hole_b_xy
+
+    // 1. Probe ON + protected approach
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, spec.retract_z_mm, 3000.0, "on",
+        .Some(spec.work_offset_num),
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, z_clear, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+
+    // 1b. Optional coarse outer web bootstrap
+    if spec.seed_kind == "coarse_outer_then_fine" {
+        let cw_half = spec.coarse_w_mm / 2.0 + tip_rad + 4.0
+        let ch_half = spec.coarse_h_mm / 2.0 + tip_rad + 4.0
+        let cmv = make_probe_move(
+            setup, op, spec.probe_tool, 0.0, 0.0, z_clear, 3000.0, "coarse_outer",
+            .Some(spec.work_offset_num),
+        )
+        cmv.meta.extra_num.insert("w_mm", r2(spec.coarse_w_mm))
+        cmv.meta.extra_num.insert("h_mm", r2(spec.coarse_h_mm))
+        moves.push(cmv)
+        let cpts: [(f64, f64); 5] = [(-cw_half, 0.0), (cw_half, 0.0), (0.0, -ch_half), (0.0, ch_half), (cx, cy)]
+        for i in 0..5 {
+            moves.push(make_probe_move(
+                setup, op, spec.probe_tool, cpts[i].0, cpts[i].1, z_clear, 1500.0, "visual", .None,
+            ))
+        }
+    }
+
+    // 2. Two-feature 4-point probes (`two_hole_a`, `two_hole_b`)
+    let r_touch_a = if spec.is_boss {
+        spec.dia_a_mm / 2.0 + tip_rad
+    } else {
+        (spec.dia_a_mm / 2.0 - tip_rad).max(2.0)
+    }
+    let r_touch_b = if spec.is_boss {
+        spec.dia_b_mm / 2.0 + tip_rad
+    } else {
+        (spec.dia_b_mm / 2.0 - tip_rad).max(2.0)
+    }
+
+    // Feature A
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, z_probe, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+    let a_mv = make_probe_move(
+        setup, op, spec.probe_tool, cx + r_touch_a, cy, z_probe, 600.0, "two_hole_a",
+        .Some(spec.work_offset_num),
+    )
+    a_mv.meta.dia_mm = .Some(r2(spec.dia_a_mm))
+    a_mv.meta.extra_num.insert("tol_mm", spec.tol_mm)
+    moves.push(a_mv)
+    let vis_a: [(f64, f64); 5] = [
+        (cx - r_touch_a, cy),
+        (cx, cy),
+        (cx, cy + r_touch_a),
+        (cx, cy - r_touch_a),
+        (cx, cy),
+    ]
+    for i in 0..5 {
+        moves.push(make_probe_move(
+            setup, op, spec.probe_tool, vis_a[i].0, vis_a[i].1, z_probe, 600.0, "visual", .None,
+        ))
+    }
+
+    // Retract & protected glide to Feature B
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, z_clear, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx2, cy2, z_clear, 3000.0, "protected_xy",
+        .Some(spec.work_offset_num),
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx2, cy2, z_probe, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+
+    // Feature B + span check + origin + G10 + G68
+    let b_mv = make_probe_move(
+        setup, op, spec.probe_tool, cx2 + r_touch_b, cy2, z_probe, 600.0, "two_hole_b",
+        .Some(spec.work_offset_num),
+    )
+    b_mv.meta.dia_mm = .Some(r2(spec.dia_b_mm))
+    b_mv.meta.extra_num.insert("tol_mm", spec.tol_mm)
+    b_mv.meta.extra_num.insert("nominal_span_mm", r2(spec.nominal_span_mm))
+    b_mv.meta.extra_str.insert("origin_mode", spec.origin_mode.clone())
+    b_mv.meta.extra_str.insert("work_offset", spec.work_offset.clone())
+    b_mv.meta.extra_num.insert("p_num", spec.p_num.to_f64())
+    moves.push(b_mv)
+    let vis_b: [(f64, f64); 5] = [
+        (cx2 - r_touch_b, cy2),
+        (cx2, cy2),
+        (cx2, cy2 + r_touch_b),
+        (cx2, cy2 - r_touch_b),
+        (cx2, cy2),
+    ]
+    for i in 0..5 {
+        moves.push(make_probe_move(
+            setup, op, spec.probe_tool, vis_b[i].0, vis_b[i].1, z_probe, 600.0, "visual", .None,
+        ))
+    }
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx2, cy2, z_clear, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+
+    // 3. Z surface probe + probe off
+    let sx = match setup_stock_dims(prog, setup, .None) {
+        .Some((lx, _, _)) => lx,
+        .None => 100.0,
+    }
+    append_z_probe_and_off(mut moves, setup, op, spec, sx, z_clear)
+    apply_probe_spec_to_moves(mut moves, probe_spec)
+    (moves, true)
+}
+
+/// Compile a 2-point edge or slot angle (`edge_two_point` / `slot_angle`) `G68` coordinate rotation
+/// pickup for `PickupMode.Probe`, `PickupMode.GuidedMacro`, or `PickupMode.Manual`.
+///
+/// Returns `(moves, g68_enabled_after)`.
+pub fn compile_edge_angle_g68_pickup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    op: clearnc_core.ir.ExpandedOp,
+    spec: TwoHoleG68Spec,
+    prior_g68_active: bool,
+) -> (Vec<clearnc_core.ir.Move>, bool) {
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let use_probe = spec.pickup_mode == .Probe && !spec.probe_tool.is_empty()
+    let use_guided = spec.pickup_mode == .GuidedMacro
+    let from_d = if !spec.datum_a.is_empty() { spec.datum_a.clone() } else { spec.rot_datum.clone() }
+    let z_kind_sp = spec.z_kind.replace("_", " ")
+    let z_off_sfx = if spec.z_offset_mm.abs() > 1e-4 {
+        "+${std.text.fmt_f64_fixed(spec.z_offset_mm, 2)}"
+    } else {
+        ""
+    }
+
+    if use_guided {
+        if prior_g68_active {
+            moves.push(make_base_move(setup, op, "g69_cancel"))
+        }
+        let xy_lbl = if from_d.is_empty() { spec.xy_kind.clone() } else { from_d.clone() }
+        let checklist: Vec<str> = [
+            "1. #3006=1: Jog indicator/edge-finder to ${xy_lbl} (${spec.xy_kind.replace("_", " ")}) -> captures #101=#5021, #102=#5022",
+            "2. #3006=1: Touch Z reference (${z_kind_sp}) -> captures #103=#5023${z_off_sfx}",
+            "3. #3006=1 (x2): Capture 2 angle reference points (#111/#112 & #113/#114) -> #189=ATAN -> G68 rotation",
+            "4. Controller runs #3000 sanity checks & writes G10 L2 P${spec.p_num} X#101 Y#102 Z#103 (${spec.work_offset})",
+        ]
+        let reason = "GUIDED MACRO CAPTURE -> ${spec.work_offset} (G10 L2 P${spec.p_num})"
+        let mv = make_base_move(setup, op, "pause")
+        populate_datum_pause_meta(
+            mut mv.meta,
+            spec,
+            DatumPauseMetaInput {
+                mode: "guided_macro",
+                action: "guided_macro_capture",
+                checkpoint: "guided_capture",
+                flip_note: "Guided Macro Capture (#5021-#5023 -> G10 L2 P${spec.p_num})",
+                g68_flag: true,
+                checklist,
+                reason,
+            },
+        )
+        let macro_lines = emit_guided_macro_b_g68_lines(spec, prior_g68_active)
+        mv.meta.extra_str.insert("macro_b", std.text.join(macro_lines, "\n"))
+        moves.push(mv)
+        return (moves, true)
+    }
+
+    if !use_probe {
+        let xy_kind_sp = spec.xy_kind.replace("_", " ")
+        let xy_line = if !from_d.is_empty() {
+            "1. Pick up ${spec.work_offset} XY origin via ${xy_kind_sp} (${from_d})"
+        } else {
+            "1. Pick up ${spec.work_offset} XY origin via ${xy_kind_sp}"
+        }
+        let rot_line = if spec.rot_kind == "slot_angle" {
+            let slbl = if spec.rot_datum.is_empty() { "datum slot" } else { spec.rot_datum.clone() }
+            "2. Tram slot wall (${slbl}) parallel to X-axis with dial test indicator"
+        } else {
+            let rlbl = if spec.rot_datum.is_empty() { "rear wall" } else { spec.rot_datum.clone() }
+            "2. Tram ${rlbl} parallel to X-axis with dial test indicator (<= 0.01mm over ${std.text.fmt_f64_fixed(spec.edge_span_mm, 0)}mm)"
+        }
+        let checklist: Vec<str> = [
+            xy_line,
+            rot_line,
+            "3. Set ${spec.work_offset} Z0 (${z_kind_sp}) and verify ${spec.work_offset} active before Cycle Start",
+        ]
+        let trimmed_note = spec.manual_note.trim()
+        if !trimmed_note.is_empty() {
+            let idx = checklist.len() + 1
+            checklist.push("${idx}. NOTE: ${trimmed_note}")
+        }
+        let reason = "CONFIRM ${spec.work_offset} DATUM LOCATED BEFORE CUTTING OP ${setup.index}"
+        let mv = make_base_move(setup, op, "pause")
+        populate_datum_pause_meta(
+            mut mv.meta,
+            spec,
+            DatumPauseMetaInput {
+                mode: "manual",
+                action: spec.manual_method.clone(),
+                checkpoint: "locate_datum",
+                flip_note: "XY: ${spec.xy_kind} · Rot: ${spec.rot_kind} · Z: ${spec.z_kind}",
+                g68_flag: false,
+                checklist,
+                reason,
+            },
+        )
+        moves.push(mv)
+        return (moves, prior_g68_active)
+    }
+
+    // Probe mode: bore/XY + 2-point edge/slot angle (`G65 P9843`) + G68 + Z surface + off.
+    let probe_spec = TouchProbeSpec.from_program(prog, spec.probe_tool)
+    let checklist: Vec<str> = [
+        "1. Confirm workpiece is clamped securely and spindle/probe path is unobstructed",
+        "2. Press Cycle Start to auto-probe ${if from_d.is_empty() { spec.xy_kind.clone() } else { from_d.clone() }} (${spec.xy_kind.replace("_", " ")}) -> ${spec.work_offset}",
+        "3. Controller will run 2-point angle probe (G65 P9843) & enable G68 coordinate rotation",
+    ]
+    let reason = "CONFIRM WORKPIECE READY THEN CYCLE START TO AUTO-PROBE ${spec.work_offset}"
+    let pause_mv = make_base_move(setup, op, "pause")
+    populate_datum_pause_meta(
+        mut pause_mv.meta,
+        spec,
+        DatumPauseMetaInput {
+            mode: "probe",
+            action: "auto_probe",
+            checkpoint: "locate_datum",
+            flip_note: "Auto-Probe (${spec.seed_kind}) XY: ${spec.xy_kind} · Rot: ${spec.rot_kind} · Z: ${spec.z_kind}",
+            g68_flag: true,
+            checklist,
+            reason,
+        },
+    )
+    moves.push(pause_mv)
+
+    if prior_g68_active {
+        moves.push(make_base_move(setup, op, "g69_cancel"))
+    }
+    let tc = make_base_move(setup, op, "tool_change")
+    tc.tool_name = .Some(spec.probe_tool.clone())
+    moves.push(tc)
+
+    let z_clear = (spec.z_surface_mm + 18.0).max(15.0).min(spec.retract_z_mm)
+    let z_probe = (spec.z_surface_mm - 5.0).min(-3.5)
+    let tip_rad = probe_spec.stylus_dia_mm / 2.0
+    let (cx, cy) = spec.hole_a_xy
+
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, spec.retract_z_mm, 3000.0, "on",
+        .Some(spec.work_offset_num),
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, cx, cy, z_clear, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+
+    // Optional primary bore/boss XY probe before 2-point angle probe
+    if spec.xy_kind == "bore" || spec.xy_kind == "boss" {
+        let r_touch = if spec.xy_kind == "boss" {
+            spec.dia_a_mm / 2.0 + tip_rad
+        } else {
+            (spec.dia_a_mm / 2.0 - tip_rad).max(2.0)
+        }
+        if spec.xy_kind == "bore" {
+            moves.push(make_probe_move(
+                setup, op, spec.probe_tool, cx, cy, z_probe, 3000.0, "protected",
+                .Some(spec.work_offset_num),
+            ))
+        }
+        let bmv = make_probe_move(
+            setup, op, spec.probe_tool, cx + r_touch, cy, z_probe, 600.0, spec.xy_kind,
+            .Some(spec.work_offset_num),
+        )
+        bmv.meta.dia_mm = .Some(r2(spec.dia_a_mm))
+        bmv.meta.extra_num.insert("tol_mm", spec.tol_mm)
+        moves.push(bmv)
+        moves.push(make_probe_move(
+            setup, op, spec.probe_tool, cx, cy, z_clear, 3000.0, "protected",
+            .Some(spec.work_offset_num),
+        ))
+    }
+
+    // 2-Point Edge / Slot Angle Probe + G68
+    let half_span = (spec.edge_span_mm / 2.0).max(15.0)
+    let y_sign = if spec.edge_y_mm >= 0.0 { 1.0 } else { -1.0 }
+    let is_slot = spec.rot_kind == "slot_angle"
+    let y_app = if is_slot { cy } else { spec.edge_y_mm + y_sign * (tip_rad + 6.0) }
+    let y_touch = if is_slot {
+        cy + (spec.rect_w_mm / 2.0 - tip_rad).max(1.5)
+    } else {
+        spec.edge_y_mm + y_sign * tip_rad
+    }
+    let z_edge = (spec.z_surface_mm - 4.0).min(-4.0)
+    let ang_cycle = if is_slot { "slot_angle" } else { "edge_angle" }
+
+    // Point 1 at (-half_span, y_touch)
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, -half_span, y_app, z_clear, 3000.0, "protected_xy",
+        .Some(spec.work_offset_num),
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, -half_span, y_app, z_edge, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+    let ang_mv = make_probe_move(
+        setup, op, spec.probe_tool, -half_span, y_touch, z_edge, 600.0, ang_cycle,
+        .Some(spec.work_offset_num),
+    )
+    ang_mv.meta.extra_num.insert("span_half_mm", r2(half_span))
+    ang_mv.meta.extra_num.insert("edge_y_mm", r2(if is_slot { y_touch } else { spec.edge_y_mm }))
+    ang_mv.meta.extra_num.insert("z_edge_mm", r2(z_edge))
+    moves.push(ang_mv)
+
+    // Point 2 at (+half_span, y_touch)
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, -half_span, y_app, z_edge, 3000.0, "visual", .None,
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, half_span, y_app, z_edge, 3000.0, "visual", .None,
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, half_span, y_touch, z_edge, 600.0, "visual", .None,
+    ))
+    moves.push(make_probe_move(
+        setup, op, spec.probe_tool, half_span, y_app, z_clear, 3000.0, "protected",
+        .Some(spec.work_offset_num),
+    ))
+
+    let sx = match setup_stock_dims(prog, setup, .None) {
+        .Some((lx, _, _)) => lx,
+        .None => 100.0,
+    }
+    append_z_probe_and_off(mut moves, setup, op, spec, sx, z_clear)
+    apply_probe_spec_to_moves(mut moves, probe_spec)
+    (moves, true)
+}
+
+/// Format a signed offset string helper for tests and callers (`+1.50` / `-1.50`).
+pub fn fmt_signed_offset_mm(v: f64) -> str {
+    fmt_signed_f64(v, 2)
+}

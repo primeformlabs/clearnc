@@ -1,0 +1,203 @@
+namespace clearnc_wasm
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    out
+}
+
+priv fn bytes_to_str(buf: [u8], len: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(len.to_i64().to_u64())
+    for i in 0..len.to_i64().to_u64() {
+        b.push_byte(buf[i])
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn sample_mill3_src() -> str {
+    std.text.join(
+        [
+            "clearnc v1",
+            "program \"wasm_demo\" {",
+            "  flavor: mill_3axis",
+            "  units: metric",
+            "  material: \"6061-T6\" (95 HB)",
+            "}",
+            "stock {",
+            "  form: block",
+            "  size: (80mm, 60mm, 20mm)",
+            "}",
+            "tools {",
+            "  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 45mm, center_cutting: true }",
+            "}",
+            "contour pocket_c {",
+            "  rect center: (0mm, 0mm), size: (30mm, 20mm), corner_rad: 5mm",
+            "}",
+            "setup \"Op1\" (axis: +Z) {",
+            "  workholding {",
+            "    type: vise",
+            "    jaw_top_z: -12mm",
+            "  }",
+            "  datum {",
+            "    x_zero: stock_center",
+            "    y_zero: stock_center",
+            "    z_zero: stock_top",
+            "  }",
+            "  safety {",
+            "    retract_z: 25mm",
+            "    clearance_z: 2mm",
+            "  }",
+            "  step \"Pocket\" {",
+            "    pocket {",
+            "      tool: em10",
+            "      boundary: pocket_c",
+            "      z_top: 0mm",
+            "      z_bottom: -5mm",
+            "      step_down: 2.5mm",
+            "      step_over: 40%",
+            "      entry: helix(dia: 8mm, ramp: 3deg)",
+            "      speed: 8000 rpm",
+            "      feed: 1200 mm/min",
+            "      coolant: flood",
+            "    }",
+            "  }",
+            "}",
+        ],
+        "\n",
+    )
+}
+
+test "WASM schema and machines JSON entrypoints + buffer-size negotiation ABI" {
+    // 1. Probe with 0-byte buffer -> returns negative required byte count
+    let empty: Vec<u8> = []
+    let need_schema = clearnc_raw_schema(mut empty)
+    assert need_schema < 0
+
+    let buf_schema = Vec.filled((-need_schema).to_i64().to_u64(), 0u8)
+    let got_schema = clearnc_raw_schema(mut buf_schema)
+    assert got_schema == -need_schema
+    let schema_txt = bytes_to_str(buf_schema.view_of(), got_schema)
+    assert schema_txt.contains("mitsubishi_m80")
+    assert schema_txt.contains("haas_vf_tr160_2")
+
+    // 2. Machines catalog (59 machines)
+    let need_mach = clearnc_raw_machines(mut empty)
+    assert need_mach < 0
+    let buf_mach = Vec.filled((-need_mach).to_i64().to_u64(), 0u8)
+    let got_mach = clearnc_raw_machines(mut buf_mach)
+    assert got_mach == -need_mach
+    let mach_txt = bytes_to_str(buf_mach.view_of(), got_mach)
+    assert mach_txt.contains("\"count\":59")
+    assert mach_txt.contains("haas_vf2ss")
+}
+
+test "WASM validate, compile, simulate, and certify JSON entrypoints work end-to-end" {
+    let val_req = std.json.encode(WasmValidateRequest {
+        source: sample_mill3_src(),
+        controller: .Some("haas_vf2ss"),
+    })
+    let val_in = str_to_bytes(val_req)
+    let val_buf = Vec.filled(65536, 0u8)
+    let val_n = clearnc_raw_validate(val_in.view_of(), mut val_buf)
+    assert val_n > 0
+    let val_txt = bytes_to_str(val_buf.view_of(), val_n)
+    assert val_txt.contains("\"ok\":true")
+    assert val_txt.contains("\"setups\":[")
+
+    let comp_req = std.json.encode(WasmCompileRequest {
+        source: sample_mill3_src(),
+        controller: .Some("mitsubishi_m80"),
+        optimize_tool_changes: true,
+        resolution: .Some("standard"),
+    })
+    let comp_in = str_to_bytes(comp_req)
+    let empty: Vec<u8> = []
+    let need_comp = clearnc_raw_compile(comp_in.view_of(), mut empty)
+    assert need_comp < 0
+    let comp_buf = Vec.filled((-need_comp).to_i64().to_u64(), 0u8)
+    let comp_n = clearnc_raw_compile(comp_in.view_of(), mut comp_buf)
+    assert comp_n > 0
+    let comp_txt = bytes_to_str(comp_buf.view_of(), comp_n)
+    assert comp_txt.contains("\"ok\":true")
+    assert comp_txt.contains("G52 X0. Y0. Z0.")
+    assert comp_txt.contains("\"gcode_verification\":")
+    assert comp_txt.contains("\"initial_z_b64\":")
+    assert comp_txt.contains("\"height_scale\":0.01")
+    assert comp_txt.contains("\"part_gouges_total\":0")
+    assert comp_txt.contains("\"collision_count\":0")
+    assert comp_txt.contains("\"motion_plan\":")
+    assert comp_txt.contains("\"process_health\":")
+    assert comp_txt.contains("\"setup_card\":")
+
+    let sim_req = std.json.encode(WasmSimulateRequest {
+        source: sample_mill3_src(),
+        optimize_tool_changes: true,
+        resolution: .Some("standard"),
+    })
+    let sim_in = str_to_bytes(sim_req)
+    let need_sim = clearnc_raw_simulate(sim_in.view_of(), mut empty)
+    assert need_sim < 0
+    let sim_buf = Vec.filled((-need_sim).to_i64().to_u64(), 0u8)
+    let sim_n = clearnc_raw_simulate(sim_in.view_of(), mut sim_buf)
+    assert sim_n > 0
+    let sim_txt = bytes_to_str(sim_buf.view_of(), sim_n)
+    assert sim_txt.contains("\"ok\":true")
+    assert sim_txt.contains("\"initial_z_b64\":")
+
+    let cert_req = std.json.encode(WasmCertifyRequest {
+        source: sample_mill3_src(),
+        controller: .Some("haas_vf2ss"),
+        resolution: .Some("standard"),
+    })
+    let cert_in = str_to_bytes(cert_req)
+    let cert_buf = Vec.filled(65536, 0u8)
+    let cert_n = clearnc_raw_certify(cert_in.view_of(), mut cert_buf)
+    assert cert_n > 0
+    let cert_txt = bytes_to_str(cert_buf.view_of(), cert_n)
+    assert cert_txt.contains("\"ok\":true")
+    assert cert_txt.contains("\"status\":\"certified\"")
+    assert cert_txt.contains("\"engine\":\"wasm_safety_gate\"")
+}
+
+test "WASM verify_nc JSON entrypoint verifies valid NC and catches defects" {
+    let good_nc = std.text.join(
+        [
+            "%",
+            "O8001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "S6000 M03",
+            "G00 X0. Y0.",
+            "G00 G43 H01 Z25.",
+            "G01 Z-2. F400.",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let req_ok = std.json.encode(clearnc_core.gcode_verify_external.ExternalNcVerifyRequest {
+        gcode: good_nc,
+        controller: "haas_vf2ss",
+        flavor: "mill_3axis",
+    })
+    let in_ok = str_to_bytes(req_ok)
+    let out_buf = Vec.filled(65536, 0u8)
+    let n_ok = clearnc_raw_verify_nc(in_ok.view_of(), mut out_buf)
+    assert n_ok > 0
+    let txt_ok = bytes_to_str(out_buf.view_of(), n_ok)
+    assert txt_ok.contains("\"ok\":true")
+
+    // Invalid JSON returns clean error envelope without trapping
+    let bad_in = str_to_bytes("{not valid json")
+    let n_err = clearnc_raw_verify_nc(bad_in.view_of(), mut out_buf)
+    assert n_err > 0
+    let txt_err = bytes_to_str(out_buf.view_of(), n_err)
+    assert txt_err.contains("\"ok\":false")
+}

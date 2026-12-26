@@ -1,0 +1,173 @@
+/// Unit tests for `clearnc_core.surf3d_opt`.
+namespace clearnc_core.surf3d_opt
+
+test "adaptive Z slices insert intermediates only on shallow zones" {
+    // 1. Vertical wall: zero adaptive intermediates.
+    let v_slices = plan_adaptive_z_slices(0.0, -8.0, 2.0, 4.0, .VerticalWall, 1.5)
+    assert v_slices.len() == 4
+    for s in v_slices {
+        assert !s.is_adaptive_intermediate
+    }
+
+    // 2. Shallow 20-deg tapered wall: dx per 2mm = 2/tan(20deg) = 5.49mm > 1.5*2.0 = 3.0mm.
+    let shallow_model = SurfaceModel3D.TaperedWall {
+        z_top: 0.0,
+        z_bottom: -6.0,
+        wall_slope_deg: 20.0,
+    }
+    let s_slices = plan_adaptive_z_slices(0.0, -6.0, 2.0, 2.0, shallow_model, 1.5)
+    let adaptive_cnt: u64 = 0
+    for s in s_slices {
+        if s.is_adaptive_intermediate {
+            adaptive_cnt += 1
+        }
+        assert s.horizontal_gap_mm <= 3.0 + 1e-3
+    }
+    assert adaptive_cnt >= 3
+
+    // 3. Steep 75-deg wall: dx per 2mm = 0.536mm <= 3.0mm -> zero intermediates.
+    let steep_model = SurfaceModel3D.TaperedWall {
+        z_top: 0.0,
+        z_bottom: -6.0,
+        wall_slope_deg: 75.0,
+    }
+    let st_slices = plan_adaptive_z_slices(0.0, -6.0, 2.0, 2.0, steep_model, 1.5)
+    assert st_slices.len() == 3
+    for s in st_slices {
+        assert !s.is_adaptive_intermediate
+    }
+}
+
+test "floor fillet and domed cavity adaptive Z slices invert cleanly" {
+    let fillet = SurfaceModel3D.FloorFillet {
+        z_top: 0.0,
+        z_bottom: -10.0,
+        corner_rad: 5.0,
+    }
+    assert (fillet.horizontal_offset_at_z(0.0)).abs() < 1e-6
+    assert (fillet.horizontal_offset_at_z(-10.0) - 5.0).abs() < 1e-6
+    assert (fillet.slope_deg_at_z(0.0) - 90.0).abs() < 1e-6
+    assert (fillet.slope_deg_at_z(-10.0)).abs() < 1e-6
+    let f_slices = plan_adaptive_z_slices(0.0, -10.0, 5.0, 1.5, fillet, 1.5)
+    assert f_slices.len() > 2
+
+    let dome = SurfaceModel3D.DomedCavity {
+        z_top: 0.0,
+        z_bottom: -12.0,
+        span_radius: 25.0,
+    }
+    assert dome.narrows_with_depth()
+    let d_slices = plan_adaptive_z_slices(0.0, -12.0, 4.0, 2.0, dome, 1.5)
+    assert d_slices.len() > 3
+}
+
+test "steep and shallow finish plan computes constant scallop and waterline levels" {
+    let plan = plan_steep_and_shallow_finish(
+        0.0,
+        -10.0,
+        8.0,
+        4.0,
+        .None,
+        .None,
+        .Some(0.02),
+        DEFAULT_STEEP_ANGLE_DEG,
+    )
+    assert (plan.steep_angle_deg - 45.0).abs() < 1e-6
+    assert plan.shallow_step_over_mm >= 0.25 && plan.shallow_step_over_mm <= 3.2
+    assert !plan.steep_z_levels.is_empty()
+    assert (plan.steep_z_levels[plan.steep_z_levels.len() - 1] - (-10.0)).abs() < 1e-6
+    assert classify_slope_zone(60.0, 45.0) == .Steep
+    assert classify_slope_zone(25.0, 45.0) == .Shallow
+}
+
+test "shortest rotary angle prevents 360 unwinds within limits" {
+    // 0 -> 270 within [-360, 360] -> -90
+    assert (shortest_rotary_angle_in_limits(270.0, 0.0, [-360.0, 360.0]) - (-90.0)).abs() < 1e-6
+    // 170 -> -170 within [-360, 360] -> +190 (+20 delta instead of -340 unwind)
+    assert (shortest_rotary_angle_in_limits(-170.0, 170.0, [-360.0, 360.0]) - 190.0).abs() < 1e-6
+    // 0 -> 270 within [0, 360] -> must stay +270
+    assert (shortest_rotary_angle_in_limits(270.0, 0.0, [0.0, 360.0]) - 270.0).abs() < 1e-6
+    // 330 -> 360 within [-360, 360] -> stays +360 (+30 delta)
+    assert (shortest_rotary_angle_in_limits(360.0, 330.0, [-360.0, 360.0]) - 360.0).abs() < 1e-6
+
+    let inter = intersect_rotary_limits([-360.0, 360.0], [-180.0, 180.0])
+    assert (inter[0] - (-180.0)).abs() < 1e-6
+    assert (inter[1] - 180.0).abs() < 1e-6
+}
+
+test "work_planes_geometrically_same detects modulo 360 and label independence" {
+    let a = clearnc_core.ir.WorkPlaneSpec {
+        name: "Front_A",
+        tilt_a_deg: 90.0,
+        tilt_b_deg: 0.0,
+        rotate_c_deg: 270.0,
+        origin_mm: clearnc_core.ir.Point3.new(0.0, -38.0, -24.0),
+    }
+    let b = clearnc_core.ir.WorkPlaneSpec {
+        name: "Front_B",
+        tilt_a_deg: 90.0,
+        tilt_b_deg: 0.0,
+        rotate_c_deg: -90.0,
+        origin_mm: clearnc_core.ir.Point3.new(0.0, -38.0, -24.0),
+    }
+    let c = clearnc_core.ir.WorkPlaneSpec {
+        name: "Right",
+        tilt_a_deg: 90.0,
+        tilt_b_deg: 0.0,
+        rotate_c_deg: 90.0,
+        origin_mm: clearnc_core.ir.Point3.new(45.0, 0.0, -24.0),
+    }
+    assert work_planes_geometrically_same(.None, .None)
+    assert work_planes_geometrically_same(.Some(a.clone()), .Some(b))
+    assert !work_planes_geometrically_same(.Some(a.clone()), .Some(c))
+    assert !work_planes_geometrically_same(.Some(a), .None)
+}
+
+test "in-plane short link respects keepout clamp and stock" {
+    let origin: [f64; 3] = [0.0, -38.0, -24.0]
+    let (u, v, w) = work_plane_basis(90.0, 0.0, 0.0)
+    let stock = Aabb3D {
+        min: [-45.0, -38.0, -62.0],
+        max: [45.0, 38.0, 0.0],
+    }
+    let empty_ko: Vec<Aabb3D> = []
+    let z_clear = compute_safe_in_plane_link_z(
+        origin,
+        u,
+        v,
+        w,
+        (-20.0, 0.0),
+        (20.0, 0.0),
+        0.0,
+        0.0,
+        2.0,
+        30.0,
+        4.0,
+        .Some(stock),
+        empty_ko,
+    )
+    assert z_clear == .Some(2.0)
+
+    // Clamp sticking out 12mm in front of front face (y = -50..-38) between (-20,0) and (20,0).
+    let clamp = Aabb3D {
+        min: [-5.0, -50.0, -34.0],
+        max: [5.0, -38.0, -14.0],
+    }
+    let clamps: Vec<Aabb3D> = [clamp]
+    let z_over_clamp = compute_safe_in_plane_link_z(
+        origin,
+        u,
+        v,
+        w,
+        (-20.0, 0.0),
+        (20.0, 0.0),
+        0.0,
+        0.0,
+        2.0,
+        30.0,
+        4.0,
+        .Some(stock),
+        clamps,
+    )
+    assert z_over_clamp is .Some(z_val) && z_val >= 14.9
+}

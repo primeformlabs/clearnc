@@ -1,0 +1,881 @@
+namespace clearnc_core.gcode_verify_mill3
+
+priv fn has_code(report: clearnc_core.diagnostics.ValidationReport, code: str) -> bool {
+    for d in report.diagnostics {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn has_code_and_rule(
+    report: clearnc_core.diagnostics.ValidationReport,
+    code: str,
+    rule: str,
+) -> bool {
+    for d in report.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn make_nc_map(nc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("setup_1", nc.clone())
+    m
+}
+
+priv fn basic_linear_arc_plan() -> clearnc_core.ir.MotionPlan {
+    clearnc_core.ir.MotionPlan {
+        program_name: "demo_plate",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        tools_declared: ["em10"],
+        tools_used: ["em10"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op1 Top",
+                work_offset: "G54",
+                moves: [
+                    clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10") },
+                    clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(8000.0) },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0) },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(2.0) },
+                    clearnc_core.ir.Move { kind: "linear", z: .Some(-5.0), feed: .Some(300.0) },
+                    clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(0.0), feed: .Some(800.0) },
+                    clearnc_core.ir.Move {
+                        kind: "arc_ccw",
+                        x: .Some(25.0),
+                        y: .Some(5.0),
+                        i: .Some(0.0),
+                        j: .Some(5.0),
+                        feed: .Some(800.0),
+                    },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                ],
+            },
+        ],
+    }
+}
+
+priv fn basic_valid_m80_nc() -> str {
+    let lines: Vec<str> = [
+        "O1001 (DEMO PLATE S1)",
+        "G21 G17 G40 G49 G80 G90 G94",
+        "G52 X0. Y0. Z0.",
+        "G54",
+        "G91 G28 Z0.",
+        "G90",
+        "T01 M06 (EM10)",
+        "S8000 M03",
+        "M08",
+        "G00 X0. Y0.",
+        "G00 G43 H01 Z25.",
+        "G00 Z2.",
+        "G01 Z-5. F300.",
+        "X20. F800.",
+        "G03 X25. Y5. I0. J5.",
+        "G00 Z25.",
+        "M09",
+        "M05",
+        "G91 G28 Z0.",
+        "G90",
+        "G52 X0. Y0. Z0.",
+        "M30",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn drill_tap_pause_plan() -> clearnc_core.ir.MotionPlan {
+    clearnc_core.ir.MotionPlan {
+        program_name: "clamp_swap_plate",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        tools_declared: ["drill_5", "tap_m6"],
+        tools_used: ["drill_5", "tap_m6"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op1 Top",
+                work_offset: "G54",
+                moves: [
+                    clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("drill_5") },
+                    clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(3000.0) },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move { kind: "rapid", x: .Some(10.0), y: .Some(10.0) },
+                    clearnc_core.ir.Move {
+                        kind: "cycle_peck",
+                        z: .Some(-12.0),
+                        feed: .Some(250.0),
+                        meta: clearnc_core.ir.MoveMeta {
+                            r_plane_mm: .Some(2.0),
+                            retract_z_mm: .Some(25.0),
+                            return_plane: .Some("G99"),
+                            peck_mm: .Some(4.0),
+                        },
+                    },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("tap_m6") },
+                    clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(500.0) },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move { kind: "rapid", x: .Some(10.0), y: .Some(10.0) },
+                    clearnc_core.ir.Move {
+                        kind: "cycle_tap",
+                        z: .Some(-10.0),
+                        feed: .Some(500.0),
+                        spindle_rpm: .Some(500.0),
+                        meta: clearnc_core.ir.MoveMeta {
+                            r_plane_mm: .Some(2.0),
+                            pitch_mm: .Some(1.0),
+                        },
+                    },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move {
+                        kind: "pause",
+                        meta: clearnc_core.ir.MoveMeta { reason: .Some("CLAMP SWAP") },
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+test "valid programs pass across Mitsubishi M80, Fanuc, Haas VF-2, and Haas VF-2SS" {
+    let plan = basic_linear_arc_plan()
+    let m80_rep = verify_mill3_gcode(plan, make_nc_map(basic_valid_m80_nc()), VerifyControllerConfig.mitsubishi_m80())
+    assert m80_rep.ok()
+
+    // Full drill + rigid tap + pause across M80, Fanuc, and Haas VF-2 / VF-2SS
+    let dt_plan = drill_tap_pause_plan()
+
+    let m80_dt = std.text.join(
+        [
+            "O2001 (CLAMP SWAP S1)",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06 (DRILL_5)",
+            "S3000 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H01 Z25.",
+            "G99 G83 Z-12. R2. Q4. F250.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "T02 M06 (TAP_M6)",
+            "S500 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H02 Z25.",
+            "G00 Z2.",
+            "G94",
+            "G99 G84 Z-10. R2. F1. ,R1 S500 ,S500",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M00 (CLAMP SWAP)",
+            "G52 X0. Y0. Z0.",
+            "M30",
+        ],
+        "\n",
+    )
+    assert verify_mill3_gcode(dt_plan, make_nc_map(m80_dt), VerifyControllerConfig.mitsubishi_m80()).ok()
+
+    let fanuc_dt = std.text.join(
+        [
+            "%",
+            "O2001 (CLAMP SWAP S1)",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06 (DRILL_5)",
+            "S3000 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H01 Z25.",
+            "G99 G83 Z-12. R2. Q4. F250.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "T02 M06 (TAP_M6)",
+            "G00 X10. Y10.",
+            "G00 G43 H02 Z25.",
+            "G00 Z2.",
+            "G94",
+            "M29 S500",
+            "G99 G84 Z-10. R2. F500.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M00 (CLAMP SWAP)",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_mill3_gcode(dt_plan, make_nc_map(fanuc_dt), VerifyControllerConfig.fanuc_mill()).ok()
+
+    // Haas VF-2 / VF-2SS with G53 Z0, G187 P2 / G187 cancel, M83 / M84 air blast, and direct G84
+    let haas_dt = std.text.join(
+        [
+            "%",
+            "O2001 (CLAMP SWAP S1)",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06 (DRILL_5)",
+            "T02 (PRE-STAGE NEXT TOOL)",
+            "M83",
+            "S3000 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H01 Z25.",
+            "G187 P2",
+            "G187",
+            "G99 G83 Z-12. R2. Q4. F250.",
+            "G80",
+            "G00 Z25.",
+            "M84",
+            "M05",
+            "G53 G00 Z0.",
+            "T02 M06 (TAP_M6)",
+            "S500 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H02 Z25.",
+            "G00 Z2.",
+            "G94",
+            "G99 G84 Z-10. R2. F500.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "M00 (CLAMP SWAP)",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_mill3_gcode(dt_plan, make_nc_map(haas_dt), VerifyControllerConfig.haas_vf2()).ok()
+    assert verify_mill3_gcode(dt_plan, make_nc_map(haas_dt), VerifyControllerConfig.haas_vf2ss()).ok()
+}
+
+test "defect injection: missing M84 before M06 and M30 triggers gcode_haas_air_active" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "air_defect", flavor: "mill_3axis" }
+
+    // Missing M84 before M06
+    let nc_m06 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "M83",
+            "S6000 M03",
+            "G00 G43 H01 Z25.",
+            "G01 Z-2. F400.",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "T02 M06",
+            "M84",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let rep_m06 = verify_mill3_gcode(empty_plan, make_nc_map(nc_m06), VerifyControllerConfig.haas_vf2())
+    assert !rep_m06.ok()
+    assert has_code_and_rule(rep_m06, "CNC-GC02", "gcode_haas_air_active")
+
+    // Missing M84 before M30
+    let nc_m30 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "M83",
+            "S6000 M03",
+            "G00 G43 H01 Z25.",
+            "G01 Z-2. F400.",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let rep_m30 = verify_mill3_gcode(empty_plan, make_nc_map(nc_m30), VerifyControllerConfig.haas_vf2ss())
+    assert !rep_m30.ok()
+    assert has_code_and_rule(rep_m30, "CNC-GC02", "gcode_haas_air_active")
+}
+
+test "defect injection: missing G43 and standalone G43 without Z" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "g43_defect", flavor: "mill_3axis" }
+
+    // Missing G43 before cutting
+    let no_g43 = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 Z25.",
+            "G01 Z-5. F300.",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+        ],
+        "\n",
+    )
+    let rep_no_g43 = verify_mill3_gcode(empty_plan, make_nc_map(no_g43), VerifyControllerConfig.mitsubishi_m80())
+    assert !rep_no_g43.ok()
+    assert has_code_and_rule(rep_no_g43, "CNC-GC02", "gcode_missing_tool_offset")
+
+    // Standalone G43 H01 without Z target
+    let standalone_g43 = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G43 H01",
+            "G00 Z25.",
+            "G01 Z-5. F300.",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+        ],
+        "\n",
+    )
+    let rep_standalone = verify_mill3_gcode(empty_plan, make_nc_map(standalone_g43), VerifyControllerConfig.mitsubishi_m80())
+    assert !rep_standalone.ok()
+    assert has_code_and_rule(rep_standalone, "CNC-GC02", "gcode_standalone_g43_without_z")
+}
+
+test "defect injection: G187 left active into G84, leading percent on M80, missing G52 cancel" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "modal_defects", flavor: "mill_3axis" }
+
+    // G187 left active into G84
+    let g187_into_g84 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "S500 M03",
+            "G00 X10. Y10.",
+            "G00 G43 H01 Z25.",
+            "G187 P2",
+            "G00 Z2.",
+            "G99 G84 Z-10. R2. F500.",
+            "G80",
+            "G187",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let rep_g187 = verify_mill3_gcode(empty_plan, make_nc_map(g187_into_g84), VerifyControllerConfig.haas_vf2())
+    assert !rep_g187.ok()
+    assert has_code_and_rule(rep_g187, "CNC-GC02", "gcode_unsafe_modal_state")
+
+    // Leading '%' on Mitsubishi M80 (P36 EOR alarm)
+    let m80_with_pct = "%\n${basic_valid_m80_nc()}\n%"
+    let rep_pct = verify_mill3_gcode(empty_plan, make_nc_map(m80_with_pct), VerifyControllerConfig.mitsubishi_m80())
+    assert !rep_pct.ok()
+    assert has_code_and_rule(rep_pct, "CNC-GC01", "gcode_syntax_error")
+
+    // Missing G52 X0. Y0. Z0. cancel on Mitsubishi M80
+    let m80_no_g52 = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 G43 H01 Z25.",
+            "G01 Z-2. F300.",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+        ],
+        "\n",
+    )
+    let rep_g52 = verify_mill3_gcode(empty_plan, make_nc_map(m80_no_g52), VerifyControllerConfig.mitsubishi_m80())
+    assert !rep_g52.ok()
+    assert has_code_and_rule(rep_g52, "CNC-GC02", "gcode_unsafe_modal_state")
+}
+
+test "defect injection: rigid tap styles, Haas M88 spindle interlock, explicit motion, and unsafe stops" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "tap_and_stop", flavor: "mill_3axis" }
+
+    // M80 rigid tap missing ,R1
+    let m80_no_comma_r1 = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S500 M03",
+            "G00 G43 H01 Z25.",
+            "G00 Z2.",
+            "G99 G84 Z-10. R2. F1. S500",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "G52 X0. Y0. Z0.",
+            "M30",
+        ],
+        "\n",
+    )
+    assert has_code(verify_mill3_gcode(empty_plan, make_nc_map(m80_no_comma_r1), VerifyControllerConfig.mitsubishi_m80()), "CNC-GC02")
+
+    // Fanuc rigid tap missing M29
+    let fanuc_no_m29 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S500 M03",
+            "G00 G43 H01 Z25.",
+            "G00 Z2.",
+            "G99 G84 Z-10. R2. F500.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert has_code(verify_mill3_gcode(empty_plan, make_nc_map(fanuc_no_m29), VerifyControllerConfig.fanuc_mill()), "CNC-GC02")
+
+    // Haas forbidden M29
+    let haas_with_m29 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "S500 M03",
+            "G00 G43 H01 Z25.",
+            "G00 Z2.",
+            "M29 S500",
+            "G99 G84 Z-10. R2. F500.",
+            "G80",
+            "G00 Z25.",
+            "M05",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert has_code(verify_mill3_gcode(empty_plan, make_nc_map(haas_with_m29), VerifyControllerConfig.haas_vf2()), "CNC-GC02")
+
+    // Haas M88 stops spindle (TSC interlock); cutting without restarting S.. M03 must fail
+    let haas_m88_no_restart = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "S6000 M03",
+            "M88",
+            "G00 G43 H01 Z25.",
+            "G01 Z-5. F300.",
+            "G00 Z25.",
+            "M89",
+            "M05",
+            "G53 G00 Z0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert has_code(verify_mill3_gcode(empty_plan, make_nc_map(haas_m88_no_restart), VerifyControllerConfig.haas_vf2()), "CNC-GC02")
+
+    // Missing explicit motion code immediately after G43
+    let missing_explicit_after_g43 = std.text.join(
+        [
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 G43 H01 Z25.",
+            "Z2.",
+            "G01 Z-5. F300.",
+            "G00 Z25.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "G52 X0. Y0. Z0.",
+            "M30",
+        ],
+        "\n",
+    )
+    assert has_code(
+        verify_mill3_gcode(empty_plan, make_nc_map(missing_explicit_after_g43), VerifyControllerConfig.mitsubishi_m80()),
+        "CNC-GC02",
+    )
+
+    // M06 with G41 CRC still active, G68 active, and Z not at home
+    let unsafe_m06 = std.text.join(
+        [
+            "%",
+            "O1001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 G43 H01 Z25.",
+            "G68 X0. Y0. R15.",
+            "G01 G41 D01 X10. Y0. F500.",
+            "T02 M06",
+            "G69",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    let rep_unsafe = verify_mill3_gcode(empty_plan, make_nc_map(unsafe_m06), VerifyControllerConfig.fanuc_mill())
+    assert !rep_unsafe.ok()
+    assert rep_unsafe.error_count() >= 4
+}
+
+test "defect injection: motion deviation > 0.05mm fails CNC-GC04 while <= 0.04mm passes" {
+    let plan = basic_linear_arc_plan()
+    let cfg = VerifyControllerConfig.mitsubishi_m80()
+
+    // Deviate X20. -> X20.08 (0.08mm > 0.05mm) => CNC-GC04
+    let deviated_nc = basic_valid_m80_nc().replace("X20. F800.", "X20.08 F800.").replace("X25. Y5. I0. J5.", "X25.08 Y5. I0. J5.")
+    let rep_bad = verify_mill3_gcode(plan, make_nc_map(deviated_nc), cfg)
+    assert !rep_bad.ok()
+    assert has_code_and_rule(rep_bad, "CNC-GC04", "gcode_motion_mismatch")
+
+    // Within tolerance (0.02mm <= 0.05mm) => passes
+    let within_tol_nc = basic_valid_m80_nc().replace("X20. F800.", "X20.02 F800.").replace("X25. Y5. I0. J5.", "X25.02 Y5. I0. J5.")
+    let rep_ok = verify_mill3_gcode(plan, make_nc_map(within_tol_nc), cfg)
+    assert rep_ok.ok()
+
+    // Invalid arc radius (start radius 5mm vs end radius != 5mm) => CNC-GC03
+    let bad_arc_nc = basic_valid_m80_nc().replace("G03 X25. Y5. I0. J5.", "G03 X28. Y5. I0. J5.")
+    let rep_arc = verify_mill3_gcode(plan, make_nc_map(bad_arc_nc), cfg)
+    assert !rep_arc.ok()
+    assert has_code_and_rule(rep_arc, "CNC-GC03", "gcode_invalid_arc")
+}
+
+test "linear UnverifiedPlan -> VerifiedGCode certification pipeline enforces safety" {
+    let plan = basic_linear_arc_plan()
+    let sm = clearnc_core.ir.SourceMap { program_name: "demo_plate", controller: "mitsubishi_m80" }
+    let cfg = VerifyControllerConfig.mitsubishi_m80()
+
+    // Clean program mints sealed VerifiedGCode
+    let unverified_ok = clearnc_core.ir.UnverifiedPlan.wrap(plan.clone())
+    let verified = certify_mill3_plan(
+        move unverified_ok,
+        "mitsubishi_m80",
+        make_nc_map(basic_valid_m80_nc()),
+        sm,
+        cfg,
+    )?
+    assert verified.controller() == "mitsubishi_m80"
+    assert verified.gcode().contains("O1001")
+    assert verified.gcode().contains("M30")
+    assert verified.report().ok()
+
+    // Defective program (deviated coordinate) consumes UnverifiedPlan and fails VerificationFailed
+    let bad_nc = basic_valid_m80_nc().replace("X20. F800.", "X21.5 F800.")
+    let unverified_bad = clearnc_core.ir.UnverifiedPlan.wrap(plan)
+    let rejected = try {
+        let _ = certify_mill3_plan(
+            move unverified_bad,
+            "mitsubishi_m80",
+            make_nc_map(bad_nc),
+            sm,
+            cfg,
+        )?
+        false
+    } catch {
+        clearnc_core.ir.VerificationFailed { report, .. } => {
+            !report.ok() && has_code(report, "CNC-GC04")
+        }
+    }
+    assert rejected
+}
+
+priv fn build_tape_program_and_nc(
+    mut t: std.Tape,
+) -> (clearnc_core.ir.MotionPlan, str, VerifyControllerConfig) {
+    let ctrl_idx = t.pick(4)
+    let cfg = if ctrl_idx == 0 {
+        VerifyControllerConfig.mitsubishi_m80()
+    } else if ctrl_idx == 1 {
+        VerifyControllerConfig.fanuc_mill()
+    } else if ctrl_idx == 2 {
+        VerifyControllerConfig.haas_vf2()
+    } else {
+        VerifyControllerConfig.haas_vf2ss()
+    }
+
+    let n_segs = t.uint_span(1, 6)
+    let rpm = (t.uint_span(20, 80) * 100).to_f64()
+    let feed = (t.uint_span(20, 120) * 10).to_f64()
+
+    let moves: Vec<clearnc_core.ir.Move> = [
+        clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10") },
+        clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(rpm) },
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+        clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0) },
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(2.0) },
+        clearnc_core.ir.Move { kind: "linear", z: .Some(-3.0), feed: .Some(feed) },
+    ]
+
+    let lines: Vec<str> = []
+    if cfg.allow_leading_percent {
+        lines.push("%")
+    }
+    lines.push("O3001 (PROP TEST S1)")
+    lines.push("G21 G17 G40 G49 G80 G90 G94")
+    if cfg.require_g52_cancel {
+        lines.push("G52 X0. Y0. Z0.")
+    }
+    lines.push("G54")
+    if cfg.is_haas {
+        lines.push("G53 G00 Z0.")
+    } else {
+        lines.push("G91 G28 Z0.")
+        lines.push("G90")
+    }
+    lines.push("T01 M06 (EM10)")
+    lines.push("S${rpm.round().to_u64()} M03")
+    lines.push("G00 X0. Y0.")
+    lines.push("G00 G43 H01 Z25.")
+    lines.push("G00 Z2.")
+    lines.push("G01 Z-3. F${std.text.fmt_f64_fixed(feed, 1)}")
+
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    for _ in 0..n_segs {
+        let nx = t.int_span(-100, 100).to_f64() * 0.5
+        let ny = t.int_span(-100, 100).to_f64() * 0.5
+        if (nx - cur_x).abs() < 0.01 && (ny - cur_y).abs() < 0.01 {
+            continue
+        }
+        moves.push(clearnc_core.ir.Move {
+            kind: "linear",
+            x: .Some(nx),
+            y: .Some(ny),
+            feed: .Some(feed),
+        })
+        lines.push("X${std.text.fmt_f64_fixed(nx, 3)} Y${std.text.fmt_f64_fixed(ny, 3)}")
+        cur_x = nx
+        cur_y = ny
+    }
+
+    moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) })
+    lines.push("G00 Z25.")
+    lines.push("M05")
+    if cfg.is_haas {
+        lines.push("G53 G00 Z0.")
+    } else {
+        lines.push("G91 G28 Z0.")
+        lines.push("G90")
+    }
+    if cfg.require_g52_cancel {
+        lines.push("G52 X0. Y0. Z0.")
+    }
+    lines.push("M30")
+    if cfg.allow_leading_percent {
+        lines.push("%")
+    }
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "prop_test",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        tools_declared: ["em10"],
+        tools_used: ["em10"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Prop Op1",
+                work_offset: "G54",
+                moves: move moves,
+            },
+        ],
+    }
+    (plan, std.text.join(lines, "\n"), cfg)
+}
+
+test "property (std.Tape): generated valid multi-controller programs always certify cleanly" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let (plan, nc, cfg) = build_tape_program_and_nc(mut t)
+    let sm = clearnc_core.ir.SourceMap { program_name: "prop_test", controller: cfg.dialect.clone() }
+    let unverified = clearnc_core.ir.UnverifiedPlan.wrap(plan)
+    let verified = certify_mill3_plan(
+        move unverified,
+        cfg.dialect,
+        make_nc_map(nc),
+        sm,
+        cfg,
+    )?
+    assert verified.report().ok()
+}
+
+test "property (std.Tape): coordinate perturbation > 0.05mm always triggers CNC-GC04" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let x_target = t.int_span(-80, 80).to_f64()
+    let delta_mm = 0.06 + (t.uint_span(0, 200).to_f64() * 0.01)
+    let sign = if t.bool() { 1.0 } else { -1.0 }
+    let bad_x = x_target + sign * delta_mm
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "perturb",
+        flavor: "mill_3axis",
+        material: "6061_t6",
+        tools_declared: ["em10"],
+        tools_used: ["em10"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op1",
+                work_offset: "G54",
+                moves: [
+                    clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10") },
+                    clearnc_core.ir.Move { kind: "spindle", spindle_rpm: .Some(6000.0) },
+                    clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0) },
+                    clearnc_core.ir.Move { kind: "rapid", x: .Some(0.0), y: .Some(0.0) },
+                    clearnc_core.ir.Move { kind: "linear", x: .Some(x_target), y: .Some(10.0), z: .Some(-2.0), feed: .Some(500.0) },
+                ],
+            },
+        ],
+    }
+
+    let nc = std.text.join(
+        [
+            "O4001",
+            "G21 G17 G40 G49 G80 G90 G94",
+            "G52 X0. Y0. Z0.",
+            "G54",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S6000 M03",
+            "G00 X0. Y0.",
+            "G00 G43 H01 Z25.",
+            "G01 X${std.text.fmt_f64_fixed(bad_x, 3)} Y10. Z-2. F500.",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "G52 X0. Y0. Z0.",
+            "M30",
+        ],
+        "\n",
+    )
+
+    let rep = verify_mill3_gcode(plan, make_nc_map(nc), VerifyControllerConfig.mitsubishi_m80())
+    assert !rep.ok()
+    assert has_code_and_rule(rep, "CNC-GC04", "gcode_motion_mismatch")
+}
+
+test "property (std.Tape): injected safety defects always block certification" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let defect_kind = t.pick(7)
+    let base_plan = basic_linear_arc_plan()
+
+    let (nc, cfg) = if defect_kind == 0 {
+        // Missing G43
+        (basic_valid_m80_nc().replace("G00 G43 H01 Z25.", "G00 Z25."), VerifyControllerConfig.mitsubishi_m80())
+    } else if defect_kind == 1 {
+        // Missing M05 before M30
+        (basic_valid_m80_nc().replace("M05\n", ""), VerifyControllerConfig.mitsubishi_m80())
+    } else if defect_kind == 2 {
+        // Leading % on Mitsubishi M80
+        ("%\n${basic_valid_m80_nc()}", VerifyControllerConfig.mitsubishi_m80())
+    } else if defect_kind == 3 {
+        // Missing G52 X0. Y0. Z0. on Mitsubishi M80
+        (basic_valid_m80_nc().replace("G52 X0. Y0. Z0.\n", ""), VerifyControllerConfig.mitsubishi_m80())
+    } else if defect_kind == 4 {
+        // Missing M30
+        (basic_valid_m80_nc().replace("M30", "(NO END)"), VerifyControllerConfig.mitsubishi_m80())
+    } else if defect_kind == 5 {
+        // Active G187 P2 left on into M30 on Haas
+        let haas_bad = basic_valid_m80_nc().replace("G00 Z2.", "G187 P2\nG00 Z2.")
+        (haas_bad, VerifyControllerConfig.haas_vf2())
+    } else {
+        // Active M83 Haas air left on into M30 (missing M84)
+        let haas_air = basic_valid_m80_nc().replace("M08", "M83")
+        (haas_air, VerifyControllerConfig.haas_vf2ss())
+    }
+
+    let unverified = clearnc_core.ir.UnverifiedPlan.wrap(base_plan)
+    let sm = clearnc_core.ir.SourceMap { program_name: "defect_prop", controller: cfg.dialect.clone() }
+    let rejected = try {
+        let _ = certify_mill3_plan(move unverified, cfg.dialect, make_nc_map(nc), sm, cfg)?
+        false
+    } catch {
+        clearnc_core.ir.VerificationFailed { report, .. } => !report.ok()
+    }
+    assert rejected
+}

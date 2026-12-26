@@ -1,0 +1,888 @@
+/// Lightweight zero-dependency HTTP/1.1 Studio server (`clearnc-blood serve`).
+///
+/// Serves static Studio assets from `web_dir` with path-traversal protection and exposes:
+/// - `GET  /api/health`
+/// - `GET  /api/schema`
+/// - `GET  /api/machines`
+/// - `GET  /api/examples`
+/// - `POST /api/validate`
+/// - `POST /api/compile`
+/// - `POST /api/simulate`
+/// - `POST /api/certify`
+/// - `POST /api/verify-nc`
+/// - `POST /api/setup-card`
+/// with permissive CORS headers and `OPTIONS` preflight support.
+namespace clearnc_cli.serve
+
+const MAX_HEADER_BYTES: u64 = 65536
+const MAX_BODY_BYTES: u64 = 4194304
+
+/// Incoming HTTP/1.1 request passed to `handle_http_request`.
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub body: str = "",
+}
+
+/// Static web-asset and example-program directories for `handle_http_request`.
+@derive(Eq, Show)
+pub struct ServerDirs {
+    pub web_dir: str,
+    pub examples_dir: str,
+}
+
+/// Structured HTTP response returned by `handle_http_request`.
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u64,
+    pub content_type: str,
+    pub body: str,
+}
+
+priv fn reason_phrase(status: u64) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
+    }
+}
+
+priv fn json_response(status: u64, body: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        content_type: "application/json; charset=utf-8",
+        body: body.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ApiErrorPayload {
+    error: str,
+}
+
+priv fn error_response(status: u64, msg: str) -> HttpResponse {
+    let payload = ApiErrorPayload { error: msg.clone() }
+    json_response(status, std.json.encode(payload))
+}
+
+priv fn no_content_response() -> HttpResponse {
+    HttpResponse {
+        status: 204,
+        content_type: "text/plain; charset=utf-8",
+        body: "",
+    }
+}
+
+/// Serializes an `HttpResponse` into an HTTP/1.1 wire payload with CORS headers.
+pub fn HttpResponse.to_wire_bytes(resp: HttpResponse) -> std.bytes.Bytes {
+    let reason = reason_phrase(resp.status)
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 384)
+    out.push_str("HTTP/1.1 ${resp.status} ${reason}\r\n")
+    out.push_str("Content-Type: ${resp.content_type}\r\n")
+    out.push_str("Content-Length: ${resp.body.len()}\r\n")
+    out.push_str("Access-Control-Allow-Origin: *\r\n")
+    out.push_str("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
+    out.push_str("Access-Control-Allow-Headers: Content-Type, Authorization\r\n")
+    out.push_str("Access-Control-Expose-Headers: X-ClearNC-Server\r\n")
+    out.push_str("Access-Control-Max-Age: 86400\r\n")
+    out.push_str("X-ClearNC-Server: 1\r\n")
+    out.push_str("Cache-Control: no-cache\r\n")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(resp.body)
+    out
+}
+
+// ============================================================================
+// API Request / Response Payloads
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+priv struct HealthPayload {
+    ok: bool,
+    service: str,
+    version: str,
+}
+
+/// One `.cnc` example discovered in `examples_dir` for `GET /api/examples`.
+@derive(Eq, Show, std.Json)
+pub struct ExampleEntry {
+    pub id: str,
+    pub name: str,
+    pub flavor: str,
+    pub filename: str,
+    pub source: str,
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct ValidateApiRequest {
+    source: str = "",
+    @std.Json(omit_empty: true)
+    controller: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ValidateApiResponse {
+    ok: bool,
+    controller: str,
+    machine_name: str,
+    @std.Json(omit_empty: true)
+    program_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    flavor: Option<str> = .None,
+    validation: clearnc_core.diagnostics.ValidationReport,
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct CompileApiRequest {
+    source: str = "",
+    @std.Json(omit_empty: true)
+    controller: Option<str> = .None,
+    optimize_tool_changes: bool = true,
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct CertifyApiRequest {
+    @std.Json(omit_empty: true)
+    source: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    gcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    flavor: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CertifyApiResponse {
+    ok: bool,
+    controller: str,
+    machine_name: str,
+    verdicts: Map<str, clearnc_core.certify.CertifyVerdict>,
+    @std.Json(omit_empty: true)
+    validation: Option<clearnc_core.diagnostics.ValidationReport> = .None,
+}
+
+@derive(Default, Eq, Show, std.Json)
+priv struct SetupCardApiRequest {
+    source: str = "",
+    @std.Json(omit_empty: true)
+    controller: Option<str> = .None,
+    format: str = "json",
+}
+
+// ============================================================================
+// Path Decoding, Path-Traversal Protection & Static File Serving
+// ============================================================================
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10)
+    }
+    .None
+}
+
+/// Percent-decodes an HTTP URL path component (`%20` -> `' '`, `%2e%2e` -> `".."`).
+pub fn percent_decode(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let b = input.byte(i)
+        if b == '%' && i + 2 < input.len() {
+            match (hex_nibble(input.byte(i + 1)), hex_nibble(input.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_query(raw_path: str) -> str {
+    for i in 0..raw_path.len() {
+        if raw_path.byte(i) == '?' {
+            let head: view str = raw_path[0..i]
+            return head.to_owned()
+        }
+    }
+    raw_path.clone()
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let slice: view str = s[0..end]
+    slice.to_owned()
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    let slice: view str = s[start..s.len()]
+    slice.to_owned()
+}
+
+/// Validates and normalizes a relative static-asset path, rejecting any NUL, backslash,
+/// drive prefix, or `.`/`..` traversal segment.
+priv fn safe_relative_asset_path(raw_path: str) -> Option<str> {
+    let decoded = percent_decode(raw_path)
+    for i in 0..decoded.len() {
+        let b = decoded.byte(i)
+        if b == 0 || b == '\\' || b == ':' {
+            return .None
+        }
+    }
+    let rel = trim_leading_slashes(decoded)
+    if rel.is_empty() {
+        return .Some("index.html")
+    }
+    let segments = rel.split("/")
+    let clean: Vec<str> = []
+    for seg in segments {
+        if seg.is_empty() {
+            continue
+        }
+        if seg == "." || seg == ".." {
+            return .None
+        }
+        clean.push(seg.clone())
+    }
+    if clean.is_empty() {
+        return .Some("index.html")
+    }
+    .Some(std.text.join(clean, "/"))
+}
+
+priv fn content_type_for_path(path: str) -> str {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".webmanifest") {
+        "application/manifest+json"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".txt") || lower.ends_with(".cnc") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+priv fn join_path(dir: str, leaf: str) -> str {
+    let base = trim_trailing_slashes(dir)
+    if base.is_empty() {
+        leaf.clone()
+    } else if base == "/" {
+        "/${leaf}"
+    } else {
+        "${base}/${leaf}"
+    }
+}
+
+priv fn serve_static(web_dir: str, raw_path: str) -> HttpResponse needs { std.sys.Fs } {
+    let .Some(rel_path) = safe_relative_asset_path(raw_path) else {
+        return error_response(403, "Path traversal denied")
+    }
+    let full = join_path(web_dir, rel_path)
+    // If real filesystem supports canonicalize/resolve, verify resolved target stays under root.
+    let resolved_root_opt = (try std.sys.Fs.resolve(web_dir)).ok()
+    let resolved_target_opt = (try std.sys.Fs.resolve(full)).ok()
+    match (resolved_root_opt, resolved_target_opt) {
+        (.Some(root), .Some(target)) => {
+            let root_norm = trim_trailing_slashes(root)
+            if target != root_norm && !target.starts_with("${root_norm}/") {
+                return error_response(403, "Path traversal denied")
+            }
+        }
+        _ => {}
+    }
+
+    let text_res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(full)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if text_res is .Some(body) {
+        return HttpResponse {
+            status: 200,
+            content_type: content_type_for_path(rel_path),
+            body,
+        }
+    }
+
+    // Try directory index fallback (`<full>/index.html`)
+    let index_path = join_path(full, "index.html")
+    let idx_res: Option<str> = try {
+        .Some(std.sys.Fs.read_text(index_path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None
+    }
+    if idx_res is .Some(body) {
+        return HttpResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body,
+        }
+    }
+
+    error_response(404, "Asset '${rel_path}' not found")
+}
+
+// ============================================================================
+// Examples Loader
+// ============================================================================
+
+priv fn sort_examples_by_id(mut list: Vec<ExampleEntry>) {
+    let n = list.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && list[j - 1].id > list[j].id {
+            let tmp = list[j - 1].clone()
+            list[j - 1] = list[j].clone()
+            list[j] = tmp
+            j -= 1
+        }
+    }
+}
+
+/// Scans `examples_dir` for `.cnc` programs and extracts their parsed `(name, flavor)`.
+pub fn load_examples(examples_dir: str) -> Vec<ExampleEntry> needs { std.sys.Fs } {
+    let dir_entries = (try std.sys.Fs.list(examples_dir)).ok() ?? []
+    let out: Vec<ExampleEntry> = []
+    for ent in dir_entries {
+        if !ent.name.ends_with(".cnc") || ent.name.len() <= 4 {
+            continue
+        }
+        let full = join_path(examples_dir, ent.name)
+        let source_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(full)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(source) = source_opt else { continue }
+        let id_view: view str = ent.name[0..ent.name.len() - 4]
+        let id = id_view.to_owned()
+        let (name, flavor): (str, str) = match (try clearnc_core.parser.parse(source)).ok() {
+            .Some(ast) => (ast.name.clone(), ast.flavor.clone()),
+            .None => (id.clone(), "unknown"),
+        }
+        out.push(ExampleEntry {
+            id,
+            name,
+            flavor,
+            filename: ent.name.clone(),
+            source,
+        })
+    }
+    sort_examples_by_id(mut out)
+    out
+}
+
+// ============================================================================
+// Raw G-Code Exact-Integer Certification Helper
+// ============================================================================
+
+priv fn certify_raw_gcode(
+    gcode: str,
+    controller: str,
+    flavor_override: Option<str>,
+) -> CertifyApiResponse {
+    let flavor = clearnc_core.gcode_verify_external.normalize_external_flavor(
+        flavor_override ?? "",
+        controller,
+    )
+    let verdict: clearnc_core.certify.CertifyVerdict = match flavor {
+        "lathe" => {
+            clearnc_core.certify.verify_lathe_safety_gate(
+                gcode,
+                clearnc_core.certify.LatheSafetyEnv {},
+            )
+        }
+        "mill_5axis" => {
+            let env = if controller.contains("tr160") {
+                clearnc_core.certify.Mill5SafetyEnv.haas_trunnion_ab()
+            } else {
+                clearnc_core.certify.Mill5SafetyEnv {}
+            }
+            clearnc_core.certify.verify_mill5_safety_gate(gcode, env)
+        }
+        "mill_turn" => {
+            clearnc_core.certify.verify_millturn_safety_gate(
+                gcode,
+                clearnc_core.certify.MillTurnSafetyEnv {},
+            )
+        }
+        _ => {
+            let dk: clearnc_core.certify.Mill3DialectKind = if controller.contains("mitsubishi") {
+                .MitsubishiM80
+            } else if controller.contains("haas") {
+                .HaasNgc
+            } else if controller.contains("fanuc") {
+                .FanucIso
+            } else if controller.contains("siemens") {
+                .Siemens840d
+            } else {
+                .IsoGeneric
+            }
+            let env = clearnc_core.certify.Mill3SafetyEnv { dialect: dk }
+            clearnc_core.certify.verify_mill3_safety_gate(gcode, env)
+        }
+    }
+    let ok = verdict.certified
+    let verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new()
+    verdicts.insert("setup_1", verdict)
+    CertifyApiResponse {
+        ok,
+        controller: controller.clone(),
+        machine_name: controller.clone(),
+        verdicts,
+        validation: .None,
+    }
+}
+
+priv fn trim_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// HTTP Request Router
+// ============================================================================
+
+/// Pure-service Studio HTTP router (`GET`/`POST`/`OPTIONS`) testable deterministically via `MemFs`.
+pub fn handle_http_request(
+    http_req: HttpRequest,
+    dirs: ServerDirs,
+) -> HttpResponse
+needs { std.sys.Fs, clearnc_core.machines.MachineRegistry } {
+    let m = std.text.ascii_upper_str(http_req.method.trim())
+    if m == "OPTIONS" {
+        return no_content_response()
+    }
+
+    let clean_path = strip_query(http_req.path)
+    let body = http_req.body
+    let web_dir = dirs.web_dir
+    let examples_dir = dirs.examples_dir
+
+    if m == "GET" && clean_path == "/api/health" {
+        let h = HealthPayload { ok: true, service: "clearnc-blood", version: "0.1.0" }
+        return json_response(200, std.json.encode(h))
+    }
+
+    if m == "GET" && clean_path == "/api/schema" {
+        let schema = clearnc_core.schema.build_schema_with_registry()
+        return json_response(200, std.json.encode(schema))
+    }
+
+    if m == "GET" && clean_path == "/api/machines" {
+        let machines = clearnc_core.machines.MachineRegistry.all_machines()
+        return json_response(200, std.json.encode(machines))
+    }
+
+    if m == "GET" && clean_path == "/api/examples" {
+        let examples = load_examples(examples_dir)
+        return json_response(200, std.json.encode(examples))
+    }
+
+    if m == "POST" && clean_path == "/api/validate" {
+        let req_opt = (try std.json.decode<ValidateApiRequest>(body)).ok()
+        let .Some(req) = req_opt else {
+            return error_response(400, "Invalid JSON body for /api/validate")
+        }
+        let ctrl = trim_opt_str(req.controller)
+        let (report, ctrl_id, machine_name) =
+            clearnc_core.pipeline.validate_program_full(req.source, ctrl)
+        let (prog_name, flavor): (Option<str>, Option<str>) =
+            match (try clearnc_core.parser.parse(req.source)).ok() {
+                .Some(ast) => (.Some(ast.name.clone()), .Some(ast.flavor.clone())),
+                .None => (.None, .None),
+            }
+        let resp = ValidateApiResponse {
+            ok: report.ok(),
+            controller: ctrl_id,
+            machine_name,
+            program_name: prog_name,
+            flavor,
+            validation: report,
+        }
+        return json_response(200, std.json.encode(resp))
+    }
+
+    if m == "POST" && (clean_path == "/api/compile" || clean_path == "/api/simulate") {
+        let req_opt = (try std.json.decode<CompileApiRequest>(body)).ok()
+        let .Some(req) = req_opt else {
+            return error_response(400, "Invalid JSON body for ${clean_path}")
+        }
+        let ctrl = trim_opt_str(req.controller)
+        let res = clearnc_core.pipeline.compile_program_full(
+            req.source,
+            ctrl,
+            req.optimize_tool_changes,
+        )
+        return json_response(200, std.json.encode(res))
+    }
+
+    if m == "POST" && clean_path == "/api/certify" {
+        let req_opt = (try std.json.decode<CertifyApiRequest>(body)).ok()
+        let .Some(req) = req_opt else {
+            return error_response(400, "Invalid JSON body for /api/certify")
+        }
+        if req.source is .Some(src) {
+            if !src.trim().is_empty() {
+                let ctrl = trim_opt_str(req.controller)
+                let res = clearnc_core.pipeline.compile_program_full(src, ctrl, true)
+                let resp = CertifyApiResponse {
+                    ok: res.ok,
+                    controller: res.controller,
+                    machine_name: res.machine_name,
+                    verdicts: res.certify_verdicts,
+                    validation: .Some(res.validation),
+                }
+                return json_response(200, std.json.encode(resp))
+            }
+        }
+        if req.gcode is .Some(nc) {
+            if !nc.trim().is_empty() {
+                let ctrl = trim_opt_str(req.controller) ?? "mitsubishi_m80"
+                let resp = certify_raw_gcode(nc, ctrl, req.flavor)
+                return json_response(200, std.json.encode(resp))
+            }
+        }
+        return error_response(400, "POST /api/certify requires either 'source' or 'gcode'")
+    }
+
+    if m == "POST" && clean_path == "/api/verify-nc" {
+        let req_opt = (try std.json.decode<clearnc_core.gcode_verify_external.ExternalNcVerifyRequest>(body)).ok()
+        let .Some(req) = req_opt else {
+            return error_response(400, "Invalid JSON body for /api/verify-nc")
+        }
+        let report = clearnc_core.gcode_verify_external.verify_external_nc(req)
+        return json_response(200, std.json.encode(report))
+    }
+
+    if m == "POST" && clean_path == "/api/setup-card" {
+        let req_opt = (try std.json.decode<SetupCardApiRequest>(body)).ok()
+        let .Some(req) = req_opt else {
+            return error_response(400, "Invalid JSON body for /api/setup-card")
+        }
+        let ctrl = trim_opt_str(req.controller)
+        let res = clearnc_core.pipeline.compile_program_full(req.source, ctrl, true)
+        let .Some(card) = res.setup_card else {
+            return json_response(400, std.json.encode(res.validation))
+        }
+        let fmt = std.text.ascii_lower_str(req.format.trim())
+        if fmt == "md" || fmt == "markdown" {
+            return HttpResponse {
+                status: 200,
+                content_type: "text/markdown; charset=utf-8",
+                body: clearnc_core.setup_card.render_setup_card_markdown(card),
+            }
+        }
+        if fmt == "text" || fmt == "txt" {
+            return HttpResponse {
+                status: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: clearnc_core.setup_card.render_setup_card_text(card),
+            }
+        }
+        return json_response(200, clearnc_core.setup_card.render_setup_card_json(card))
+    }
+
+    if (m == "GET" || m == "POST") && clean_path.starts_with("/api/") {
+        return error_response(404, "Unknown API endpoint '${clean_path}'")
+    }
+
+    if m == "GET" {
+        return serve_static(web_dir, clean_path)
+    }
+
+    error_response(405, "Unsupported method '${m}'")
+}
+
+// ============================================================================
+// HTTP/1.1 Wire Framing & TCP Server (`std.sys.Net`)
+// ============================================================================
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 {
+        return .None
+    }
+    let limit = buf.len() - 3
+    for i in 0..limit {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv struct ParsedHeaders {
+    method: str,
+    path: str,
+    content_length: u64,
+    expect_continue: bool,
+}
+
+priv fn str_to_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn parse_headers_block(header_str: str) -> Option<ParsedHeaders> {
+    let lines = header_str.split("\r\n")
+    if lines.is_empty() {
+        return .None
+    }
+    let req_parts = std.text.split_whitespace(lines[0])
+    if req_parts.len() < 2 {
+        return .None
+    }
+    let method = std.text.ascii_upper_str(req_parts[0])
+    let path = req_parts[1].clone()
+    let content_length: u64 = 0
+    let expect_continue = false
+
+    for idx in 1..lines.len() {
+        let ln = lines[idx]
+        if (try std.text.split_once(ln, ":")).ok() is .Some(pair) {
+            let key = std.text.ascii_lower_str(pair.before.trim())
+            let val = pair.after.trim()
+            if key == "content-length" {
+                content_length = (try std.num.parse_u64(val)).ok() ?? 0
+            } else if key == "expect" && std.text.eq_ignore_ascii_case(val, "100-continue") {
+                expect_continue = true
+            }
+        }
+    }
+
+    .Some(ParsedHeaders { method, path, content_length, expect_continue })
+}
+
+/// Parses a complete raw HTTP/1.1 request string into `(method, path, body)`.
+priv fn parse_http_request(raw: str) -> Option<(str, str, str)> {
+    let bytes = str_to_bytes(raw)
+    let .Some(hdr_end) = find_header_end(bytes.view_of()) else {
+        return .None
+    }
+    let hdr_view: view str = raw[0..hdr_end]
+    let .Some(hdrs) = parse_headers_block(hdr_view.to_owned()) else {
+        return .None
+    }
+    let body_start = hdr_end + 4
+    let body = if body_start < raw.len() {
+        let avail = raw.len() - body_start
+        let take = if hdrs.content_length > 0 && hdrs.content_length < avail {
+            hdrs.content_length
+        } else {
+            avail
+        }
+        let body_view: view str = raw[body_start..body_start + take]
+        body_view.to_owned()
+    } else {
+        ""
+    }
+    .Some((hdrs.method, hdrs.path, body))
+}
+
+priv fn send_bytes_logged(
+    conn: std.os.Fd,
+    bytes: [u8],
+    context: str,
+) needs { std.sys.Net, std.sys.Stdio } {
+    try {
+        std.sys.Net.send(conn, bytes)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clearnc-blood serve: ${context} send error")
+        }
+    }
+}
+
+priv fn send_response(
+    conn: std.os.Fd,
+    resp: HttpResponse,
+) needs { std.sys.Net, std.sys.Stdio } {
+    let wire = resp.to_wire_bytes()
+    send_bytes_logged(conn, wire.view_of(), "response")
+}
+
+priv fn handle_connection(
+    move conn: std.os.Fd,
+    dirs: ServerDirs,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, clearnc_core.machines.MachineRegistry } {
+    defer std.sys.Net.close_quiet(move conn)
+
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end_opt: Option<u64> = .None
+    while hdr_end_opt.is_none() {
+        if buf.len() > MAX_HEADER_BYTES {
+            send_response(conn, error_response(400, "HTTP headers too large"))
+            return
+        }
+        let got_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(conn, mut buf, 4096)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(got) = got_res else { return }
+        if got == 0 {
+            if buf.is_empty() {
+                return
+            }
+            break
+        }
+        hdr_end_opt = find_header_end(buf.view_of())
+    }
+
+    let .Some(hdr_end) = hdr_end_opt else {
+        send_response(conn, error_response(400, "Incomplete HTTP headers"))
+        return
+    }
+
+    let hdr_bytes = std.bytes.Bytes.with_capacity(hdr_end)
+    let bv = buf.view_of()
+    for i in 0..hdr_end {
+        hdr_bytes.push_byte(bv[i])
+    }
+    let hdr_str = hdr_bytes.to_str() ?? ""
+    let .Some(hdrs) = parse_headers_block(hdr_str) else {
+        send_response(conn, error_response(400, "Malformed HTTP request line"))
+        return
+    }
+
+    if hdrs.content_length > MAX_BODY_BYTES {
+        send_response(conn, error_response(413, "Request body exceeds 4 MiB limit"))
+        return
+    }
+
+    if hdrs.expect_continue {
+        let cont = str_to_bytes("HTTP/1.1 100 Continue\r\n\r\n")
+        send_bytes_logged(conn, cont.view_of(), "100-continue")
+    }
+
+    let body_start = hdr_end + 4
+    let target_len = body_start + hdrs.content_length
+    while buf.len() < target_len {
+        let rem = target_len - buf.len()
+        let chunk = if rem < 16384 { rem } else { 16384 }
+        let got_res: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(conn, mut buf, chunk)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(got) = got_res else { break }
+        if got == 0 {
+            break
+        }
+    }
+
+    let body_bytes = std.bytes.Bytes.with_capacity(hdrs.content_length)
+    let final_view = buf.view_of()
+    let avail_end = if target_len < final_view.len() { target_len } else { final_view.len() }
+    if body_start < avail_end {
+        for i in body_start..avail_end {
+            body_bytes.push_byte(final_view[i])
+        }
+    }
+    let body_str = body_bytes.to_str() ?? ""
+
+    let req = HttpRequest { method: hdrs.method, path: hdrs.path, body: body_str }
+    let resp = handle_http_request(req, dirs)
+    send_response(conn, resp)
+}
+
+/// Starts the blocking HTTP/1.1 ClearNC Studio server on `127.0.0.1:<port>`.
+pub fn run_server(
+    port: u16,
+    web_dir: str,
+    examples_dir: str,
+) -> u8
+needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, clearnc_core.machines.MachineRegistry } {
+    let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener_res: Option<std.os.Fd> = try {
+        .Some(std.sys.Net.listen(addr, std.sys.ListenOptions {})?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(listener) = listener_res else {
+        std.sys.Stdio.eprintln("clearnc-blood serve: failed to bind 127.0.0.1:${port}")
+        return 1
+    }
+    defer std.sys.Net.close_quiet(move listener)
+
+    let actual_port = (try std.sys.Net.local_port(listener)).ok() ?? port
+    let banner = "ClearNC Blood Studio listening on http://127.0.0.1:${actual_port} (web: ${web_dir}, examples: ${examples_dir})\n"
+    let banner_bytes = str_to_bytes(banner)
+    try {
+        std.sys.Stdio.write_out(banner_bytes.view_of())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("clearnc-blood serve: stdout banner write failed")
+        }
+    }
+
+    let dirs = ServerDirs {
+        web_dir: web_dir.clone(),
+        examples_dir: examples_dir.clone(),
+    }
+    let consecutive_errs: u64 = 0
+    loop {
+        let conn_res: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept(listener)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        let .Some(conn) = conn_res else {
+            std.sys.Stdio.eprintln("clearnc-blood serve: accept error")
+            consecutive_errs += 1
+            if consecutive_errs >= 32 {
+                return 1
+            }
+            continue
+        }
+        consecutive_errs = 0
+        handle_connection(move conn, dirs)
+    }
+    0
+}

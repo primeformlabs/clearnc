@@ -1,0 +1,140 @@
+/// Tests for `clearnc_core.sanitize` (`CNC-GC12` sanitizer & hardware-compliance auditor).
+namespace clearnc_core.sanitize
+
+test "sanitize_comment_body transliterates CAD unicode and strips unsafe symbols" {
+    let raw = "Bore Ø10.5 — ±0.02 @ 45° → ≥8.0 ≤12.0 [ROUGH] (nested) | A & B; 2×3! %#$\\\""
+    let clean = sanitize_comment_body(raw, .MitsubishiM80)
+    assert std.text.is_ascii(clean)
+    assert clean.contains("DIA 10.5")
+    assert clean.contains("+-0.02")
+    assert clean.contains("45 DEG")
+    assert clean.contains("TO")
+    assert clean.contains("MIN 8.0")
+    assert clean.contains("MAX 12.0")
+    assert clean.contains("ROUGH")
+    assert clean.contains("NESTED")
+    assert clean.contains("A AND B, 2X3")
+    for i in 0..clean.len() {
+        let cp: u32 = clean.byte(i).to_u32()
+        assert !is_forbidden_iso_comment_char(cp)
+    }
+}
+
+test "sanitize_line_in_place preserves macro B, Siemens, Okuma, and ASCII arrow rewrites" {
+    let m80 = sanitize_line_in_place(
+        "#3006=1 (JOG PROBE OVER BORE (Ø10.0) ±0.05 | [CHECK])",
+        .MitsubishiM80,
+    )
+    assert m80.starts_with("#3006=1 (")
+    assert m80.len() <= 72
+    assert audit_gcode_controller_compliance(m80, .MitsubishiM80).is_empty()
+
+    let macro_expr = sanitize_line_in_place(
+        "#101=[#111+#113]/2. (MIDPOINT (X))",
+        .MitsubishiM80,
+    )
+    assert macro_expr == "#101=[#111+#113]/2. (MIDPOINT X)"
+    assert audit_gcode_controller_compliance(macro_expr, .MitsubishiM80).is_empty()
+
+    let arrows = sanitize_line_in_place("(a -> b >= 10 <= 20)", .FanucIso)
+    assert arrows == "(A TO B MIN 10 MAX 20)"
+    assert audit_gcode_controller_compliance(arrows, .FanucIso).is_empty()
+
+    let okuma = sanitize_line_in_place("$$PART_S1.MIN%", .OkumaOsp)
+    assert okuma == "$$PART_S1.MIN%"
+    assert audit_gcode_controller_compliance(okuma, .OkumaOsp).is_empty()
+
+    let siemens = sanitize_line_in_place(
+        "CYCLE800(1,\"TABLE\",100000,57,0.,0.,0.,0.,45.,0.,0.,0.,0.,-1,100,1) ; TILT 45°",
+        .Siemens840d,
+    )
+    assert siemens.starts_with("CYCLE800(1,\"TABLE\"")
+    assert siemens.contains("; TILT 45 DEG")
+    assert audit_gcode_controller_compliance(siemens, .Siemens840d).is_empty()
+}
+
+test "sanitize_lines_in_place preserves exact 1:1 line count and passes audit" {
+    let lines: Vec<str> = [
+        "O1001 (TEST (NESTED) Ø12)",
+        "G21 G17 G40 G49 G80 G90 G94",
+        "(VERY LONG COMMENT LINE THAT EXCEEDS SEVENTY TWO CHARACTERS ON MITSUBISHI M80 CONTROLLERS AND MUST BE TRUNCATED SAFELY)",
+        "(UNCLOSED COMMENT",
+        "G00 X10.) Y20.",
+        "M30",
+    ]
+    let before_len = lines.len()
+    sanitize_lines_in_place(mut lines, .MitsubishiM80)
+    assert lines.len() == before_len
+    let joined = std.text.join(lines, "\n")
+    let issues = audit_gcode_controller_compliance(joined, .MitsubishiM80)
+    assert issues.is_empty()
+}
+
+test "audit_gcode_controller_compliance catches all CNC-GC12 violations" {
+    let broken_lines: Vec<str> = [
+        "(STEP 1: POCKET (NESTED PAREN))",
+        "(BORE Ø10 — ±0.05)",
+        "(ROUGH [MACRO BRACKETS] | PIPE)",
+        "(THIS COMMENT LINE IS WAY TOO LONG FOR MITSUBISHI M80 SCREEN SCROLLING AND EXCEEDS 72 CHARACTERS BY A LOT)",
+        "(UNCLOSED PAREN",
+        "G00 X10.) Y20.",
+        "G00\tX10.",
+    ]
+    let broken = std.text.join(broken_lines, "\n")
+    let issues = audit_gcode_controller_compliance(broken, .MitsubishiM80)
+
+    let saw_nested = false
+    let saw_non_ascii = false
+    let saw_forbidden = false
+    let saw_too_long = false
+    let saw_unclosed = false
+    let saw_stray_close = false
+    let saw_ctrl = false
+    for iss in issues {
+        if iss.line == 1 && iss.kind == .NestedParenthesis { saw_nested = true }
+        if iss.line == 2 && iss.kind == .NonAsciiByte { saw_non_ascii = true }
+        if iss.line == 3 && iss.kind == .ForbiddenCommentSymbol { saw_forbidden = true }
+        if iss.line == 4 && iss.kind == .CommentLineTooLong { saw_too_long = true }
+        if iss.line == 5 && iss.kind == .UnbalancedParenthesis { saw_unclosed = true }
+        if iss.line == 6 && iss.kind == .UnbalancedParenthesis { saw_stray_close = true }
+        if iss.line == 7 && iss.kind == .ControlCharacter { saw_ctrl = true }
+    }
+    assert saw_nested
+    assert saw_non_ascii
+    assert saw_forbidden
+    assert saw_too_long
+    assert saw_unclosed
+    assert saw_stray_close
+    assert saw_ctrl
+}
+
+test "wrap_comment_lines respects controller length limits" {
+    let long = "STEP 1: VERY LONG PROGRAM DESCRIPTION WITH Ø12.5 BORE — ±0.02 TOLERANCE → FINISH AT 45° [VERIFIED] | CHECK CLAMPS AND DATUM"
+    let m80_lines = wrap_comment_lines(long, .MitsubishiM80)
+    assert m80_lines.len() >= 2
+    for l in m80_lines {
+        assert l.len() <= 72
+        assert audit_gcode_controller_compliance(l, .MitsubishiM80).is_empty()
+    }
+
+    let s840_lines = wrap_comment_lines(long, .Siemens840d)
+    for l in s840_lines {
+        assert l.len() <= 100
+        assert audit_gcode_controller_compliance(l, .Siemens840d).is_empty()
+    }
+}
+
+test "normalize_gcode_crlf and sanitize_controller_filename" {
+    let lf = "%\nO1001\nG90 G17 G40 G49 G80\nM30\n%"
+    let crlf = normalize_gcode_crlf(lf)
+    assert crlf == "%\r\nO1001\r\nG90 G17 G40 G49 G80\r\nM30\r\n%\r\n"
+    assert normalize_gcode_crlf(crlf) == crlf
+    assert normalize_gcode_crlf("") == ""
+
+    let nasty = "mocha01 outer (4 edges) Ø12 — v2!.cnc"
+    assert sanitize_controller_filename(nasty, .MitsubishiM80, .None, ".nc") == "MOCHA01_OUTER_4_EDGES_12_V2.NC"
+    assert sanitize_controller_filename(nasty, .HaasNgc, .Some("_op2"), ".nc") == "MOCHA01_OUTER_4_EDGES_12_V2_OP2.NC"
+    assert sanitize_controller_filename("12mm_part-test.cnc", .Siemens840d, .None, ".mpf") == "P_12MM_PART_TEST.MPF"
+    assert sanitize_controller_filename("12mm_part-test.cnc", .OkumaOsp, .None, ".min") == "P12MMPARTTEST.MIN"
+    assert sanitize_controller_filename("  --- () Ø !!! .cnc", .MitsubishiM80, .None, ".nc") == "PROGRAM.NC"
+}

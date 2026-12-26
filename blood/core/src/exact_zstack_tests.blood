@@ -1,0 +1,56 @@
+namespace clearnc_core.exact_zstack
+
+test "ExactZStack pocket subtraction, watertight mesh volume, and 180-deg Op2 flip" {
+    // 100 x 60 x 20 mm block = 120,000 mm^3
+    let stack = ExactZStack.from_block(-50.0, 50.0, -30.0, 30.0, -20.0, 0.0)
+    assert (stack.total_volume_mm3() - 120000.0).abs() < 1e-2
+
+    // Carve 40 x 20 x 10 mm pocket from Z=0 down to Z=-10mm -> removes 8,000 mm^3 -> 112,000 mm^3
+    let pocket = clearnc_core.exact_geom2d.rect_region(-20.0, -10.0, 20.0, 10.0)
+    stack.subtract_region(pocket, -10.0, 0.0, 1u8)
+    assert stack.slabs.len() == 2
+    assert (stack.total_volume_mm3() - 112000.0).abs() < 1e-1
+
+    // Convert single slab and multi-slab to ExactMesh and verify signed volume matches exact!
+    let mesh = stack.to_mesh()
+    let rep = check_mesh_integrity(mesh)
+    assert rep.triangle_count > 12
+    assert rep.degenerate_triangles == 0
+    assert (rep.signed_volume_mm3 - 112000.0).abs() < 1.0
+
+    // Single block mesh must be 100% watertight (0 open edges, 0 non-manifold edges)
+    let single = ExactZStack.from_block(0.0, 20.0, 0.0, 10.0, 0.0, 5.0)
+    let smesh = single.to_mesh()
+    let srep = check_mesh_integrity(smesh)
+    assert srep.is_watertight
+    assert (srep.signed_volume_mm3 - 1000.0).abs() < 1e-2
+
+    // Op 2 180-degree flip preserves total volume
+    stack.flip_180(.AboutX, 0.0)
+    assert (stack.total_volume_mm3() - 112000.0).abs() < 1e-1
+}
+
+test "ExactZStack flat cut move, drill hole, and ExactLatheProfile volume" {
+    let stack = ExactZStack.from_block(-30.0, 30.0, -30.0, 30.0, -15.0, 0.0)
+    let v0 = stack.total_volume_mm3()
+    stack.apply_flat_cut(FlatCutMove {
+        kind: .Linear,
+        x0_mm: -10.0,
+        y0_mm: 0.0,
+        x1_mm: 10.0,
+        y1_mm: 0.0,
+        z_bot_mm: -5.0,
+        z_top_mm: 1.0,
+        tool_rad_mm: 4.0,
+        tag: 1u8,
+    })
+    assert stack.total_volume_mm3() < v0 - 1000.0
+
+    stack.apply_drill_hole(0.0, 15.0, 6.0, 0.0, -10.0, 118.0)
+    assert stack.drill_cones.len() == 1
+    assert stack.drill_cones[0].z_tip_mm < -10.0
+
+    let bar = ExactLatheProfile.from_bar(20.0, -50.0, 0.0)
+    let expected_vol = std.f64.PI * 100.0 * 50.0
+    assert (bar.volume_mm3() - expected_vol).abs() < 1e-3
+}

@@ -1,0 +1,1604 @@
+/// Native Helical Thread Milling engine for ClearNC.
+///
+/// Provides ISO Metric and Unified Inch (UNC/UNF) thread geometry parsing,
+/// single-point & multi-form helical G02/G03 toolpath synthesis with exact
+/// inverse-radius concave/convex feedrate scaling, tangential lead-in/lead-out
+/// with G41/G42/G40 cutter radius compensation, multi-pass radial infeed +
+/// spring pass, static safety validation, and process-health physics helpers.
+namespace clearnc_core.thread_mill
+
+/// Milling cutter radius compensation mode (`cam`, `wear`, `controller`).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum MillCompMode {
+    Cam,
+    Wear,
+    Controller,
+}
+
+pub fn MillCompMode.as_str(m: MillCompMode) -> str {
+    match m {
+        .Cam => "cam",
+        .Wear => "wear",
+        .Controller => "controller",
+    }
+}
+
+/// Parse an optional `comp_mode` field value into `Option<MillCompMode>`.
+pub fn parse_mill_comp_mode(val: Option<clearnc_core.ir.EvalVal>) -> Result<Option<MillCompMode>, str> {
+    let .Some(v) = val else {
+        return .Ok(.None)
+    }
+    let .Some(raw) = v.as_str() else {
+        return .Err("<non-string>")
+    }
+    let norm = std.text.ascii_lower_str(raw.trim()).replace("-", "_")
+    match norm {
+        "cam" | "computer" | "g40" => .Ok(.Some(.Cam)),
+        "wear" => .Ok(.Some(.Wear)),
+        "controller" | "control" | "crc" => .Ok(.Some(.Controller)),
+        _ => .Err(raw),
+    }
+}
+
+/// Resolve effective `MillCompMode` from op `comp_mode` field or fallback tool `comp_mode` field.
+pub fn resolve_mill_comp_mode(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> MillCompMode {
+    if parse_mill_comp_mode(op.fields.get_cloned("comp_mode")) is .Ok(.Some(m)) {
+        return m
+    }
+    if parse_mill_comp_mode(tool.get_cloned("comp_mode")) is .Ok(.Some(m)) {
+        return m
+    }
+    .Cam
+}
+
+/// Thread placement side relative to the feature axis.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadSide {
+    Inside,
+    Outside,
+}
+
+pub fn ThreadSide.as_str(s: ThreadSide) -> str {
+    match s {
+        .Inside => "inside",
+        .Outside => "outside",
+    }
+}
+
+/// Thread helix handedness.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadHand {
+    Right,
+    Left,
+}
+
+pub fn ThreadHand.as_str(h: ThreadHand) -> str {
+    match h {
+        .Right => "right",
+        .Left => "left",
+    }
+}
+
+/// Milling cut direction (climb vs conventional).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ThreadCutDirection {
+    Climb,
+    Conventional,
+}
+
+pub fn ThreadCutDirection.as_str(d: ThreadCutDirection) -> str {
+    match d {
+        .Climb => "climb",
+        .Conventional => "conventional",
+    }
+}
+
+/// Complete ISO 68-1 / ASME B1.1 thread geometry derived from a designation string.
+@derive(Eq, Show, std.Json)
+pub struct ThreadMillSpec {
+    pub designation: str,
+    pub major_dia_mm: f64,
+    pub pitch_mm: f64,
+    pub pitch_dia_mm: f64,
+    pub minor_dia_internal_mm: f64,
+    pub minor_dia_external_mm: f64,
+    pub radial_depth_internal_mm: f64,
+    pub radial_depth_external_mm: f64,
+    pub pilot_min_mm: f64,
+    pub pilot_max_mm: f64,
+}
+
+/// Resolved helical kinematics for a `(side, hand, direction)` combination under M03 (CW spindle).
+@derive(Eq, Show, std.Json)
+pub struct ThreadKinematics {
+    /// True for CCW (`G03`), false for CW (`G02`) on the main helical turns.
+    pub is_ccw: bool,
+    /// True when Z advances upward (`+Z`, bottom-up); false when Z advances downward (`-Z`, top-down).
+    pub bottom_up: bool,
+    /// Cutter radius compensation code (`"G41"` for climb, `"G42"` for conventional).
+    pub crc_code: str,
+    /// ClearNC `Move.kind` for the main helical orbit (`"arc_ccw"` or `"arc_cw"`).
+    pub main_arc_kind: str,
+    /// ClearNC `Move.kind` for the tangential lead-in / lead-out arcs.
+    pub lead_arc_kind: str,
+}
+
+/// Summary of thread-milling cutting engagement for Process Health physics.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ThreadMillPhysics {
+    pub ap_mm: f64,
+    pub ae_mm: f64,
+    pub effective_neck_dia_mm: f64,
+    pub centerline_feed_scale: f64,
+    pub passes: u64,
+    pub turns_per_pass: u64,
+    pub teeth: u64,
+}
+
+priv fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+priv fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn fmt_f2(v: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(v, 2)
+}
+
+priv fn fmt_f3(v: f64) -> str {
+    std.text.fmt_f64_fixed_ties_even(v, 3)
+}
+
+priv fn q_val(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    dims: [clearnc_core.units.Dimension],
+) -> Option<f64> {
+    let .Some(val) = fields.get_view(key) else { return .None }
+    let .Some(q) = val.as_qty() else { return .None }
+    if dims.len() == 0 {
+        return .Some(q.value)
+    }
+    for d in dims {
+        if q.dimension == d {
+            return .Some(q.value)
+        }
+    }
+    .None
+}
+
+priv fn first_whitespace_token(s: str) -> str {
+    let trimmed = s.trim()
+    let end: u64 = 0
+    while end < trimmed.len() {
+        let b = trimmed.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            break
+        }
+        end += 1
+    }
+    let tok: view str = trimmed[0..end]
+    tok.to_owned()
+}
+
+priv fn split_once_byte(s: str, sep: u8) -> Option<(str, str)> {
+    let pos_opt: Option<u64> = for i in 0..s.len() {
+        if s.byte(i) == sep {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    let .Some(pos) = pos_opt else { return .None }
+    let left: view str = s[0..pos]
+    let right: view str = s[(pos + 1)..s.len()]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv fn split_head_before_dash(s: str) -> str {
+    match split_once_byte(s, '-') {
+        .Some((head, _)) => head,
+        .None => s.clone(),
+    }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    (try std.num.parse_f64(s.trim())).ok()
+}
+
+priv fn parse_i64_opt(s: str) -> Option<i64> {
+    (try std.num.parse_i64(s.trim())).ok()
+}
+
+priv const ISO_METRIC_COARSE_TABLE: [(f64, f64); 23] = [
+    (2.0, 0.4),
+    (2.5, 0.45),
+    (3.0, 0.5),
+    (3.5, 0.6),
+    (4.0, 0.7),
+    (5.0, 0.8),
+    (6.0, 1.0),
+    (7.0, 1.0),
+    (8.0, 1.25),
+    (10.0, 1.5),
+    (12.0, 1.75),
+    (14.0, 2.0),
+    (16.0, 2.0),
+    (18.0, 2.5),
+    (20.0, 2.5),
+    (22.0, 2.5),
+    (24.0, 3.0),
+    (27.0, 3.0),
+    (30.0, 3.5),
+    (33.0, 3.5),
+    (36.0, 4.0),
+    (42.0, 4.5),
+    (48.0, 5.0),
+]
+
+/// Standard ISO metric coarse pitch lookup for shorthand designations like `"M8"` or `"M10"`.
+priv fn iso_metric_coarse_pitch(dia_mm: f64) -> Option<f64> {
+    for entry in ISO_METRIC_COARSE_TABLE {
+        if (entry.0 - dia_mm).abs() < 0.02 {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+priv fn build_spec(designation: str, major_dia_mm: f64, pitch_mm: f64) -> Option<ThreadMillSpec> {
+    if !(major_dia_mm > 0.5 && pitch_mm > 0.05 && pitch_mm < major_dia_mm * 0.5) {
+        return .None
+    }
+    // 60-degree ISO 68-1 / ASME B1.1 fundamental triangle height H = (sqrt(3)/2) * P
+    let h = 0.866_025_403_784 * pitch_mm
+    let pitch_dia_mm = major_dia_mm - 0.75 * h
+    let minor_dia_internal_mm = major_dia_mm - 1.25 * h
+    let minor_dia_external_mm = major_dia_mm - (17.0 / 12.0) * h
+    let radial_depth_internal_mm = 0.625 * h
+    let radial_depth_external_mm = (17.0 / 24.0) * h
+    let td1 = (0.25 * std.f64.pow(pitch_mm, 0.7)).max(0.15)
+    .Some(ThreadMillSpec {
+        designation: designation.trim(),
+        major_dia_mm,
+        pitch_mm,
+        pitch_dia_mm,
+        minor_dia_internal_mm,
+        minor_dia_external_mm,
+        radial_depth_internal_mm,
+        radial_depth_external_mm,
+        pilot_min_mm: minor_dia_internal_mm - 0.05,
+        pilot_max_mm: minor_dia_internal_mm + td1 + 0.05,
+    })
+}
+
+/// Parse Unified Inch thread designations such as `"1/4-20 UNC"`, `"3/8-16"`, `"#10-32 UNF"`,
+/// `"10-24"`, or `"0.500-13 UNC"`.
+priv fn parse_unified_inch(spec: str) -> Option<(f64, f64)> {
+    let core = first_whitespace_token(spec)
+    if core.is_empty() { return .None }
+    let .Some((dia_part_raw, tpi_part_raw)) = split_once_byte(core, '-') else {
+        return .None
+    }
+    let tpi_end: u64 = 0
+    while tpi_end < tpi_part_raw.len() {
+        let b = tpi_part_raw.byte(tpi_end)
+        if (b >= '0' && b <= '9') || b == '.' {
+            tpi_end += 1
+        } else {
+            break
+        }
+    }
+    if tpi_end == 0 { return .None }
+    let tpi_digits: view str = tpi_part_raw[0..tpi_end]
+    let .Some(tpi) = parse_f64_opt(tpi_digits.to_owned()) else { return .None }
+    if tpi <= 0.0 { return .None }
+
+    let dia_part = dia_part_raw.trim()
+    if dia_part.is_empty() { return .None }
+
+    let major_in: f64 = if dia_part.byte(0) == '#' {
+        let num_str: view str = dia_part[1..dia_part.len()]
+        let .Some(n) = parse_i64_opt(num_str.to_owned()) else { return .None }
+        if n < 0 || n > 12 { return .None }
+        0.060 + 0.013 * n.to_f64()
+    } else if split_once_byte(dia_part, '/') is .Some((num_s, den_s)) {
+        let .Some(num) = parse_f64_opt(num_s) else { return .None }
+        let .Some(den) = parse_f64_opt(den_s) else { return .None }
+        if num <= 0.0 || den <= 0.0 { return .None }
+        num / den
+    } else if parse_f64_opt(dia_part) is .Some(v) {
+        // Numbered screw sizes 0..=12 written without '#' (e.g. "10-32", "8-32", "6-32")
+        // vs decimal inch ("0.25-20", "1-8", "1.25-7").
+        if v >= 2.0 && v <= 12.0 && (v - v.round()).abs() < 1e-6 && !dia_part.contains(".") {
+            0.060 + 0.013 * v
+        } else if v > 0.0 {
+            v
+        } else {
+            return .None
+        }
+    } else {
+        return .None
+    }
+
+    .Some((major_in * 25.4, 25.4 / tpi))
+}
+
+/// Parse ISO Metric (`"M8x1.25"`, `"M10x1.5-6H"`, `"M8"`) or Unified Inch (`"1/4-20 UNC"`,
+/// `"#10-32 UNF"`, `"3/8-16"`) thread specifications into exact millimeter thread geometry.
+pub fn parse_thread_mill_spec(spec: str) -> Option<ThreadMillSpec> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    // 1. Direct ISO metric `"M<D>x<P>"` (also strips optional trailing tolerance class like `-6H` / ` 6g`)
+    let core = first_whitespace_token(trimmed)
+    let iso_head = split_head_before_dash(core)
+    if clearnc_core.validator.parse_tap_spec(iso_head) is .Some((d, p)) {
+        return build_spec(trimmed, d, p)
+    }
+
+    // 2. ISO metric coarse shorthand `"M8"`, `"M10"`, etc.
+    if iso_head.len() >= 2 {
+        let b0 = iso_head.byte(0)
+        if b0 == 'M' || b0 == 'm' {
+            let rest: view str = iso_head[1..iso_head.len()]
+            if parse_f64_opt(rest.to_owned()) is .Some(d) {
+                if iso_metric_coarse_pitch(d) is .Some(p) {
+                    return build_spec(trimmed, d, p)
+                }
+            }
+        }
+    }
+
+    // 3. Unified Inch (UNC / UNF / UN)
+    if parse_unified_inch(trimmed) is .Some((d_mm, p_mm)) {
+        return build_spec(trimmed, d_mm, p_mm)
+    }
+
+    .None
+}
+
+/// Resolve thread spec string from operation `spec` field or fallback tool `spec` field.
+pub fn resolve_thread_spec(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> Option<str> {
+    if op.fields.get_view("spec") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+    }
+    if tool.get_view("spec") is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+pub fn parse_thread_side(val: Option<clearnc_core.ir.EvalVal>) -> Result<ThreadSide, str> {
+    let .Some(v) = val else {
+        return .Ok(.Inside)
+    }
+    let .Some(raw) = v.as_str() else {
+        return .Err("<non-string>")
+    }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "inside" | "id" | "internal" => .Ok(.Inside),
+        "outside" | "od" | "external" => .Ok(.Outside),
+        _ => .Err(raw),
+    }
+}
+
+pub fn parse_thread_hand(val: Option<clearnc_core.ir.EvalVal>) -> Result<ThreadHand, str> {
+    let .Some(v) = val else {
+        return .Ok(.Right)
+    }
+    let .Some(raw) = v.as_str() else {
+        return .Err("<non-string>")
+    }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "right" | "rh" => .Ok(.Right),
+        "left" | "lh" => .Ok(.Left),
+        _ => .Err(raw),
+    }
+}
+
+pub fn parse_thread_direction(
+    val: Option<clearnc_core.ir.EvalVal>,
+) -> Result<ThreadCutDirection, str> {
+    let .Some(v) = val else {
+        return .Ok(.Climb)
+    }
+    let .Some(raw) = v.as_str() else {
+        return .Err("<non-string>")
+    }
+    match std.text.ascii_lower_str(raw.trim()) {
+        "climb" => .Ok(.Climb),
+        "conventional" | "conv" => .Ok(.Conventional),
+        _ => .Err(raw),
+    }
+}
+
+/// Resolve effective number of cutting teeth along the axial body of a thread mill.
+/// `teeth: 1` = single-point; `teeth: N` (N > 1) = multi-form.
+/// If `teeth` is omitted and `flute_len >= 1.5 * pitch`, infers multi-form teeth count from `flute_len / pitch`.
+pub fn resolve_effective_teeth(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    pitch_mm: f64,
+) -> u64 {
+    if q_val(tool, "teeth", [.Count]) is .Some(t) {
+        let n = t.round().to_u64()
+        return if n < 1 { 1 } else { n }
+    }
+    if q_val(tool, "flute_len", [.Length]) is .Some(fl) {
+        if pitch_mm > 0.05 && fl >= pitch_mm * 1.5 {
+            let n = (fl / pitch_mm).floor().to_u64()
+            return if n < 1 { 1 } else { n }
+        }
+    }
+    1
+}
+
+/// Material-aware default radial pass count when `passes:` is omitted.
+/// Stainless steel defaults to 2 radial passes; Titanium defaults to 3; others default to 1.
+pub fn resolve_default_passes(material: str) -> u64 {
+    let m = std.text.ascii_lower_str(material)
+    if m.contains("titanium")
+        || m.contains("ti-6al")
+        || m.contains("ti6al")
+        || m.contains("inconel")
+    {
+        3
+    } else if m.contains("stainless")
+        || m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("sus")
+    {
+        2
+    } else {
+        1
+    }
+}
+
+pub fn resolve_passes(op: clearnc_core.ir.ExpandedOp, material: str) -> u64 {
+    if q_val(op.fields, "passes", [.Count]) is .Some(p) {
+        let n = p.round().to_u64()
+        if n < 1 {
+            1
+        } else if n > 10 {
+            10
+        } else {
+            n
+        }
+    } else {
+        resolve_default_passes(material)
+    }
+}
+
+/// Compute cumulative radial depth fractions for multi-pass thread milling plus optional spring pass.
+/// Returns `Vec<(cumulative_fraction, is_spring_pass)>`.
+pub fn radial_pass_schedule(passes: u64, spring_pass: bool) -> Vec<(f64, bool)> {
+    let n: u64 = if passes < 1 {
+        1
+    } else if passes > 10 {
+        10
+    } else {
+        passes
+    }
+    let out: Vec<(f64, bool)> = match n {
+        1 => [(1.0, false)],
+        2 => [(0.65, false), (1.0, false)],
+        3 => [(0.50, false), (0.80, false), (1.0, false)],
+        _ => {
+            let v: Vec<(f64, bool)> = []
+            for k in 1..=n {
+                let frac = if k == n {
+                    1.0
+                } else {
+                    (k.to_f64() / n.to_f64()).sqrt()
+                }
+                v.push((frac, false))
+            }
+            v
+        }
+    }
+    if spring_pass {
+        out.push((1.0, true))
+    }
+    out
+}
+
+/// Exact number of full 360-degree helical turns required to thread `depth_mm` at `pitch_mm`
+/// with an axial tooth count of `teeth`.
+/// - Single-point (`teeth == 1`): `ceil(depth / pitch)`
+/// - Full multi-form (`teeth * pitch >= depth`): `1`
+/// - Partial multi-form: `ceil(depth / pitch) - (teeth - 1)` (>= 1)
+pub fn effective_helical_turns(depth_mm: f64, pitch_mm: f64, teeth: u64) -> u64 {
+    if pitch_mm <= 1e-6 || depth_mm <= 1e-6 {
+        return 1
+    }
+    let total_pitches = (depth_mm / pitch_mm).ceil().max(1.0).to_u64()
+    let overlap: u64 = if teeth > 1 { teeth - 1 } else { 0 }
+    if total_pitches > overlap {
+        total_pitches - overlap
+    } else {
+        1
+    }
+}
+
+/// Derive exact G02/G03 orbit direction, bottom-up vs top-down Z travel, and G41/G42 CRC code
+/// from `(side, hand, direction)` for a CW (`M03`) spindle.
+pub fn thread_kinematics(
+    side: ThreadSide,
+    hand: ThreadHand,
+    direction: ThreadCutDirection,
+) -> ThreadKinematics {
+    // Under CW spindle (M03):
+    // - Internal climb = CCW (G03), Internal conventional = CW (G02)
+    // - External climb = CW (G02), External conventional = CCW (G03)
+    let is_ccw = (side == .Inside) == (direction == .Climb)
+    // Right-hand screw advances +Z on CCW orbit and -Z on CW orbit; Left-hand is opposite.
+    let bottom_up = is_ccw != (hand == .Left)
+    let crc_code = match direction {
+        .Climb => "G41",
+        .Conventional => "G42",
+    }
+    let main_arc_kind = if is_ccw { "arc_ccw" } else { "arc_cw" }
+    // Internal semicircle curves the same way as the bore; external tangent lead arc curves outside the boss.
+    let lead_arc_kind = match side {
+        .Inside => main_arc_kind.clone(),
+        .Outside => if is_ccw { "arc_cw" } else { "arc_ccw" },
+    }
+    ThreadKinematics {
+        is_ccw,
+        bottom_up,
+        crc_code,
+        main_arc_kind,
+        lead_arc_kind,
+    }
+}
+
+/// Compute centerline feedrate scaling factor for concave (internal) or convex (external) helical milling.
+///
+/// For internal threads in `cam` or `wear` mode, the cutter center orbits at `R_orbit = R_cut - R_tool`,
+/// so centerline feed MUST be scaled down by `R_orbit / R_cut` to keep peripheral tooth chip load exact.
+/// In `controller` comp mode, the controller applies the compensation and scales the programmed contour feed.
+pub fn centerline_feed_scale(
+    side: ThreadSide,
+    r_cut: f64,
+    r_tool: f64,
+    comp_mode: MillCompMode,
+) -> f64 {
+    if comp_mode == .Controller {
+        return 1.0
+    }
+    match side {
+        .Inside => {
+            let r_orbit = (r_cut - r_tool).max(0.05)
+            (r_orbit / r_cut.max(0.1)).clamp(0.08, 1.0)
+        }
+        .Outside => {
+            let r_orbit = r_cut + r_tool
+            (r_orbit / r_cut.max(0.1)).clamp(1.0, 1.5)
+        }
+    }
+}
+
+/// Compute Process Health surface-speed window `(vc_min, vc_max)` in m/min for coated/solid carbide thread mills.
+pub fn thread_mill_vc_window(mechanics_name: str, is_tsc: bool) -> (f64, f64) {
+    match mechanics_name {
+        "Aluminum Alloy" => (120.0, 350.0),
+        "Stainless Steel" => if is_tsc { (50.0, 110.0) } else { (40.0, 90.0) },
+        "Titanium Alloy (Ti-6Al-4V)" => (25.0, 55.0),
+        "Alloy Steel" => (55.0, 125.0),
+        "Cast Iron" => (65.0, 145.0),
+        "Brass / Copper Alloy" => (110.0, 280.0),
+        "Engineering Polymer (Acetal/Delrin)" => (100.0, 280.0),
+        _ => (70.0, 150.0),
+    }
+}
+
+/// Compute Process Health optimal peripheral chip-load window `(fz_min, fz_max)` in mm/tooth for thread mills.
+pub fn thread_mill_fz_window(mechanics_name: str, tdia_mm: f64) -> (f64, f64) {
+    let scale = (tdia_mm.max(2.0) / 8.0).clamp(0.65, 1.45)
+    let (lo, hi): (f64, f64) = match mechanics_name {
+        "Aluminum Alloy" | "Brass / Copper Alloy" | "Engineering Polymer (Acetal/Delrin)" => {
+            (0.018, 0.075)
+        }
+        "Stainless Steel" => (0.012, 0.045),
+        "Titanium Alloy (Ti-6Al-4V)" => (0.010, 0.035),
+        "Alloy Steel" => (0.014, 0.050),
+        _ => (0.015, 0.058),
+    }
+    ((lo * scale).clamp(0.008, 0.05), (hi * scale).clamp(0.025, 0.12))
+}
+
+/// Compute Process Health cutting engagement & deflection parameters for a `thread_mill` operation.
+pub fn evaluate_thread_mill_physics(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Option<Map<str, clearnc_core.ir.EvalVal>>,
+    material: str,
+) -> ThreadMillPhysics {
+    let tf: Map<str, clearnc_core.ir.EvalVal> = match tool {
+        .Some(m) => m.clone(),
+        .None => Map.new(),
+    }
+    let tdia = (q_val(tf, "dia", [.Length, .Diameter]) ?? 6.0).max(1.0)
+    let spec_opt: Option<ThreadMillSpec> = match resolve_thread_spec(op, tf) {
+        .Some(s) => parse_thread_mill_spec(s),
+        .None => .None,
+    }
+    let side: ThreadSide = match parse_thread_side(op.fields.get_cloned("side")) {
+        .Ok(s) => s,
+        .Err(_) => .Inside,
+    }
+    let comp_mode = resolve_mill_comp_mode(op, tf)
+    let pitch: f64 = match spec_opt {
+        .Some(s) => s.pitch_mm,
+        .None => q_val(tf, "pitch", [.Length]) ?? 1.25,
+    }
+    let z_top = q_val(op.fields, "z_top", [.Length]) ?? 0.0
+    let depth_raw: f64 = match q_val(op.fields, "depth", [.Length]) {
+        .Some(d) => d,
+        .None => match q_val(op.fields, "z_bottom", [.Length]) {
+            .Some(zb) => (z_top - zb).abs(),
+            .None => 10.0,
+        },
+    }
+    let depth = depth_raw.max(pitch)
+    let teeth = resolve_effective_teeth(tf, pitch)
+    let passes = resolve_passes(op, material)
+    let schedule = radial_pass_schedule(passes, false)
+    let prev: f64 = 0.0
+    let max_pass_delta: f64 = 0.0
+    for item in schedule {
+        let frac = item.0
+        let d = (frac - prev).max(0.0)
+        if d > max_pass_delta {
+            max_pass_delta = d
+        }
+        prev = frac
+    }
+    let eff_delta = max_pass_delta.max(0.2)
+
+    let total_rad_depth: f64 = match (spec_opt, side) {
+        (.Some(s), .Inside) => s.radial_depth_internal_mm,
+        (.Some(s), .Outside) => s.radial_depth_external_mm,
+        (.None, .Inside) => 0.5413 * pitch,
+        (.None, .Outside) => 0.6134 * pitch,
+    }
+    let ae_mm = (total_rad_depth * eff_delta).max(0.15)
+    let ap_mm = (teeth.to_f64() * pitch).min(depth).max(pitch)
+    let r_cut: f64 = match spec_opt {
+        .Some(s) => match side {
+            .Inside => s.major_dia_mm * 0.5,
+            .Outside => s.minor_dia_external_mm * 0.5,
+        },
+        .None => tdia * 0.75,
+    }
+    let feed_scale = centerline_feed_scale(side, r_cut, tdia * 0.5, comp_mode)
+    let neck_dia = (q_val(tf, "neck_dia", [.Length, .Diameter]) ?? (tdia * 0.72)).clamp(1.0, tdia)
+    let turns = effective_helical_turns(depth, pitch, teeth)
+
+    ThreadMillPhysics {
+        ap_mm,
+        ae_mm,
+        effective_neck_dia_mm: neck_dia,
+        centerline_feed_scale: feed_scale,
+        passes,
+        turns_per_pass: turns,
+        teeth,
+    }
+}
+
+priv fn make_move(base: clearnc_core.ir.Move, kind: str) -> clearnc_core.ir.Move {
+    let mv = base.clone()
+    mv.kind = kind.clone()
+    mv.x = .None
+    mv.y = .None
+    mv.z = .None
+    mv.i = .None
+    mv.j = .None
+    mv.r = .None
+    mv.feed = .None
+    mv.feed_mode = .None
+    mv.meta = clearnc_core.ir.MoveMeta {}
+    mv
+}
+
+/// Compile a `thread_mill` operation into exact helical G02/G03 motion plan moves.
+pub fn compile_thread_mill_op(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    periph_feed: f64,
+) {
+    let pts = clearnc_core.validator.resolve_op_points(op, prog)
+    let empty_hops: Vec<bool> = []
+    compile_thread_mill_op_with_points(
+        mut moves,
+        base,
+        op,
+        prog,
+        tool,
+        pts.view_of(),
+        empty_hops.view_of(),
+        retract_z,
+        clearance_z,
+        periph_feed,
+    )
+}
+
+/// Compile a `thread_mill` operation with pre-ordered hole coordinates and optional
+/// per-hop unobstructed clearance flags (`low_hop_flags[hole_idx]` = true allows low-plane
+/// hopping from `pts[hole_idx]` to `pts[hole_idx + 1]` at `z_approach`).
+pub fn compile_thread_mill_op_with_points(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    pts: [(f64, f64)],
+    low_hop_flags: [bool],
+    retract_z: f64,
+    clearance_z: f64,
+    periph_feed: f64,
+) {
+    if pts.len() == 0 {
+        return
+    }
+
+    let .Some(spec_str) = resolve_thread_spec(op, tool) else { return }
+    let .Some(spec) = parse_thread_mill_spec(spec_str) else { return }
+
+    let side: ThreadSide = match parse_thread_side(op.fields.get_cloned("side")) {
+        .Ok(s) => s,
+        .Err(_) => .Inside,
+    }
+    let hand: ThreadHand = match parse_thread_hand(op.fields.get_cloned("hand")) {
+        .Ok(h) => h,
+        .Err(_) => .Right,
+    }
+    let direction: ThreadCutDirection = match parse_thread_direction(op.fields.get_cloned("direction")) {
+        .Ok(d) => d,
+        .Err(_) => .Climb,
+    }
+    let comp_mode = resolve_mill_comp_mode(op, tool)
+    let passes = resolve_passes(op, prog.material)
+    let spring_pass: bool = match op.fields.get_view("spring_pass") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+
+    let z_top = q_val(op.fields, "z_top", [.Length]) ?? 0.0
+    let depth_raw: f64 = match q_val(op.fields, "depth", [.Length]) {
+        .Some(d) => d,
+        .None => match q_val(op.fields, "z_bottom", [.Length]) {
+            .Some(zb) => (z_top - zb).abs(),
+            .None => 10.0,
+        },
+    }
+    let depth = depth_raw.max(spec.pitch_mm)
+    let z_bot = z_top - depth
+
+    let tool_dia = q_val(tool, "dia", [.Length, .Diameter])
+        ?? (spec.minor_dia_internal_mm * 0.75).max(2.0)
+    let r_tool = r3(tool_dia * 0.5)
+    let pitch = spec.pitch_mm
+    let teeth = resolve_effective_teeth(tool, pitch)
+    let turns = effective_helical_turns(depth, pitch, teeth)
+    let kin = thread_kinematics(side, hand, direction)
+    let schedule = radial_pass_schedule(passes, spring_pass)
+    let s_ccw: f64 = if kin.is_ccw { 1.0 } else { -1.0 }
+
+    // Z trajectory: exact lead-in ramp of pitch/4, `turns` full 360-deg helical turns, lead-out ramp of pitch/4.
+    // Guarantees lowest Z never drops below z_bot = z_top - depth for both bottom-up and top-down paths.
+    let dz_lead = pitch * 0.25
+    let (z_entry, z_helix_start, z_helix_end, z_exit, z_step_sign): (f64, f64, f64, f64, f64) = if kin.bottom_up {
+        let ze = z_bot
+        let zhs = ze + dz_lead
+        let zhe = zhs + turns.to_f64() * pitch
+        let zx = zhe + dz_lead
+        (r3(ze), r3(zhs), r3(zhe), r3(zx), 1.0)
+    } else {
+        let zx = z_bot
+        let zhe = zx + dz_lead
+        let zhs = zhe + turns.to_f64() * pitch
+        let ze = zhs + dz_lead
+        (r3(ze), r3(zhs), r3(zhe), r3(zx), -1.0)
+    }
+    let z_approach = r3((z_top + clearance_z).max(z_entry + 0.5).max(z_exit + 0.5))
+    let approach_feed = (periph_feed * 2.0).clamp(300.0, 1200.0).round()
+
+    let at_retract_z: bool = true
+    let init_ret = make_move(base, "rapid")
+    init_ret.z = .Some(retract_z)
+    moves.push(move init_ret)
+
+    for hole_idx in 0..pts.len() {
+        let pt = pts[hole_idx]
+        let cx = r3(pt.0)
+        let cy = r3(pt.1)
+        let emitted_cad: bool = false
+
+        match side {
+            .Inside => {
+                let rap_xy = make_move(base, "rapid")
+                rap_xy.x = .Some(cx)
+                rap_xy.y = .Some(cy)
+                moves.push(move rap_xy)
+
+                if at_retract_z {
+                    let rap_z = make_move(base, "rapid")
+                    rap_z.z = .Some(z_approach)
+                    moves.push(move rap_z)
+                    at_retract_z = false
+                }
+
+                for pass_idx in 0..schedule.len() {
+                    let sched = schedule[pass_idx]
+                    let rad_frac = sched.0
+                    let is_spring = sched.1
+                    let r_cut = spec.minor_dia_internal_mm * 0.5
+                        + rad_frac * spec.radial_depth_internal_mm
+                    let r_orbit_raw = (r_cut - r_tool).max(0.10)
+                    let r_half = r3(0.5 * r_orbit_raw).max(0.05)
+                    let r_orbit = r3(2.0 * r_half)
+
+                    let feed_scale = centerline_feed_scale(side, r_cut, r_tool, comp_mode)
+                    let cut_feed = r2((periph_feed * feed_scale).max(10.0))
+                    let lead_feed = r2((cut_feed * 0.85).max(10.0))
+
+                    let d_comp: f64 = if comp_mode == .Controller { r_tool } else { 0.0 }
+                    let r_lead_prog = r3(r_half + d_comp)
+                    let r_main_prog = r3(r_orbit + d_comp)
+
+                    let acx = r3(cx + r_half)
+                    let p_arc_start = (r3(acx - r_lead_prog), cy)
+                    let p_engage = (r3(acx + r_lead_prog), cy)
+
+                    let descend_meta = clearnc_core.ir.MoveMeta {
+                        pitch_mm: .Some(r3(pitch)),
+                    }
+                    descend_meta.extra_str.insert("thread_mill_spec", spec.designation.clone())
+                    descend_meta.extra_str.insert("thread_mill_side", "inside")
+                    descend_meta.extra_str.insert("thread_mill_hand", hand.as_str())
+                    descend_meta.extra_str.insert("thread_mill_direction", direction.as_str())
+                    descend_meta.extra_num.insert("major_dia_mm", r3(spec.major_dia_mm))
+                    descend_meta.extra_num.insert("minor_dia_mm", r3(spec.minor_dia_internal_mm))
+                    descend_meta.extra_num.insert("pass", (pass_idx + 1).to_f64())
+                    descend_meta.extra_bool.insert("spring_pass", is_spring)
+                    descend_meta.extra_num.insert("teeth", teeth.to_f64())
+                    descend_meta.extra_num.insert("turns", turns.to_f64())
+                    descend_meta.extra_num.insert("feed_scale", r3(feed_scale))
+
+                    if !emitted_cad {
+                        emitted_cad = true
+                        descend_meta.extra_str.insert("cad_event_kind", "hole")
+                        descend_meta.extra_str.insert("cad_hole_kind", "thread_mill")
+                        descend_meta.extra_num.insert("cad_x", r2(cx))
+                        descend_meta.extra_num.insert("cad_y", r2(cy))
+                        descend_meta.extra_num.insert("cad_z_top", r2(z_top))
+                        descend_meta.extra_num.insert("cad_depth", r2(depth))
+                        descend_meta.extra_num.insert("cad_dia", r2(spec.major_dia_mm))
+                        descend_meta.extra_num.insert("cad_tip_angle_deg", 180.0)
+                    }
+
+                    if comp_mode == .Controller {
+                        let d_lin = r3(r_tool + 0.5)
+                        let pre_y = r3(cy + s_ccw * d_lin)
+                        let m_pre = make_move(base, "linear")
+                        m_pre.x = .Some(p_arc_start.0)
+                        m_pre.y = .Some(pre_y)
+                        m_pre.z = .Some(z_approach)
+                        m_pre.feed = .Some(approach_feed)
+                        m_pre.feed_mode = .Some("mm_min")
+                        moves.push(move m_pre)
+
+                        let crc_meta = clearnc_core.ir.MoveMeta {
+                            crc: .Some(kin.crc_code.clone()),
+                            comp_mode: .Some("controller"),
+                        }
+                        crc_meta.extra_bool.insert("crc_lead_in", true)
+                        let m_crc = make_move(base, "linear")
+                        m_crc.x = .Some(p_arc_start.0)
+                        m_crc.y = .Some(p_arc_start.1)
+                        m_crc.z = .Some(z_approach)
+                        m_crc.feed = .Some(lead_feed)
+                        m_crc.feed_mode = .Some("mm_min")
+                        m_crc.meta = move crc_meta
+                        moves.push(move m_crc)
+
+                        descend_meta.comp_mode = .Some("controller")
+                        descend_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                        let m_desc = make_move(base, "linear")
+                        m_desc.x = .Some(p_arc_start.0)
+                        m_desc.y = .Some(p_arc_start.1)
+                        m_desc.z = .Some(z_entry)
+                        m_desc.feed = .Some(approach_feed)
+                        m_desc.feed_mode = .Some("mm_min")
+                        m_desc.meta = move descend_meta
+                        moves.push(move m_desc)
+                    } else {
+                        let m_desc = make_move(base, "linear")
+                        m_desc.x = .Some(cx)
+                        m_desc.y = .Some(cy)
+                        m_desc.z = .Some(z_entry)
+                        m_desc.feed = .Some(approach_feed)
+                        m_desc.feed_mode = .Some("mm_min")
+                        m_desc.meta = move descend_meta
+                        moves.push(move m_desc)
+
+                        if comp_mode == .Wear {
+                            let pilot_clear = (spec.minor_dia_internal_mm * 0.5 - r_tool).max(0.08)
+                            let d_lin = r3((pilot_clear * 0.45).clamp(0.05, 0.40))
+                            let pre_y = r3(cy + s_ccw * d_lin)
+
+                            let m_pre = make_move(base, "linear")
+                            m_pre.x = .Some(cx)
+                            m_pre.y = .Some(pre_y)
+                            m_pre.z = .Some(z_entry)
+                            m_pre.feed = .Some(approach_feed)
+                            m_pre.feed_mode = .Some("mm_min")
+                            moves.push(move m_pre)
+
+                            let crc_meta = clearnc_core.ir.MoveMeta {
+                                crc: .Some(kin.crc_code.clone()),
+                                comp_mode: .Some("wear"),
+                            }
+                            crc_meta.extra_bool.insert("crc_lead_in", true)
+                            let m_crc = make_move(base, "linear")
+                            m_crc.x = .Some(p_arc_start.0)
+                            m_crc.y = .Some(p_arc_start.1)
+                            m_crc.z = .Some(z_entry)
+                            m_crc.feed = .Some(lead_feed)
+                            m_crc.feed_mode = .Some("mm_min")
+                            m_crc.meta = move crc_meta
+                            moves.push(move m_crc)
+                        }
+                    }
+
+                    // 3. Smooth tangential semicircular lead-in arc into thread wall ramping Z by pitch/4
+                    let lead_in_meta = clearnc_core.ir.MoveMeta {}
+                    lead_in_meta.extra_bool.insert("arc_lead_in", true)
+                    if comp_mode != .Cam {
+                        lead_in_meta.comp_mode = .Some(comp_mode.as_str())
+                        lead_in_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                    }
+                    let m_lin = make_move(base, kin.lead_arc_kind)
+                    m_lin.x = .Some(p_engage.0)
+                    m_lin.y = .Some(p_engage.1)
+                    m_lin.z = .Some(z_helix_start)
+                    m_lin.i = .Some(r3(acx - p_arc_start.0))
+                    m_lin.j = .Some(0.0)
+                    m_lin.feed = .Some(lead_feed)
+                    m_lin.feed_mode = .Some("mm_min")
+                    m_lin.meta = move lead_in_meta
+                    moves.push(move m_lin)
+
+                    // 4. Exact helical G03/G02 thread turns (full 360 deg per turn with inverse-radius feed scaling)
+                    for t in 1..=turns {
+                        let z_t = if t == turns {
+                            z_helix_end
+                        } else {
+                            r3(z_helix_start + z_step_sign * t.to_f64() * pitch)
+                        }
+                        let helix_meta = clearnc_core.ir.MoveMeta {
+                            force_xy: true,
+                            pitch_mm: .Some(r3(pitch)),
+                        }
+                        helix_meta.extra_bool.insert("thread_mill_helix", true)
+                        helix_meta.extra_str.insert("spec", spec.designation.clone())
+                        helix_meta.extra_num.insert("turn", t.to_f64())
+                        helix_meta.extra_num.insert("turns", turns.to_f64())
+                        helix_meta.extra_num.insert("pass", (pass_idx + 1).to_f64())
+                        helix_meta.extra_bool.insert("spring_pass", is_spring)
+                        if comp_mode != .Cam {
+                            helix_meta.comp_mode = .Some(comp_mode.as_str())
+                            helix_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                        }
+                        let m_hx = make_move(base, kin.main_arc_kind)
+                        m_hx.x = .Some(p_engage.0)
+                        m_hx.y = .Some(p_engage.1)
+                        m_hx.z = .Some(z_t)
+                        m_hx.i = .Some(r3(-r_main_prog))
+                        m_hx.j = .Some(0.0)
+                        m_hx.feed = .Some(cut_feed)
+                        m_hx.feed_mode = .Some("mm_min")
+                        m_hx.meta = move helix_meta
+                        moves.push(move m_hx)
+                    }
+
+                    // 5. Smooth tangential semicircular lead-out arc back toward hole center ramping Z by pitch/4
+                    let lead_out_meta = clearnc_core.ir.MoveMeta {}
+                    lead_out_meta.extra_bool.insert("arc_lead_out", true)
+                    if comp_mode != .Cam {
+                        lead_out_meta.comp_mode = .Some(comp_mode.as_str())
+                        lead_out_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                    }
+                    let m_lout = make_move(base, kin.lead_arc_kind)
+                    m_lout.x = .Some(p_arc_start.0)
+                    m_lout.y = .Some(p_arc_start.1)
+                    m_lout.z = .Some(z_exit)
+                    m_lout.i = .Some(r3(acx - p_engage.0))
+                    m_lout.j = .Some(0.0)
+                    m_lout.feed = .Some(lead_feed)
+                    m_lout.feed_mode = .Some("mm_min")
+                    m_lout.meta = move lead_out_meta
+                    moves.push(move m_lout)
+
+                    // 6. Cancel G40 back to hole center
+                    if comp_mode == .Wear {
+                        let pilot_clear = (spec.minor_dia_internal_mm * 0.5 - r_tool).max(0.08)
+                        let d_lin = r3((pilot_clear * 0.45).clamp(0.05, 0.40))
+                        let post_y = r3(cy - s_ccw * d_lin)
+
+                        let g40_meta = clearnc_core.ir.MoveMeta {
+                            crc: .Some("G40"),
+                            comp_mode: .Some("wear"),
+                        }
+                        g40_meta.extra_bool.insert("crc_lead_out", true)
+                        let m_g40 = make_move(base, "linear")
+                        m_g40.x = .Some(cx)
+                        m_g40.y = .Some(post_y)
+                        m_g40.z = .Some(z_exit)
+                        m_g40.feed = .Some(lead_feed)
+                        m_g40.feed_mode = .Some("mm_min")
+                        m_g40.meta = move g40_meta
+                        moves.push(move m_g40)
+
+                        let m_ctr = make_move(base, "linear")
+                        m_ctr.x = .Some(cx)
+                        m_ctr.y = .Some(cy)
+                        m_ctr.z = .Some(z_exit)
+                        m_ctr.feed = .Some(approach_feed)
+                        m_ctr.feed_mode = .Some("mm_min")
+                        moves.push(move m_ctr)
+                    } else if comp_mode == .Controller {
+                        let d_lin = r3(r_tool + 0.5)
+                        let post_y = r3(cy - s_ccw * d_lin)
+
+                        let up_meta = clearnc_core.ir.MoveMeta {
+                            comp_mode: .Some("controller"),
+                        }
+                        up_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                        let m_up = make_move(base, "linear")
+                        m_up.x = .Some(p_arc_start.0)
+                        m_up.y = .Some(p_arc_start.1)
+                        m_up.z = .Some(z_approach)
+                        m_up.feed = .Some(approach_feed)
+                        m_up.feed_mode = .Some("mm_min")
+                        m_up.meta = move up_meta
+                        moves.push(move m_up)
+
+                        let g40_meta = clearnc_core.ir.MoveMeta {
+                            crc: .Some("G40"),
+                            comp_mode: .Some("controller"),
+                        }
+                        g40_meta.extra_bool.insert("crc_lead_out", true)
+                        let m_g40 = make_move(base, "linear")
+                        m_g40.x = .Some(p_arc_start.0)
+                        m_g40.y = .Some(post_y)
+                        m_g40.z = .Some(z_approach)
+                        m_g40.feed = .Some(lead_feed)
+                        m_g40.feed_mode = .Some("mm_min")
+                        m_g40.meta = move g40_meta
+                        moves.push(move m_g40)
+                    }
+                }
+
+                // Feed cleanly out of hole center to clearance Z (wear/cam), then hop low if
+                // unobstructed to the next hole or retract to full retract_z over obstacles/at end.
+                if comp_mode != .Controller {
+                    let m_out = make_move(base, "linear")
+                    m_out.x = .Some(cx)
+                    m_out.y = .Some(cy)
+                    m_out.z = .Some(z_approach)
+                    m_out.feed = .Some(approach_feed)
+                    m_out.feed_mode = .Some("mm_min")
+                    moves.push(move m_out)
+                }
+                let can_hop_low: bool = if hole_idx + 1 < pts.len() && hole_idx < low_hop_flags.len() {
+                    low_hop_flags[hole_idx]
+                } else {
+                    false
+                }
+                if !can_hop_low {
+                    let m_ret = make_move(base, "rapid")
+                    m_ret.z = .Some(retract_z)
+                    moves.push(move m_ret)
+                    at_retract_z = true
+                }
+            }
+            .Outside => {
+                let d_comp: f64 = if comp_mode == .Controller { r_tool } else { 0.0 }
+                let r_lead_phys = r3((0.35 * spec.major_dia_mm).clamp(1.5, 6.0))
+                let r_lead_prog = r3(r_lead_phys + d_comp)
+                let d_lin: f64 = if comp_mode == .Controller {
+                    r3(r_tool + 1.0)
+                } else if comp_mode == .Wear {
+                    1.0
+                } else {
+                    0.0
+                }
+
+                for pass_idx in 0..schedule.len() {
+                    let sched = schedule[pass_idx]
+                    let rad_frac = sched.0
+                    let is_spring = sched.1
+                    let r_cut = spec.major_dia_mm * 0.5
+                        - rad_frac * spec.radial_depth_external_mm
+                    let r_orbit = r3(r_cut + r_tool)
+                    let r_main_prog = r3((r_orbit - d_comp).max(0.2))
+
+                    let feed_scale = centerline_feed_scale(side, r_cut, r_tool, comp_mode)
+                    let cut_feed = r2((periph_feed * feed_scale).max(10.0))
+                    let lead_feed = r2((cut_feed * 0.85).max(10.0))
+
+                    let p_engage = (r3(cx + r_main_prog), cy)
+                    let c_lead = (r3(p_engage.0 + r_lead_prog), cy)
+                    let p_in = (c_lead.0, r3(cy - s_ccw * r_lead_prog))
+                    let p_out = (c_lead.0, r3(cy + s_ccw * r_lead_prog))
+                    let p_pre = (r3(p_in.0 + d_lin), p_in.1)
+                    let p_post = (r3(p_out.0 + d_lin), p_out.1)
+
+                    if pass_idx == 0 {
+                        let m_rxy = make_move(base, "rapid")
+                        m_rxy.x = .Some(p_pre.0)
+                        m_rxy.y = .Some(p_pre.1)
+                        moves.push(move m_rxy)
+
+                        let m_rz = make_move(base, "rapid")
+                        m_rz.z = .Some(z_approach)
+                        moves.push(move m_rz)
+                    } else {
+                        let m_lz = make_move(base, "linear")
+                        m_lz.z = .Some(z_approach)
+                        m_lz.feed = .Some(approach_feed)
+                        m_lz.feed_mode = .Some("mm_min")
+                        moves.push(move m_lz)
+
+                        let m_lxy = make_move(base, "linear")
+                        m_lxy.x = .Some(p_pre.0)
+                        m_lxy.y = .Some(p_pre.1)
+                        m_lxy.z = .Some(z_approach)
+                        m_lxy.feed = .Some(approach_feed)
+                        m_lxy.feed_mode = .Some("mm_min")
+                        moves.push(move m_lxy)
+                    }
+
+                    // 1. Descend in open air outside boss to z_entry
+                    let desc_meta = clearnc_core.ir.MoveMeta {
+                        pitch_mm: .Some(r3(pitch)),
+                    }
+                    desc_meta.extra_str.insert("thread_mill_spec", spec.designation.clone())
+                    desc_meta.extra_str.insert("thread_mill_side", "outside")
+                    desc_meta.extra_str.insert("thread_mill_hand", hand.as_str())
+                    desc_meta.extra_str.insert("thread_mill_direction", direction.as_str())
+                    desc_meta.extra_num.insert("major_dia_mm", r3(spec.major_dia_mm))
+                    desc_meta.extra_num.insert("minor_dia_mm", r3(spec.minor_dia_external_mm))
+                    desc_meta.extra_num.insert("pass", (pass_idx + 1).to_f64())
+                    desc_meta.extra_bool.insert("spring_pass", is_spring)
+                    desc_meta.extra_num.insert("teeth", teeth.to_f64())
+                    desc_meta.extra_num.insert("turns", turns.to_f64())
+                    desc_meta.extra_num.insert("feed_scale", r3(feed_scale))
+
+                    let m_desc = make_move(base, "linear")
+                    m_desc.x = .Some(p_pre.0)
+                    m_desc.y = .Some(p_pre.1)
+                    m_desc.z = .Some(z_entry)
+                    m_desc.feed = .Some(approach_feed)
+                    m_desc.feed_mode = .Some("mm_min")
+                    m_desc.meta = move desc_meta
+                    moves.push(move m_desc)
+
+                    // 2. Activate G41/G42 on tangent linear lead-in outside boss
+                    if comp_mode != .Cam {
+                        let crc_meta = clearnc_core.ir.MoveMeta {
+                            crc: .Some(kin.crc_code.clone()),
+                            comp_mode: .Some(comp_mode.as_str()),
+                        }
+                        crc_meta.extra_bool.insert("crc_lead_in", true)
+                        let m_crc = make_move(base, "linear")
+                        m_crc.x = .Some(p_in.0)
+                        m_crc.y = .Some(p_in.1)
+                        m_crc.z = .Some(z_entry)
+                        m_crc.feed = .Some(lead_feed)
+                        m_crc.feed_mode = .Some("mm_min")
+                        m_crc.meta = move crc_meta
+                        moves.push(move m_crc)
+                    }
+
+                    // 3. Tangential 90-deg external lead-in arc into boss thread wall ramping Z by pitch/4
+                    let lead_in_meta = clearnc_core.ir.MoveMeta {}
+                    lead_in_meta.extra_bool.insert("arc_lead_in", true)
+                    if comp_mode != .Cam {
+                        lead_in_meta.comp_mode = .Some(comp_mode.as_str())
+                        lead_in_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                    }
+                    let m_lin = make_move(base, kin.lead_arc_kind)
+                    m_lin.x = .Some(p_engage.0)
+                    m_lin.y = .Some(p_engage.1)
+                    m_lin.z = .Some(z_helix_start)
+                    m_lin.i = .Some(0.0)
+                    m_lin.j = .Some(r3(c_lead.1 - p_in.1))
+                    m_lin.feed = .Some(lead_feed)
+                    m_lin.feed_mode = .Some("mm_min")
+                    m_lin.meta = move lead_in_meta
+                    moves.push(move m_lin)
+
+                    // 4. Main helical turns around external boss
+                    for t in 1..=turns {
+                        let z_t = if t == turns {
+                            z_helix_end
+                        } else {
+                            r3(z_helix_start + z_step_sign * t.to_f64() * pitch)
+                        }
+                        let helix_meta = clearnc_core.ir.MoveMeta {
+                            force_xy: true,
+                            pitch_mm: .Some(r3(pitch)),
+                        }
+                        helix_meta.extra_bool.insert("thread_mill_helix", true)
+                        helix_meta.extra_str.insert("spec", spec.designation.clone())
+                        helix_meta.extra_num.insert("turn", t.to_f64())
+                        helix_meta.extra_num.insert("turns", turns.to_f64())
+                        helix_meta.extra_num.insert("pass", (pass_idx + 1).to_f64())
+                        helix_meta.extra_bool.insert("spring_pass", is_spring)
+                        if comp_mode != .Cam {
+                            helix_meta.comp_mode = .Some(comp_mode.as_str())
+                            helix_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                        }
+                        let m_hx = make_move(base, kin.main_arc_kind)
+                        m_hx.x = .Some(p_engage.0)
+                        m_hx.y = .Some(p_engage.1)
+                        m_hx.z = .Some(z_t)
+                        m_hx.i = .Some(r3(cx - p_engage.0))
+                        m_hx.j = .Some(0.0)
+                        m_hx.feed = .Some(cut_feed)
+                        m_hx.feed_mode = .Some("mm_min")
+                        m_hx.meta = move helix_meta
+                        moves.push(move m_hx)
+                    }
+
+                    // 5. Tangential 90-deg external lead-out arc ramping Z by pitch/4
+                    let lead_out_meta = clearnc_core.ir.MoveMeta {}
+                    lead_out_meta.extra_bool.insert("arc_lead_out", true)
+                    if comp_mode != .Cam {
+                        lead_out_meta.comp_mode = .Some(comp_mode.as_str())
+                        lead_out_meta.extra_str.insert("crc_active", kin.crc_code.clone())
+                    }
+                    let m_lout = make_move(base, kin.lead_arc_kind)
+                    m_lout.x = .Some(p_out.0)
+                    m_lout.y = .Some(p_out.1)
+                    m_lout.z = .Some(z_exit)
+                    m_lout.i = .Some(r3(c_lead.0 - p_engage.0))
+                    m_lout.j = .Some(0.0)
+                    m_lout.feed = .Some(lead_feed)
+                    m_lout.feed_mode = .Some("mm_min")
+                    m_lout.meta = move lead_out_meta
+                    moves.push(move m_lout)
+
+                    // 6. Cancel G40 in open air outside boss
+                    if comp_mode != .Cam {
+                        let g40_meta = clearnc_core.ir.MoveMeta {
+                            crc: .Some("G40"),
+                            comp_mode: .Some(comp_mode.as_str()),
+                        }
+                        g40_meta.extra_bool.insert("crc_lead_out", true)
+                        let m_g40 = make_move(base, "linear")
+                        m_g40.x = .Some(p_post.0)
+                        m_g40.y = .Some(p_post.1)
+                        m_g40.z = .Some(z_exit)
+                        m_g40.feed = .Some(lead_feed)
+                        m_g40.feed_mode = .Some("mm_min")
+                        m_g40.meta = move g40_meta
+                        moves.push(move m_g40)
+                    }
+                }
+
+                let m_up = make_move(base, "linear")
+                m_up.z = .Some(z_approach)
+                m_up.feed = .Some(approach_feed)
+                m_up.feed_mode = .Some("mm_min")
+                moves.push(move m_up)
+
+                let m_ret = make_move(base, "rapid")
+                m_ret.z = .Some(retract_z)
+                moves.push(move m_ret)
+                at_retract_z = true
+            }
+        }
+    }
+}
+
+priv fn work_hardening_material_name(material_str: str) -> Option<str> {
+    let m = std.text.ascii_lower_str(material_str)
+    if m.contains("ti-6al-4v")
+        || m.contains("ti6al4v")
+        || m.contains("ti-6")
+        || m.contains("titanium")
+        || m.contains("grade 5")
+    {
+        .Some("Titanium Alloy (Ti-6Al-4V)")
+    } else if m.contains("304")
+        || m.contains("316")
+        || m.contains("17-4")
+        || m.contains("stainless")
+        || m.contains("ss304")
+        || m.contains("ss316")
+        || m.contains("303")
+        || m.contains("410")
+        || m.contains("420")
+    {
+        .Some("Stainless Steel")
+    } else {
+        .None
+    }
+}
+
+/// Static safety validator for `thread_mill` operations.
+///
+/// Validates:
+/// - `side`, `hand`, `direction`, `passes`, `spec`
+/// - Cutter diameter `< minor_dia` for internal threads (prevents pilot-wall crash)
+/// - Multi-form cutter `pitch` matches `spec` pitch
+/// - Prior pilot hole / circular bore existence, minor-diameter band, and depth for internal threads
+pub fn validate_thread_mill_op(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_name: str,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    pts: [(f64, f64)],
+    eff_z_top: f64,
+    cut_depth: f64,
+    drilled_holes: Map<(i64, i64), (f64, f64, f64)>,
+    circular_pockets: Map<(i64, i64), (f64, f64)>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let side: ThreadSide = match parse_thread_side(op.fields.get_cloned("side")) {
+        .Ok(s) => s,
+        .Err(bad) => {
+            report.add_error(
+                "CNC-M15",
+                "invalid_thread_mill_side",
+                "Operation 'thread_mill' has unknown side '${bad}'. Expected 'inside' or 'outside'.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Set `side: inside` (internal hole thread) or `side: outside` (external boss thread)."),
+            )
+            .Inside
+        }
+    }
+
+    if parse_thread_hand(op.fields.get_cloned("hand")) is .Err(bad) {
+        report.add_error(
+            "CNC-M15",
+            "invalid_thread_mill_hand",
+            "Operation 'thread_mill' has unknown hand '${bad}'. Expected 'right' or 'left'.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `hand: right` (default) or `hand: left`."),
+        )
+    }
+
+    if parse_thread_direction(op.fields.get_cloned("direction")) is .Err(bad) {
+        report.add_error(
+            "CNC-M15",
+            "invalid_thread_mill_direction",
+            "Operation 'thread_mill' has unknown direction '${bad}'. Expected 'climb' or 'conventional'.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `direction: climb` (default, bottom-up for RH internal) or `direction: conventional`."),
+        )
+    }
+
+    if op.fields.get_view("passes") is .Some(p_val) {
+        let ok: bool = match p_val.as_qty() {
+            .Some(q) => q.dimension == .Count && q.value >= 1.0 && q.value <= 10.0,
+            .None => false,
+        }
+        if !ok {
+            report.add_error(
+                "CNC-M15",
+                "invalid_thread_mill_passes",
+                "Operation 'thread_mill' parameter 'passes' must be an integer between 1 and 10.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Set `passes: 1` (aluminum/mild steel) or `passes: 2`..`3` (stainless/titanium)."),
+            )
+        }
+    }
+
+    let spec_str = resolve_thread_spec(op, tool) ?? ""
+    let .Some(spec) = parse_thread_mill_spec(spec_str) else {
+        report.add_error(
+            "CNC-U14",
+            "invalid_thread_mill_spec",
+            "Thread mill operation using tool '${tool_name}' requires a valid ISO metric or UNC/UNF thread spec (e.g. \"M8x1.25\" or \"1/4-20 UNC\"), got '${spec_str}'.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Provide `spec: \"M8x1.25\"` on the thread_mill op or tool declaration."),
+        )
+        return
+    }
+
+    let tdia = q_val(tool, "dia", [.Length, .Diameter]) ?? 0.0
+    if tdia <= 0.0 {
+        report.add_error(
+            "CNC-U14",
+            "invalid_tool_dia",
+            "Thread mill tool '${tool_name}' must declare a positive cutting diameter 'dia'.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Declare `dia: <N>mm` smaller than the internal thread minor diameter."),
+        )
+        return
+    }
+
+    // 1. Validate tool diameter fits inside internal minor diameter
+    if side == .Inside {
+        if tdia >= spec.minor_dia_internal_mm - 0.05 {
+            report.add_error(
+                "CNC-M02",
+                "thread_mill_dia_exceeds_minor",
+                "Thread mill '${tool_name}' diameter (Ø${fmt_f2(tdia)}mm) is >= internal '${spec.designation}' minor diameter (Ø${fmt_f2(spec.minor_dia_internal_mm)}mm) — cutter will crash into pilot bore wall!",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Select a thread mill with cutting diameter strictly smaller than the thread minor diameter (typically 55%–85% of minor dia)."),
+            )
+        } else if tdia > spec.minor_dia_internal_mm * 0.93 {
+            let clr = (spec.minor_dia_internal_mm - tdia) * 0.5
+            report.add_warning(
+                "CNC-M02",
+                "thread_mill_tight_clearance",
+                "Thread mill '${tool_name}' (Ø${fmt_f2(tdia)}mm) leaves minimal radial clearance (${fmt_f2(clr)}mm) inside '${spec.designation}' minor bore (Ø${fmt_f2(spec.minor_dia_internal_mm)}mm); chip evacuation may be tight.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Prefer a thread mill with diameter <= 85% of the minor bore diameter for clean chip evacuation."),
+            )
+        }
+    }
+
+    // 2. Validate tool pitch matches spec pitch for multi-form cutters
+    let teeth = resolve_effective_teeth(tool, spec.pitch_mm)
+    if q_val(tool, "pitch", [.Length]) is .Some(tool_pitch) {
+        if teeth > 1 {
+            if (tool_pitch - spec.pitch_mm).abs() > 0.02 {
+                report.add_error(
+                    "CNC-M02",
+                    "thread_mill_pitch_mismatch",
+                    "Multi-form thread mill '${tool_name}' (${teeth} teeth, pitch ${fmt_f3(tool_pitch)}mm) does not match '${spec.designation}' pitch (${fmt_f3(spec.pitch_mm)}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Use a multi-form thread mill ground for the exact thread pitch, or switch to a single-point (`teeth: 1`) thread mill."),
+                )
+            }
+        } else if tool_pitch > spec.pitch_mm + 0.02 {
+            report.add_warning(
+                "CNC-M02",
+                "thread_mill_single_point_pitch_warning",
+                "Single-point thread mill '${tool_name}' nominal pitch (${fmt_f3(tool_pitch)}mm) is coarser than '${spec.designation}' (${fmt_f3(spec.pitch_mm)}mm); crest flat may truncate the finer thread profile.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Verify tool tip flat width fits the finer pitch or use a matching-pitch cutter."),
+            )
+        }
+    }
+
+    // 3. Validate pilot hole / circular bore for internal threads
+    if side == .Inside {
+        for pt in pts {
+            let px = pt.0
+            let py = pt.1
+            let key: (i64, i64) = ((px * 100.0).round().to_i64(), (py * 100.0).round().to_i64())
+            let pilot_opt: Option<(f64, f64)> = match drilled_holes.get_view(key) {
+                .Some(dh) => .Some((dh.0, dh.1)),
+                .None => match circular_pockets.get_view(key) {
+                    .Some(cp) => .Some((cp.0, cp.1)),
+                    .None => .None,
+                },
+            }
+
+            let .Some((pilot_dia, pilot_depth)) = pilot_opt else {
+                report.add_error(
+                    "CNC-M02",
+                    "mill_hole_sequence",
+                    "Internal 'thread_mill' '${spec.designation}' at (${px}mm, ${py}mm) has no prior drilled pilot hole or pre-bored circular pocket in this setup.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Drill or circularly pocket the minor-diameter pilot hole before internal thread milling."),
+                )
+                continue
+            }
+
+            if pilot_dia <= tdia + 0.05 {
+                report.add_error(
+                    "CNC-M02",
+                    "thread_mill_pilot_smaller_than_cutter",
+                    "Thread mill '${tool_name}' (Ø${fmt_f2(tdia)}mm) at (${px}mm, ${py}mm) cannot enter pilot hole Ø${fmt_f2(pilot_dia)}mm without crashing into solid walls!",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Enlarge the pilot hole to the ISO/Unified minor diameter or select a smaller thread mill."),
+                )
+            } else if pilot_dia < spec.pilot_min_mm || pilot_dia > spec.pilot_max_mm {
+                report.add_error(
+                    "CNC-M02",
+                    "mill_thread_mill_pilot_band",
+                    "Thread mill '${spec.designation}' at (${px}mm, ${py}mm) has pilot Ø${fmt_f2(pilot_dia)}mm outside minor-diameter band (${fmt_f2(spec.pilot_min_mm)}..${fmt_f2(spec.pilot_max_mm)}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Drill the pilot bore within the thread's minor-diameter tolerance band."),
+                )
+            }
+
+            if pilot_depth + 1e-6 < cut_depth {
+                report.add_error(
+                    "CNC-M03",
+                    "mill_blind_thread_mill_depth",
+                    "Internal thread mill '${spec.designation}' depth (${fmt_f2(cut_depth)}mm) exceeds pre-drilled pilot hole depth (${fmt_f2(pilot_depth)}mm) at (${px}mm, ${py}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Drill the pilot hole at least as deep as the thread depth (plus 0.5–1.0mm chip clearance)."),
+                )
+                report.attach_last_location(clearnc_core.diagnostics.DiagnosticLocation {
+                    setup_index: .None,
+                    x: px,
+                    y: py,
+                    z: eff_z_top - cut_depth,
+                    dia: .Some(pilot_dia),
+                    overlay_kind: .Some("tap_cone"),
+                    short_label: .Some("CNC-M03 · Thread > pilot depth"),
+                    radius_mm: .Some(pilot_dia * 0.5),
+                    z_span: .Some([eff_z_top - cut_depth, eff_z_top - pilot_depth]),
+                })
+            }
+        }
+    }
+
+    // 4. Warn if single-pass cutting in work-hardening Titanium/Stainless
+    let passes = resolve_passes(op, prog.material)
+    if work_hardening_material_name(prog.material) is .Some(mat_name) {
+        if passes == 1 && op.fields.contains("passes") {
+            report.add_warning(
+                "CNC-M14",
+                "thread_mill_single_pass_hard_alloy",
+                "Single-pass thread milling '${spec.designation}' in work-hardening ${mat_name} can cause excessive radial deflection and pitch taper.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Use `passes: 2` (or omit `passes` to auto-select 2–3 radial passes) plus `spring_pass: true`."),
+            )
+        }
+    }
+}

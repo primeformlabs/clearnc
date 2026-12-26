@@ -1,0 +1,7 @@
+/// Pure, deterministic ClearNC core library (`caps: []` forbids host I/O, clock, RNG, env).
+Package {
+    name: "clearnc_core"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

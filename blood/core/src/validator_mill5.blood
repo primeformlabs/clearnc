@@ -1,0 +1,714 @@
+/// Compile-time static safety validator for 5-Axis Milling (`clearnc_core.validator_mill5`).
+///
+/// Enforces ClearNC 5-axis safety rules `CNC-5X01..5X15` plus machine spindle/travel limits:
+/// - `CNC-5X01`: Valid 5-axis kinematics (`trunnion_ac`, `trunnion_bc`, `trunnion_ab`,
+///   `head_table_bc`) and rotary axis limits (`a_limits`, `b_limits`, `c_limits`) on every
+///   `work_plane` and `sampled_5axis` move (including `trunnion_ab` zero-C enforcement)
+/// - `CNC-5X02`: `clearance_sphere_rad` positive and clears stock diagonal, `retract_z > clearance_z`
+/// - `CNC-5X03`: Tool reach / `flute_len` / `max_depth` and holder axial clearance
+/// - `CNC-5X04`: 5-axis stock form validation (`tube` `id < od`, `cylinder`, `round_blank`, `dovetail`)
+/// - `CNC-5X05`: `sampled_5axis` requires `rtcp: true`, non-empty `moves`, gimbal-lock warning
+/// - `CNC-5X06`: Tilted work-plane stock + riser bounding box fits within machine XYZ travels
+/// - `CNC-5X07`: Five-axis vise `vise_top_z` collision clearance on `+Z` cuts
+/// - `CNC-5X14`: `locate_datum` requires a `touch_probe` tool
+namespace clearnc_core.validator_mill5
+
+priv fn field_qty(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<clearnc_core.units.Quantity> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_qty()
+}
+
+priv fn field_f64(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn field_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn field_bool(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_bool()
+}
+
+priv fn range_bounds(v: clearnc_core.ir.EvalVal) -> Option<(f64, f64)> {
+    match v {
+        .Range { start, end } => {
+            let .Some(s) = start.view().as_f64() else { return .None }
+            let .Some(e) = end.view().as_f64() else { return .None }
+            .Some((s, e))
+        }
+        _ => .None,
+    }
+}
+
+priv fn machine_axis_limit(
+    machine: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<(f64, f64)> {
+    let .Some(v) = machine.get_view(key) else { return .None }
+    range_bounds(v)
+}
+
+priv fn is_valid_5axis_kinematics(kin: str) -> bool {
+    match kin {
+        "trunnion_ac" | "trunnion_bc" | "trunnion_ab" | "head_table_bc" => true,
+        _ => false,
+    }
+}
+
+priv fn is_lathe_only_op(kind: str) -> bool {
+    match kind {
+        "face" | "turn_rough" | "turn_finish" | "bore_rough" | "bore_finish"
+        | "groove" | "thread" | "part_off" | "tailstock" | "bar_stop" => true,
+        _ => false,
+    }
+}
+
+priv fn stock_extents_and_validate(
+    prog: clearnc_core.ir.ExpandedProgram,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> (f64, f64, f64) {
+    let form = field_str(prog.stock, "form") ?? "block"
+    match form {
+        "tube" => {
+            let od = field_f64(prog.stock, "od") ?? 0.0
+            let id = field_f64(prog.stock, "id") ?? 0.0
+            let len = field_f64(prog.stock, "length") ?? (field_f64(prog.stock, "height") ?? 0.0)
+            if od <= 0.0 || len <= 0.0 || id < 0.0 || id >= od {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_tube_stock",
+                    "Invalid 5-axis tube stock (od=${od}mm, id=${id}mm, length=${len}mm): requires od > id >= 0 and length > 0.",
+                    .None,
+                    .None,
+                    .None,
+                    .Some("Ensure `od > id >= 0` and `length > 0` in the `stock` block."),
+                )
+            }
+            (od.max(10.0), od.max(10.0), len.max(10.0))
+        }
+        "cylinder" => {
+            let dia = field_f64(prog.stock, "dia") ?? (field_f64(prog.stock, "od") ?? 0.0)
+            let h = field_f64(prog.stock, "height") ?? (field_f64(prog.stock, "length") ?? 0.0)
+            if dia <= 0.0 || h <= 0.0 {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_cylinder_stock",
+                    "Invalid 5-axis cylinder stock (dia=${dia}mm, height=${h}mm): requires positive dimensions.",
+                    .None,
+                    .None,
+                    .None,
+                    .None,
+                )
+            }
+            (dia.max(10.0), dia.max(10.0), h.max(10.0))
+        }
+        "round_blank" | "plate_blank" | "disc" | "flange_blank" => {
+            let dia = field_f64(prog.stock, "dia") ?? (field_f64(prog.stock, "od") ?? 0.0)
+            let th = field_f64(prog.stock, "thickness")
+                ?? (field_f64(prog.stock, "height")
+                ?? (field_f64(prog.stock, "length") ?? 0.0))
+            if dia <= 0.0 || th <= 0.0 {
+                report.add_error(
+                    "CNC-5X04",
+                    "invalid_round_blank_stock",
+                    "Invalid 5-axis round_blank stock (dia=${dia}mm, thickness=${th}mm): requires positive dimensions.",
+                    .None,
+                    .None,
+                    .None,
+                    .None,
+                )
+            }
+            (dia.max(10.0), dia.max(10.0), th.max(10.0))
+        }
+        _ => {
+            let dims = match prog.stock.get_view("size") {
+                .Some(sz) => match sz {
+                    .Tuple(items) => {
+                        if items.len() >= 3 {
+                            (
+                                items[0].as_f64() ?? 100.0,
+                                items[1].as_f64() ?? 100.0,
+                                items[2].as_f64() ?? 50.0,
+                            )
+                        } else {
+                            (100.0, 100.0, 50.0)
+                        }
+                    }
+                    _ => (100.0, 100.0, 50.0),
+                },
+                .None => (100.0, 100.0, 50.0),
+            }
+            if field_f64(prog.stock, "dovetail_height") is .Some(dh) {
+                if dh < 0.0 || dh >= dims.2 {
+                    report.add_error(
+                        "CNC-5X04",
+                        "invalid_dovetail_stock",
+                        "Dovetail height (${dh}mm) must satisfy 0 <= dovetail_height < stock Z (${dims.2}mm).",
+                        .None,
+                        .None,
+                        .None,
+                        .None,
+                    )
+                }
+            }
+            dims
+        }
+    }
+}
+
+/// Computes the rotated axis-aligned bounding box span `(span_x, span_y, span_z)` of a stock
+/// box tilted by `(tilt_a_deg, tilt_b_deg, rotate_c_deg)` around the origin.
+priv fn tilted_bbox_span(
+    sx: f64,
+    sy: f64,
+    sz: f64,
+    riser_h: f64,
+    tilt_a_deg: f64,
+    tilt_b_deg: f64,
+    rotate_c_deg: f64,
+) -> (f64, f64, f64) {
+    let ra = tilt_a_deg * std.f64.PI / 180.0
+    let rb = tilt_b_deg * std.f64.PI / 180.0
+    let rc = rotate_c_deg * std.f64.PI / 180.0
+    let ca = ra.cos()
+    let sa = ra.sin()
+    let cb = rb.cos()
+    let sb = rb.sin()
+    let cc = rc.cos()
+    let sc = rc.sin()
+
+    let xs: [f64; 2] = [-sx * 0.5, sx * 0.5]
+    let ys: [f64; 2] = [-sy * 0.5, sy * 0.5]
+    let zs: [f64; 2] = [-(sz + riser_h), 0.0]
+
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+    let min_z = std.f64.INFINITY
+    let max_z = std.f64.NEG_INFINITY
+
+    for xi in 0..2u64 {
+        for yi in 0..2u64 {
+            for zi in 0..2u64 {
+                let x0 = xs[xi]
+                let y0 = ys[yi]
+                let z0 = zs[zi]
+                // Rotate C around Z
+                let x1 = cc * x0 - sc * y0
+                let y1 = sc * x0 + cc * y0
+                let z1 = z0
+                // Rotate A around X
+                let x2 = x1
+                let y2 = ca * y1 - sa * z1
+                let z2 = sa * y1 + ca * z1
+                // Rotate B around Y
+                let x3 = cb * x2 + sb * z2
+                let y3 = y2
+                let z3 = -sb * x2 + cb * z2
+
+                if x3 < min_x { min_x = x3 }
+                if x3 > max_x { max_x = x3 }
+                if y3 < min_y { min_y = y3 }
+                if y3 > max_y { max_y = y3 }
+                if z3 < min_z { min_z = z3 }
+                if z3 > max_z { max_z = z3 }
+            }
+        }
+    }
+    (max_x - min_x, max_y - min_y, max_z - min_z)
+}
+
+priv fn check_rotary_limits(
+    kinematics: str,
+    a_deg: f64,
+    b_deg: f64,
+    c_deg: f64,
+    a_lim: Option<(f64, f64)>,
+    b_lim: Option<(f64, f64)>,
+    c_lim: Option<(f64, f64)>,
+    ctx_label: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+    setup_title: str,
+    step_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    if a_lim is .Some(lim) {
+        if a_deg < lim.0 - 1e-4 || a_deg > lim.1 + 1e-4 {
+            report.add_error(
+                "CNC-5X01",
+                "rotary_limit_exceeded",
+                "${ctx_label} commands A=${a_deg}deg outside machine a_limits (${lim.0}..${lim.1}deg).",
+                .Some(span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .Some("Adjust `tilt_a` within machine A-axis travel limits."),
+            )
+        }
+    }
+    if b_lim is .Some(lim) {
+        if b_deg < lim.0 - 1e-4 || b_deg > lim.1 + 1e-4 {
+            report.add_error(
+                "CNC-5X01",
+                "rotary_limit_exceeded",
+                "${ctx_label} commands B=${b_deg}deg outside machine b_limits (${lim.0}..${lim.1}deg).",
+                .Some(span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .Some("Adjust `tilt_b` within machine B-axis travel limits."),
+            )
+        }
+    }
+    if kinematics == "trunnion_ab" {
+        if c_deg.abs() > 1e-3 {
+            report.add_error(
+                "CNC-5X01",
+                "rotary_limit_exceeded",
+                "${ctx_label} commands C=${c_deg}deg on 'trunnion_ab' kinematics (which has A/B rotary axes and no C axis).",
+                .Some(span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .Some("Use `tilt_a` and `tilt_b` with `rotate_c: 0deg` on `trunnion_ab` machines."),
+            )
+        }
+    } else if c_lim is .Some(lim) {
+        if c_deg < lim.0 - 1e-4 || c_deg > lim.1 + 1e-4 {
+            report.add_error(
+                "CNC-5X01",
+                "rotary_limit_exceeded",
+                "${ctx_label} commands C=${c_deg}deg outside machine c_limits (${lim.0}..${lim.1}deg).",
+                .Some(span),
+                .Some(setup_title.clone()),
+                .Some(step_title.clone()),
+                .None,
+            )
+        }
+    }
+}
+
+/// Validates a `flavor: mill_5axis` expanded program against all ClearNC 5-axis safety rules
+/// (`CNC-5X01..5X15`) and optional machine limits (`CNC-MC01`/`CNC-MC02`).
+pub fn validate_mill5_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+    limits: Option<clearnc_core.validator.MachineLimits>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    // CNC-5X01: validate 5-axis kinematics archetype.
+    let kinematics = field_str(prog.machine, "kinematics") ?? "trunnion_ac"
+    if !is_valid_5axis_kinematics(kinematics) {
+        report.add_error(
+            "CNC-5X01",
+            "invalid_kinematics",
+            "Unknown 5-axis kinematics '${kinematics}'. Expected 'trunnion_ac', 'trunnion_bc', 'trunnion_ab', or 'head_table_bc'.",
+            .None,
+            .None,
+            .None,
+            .None,
+        )
+    }
+
+    let a_lim = machine_axis_limit(prog.machine, "a_limits")
+    let b_lim = machine_axis_limit(prog.machine, "b_limits")
+    let c_lim = machine_axis_limit(prog.machine, "c_limits")
+
+    // CNC-5X04: validate 5-axis stock geometry & extract extents.
+    let (sx, sy, sz) = stock_extents_and_validate(prog, mut report)
+    let stock_half_diag = ((sx * 0.5) * (sx * 0.5) + (sy * 0.5) * (sy * 0.5) + sz * sz).sqrt()
+
+    // CNC-5X02: clearance_sphere_rad on machine block.
+    if field_f64(prog.machine, "clearance_sphere_rad") is .Some(cs) {
+        if cs <= 0.0 {
+            report.add_error(
+                "CNC-5X02",
+                "invalid_clearance_sphere",
+                "Machine clearance_sphere_rad must be > 0, got ${cs}mm.",
+                .None,
+                .None,
+                .None,
+                .None,
+            )
+        } else if cs < stock_half_diag * 0.85 {
+            report.add_error(
+                "CNC-5X02",
+                "mill5_clearance_sphere_too_small",
+                "Machine clearance_sphere_rad (${cs}mm) is smaller than stock sweep envelope (${stock_half_diag}mm).",
+                .None,
+                .None,
+                .None,
+                .Some("Increase `clearance_sphere_rad` above stock diagonal + tool clearance."),
+            )
+        }
+    }
+
+    for setup in prog.setups {
+        let s_title = setup.title
+        let retract_z = field_f64(setup.safety, "retract_z") ?? 25.0
+        let clearance_z = field_f64(setup.safety, "clearance_z") ?? 2.0
+        let riser_h = field_f64(setup.workholding, "riser_height")
+            ?? (field_f64(prog.stock, "dovetail_height") ?? 0.0)
+        let vise_top_z = field_f64(setup.workholding, "vise_top_z")
+
+        // CNC-5X02: retract_z and setup clearance_sphere_rad.
+        if retract_z <= clearance_z {
+            report.add_error(
+                "CNC-5X02",
+                "mill5_retract_z",
+                "Setup '${s_title}' retract_z (${retract_z}mm) must be > clearance_z (${clearance_z}mm).",
+                .Some(setup.span),
+                .Some(s_title.clone()),
+                .None,
+                .None,
+            )
+        }
+        if field_f64(setup.safety, "clearance_sphere_rad") is .Some(cs) {
+            if cs <= 0.0 {
+                report.add_error(
+                    "CNC-5X02",
+                    "invalid_clearance_sphere",
+                    "Setup '${s_title}' clearance_sphere_rad must be > 0, got ${cs}mm.",
+                    .Some(setup.span),
+                    .Some(s_title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+        }
+
+        // CNC-M15: block stock refuses unsupported edge datums.
+        let is_block = (field_str(prog.stock, "form") ?? "block") == "block"
+        if is_block {
+            if field_str(setup.datum, "x_zero") is .Some(xz) {
+                if xz == "left_edge" || xz == "right_edge" {
+                    report.add_error(
+                        "CNC-M15",
+                        "xy_datum_not_supported",
+                        "Setup '${s_title}' uses unsupported `x_zero: ${xz}` on block stock.",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            }
+            if field_str(setup.datum, "y_zero") is .Some(yz) {
+                if yz == "front_edge" || yz == "back_edge" {
+                    report.add_error(
+                        "CNC-M15",
+                        "xy_datum_not_supported",
+                        "Setup '${s_title}' uses unsupported `y_zero: ${yz}` on block stock.",
+                        .Some(setup.span),
+                        .Some(s_title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            }
+        }
+
+        let checked_planes: Set<str> = Set.new()
+
+        for step in setup.steps {
+            let st_title = step.title
+            for op in step.ops {
+                let kind = op.kind
+
+                if is_lathe_only_op(kind) {
+                    report.add_error(
+                        "CNC-U09",
+                        "flavor_operation_mismatch",
+                        "Operation '${kind}' is not valid in 'mill_5axis' flavor.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+
+                // Check 3+2 work_plane rotary limits (`CNC-5X01`) and tilted travel envelope (`CNC-5X06`).
+                if op.work_plane is .Some(wp) {
+                    let wp_key = "${wp.name}:${wp.tilt_a_deg}:${wp.tilt_b_deg}:${wp.rotate_c_deg}"
+                    if checked_planes.insert(move wp_key) {
+                        check_rotary_limits(
+                            kinematics,
+                            wp.tilt_a_deg,
+                            wp.tilt_b_deg,
+                            wp.rotate_c_deg,
+                            a_lim,
+                            b_lim,
+                            c_lim,
+                            "Work plane '${wp.name}'",
+                            wp.span,
+                            s_title,
+                            st_title,
+                            mut report,
+                        )
+                        if limits is .Some(lim) {
+                            let (mx, my, mz) = tilted_bbox_span(
+                                sx,
+                                sy,
+                                sz,
+                                riser_h,
+                                wp.tilt_a_deg,
+                                wp.tilt_b_deg,
+                                wp.rotate_c_deg,
+                            )
+                            if mx > lim.travel_x_mm + 1e-3
+                                || my > lim.travel_y_mm + 1e-3
+                                || mz > lim.travel_z_mm + 1e-3
+                            {
+                                report.add_error(
+                                    "CNC-5X06",
+                                    "mill5_tilted_travel_exceeded",
+                                    "Tilted work plane '${wp.name}' swings part+riser envelope (${mx} x ${my} x ${mz}mm) beyond machine travels (${lim.travel_x_mm} x ${lim.travel_y_mm} x ${lim.travel_z_mm}mm).",
+                                    .Some(wp.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if kind == "dwell" || kind == "optional_stop" {
+                    continue
+                }
+
+                // CNC-5X14: locate_datum requires touch_probe tool.
+                if kind == "locate_datum" || kind == "probe" {
+                    if field_str(op.fields, "tool") is .Some(tname) {
+                        if prog.tools.get_view(tname) is .Some(tdef) {
+                            let tt = field_str(tdef.fields, "type") ?? ""
+                            if tt != "touch_probe" {
+                                report.add_error(
+                                    "CNC-5X14",
+                                    "mill5_locate_datum_probe_tool",
+                                    "5-axis '${kind}' requires a 'touch_probe' tool, got '${tt}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                // Resolve required tool (`CNC-U10` / `CNC-U14`).
+                let .Some(tool_name) = field_str(op.fields, "tool") else {
+                    report.add_error(
+                        "CNC-U14",
+                        "missing_required_parameter",
+                        "5-axis operation '${kind}' is missing required 'tool'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let .Some(tdef) = prog.tools.get_view(tool_name) else {
+                    report.add_error(
+                        "CNC-U10",
+                        "unknown_tool",
+                        "5-axis operation '${kind}' references undeclared tool '${tool_name}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+
+                // Machine RPM ceiling (`CNC-MC01`).
+                if limits is .Some(lim) {
+                    if field_qty(op.fields, "speed") is .Some(sq) {
+                        if sq.dimension == .SpindleSpeed && sq.value > lim.max_spindle_rpm + 1e-6 {
+                            report.add_warning(
+                                "CNC-MC01",
+                                "machine_spindle_rpm_exceeded",
+                                "5-axis operation '${kind}' commands ${sq.value} rpm, exceeding machine max_spindle_rpm (${lim.max_spindle_rpm} rpm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+
+                // Simultaneous 5-axis (`sampled_5axis`) checks (`CNC-5X05`, `CNC-5X01`).
+                if kind == "sampled_5axis" {
+                    let rtcp_on = field_bool(op.fields, "rtcp") ?? false
+                    if !rtcp_on {
+                        report.add_error(
+                            "CNC-5X05",
+                            "sampled_5axis_requires_rtcp",
+                            "Simultaneous 5-axis operation 'sampled_5axis' requires `rtcp: true` (TCPC).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Add `rtcp: true` to the `sampled_5axis` block."),
+                        )
+                    }
+                    let moves_ok = match op.fields.get_view("moves") {
+                        .Some(mv_list) => match mv_list {
+                            .List(items) => {
+                                if items.is_empty() {
+                                    false
+                                } else {
+                                    let prev_c: Option<f64> = .None
+                                    for it in items {
+                                        match it {
+                                            .Call { name: _, args: _, kwargs } => {
+                                                let ma = field_f64(kwargs, "a") ?? 0.0
+                                                let mb = field_f64(kwargs, "b") ?? 0.0
+                                                let mc = field_f64(kwargs, "c") ?? 0.0
+                                                check_rotary_limits(
+                                                    kinematics,
+                                                    ma,
+                                                    mb,
+                                                    mc,
+                                                    a_lim,
+                                                    b_lim,
+                                                    c_lim,
+                                                    "sampled_5axis move",
+                                                    op.span,
+                                                    s_title,
+                                                    st_title,
+                                                    mut report,
+                                                )
+                                                // Gimbal-lock singularity warning on trunnion_ac.
+                                                if kinematics == "trunnion_ac" && ma.abs() < 1.0 {
+                                                    if prev_c is .Some(pc) {
+                                                        if (mc - pc).abs() > 90.0 {
+                                                            report.add_warning(
+                                                                "CNC-5X05",
+                                                                "sampled_5axis_singularity",
+                                                                "Simultaneous 5-axis move swings C by ${(mc - pc).abs()}deg near A=0deg gimbal singularity.",
+                                                                .Some(op.span),
+                                                                .Some(s_title.clone()),
+                                                                .Some(st_title.clone()),
+                                                                .None,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                prev_c = .Some(mc)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    true
+                                }
+                            }
+                            _ => false,
+                        },
+                        .None => false,
+                    }
+                    if !moves_ok {
+                        report.add_error(
+                            "CNC-5X05",
+                            "sampled_5axis_empty",
+                            "Simultaneous 5-axis operation 'sampled_5axis' must provide a non-empty `moves` list.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    continue
+                }
+
+                // Compute cut depth & check CNC-5X03 (holder reach, flute_len, max_depth) and CNC-5X07 (vise).
+                let z_top = if kind == "edge_break" || kind == "chamfer" {
+                    field_f64(op.fields, "z_face") ?? (field_f64(op.fields, "z_top") ?? 0.0)
+                } else {
+                    field_f64(op.fields, "z_top") ?? 0.0
+                }
+                let z_bottom = if kind == "edge_break" || kind == "chamfer" {
+                    z_top - (field_f64(op.fields, "size") ?? 0.5)
+                } else if field_f64(op.fields, "z_bottom") is .Some(zb) {
+                    zb
+                } else if field_f64(op.fields, "depth") is .Some(dep) {
+                    z_top - dep
+                } else {
+                    z_top
+                }
+                let cut_depth = z_top - z_bottom
+
+                if cut_depth > 0.0 {
+                    if field_f64(tdef.fields, "reach") is .Some(reach) {
+                        if cut_depth > reach + 1e-6 {
+                            report.add_error(
+                                "CNC-5X03",
+                                "holder_reach_exceeded",
+                                "5-axis '${kind}' cut depth (${cut_depth}mm) exceeds tool '${tool_name}' reach (${reach}mm); holder collision risk.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Use a longer-reach tool or reduce cut depth."),
+                            )
+                        }
+                    }
+                    if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                        if cut_depth > md + 1e-6 {
+                            report.add_error(
+                                "CNC-5X03",
+                                "mill5_tool_max_depth",
+                                "5-axis '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    let check_flute = kind == "pocket" || kind == "rest_pocket"
+                        || kind == "profile_outside" || kind == "profile_inside"
+                        || kind == "slot"
+                    if check_flute {
+                        if field_f64(tdef.fields, "flute_len") is .Some(fl) {
+                            if cut_depth > fl + 1e-6 {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "mill5_flute_length",
+                                    "5-axis '${kind}' depth (${cut_depth}mm) exceeds tool '${tool_name}' flute_len (${fl}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    // CNC-5X07: +Z (untilted) cut below five_axis_vise top.
+                    if op.work_plane.is_none() {
+                        if vise_top_z is .Some(vtz) {
+                            if z_bottom < vtz - 1e-4 {
+                                report.add_error(
+                                    "CNC-5X07",
+                                    "mill5_vise_collision",
+                                    "5-axis '${kind}' cuts to Z=${z_bottom}mm below five_axis_vise top (${vtz}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

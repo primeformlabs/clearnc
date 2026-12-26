@@ -1,0 +1,554 @@
+/// Pure-Blood 2.5D exact Z-slice solid stack (`ExactZStack`), watertight triangle mesh builder,
+/// drill cones, chamfer bevels, Op 1 -> Op 2 180-degree flips, and revolved lathe profiles.
+namespace clearnc_core.exact_zstack
+
+/// Flat-buffer triangle mesh (`positions` = 3*V floats in mm, `normals` = 3*V, `indices` = 3*T,
+/// `face_tags` = 1 tag per triangle: 0=stock, 1=flat cut, 2=drill, 3=chamfer, 4=turned).
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactMesh {
+    pub positions: Vec<f64> = [],
+    pub normals: Vec<f64> = [],
+    pub indices: Vec<u64> = [],
+    pub face_tags: Vec<u8> = [],
+}
+
+pub fn ExactMesh.triangle_count(m: ExactMesh) -> u64 {
+    m.indices.len() / 3
+}
+
+pub fn ExactMesh.vertex_count(m: ExactMesh) -> u64 {
+    m.positions.len() / 3
+}
+
+/// Watertightness & manifoldness diagnostic report for an `ExactMesh`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct MeshIntegrityReport {
+    pub triangle_count: u64 = 0,
+    pub vertex_count: u64 = 0,
+    pub degenerate_triangles: u64 = 0,
+    pub open_boundary_edges: u64 = 0,
+    pub non_manifold_edges: u64 = 0,
+    pub signed_volume_mm3: f64 = 0.0,
+    pub is_watertight: bool = false,
+}
+
+/// 180-degree setup flip convention between Op 1 and Op 2.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Flip180Mode {
+    AboutX,
+    AboutY,
+}
+
+/// Flat-bottom 2.5D milling move kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum FlatMoveKind {
+    Linear,
+    ArcCw,
+    ArcCcw,
+    Plunge,
+}
+
+/// One flat-endmill swept cut move applied to an `ExactZStack`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FlatCutMove {
+    pub kind: FlatMoveKind = .Linear,
+    pub x0_mm: f64 = 0.0,
+    pub y0_mm: f64 = 0.0,
+    pub x1_mm: f64 = 0.0,
+    pub y1_mm: f64 = 0.0,
+    pub z_bot_mm: f64 = 0.0,
+    pub z_top_mm: f64 = 100.0,
+    pub tool_rad_mm: f64 = 5.0,
+    pub tag: u8 = 1u8,
+}
+
+/// 2D point in mm for JSON-serializable chamfer loops.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Pt2f {
+    pub x: f64 = 0.0,
+    pub y: f64 = 0.0,
+}
+
+/// Chamfer toolpath specification.
+@derive(Eq, Show, std.Json)
+pub enum ChamferPath {
+    ClosedLoop { pts: Vec<Pt2f> },
+    Segment { x0: f64, y0: f64, x1: f64, y1: f64 },
+}
+
+/// Chamfer sweep record attached to an `ExactZStack`.
+@derive(Eq, Show, std.Json)
+pub struct ChamferSweep {
+    pub path: ChamferPath,
+    pub z_face_mm: f64,
+    pub size_mm: f64,
+    pub angle_deg: f64 = 90.0,
+}
+
+/// Bevel descriptor attached to a Z slab.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SlabBevel {
+    pub z_top_mm: f64,
+    pub z_bot_mm: f64,
+    pub inset_mm: f64,
+}
+
+/// Conical drill tip geometry at the bottom of a drilled hole.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DrillCone {
+    pub cx_mm: f64,
+    pub cy_mm: f64,
+    pub radius_mm: f64,
+    pub z_shoulder_mm: f64,
+    pub z_tip_mm: f64,
+    pub point_angle_deg: f64 = 118.0,
+}
+
+/// Local ramp cut descriptor.
+@derive(Copy, Eq, Show, std.Json)
+pub struct LocalRampCut {
+    pub x0_mm: f64,
+    pub y0_mm: f64,
+    pub z0_mm: f64,
+    pub x1_mm: f64,
+    pub y1_mm: f64,
+    pub z1_mm: f64,
+    pub tool_rad_mm: f64,
+}
+
+/// Freeform surfacing height patch descriptor.
+@derive(Eq, Show, std.Json)
+pub struct FreeformPatch {
+    pub x_min_mm: f64,
+    pub x_max_mm: f64,
+    pub y_min_mm: f64,
+    pub y_max_mm: f64,
+    pub nx: u64,
+    pub ny: u64,
+    pub z_grid_mm: Vec<f64> = [],
+}
+
+/// One horizontal prismatic slice `[z_bot_um, z_top_um]` with exact 2D integer cross-section.
+@derive(Eq, Show, std.Json)
+pub struct ZSlab {
+    pub z_bot_um: i64,
+    pub z_top_um: i64,
+    pub profile: clearnc_core.exact_geom2d.IntRegion,
+    pub tag: u8 = 0u8,
+    pub bevels: Vec<SlabBevel> = [],
+}
+
+pub fn ZSlab.thickness_mm(s: ZSlab) -> f64 {
+    clearnc_core.exact_geom2d.um_to_mm(s.z_top_um - s.z_bot_um)
+}
+
+pub fn ZSlab.volume_mm3(s: ZSlab) -> f64 {
+    clearnc_core.exact_geom2d.region_area_mm2(s.profile) * s.thickness_mm()
+}
+
+/// Exact 2.5D Z-slice solid stack representing a milled workpiece across multi-setup flips.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactZStack {
+    pub slabs: Vec<ZSlab> = [],
+    pub drill_cones: Vec<DrillCone> = [],
+    pub chamfers: Vec<ChamferSweep> = [],
+    pub ramps: Vec<LocalRampCut> = [],
+    pub freeform_patches: Vec<FreeformPatch> = [],
+}
+
+/// One `(z_mm, radius_mm)` lathe station.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct LatheStation {
+    pub z_mm: f64 = 0.0,
+    pub radius_mm: f64 = 0.0,
+}
+
+/// Exact revolved 2D lathe profile stations sorted along Z.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactLatheProfile {
+    pub stations: Vec<LatheStation> = [],
+}
+
+pub fn ExactLatheProfile.from_bar(dia_mm: f64, z_min_mm: f64, z_max_mm: f64) -> ExactLatheProfile {
+    let r = (dia_mm * 0.5).max(0.0)
+    ExactLatheProfile {
+        stations: [
+            LatheStation { z_mm: z_min_mm, radius_mm: r },
+            LatheStation { z_mm: z_max_mm, radius_mm: r },
+        ],
+    }
+}
+
+pub fn ExactLatheProfile.volume_mm3(p: ExactLatheProfile) -> f64 {
+    if p.stations.len() < 2 { return 0.0 }
+    let vol: f64 = 0.0
+    for i in 0..(p.stations.len() - 1) {
+        let s0 = p.stations[i]
+        let s1 = p.stations[i + 1]
+        let dz = (s1.z_mm - s0.z_mm).abs()
+        vol += (std.f64.PI / 3.0) * dz * (s0.radius_mm * s0.radius_mm + s0.radius_mm * s1.radius_mm + s1.radius_mm * s1.radius_mm)
+    }
+    vol
+}
+
+/// Converts a list of `(x_mm, y_mm)` polygon points into a canonical `IntRegion`.
+pub fn polygon_region_mm(pts: [(f64, f64)]) -> clearnc_core.exact_geom2d.IntRegion {
+    clearnc_core.exact_geom2d.region_from_contour(clearnc_core.exact_geom2d.contour_from_mm(pts))
+}
+
+/// Creates a rectangular stock block `[x_min, x_max] x [y_min, y_max] x [z_bot, z_top]`.
+pub fn ExactZStack.from_block(
+    x_min_mm: f64,
+    x_max_mm: f64,
+    y_min_mm: f64,
+    y_max_mm: f64,
+    z_bot_mm: f64,
+    z_top_mm: f64,
+) -> ExactZStack {
+    let zb = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.min(z_top_mm))
+    let zt = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.max(z_top_mm))
+    if zt <= zb { return ExactZStack {} }
+    let prof = clearnc_core.exact_geom2d.rect_region(x_min_mm, y_min_mm, x_max_mm, y_max_mm)
+    ExactZStack {
+        slabs: [ZSlab { z_bot_um: zb, z_top_um: zt, profile: move prof, tag: 0u8 }],
+    }
+}
+
+/// Creates an `ExactZStack` from an arbitrary 2D `IntRegion` extruded over `[z_bot_mm, z_top_mm]`.
+pub fn ExactZStack.from_region(
+    move prof: clearnc_core.exact_geom2d.IntRegion,
+    z_bot_mm: f64,
+    z_top_mm: f64,
+) -> ExactZStack {
+    let zb = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.min(z_top_mm))
+    let zt = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.max(z_top_mm))
+    if zt <= zb || prof.is_empty() { return ExactZStack {} }
+    ExactZStack {
+        slabs: [ZSlab { z_bot_um: zb, z_top_um: zt, profile: move prof, tag: 0u8 }],
+    }
+}
+
+/// Subtracts a 2D `cut_region` over the Z interval `[z_bot_mm, z_top_mm]`, splitting slabs exactly.
+pub fn ExactZStack.subtract_region(
+    mut stack: ExactZStack,
+    cut_region: clearnc_core.exact_geom2d.IntRegion,
+    z_bot_mm: f64,
+    z_top_mm: f64,
+    tag: u8,
+) {
+    if cut_region.is_empty() { return }
+    let cz_bot = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.min(z_top_mm))
+    let cz_top = clearnc_core.exact_geom2d.mm_to_um(z_bot_mm.max(z_top_mm))
+    if cz_top <= cz_bot { return }
+
+    let next_slabs: Vec<ZSlab> = Vec.with_capacity(stack.slabs.len() + 2)
+    for s in stack.slabs {
+        // Non-overlapping in Z -> keep unchanged
+        if s.z_top_um <= cz_bot || s.z_bot_um >= cz_top {
+            next_slabs.push(s.clone())
+            continue
+        }
+        // Bottom remainder below cz_bot
+        if s.z_bot_um < cz_bot {
+            next_slabs.push(ZSlab {
+                z_bot_um: s.z_bot_um,
+                z_top_um: cz_bot,
+                profile: s.profile.clone(),
+                tag: s.tag,
+                bevels: s.bevels.clone(),
+            })
+        }
+        // Middle overlapped slice -> subtract 2D region
+        let mid_bot = if s.z_bot_um > cz_bot { s.z_bot_um } else { cz_bot }
+        let mid_top = if s.z_top_um < cz_top { s.z_top_um } else { cz_top }
+        if mid_top > mid_bot {
+            let carved = clearnc_core.exact_geom2d.region_difference(s.profile, cut_region)
+            if !carved.is_empty() {
+                next_slabs.push(ZSlab {
+                    z_bot_um: mid_bot,
+                    z_top_um: mid_top,
+                    profile: move carved,
+                    tag,
+                    bevels: s.bevels.clone(),
+                })
+            }
+        }
+        // Top remainder above cz_top
+        if s.z_top_um > cz_top {
+            next_slabs.push(ZSlab {
+                z_bot_um: cz_top,
+                z_top_um: s.z_top_um,
+                profile: s.profile.clone(),
+                tag: s.tag,
+                bevels: s.bevels.clone(),
+            })
+        }
+    }
+    stack.slabs = move next_slabs
+}
+
+/// Applies one flat-endmill swept cut move (`FlatCutMove`) to `stack`.
+pub fn ExactZStack.apply_flat_cut(mut stack: ExactZStack, mv: FlatCutMove) {
+    let segs = clearnc_core.exact_geom2d.circle_segments(mv.tool_rad_mm, 0.02) / 2
+    let cap = clearnc_core.exact_geom2d.capsule_contour(
+        mv.x0_mm,
+        mv.y0_mm,
+        mv.x1_mm,
+        mv.y1_mm,
+        mv.tool_rad_mm,
+        if segs < 8 { 8 } else { segs },
+    )
+    let cut_reg = clearnc_core.exact_geom2d.region_from_contour(move cap)
+    stack.subtract_region(cut_reg, mv.z_bot_mm, mv.z_top_mm, mv.tag)
+}
+
+/// Applies a drilled hole (cylindrical shaft + conical drill tip) to `stack`.
+pub fn ExactZStack.apply_drill_hole(
+    mut stack: ExactZStack,
+    cx_mm: f64,
+    cy_mm: f64,
+    dia_mm: f64,
+    z_top_mm: f64,
+    z_shoulder_mm: f64,
+    point_angle_deg: f64,
+) {
+    let rad = (dia_mm * 0.5).max(0.05)
+    let half_ang = (point_angle_deg.clamp(30.0, 178.0) * 0.5) * std.f64.PI / 180.0
+    let tip_drop = rad / half_ang.tan()
+    let z_tip = z_shoulder_mm - tip_drop
+    let segs = clearnc_core.exact_geom2d.circle_segments(rad, 0.02)
+    let hole = clearnc_core.exact_geom2d.circle_region(cx_mm, cy_mm, rad, segs)
+    stack.subtract_region(hole, z_shoulder_mm, z_top_mm + 1.0, 2u8)
+    stack.drill_cones.push(DrillCone {
+        cx_mm,
+        cy_mm,
+        radius_mm: rad,
+        z_shoulder_mm,
+        z_tip_mm: z_tip,
+        point_angle_deg,
+    })
+}
+
+/// Records a chamfer sweep on `stack`.
+pub fn ExactZStack.apply_chamfer_sweep(mut stack: ExactZStack, move sweep: ChamferSweep) {
+    stack.chamfers.push(move sweep)
+}
+
+/// Flips the workpiece 180 degrees (`AboutX`: `y -> -y, z -> -z`; `AboutY`: `x -> -x, z -> -z`)
+/// and shifts Z by `z_shift_mm` (used for Op 1 -> Op 2 fixture transitions).
+pub fn ExactZStack.flip_180(mut stack: ExactZStack, mode: Flip180Mode, z_shift_mm: f64) {
+    let z_shift_um = clearnc_core.exact_geom2d.mm_to_um(z_shift_mm)
+    let (a, d): (f64, f64) = match mode {
+        .AboutX => (1.0f64, -1.0f64),
+        .AboutY => (-1.0f64, 1.0f64),
+    }
+    let flipped_slabs: Vec<ZSlab> = Vec.with_capacity(stack.slabs.len())
+    let i = stack.slabs.len()
+    while i > 0 {
+        i -= 1
+        let s = stack.slabs[i]
+        let nb = -s.z_top_um + z_shift_um
+        let nt = -s.z_bot_um + z_shift_um
+        let nprof = clearnc_core.exact_geom2d.transform_region_int(s.profile, a, 0.0, 0.0, 0.0, d, 0.0)
+        flipped_slabs.push(ZSlab {
+            z_bot_um: nb,
+            z_top_um: nt,
+            profile: move nprof,
+            tag: s.tag,
+        })
+    }
+    stack.slabs = move flipped_slabs
+}
+
+/// Total solid volume in mm^3 across all Z slabs (minus drill cone tip volume).
+pub fn ExactZStack.total_volume_mm3(stack: ExactZStack) -> f64 {
+    let vol: f64 = 0.0
+    for s in stack.slabs {
+        vol += s.volume_mm3()
+    }
+    for c in stack.drill_cones {
+        let h = (c.z_shoulder_mm - c.z_tip_mm).max(0.0)
+        vol -= (std.f64.PI / 3.0) * c.radius_mm * c.radius_mm * h
+    }
+    vol.max(0.0)
+}
+
+priv fn push_tri_mesh(
+    mut m: ExactMesh,
+    p0: (f64, f64, f64),
+    p1: (f64, f64, f64),
+    p2: (f64, f64, f64),
+    tag: u8,
+) {
+    let ux = p1.0 - p0.0
+    let uy = p1.1 - p0.1
+    let uz = p1.2 - p0.2
+    let vx = p2.0 - p0.0
+    let vy = p2.1 - p0.1
+    let vz = p2.2 - p0.2
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let nl = (nx * nx + ny * ny + nz * nz).sqrt()
+    if nl < 1e-12 { return }
+    let inx = nx / nl
+    let iny = ny / nl
+    let inz = nz / nl
+
+    let base = m.positions.len() / 3
+    m.positions.push(p0.0); m.positions.push(p0.1); m.positions.push(p0.2)
+    m.positions.push(p1.0); m.positions.push(p1.1); m.positions.push(p1.2)
+    m.positions.push(p2.0); m.positions.push(p2.1); m.positions.push(p2.2)
+
+    m.normals.push(inx); m.normals.push(iny); m.normals.push(inz)
+    m.normals.push(inx); m.normals.push(iny); m.normals.push(inz)
+    m.normals.push(inx); m.normals.push(iny); m.normals.push(inz)
+
+    m.indices.push(base)
+    m.indices.push(base + 1)
+    m.indices.push(base + 2)
+    m.face_tags.push(tag)
+}
+
+/// Converts an `ExactZStack` into a closed, outward-oriented triangle `ExactMesh`.
+pub fn ExactZStack.to_mesh(stack: ExactZStack) -> ExactMesh {
+    let m = ExactMesh {}
+    for s in stack.slabs {
+        let zb = clearnc_core.exact_geom2d.um_to_mm(s.z_bot_um)
+        let zt = clearnc_core.exact_geom2d.um_to_mm(s.z_top_um)
+        if zt <= zb { continue }
+
+        // Top (+Z) and bottom (-Z) triangulated caps
+        let tri = clearnc_core.exact_geom2d.triangulate_region(s.profile)
+        let k: u64 = 0
+        while k + 2 < tri.indices.len() {
+            let p0 = clearnc_core.exact_geom2d.pt_to_mm(tri.points[tri.indices[k]])
+            let p1 = clearnc_core.exact_geom2d.pt_to_mm(tri.points[tri.indices[k + 1]])
+            let p2 = clearnc_core.exact_geom2d.pt_to_mm(tri.points[tri.indices[k + 2]])
+            // Top cap (CCW looking from +Z)
+            push_tri_mesh(mut m, (p0.0, p0.1, zt), (p1.0, p1.1, zt), (p2.0, p2.1, zt), s.tag)
+            // Bottom cap (reversed winding -> normal -Z)
+            push_tri_mesh(mut m, (p0.0, p0.1, zb), (p2.0, p2.1, zb), (p1.0, p1.1, zb), s.tag)
+            k += 3
+        }
+
+        // Vertical side walls for every ring (outer CCW -> outward normals; hole CW -> inward normals)
+        for sh in s.profile.shapes {
+            for ring in sh.rings {
+                let n = ring.len()
+                if n < 3 { continue }
+                for i in 0..n {
+                    let a = clearnc_core.exact_geom2d.pt_to_mm(ring[i])
+                    let b = clearnc_core.exact_geom2d.pt_to_mm(ring[(i + 1) % n])
+                    push_tri_mesh(mut m, (a.0, a.1, zb), (b.0, b.1, zb), (b.0, b.1, zt), s.tag)
+                    push_tri_mesh(mut m, (a.0, a.1, zb), (b.0, b.1, zt), (a.0, a.1, zt), s.tag)
+                }
+            }
+        }
+    }
+    m
+}
+
+@derive(Copy, Eq, Hash)
+priv struct QuantVert {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct DirectedEdge3 {
+    a: QuantVert,
+    b: QuantVert,
+}
+
+priv fn quant_v(x: f64, y: f64, z: f64) -> QuantVert {
+    QuantVert {
+        x: (x * 1000.0).round().to_i64(),
+        y: (y * 1000.0).round().to_i64(),
+        z: (z * 1000.0).round().to_i64(),
+    }
+}
+
+/// Audits an `ExactMesh` for signed volume, degenerate triangles, open boundary edges, and watertightness.
+pub fn check_mesh_integrity(m: ExactMesh) -> MeshIntegrityReport {
+    let tcount = m.indices.len() / 3
+    let vcount = m.positions.len() / 3
+    let degens: u64 = 0
+    let vol6: f64 = 0.0
+    let edge_counts: Map<DirectedEdge3, u64> = Map.new()
+
+    let k: u64 = 0
+    while k + 2 < m.indices.len() {
+        let i0 = m.indices[k] * 3
+        let i1 = m.indices[k + 1] * 3
+        let i2 = m.indices[k + 2] * 3
+        let x0 = m.positions[i0]; let y0 = m.positions[i0 + 1]; let z0 = m.positions[i0 + 2]
+        let x1 = m.positions[i1]; let y1 = m.positions[i1 + 1]; let z1 = m.positions[i1 + 2]
+        let x2 = m.positions[i2]; let y2 = m.positions[i2 + 1]; let z2 = m.positions[i2 + 2]
+
+        // 6 * signed tetrahedron volume = p0 . (p1 x p2)
+        vol6 += x0 * (y1 * z2 - z1 * y2) + y0 * (z1 * x2 - x1 * z2) + z0 * (x1 * y2 - y1 * x2)
+
+        let q0 = quant_v(x0, y0, z0)
+        let q1 = quant_v(x1, y1, z1)
+        let q2 = quant_v(x2, y2, z2)
+        if q0 == q1 || q1 == q2 || q2 == q0 {
+            degens += 1
+        } else {
+            let es: [DirectedEdge3; 3] = [
+                DirectedEdge3 { a: q0, b: q1 },
+                DirectedEdge3 { a: q1, b: q2 },
+                DirectedEdge3 { a: q2, b: q0 },
+            ]
+            for e in es {
+                let c = edge_counts.get(e) ?? 0
+                edge_counts.insert(e, c + 1)
+            }
+        }
+        k += 3
+    }
+
+    let open_edges: u64 = 0
+    let non_manifold: u64 = 0
+    edge_counts.for_each { e, cnt =>
+        let twin = DirectedEdge3 { a: e.b, b: e.a }
+        let twin_cnt = edge_counts.get(twin) ?? 0
+        if cnt != twin_cnt { open_edges += 1 }
+        if cnt > 1 { non_manifold += 1 }
+    }
+
+    MeshIntegrityReport {
+        triangle_count: tcount,
+        vertex_count: vcount,
+        degenerate_triangles: degens,
+        open_boundary_edges: open_edges,
+        non_manifold_edges: non_manifold,
+        signed_volume_mm3: vol6 / 6.0,
+        is_watertight: tcount > 0 && open_edges == 0 && non_manifold == 0 && degens == 0,
+    }
+}
+
+/// Estimates drill cone included angle in degrees from sloped drill-tagged faces (`tag == 2`).
+pub fn measure_drill_cone_angle_deg(mesh: ExactMesh) -> Option<f64> {
+    let sum_angle: f64 = 0.0
+    let count: u64 = 0
+    let n_tri = mesh.face_tags.len()
+    for t in 0..n_tri {
+        if mesh.face_tags[t] != 2u8 { continue }
+        let vi = mesh.indices[t * 3] * 3
+        let nx = mesh.normals[vi]
+        let ny = mesh.normals[vi + 1]
+        let nz = mesh.normals[vi + 2]
+        let horiz = (nx * nx + ny * ny).sqrt()
+        if horiz > 0.05 && nz.abs() > 0.05 {
+            // Included cone angle = 2 * atan2(horiz, |nz|)
+            let inc_deg = 2.0 * horiz.atan2(nz.abs()) * 180.0 / std.f64.PI
+            sum_angle += inc_deg
+            count += 1
+        }
+    }
+    if count == 0 { .None } else { .Some(sum_angle / count.to_f64()) }
+}

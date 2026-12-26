@@ -1,0 +1,288 @@
+/// Lexer for ClearNC v1.
+namespace clearnc_core.lexer
+
+/// Lexical token kinds for ClearNC v1 source.
+@derive(Copy, Eq, Hash, Show)
+pub enum TokenKind {
+    Ident,
+    Number,
+    Str,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    Comma,
+    Colon,
+    Semi,
+    Eq,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Gt,
+    Lt,
+    Gte,
+    Lte,
+    EqEq,
+    Neq,
+    DotDot,
+    Eof,
+}
+
+/// One lexical token with its source text and 1-based `(line, column)` span.
+@derive(Eq, Show)
+pub struct Token {
+    pub kind: TokenKind,
+    pub value: str,
+    pub span: clearnc_core.diagnostics.SourceSpan,
+}
+
+/// Lexer error raised on unterminated strings/block comments or unexpected characters.
+@derive(Eq, Show)
+pub struct LexError {
+    pub message: str,
+    pub span: clearnc_core.diagnostics.SourceSpan,
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_ascii_alpha(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_utf8_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+priv fn slice_to_str(src: str, start: u64, end: u64) -> str {
+    let s: view str = src[start..end]
+    s.to_owned()
+}
+
+/// Tokenizes ClearNC v1 source text into a `Token` stream ending with `TokenKind.Eof`.
+pub fn tokenize(source: str) -> Vec<Token> fails { LexError } {
+    let n = source.len()
+    let i: u64 = 0
+    // Strip leading UTF-8 BOM(s) (EF BB BF) so BOM-prefixed files lex at 1:1.
+    while i + 3 <= n
+        && source.byte(i) == 0xEFu8
+        && source.byte(i + 1) == 0xBBu8
+        && source.byte(i + 2) == 0xBFu8
+    {
+        i += 3
+    }
+
+    let line: u64 = 1
+    let col: u64 = 1
+    let tokens: Vec<Token> = []
+
+    while i < n {
+        let ch = source.byte(i)
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            i += 1
+            col += 1
+            continue
+        }
+        if ch == '\n' {
+            i += 1
+            line += 1
+            col = 1
+            continue
+        }
+
+        // Line comment //
+        if ch == '/' && i + 1 < n && source.byte(i + 1) == '/' {
+            while i < n && source.byte(i) != '\n' {
+                if !is_utf8_cont(source.byte(i)) { col += 1 }
+                i += 1
+            }
+            continue
+        }
+
+        // Block comment /* ... */
+        if ch == '/' && i + 1 < n && source.byte(i + 1) == '*' {
+            let start = clearnc_core.diagnostics.SourceSpan.new(line, col)
+            i += 2
+            col += 2
+            let closed = false
+            while i + 1 < n {
+                if source.byte(i) == '*' && source.byte(i + 1) == '/' {
+                    i += 2
+                    col += 2
+                    closed = true
+                    break
+                }
+                let b = source.byte(i)
+                if b == '\n' {
+                    line += 1
+                    col = 1
+                } else if !is_utf8_cont(b) {
+                    col += 1
+                }
+                i += 1
+            }
+            if !closed {
+                fail LexError { message: "Unterminated block comment", span: start }
+            }
+            continue
+        }
+
+        let span = clearnc_core.diagnostics.SourceSpan.new(line, col)
+
+        // String literal
+        if ch == '"' {
+            i += 1
+            col += 1
+            let buf = std.bytes.Bytes.new()
+            let closed = false
+            while i < n {
+                let c = source.byte(i)
+                if c == '"' {
+                    i += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if c == '\\' && i + 1 < n {
+                    let nxt = source.byte(i + 1)
+                    let out_b = match nxt {
+                        'n' => '\n',
+                        't' => '\t',
+                        '"' => '"',
+                        '\\' => '\\',
+                        other => other,
+                    }
+                    buf.push_byte(out_b)
+                    i += 2
+                    col += 2
+                } else if c == '\n' {
+                    fail LexError { message: "Unterminated string literal", span }
+                } else {
+                    buf.push_byte(c)
+                    if !is_utf8_cont(c) { col += 1 }
+                    i += 1
+                }
+            }
+            if !closed {
+                fail LexError { message: "Unterminated string literal", span }
+            }
+            let val = try { buf.to_str()? } catch {
+                std.Malformed { .. } => fail LexError { message: "Invalid UTF-8 in string literal", span }
+            }
+            tokens.push(Token { kind: .Str, value: val, span })
+            continue
+        }
+
+        // Number literal (stop before `..` range token!)
+        if is_ascii_digit(ch) {
+            let start = i
+            while i < n && is_ascii_digit(source.byte(i)) {
+                i += 1
+                col += 1
+            }
+            if i < n && source.byte(i) == '.' && (i + 1 >= n || source.byte(i + 1) != '.') {
+                i += 1
+                col += 1
+                while i < n && is_ascii_digit(source.byte(i)) {
+                    i += 1
+                    col += 1
+                }
+            }
+            tokens.push(Token { kind: .Number, value: slice_to_str(source, start, i), span })
+            continue
+        }
+
+        // Identifier
+        if is_ident_start(ch) {
+            let start = i
+            while i < n && is_ident_cont(source.byte(i)) {
+                i += 1
+                col += 1
+            }
+            tokens.push(Token { kind: .Ident, value: slice_to_str(source, start, i), span })
+            continue
+        }
+
+        // Two-char operators
+        if i + 1 < n {
+            let b0 = ch
+            let b1 = source.byte(i + 1)
+            let two_kind: Option<TokenKind> = if b0 == '.' && b1 == '.' {
+                .Some(.DotDot)
+            } else if b0 == '>' && b1 == '=' {
+                .Some(.Gte)
+            } else if b0 == '<' && b1 == '=' {
+                .Some(.Lte)
+            } else if b0 == '=' && b1 == '=' {
+                .Some(.EqEq)
+            } else if b0 == '!' && b1 == '=' {
+                .Some(.Neq)
+            } else {
+                .None
+            }
+            if two_kind is .Some(kind) {
+                let text = slice_to_str(source, i, i + 2)
+                i += 2
+                col += 2
+                tokens.push(Token { kind, value: text, span })
+                continue
+            }
+        }
+
+        // Single-char tokens
+        let single_kind: Option<TokenKind> = match ch {
+            '{' => .Some(.LBrace),
+            '}' => .Some(.RBrace),
+            '(' => .Some(.LParen),
+            ')' => .Some(.RParen),
+            '[' => .Some(.LBracket),
+            ']' => .Some(.RBracket),
+            ',' => .Some(.Comma),
+            ':' => .Some(.Colon),
+            ';' => .Some(.Semi),
+            '=' => .Some(.Eq),
+            '+' => .Some(.Plus),
+            '-' => .Some(.Minus),
+            '*' => .Some(.Star),
+            '/' => .Some(.Slash),
+            '%' => .Some(.Percent),
+            '>' => .Some(.Gt),
+            '<' => .Some(.Lt),
+            _ => .None,
+        }
+        if single_kind is .Some(kind) {
+            let text = slice_to_str(source, i, i + 1)
+            i += 1
+            col += 1
+            tokens.push(Token { kind, value: text, span })
+            continue
+        }
+
+        let bad_char = if ch >= 32u8 && ch < 127u8 {
+            slice_to_str(source, i, i + 1)
+        } else {
+            "byte(${ch})"
+        }
+        fail LexError { message: "Unexpected character '${bad_char}'", span }
+    }
+
+    tokens.push(Token {
+        kind: .Eof,
+        value: "",
+        span: clearnc_core.diagnostics.SourceSpan.new(line, col),
+    })
+    tokens
+}

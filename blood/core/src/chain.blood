@@ -1,0 +1,913 @@
+/// Multi-program manufacturing chain compiler and stock carryover verifier
+/// (e.g. Op 1 Lathe Turning -> Op 2 3-Axis Mill, or Op 1 Mill-Turn -> Op 2 Mill3).
+///
+/// Executes stages in order, extracts the exact finished turned solid (outer diameter +
+/// inner bore along length) from an upstream turning stage, aligns it into the downstream
+/// milling fixture orientation (`axis: "x"|"y"|"z"`, optional `flip_axial`), cross-checks
+/// it against any standalone downstream `stock { form: revolved, ... }` declaration
+/// (`CNC-CHAIN01`), and compiles every stage end-to-end.
+namespace clearnc_core.chain
+
+// ============================================================================
+// Self-Contained Revolved Blank & Stock Handoff Verification Types
+// ============================================================================
+
+/// One axial sample where upstream finished stock deviates from downstream expected stock.
+@derive(Copy, Eq, Show, std.Json)
+pub struct StockMismatchPoint {
+    pub axial_mm: f64,
+    pub upstream_od_mm: f64,
+    pub expected_od_mm: f64,
+    pub upstream_id_mm: f64,
+    pub expected_id_mm: f64,
+    pub od_diff_mm: f64,
+    pub id_diff_mm: f64,
+}
+
+/// Cross-check report comparing an upstream finished revolved blank against a downstream
+/// program's standalone declared revolved stock.
+@derive(Eq, Show, std.Json)
+pub struct StockHandoffCheck {
+    pub source_stage_id: str,
+    pub target_stage_id: str,
+    pub source_program: str,
+    pub target_program: str,
+    pub checked: bool,
+    pub matched: bool,
+    pub tolerance_mm: f64,
+    pub upstream_length_mm: f64,
+    @std.Json(omit_empty: true)
+    pub expected_length_mm: Option<f64> = .None,
+    pub length_deviation_mm: f64,
+    pub max_od_deviation_mm: f64,
+    pub max_id_deviation_mm: f64,
+    @std.Json(omit_empty: true)
+    pub warnings: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub mismatches: Vec<StockMismatchPoint> = [],
+}
+
+/// Canonical stepped revolved workpiece blank carried from Op 1 Turning into Op 2 Milling.
+@derive(Eq, Show, std.Json)
+pub struct RevolvedBlankSpec {
+    /// Symmetry axis in canonical Op 2 milling frame: `"x"`, `"y"`, or `"z"`.
+    pub axis: str = "x",
+    pub z_min_mm: f64 = 0.0,
+    pub z_max_mm: f64 = 0.0,
+    pub length_mm: f64 = 0.0,
+    pub max_od_mm: f64 = 0.0,
+    pub u_bins: Vec<f64> = [],
+    pub od_r: Vec<f64> = [],
+    pub id_r: Vec<f64> = [],
+    @std.Json(omit_empty: true)
+    pub from_program: Option<str> = .None,
+}
+
+priv fn normalize_axis(raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "y" { "y" } else if low == "z" { "z" } else { "x" }
+}
+
+priv fn r2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Axis-aligned bounding box `(sx, sy, sz)` in canonical Op 2 milling coordinates.
+pub fn RevolvedBlankSpec.bounding_box_dims(b: RevolvedBlankSpec) -> (f64, f64, f64) {
+    let l = b.length_mm.max(1.0)
+    let d = b.max_od_mm.max(1.0)
+    match b.axis {
+        "y" => (d, l, d),
+        "z" => (d, d, l),
+        _ => (l, d, d),
+    }
+}
+
+/// Returns a copy flipped end-for-end along its symmetry axis (`u -> length_mm - u`).
+pub fn RevolvedBlankSpec.flipped_axial(b: RevolvedBlankSpec) -> RevolvedBlankSpec {
+    let od_rev: Vec<f64> = Vec.with_capacity(b.od_r.len())
+    let id_rev: Vec<f64> = Vec.with_capacity(b.id_r.len())
+    for i in 0..b.od_r.len() {
+        od_rev.push(b.od_r[b.od_r.len() - 1 - i])
+    }
+    for i in 0..b.id_r.len() {
+        id_rev.push(b.id_r[b.id_r.len() - 1 - i])
+    }
+    RevolvedBlankSpec {
+        axis: b.axis.clone(),
+        z_min_mm: b.z_min_mm,
+        z_max_mm: b.z_max_mm,
+        length_mm: b.length_mm,
+        max_od_mm: b.max_od_mm,
+        u_bins: b.u_bins.clone(),
+        od_r: od_rev,
+        id_r: id_rev,
+        from_program: b.from_program.clone(),
+    }
+}
+
+/// Returns a copy re-oriented onto target symmetry axis (`"x"`, `"y"`, or `"z"`).
+pub fn RevolvedBlankSpec.with_axis(b: RevolvedBlankSpec, axis: str) -> RevolvedBlankSpec {
+    let out = b.clone()
+    out.axis = normalize_axis(axis)
+    out
+}
+
+/// Samples `(od_r_mm, id_r_mm)` at axial coordinate `u in [0.0, length_mm]`.
+pub fn RevolvedBlankSpec.radii_at_u(b: RevolvedBlankSpec, u: f64) -> (f64, f64) {
+    let n = b.u_bins.len()
+    if n == 0 || u < -1e-4 || u > b.length_mm + 1e-4 {
+        return (0.0, 0.0)
+    }
+    if n == 1 {
+        return (b.od_r[0], b.id_r[0])
+    }
+    let u_clamped = u.clamp(0.0, b.length_mm)
+    let step = b.length_mm / (n - 1).to_f64()
+    if step <= 1e-9 {
+        return (b.od_r[0], b.id_r[0])
+    }
+    let f = (u_clamped / step).clamp(0.0, (n - 1).to_f64())
+    let i0 = std.num.min(f.floor().to_u64(), n - 1)
+    let i1 = std.num.min(i0 + 1, n - 1)
+    let t = f - i0.to_f64()
+    let od = if (b.od_r[i1] - b.od_r[i0]).abs() > step * 2.5 {
+        if t < 0.5 { b.od_r[i0] } else { b.od_r[i1] }
+    } else {
+        b.od_r[i0] + (b.od_r[i1] - b.od_r[i0]) * t
+    }
+    let id = if (b.id_r[i1] - b.id_r[i0]).abs() > step * 2.5 {
+        if t < 0.5 { b.id_r[i0] } else { b.id_r[i1] }
+    } else {
+        b.id_r[i0] + (b.id_r[i1] - b.id_r[i0]) * t
+    }
+    let od_c = od.max(0.0)
+    (od_c, id.max(0.0).min(od_c))
+}
+
+/// Builds a `RevolvedBlankSpec` from finished lathe simulation bins `(z_bins, od_r, id_r)`,
+/// automatically trimming empty air bins and selecting the frontmost solid piece after parting.
+pub fn RevolvedBlankSpec.from_lathe_bins(
+    z_bins: [f64],
+    od_r: [f64],
+    id_r: [f64],
+    axis: str,
+    from_program: Option<str>,
+) -> Option<RevolvedBlankSpec> {
+    let n = std.num.min(std.num.min(z_bins.len(), od_r.len()), id_r.len())
+    if n < 2 { return .None }
+
+    let runs: Vec<(u64, u64)> = []
+    let run_start: Option<u64> = .None
+    for i in 0..n {
+        let solid = (od_r[i] - id_r[i]) > 0.05 && od_r[i] > 0.1
+        if solid && run_start.is_none() {
+            run_start = .Some(i)
+        } else if !solid {
+            if run_start is .Some(s) {
+                runs.push((s, i - 1))
+                run_start = .None
+            }
+        }
+    }
+    if run_start is .Some(s) {
+        runs.push((s, n - 1))
+    }
+    if runs.is_empty() { return .None }
+    let (i_lo, i_hi) = runs[runs.len() - 1]
+    if i_hi <= i_lo { return .None }
+
+    let dz = ((z_bins[n - 1] - z_bins[0]).abs() / (n - 1).to_f64()).max(0.0)
+    let z_min_mm = z_bins[i_lo] - 0.5 * dz
+    let z_max_mm = z_bins[i_hi] + 0.5 * dz
+    let length_mm = (z_max_mm - z_min_mm).abs()
+    if length_mm < 0.5 { return .None }
+
+    let out_n = std.num.clamp((length_mm / 0.25).ceil().to_u64(), 64u64, 600u64)
+    let u_bins: Vec<f64> = Vec.with_capacity(out_n)
+    let out_od: Vec<f64> = Vec.with_capacity(out_n)
+    let out_id: Vec<f64> = Vec.with_capacity(out_n)
+    let max_r: f64 = 0.0
+    let src_len = i_hi - i_lo + 1
+
+    for k in 0..out_n {
+        let u = length_mm * k.to_f64() / (out_n - 1).to_f64()
+        let z = z_min_mm + u
+        // Find first index in i_lo..=i_hi where z_bins[idx] >= z
+        let pos: u64 = 0
+        while pos < src_len && z_bins[i_lo + pos] < z {
+            pos += 1
+        }
+        let (od_val, id_val) = if pos == 0 {
+            (od_r[i_lo], id_r[i_lo])
+        } else if pos >= src_len {
+            (od_r[i_hi], id_r[i_hi])
+        } else {
+            let z0 = z_bins[i_lo + pos - 1]
+            let z1 = z_bins[i_lo + pos]
+            let t = if (z1 - z0).abs() > 1e-9 {
+                ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+            (
+                od_r[i_lo + pos - 1] + (od_r[i_lo + pos] - od_r[i_lo + pos - 1]) * t,
+                id_r[i_lo + pos - 1] + (id_r[i_lo + pos] - id_r[i_lo + pos - 1]) * t,
+            )
+        }
+        if od_val > max_r { max_r = od_val }
+        let o_c = od_val.max(0.0)
+        u_bins.push(u)
+        out_od.push(o_c)
+        out_id.push(id_val.max(0.0).min(o_c))
+    }
+    if max_r < 0.2 { return .None }
+    .Some(RevolvedBlankSpec {
+        axis: normalize_axis(axis),
+        z_min_mm,
+        z_max_mm,
+        length_mm,
+        max_od_mm: max_r * 2.0,
+        u_bins,
+        od_r: out_od,
+        id_r: out_id,
+        from_program: from_program.clone(),
+    })
+}
+
+priv fn profile_to_zr_pts(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = Vec.with_capacity(prof.segments.len())
+    for s in prof.segments {
+        out.push((s.z_mm, s.dia_mm * 0.5))
+    }
+    out
+}
+
+/// Builds a `RevolvedBlankSpec` from an OD `EvaluatedProfile` and optional ID `EvaluatedProfile`
+/// plus optional constant `pre_bore_mm`.
+pub fn RevolvedBlankSpec.from_profiles(
+    od_prof: clearnc_core.ir.EvaluatedProfile,
+    id_prof: Option<clearnc_core.ir.EvaluatedProfile>,
+    pre_bore_mm: f64,
+    axis: str,
+    from_program: Option<str>,
+) -> Option<RevolvedBlankSpec> {
+    let od_poly = profile_to_zr_pts(od_prof)
+    if od_poly.len() < 2 { return .None }
+
+    let z_min = od_poly[0].0
+    let z_max = od_poly[0].0
+    let max_r: f64 = 0.0
+    for p in od_poly {
+        if p.0 < z_min { z_min = p.0 }
+        if p.0 > z_max { z_max = p.0 }
+        if p.1 > max_r { max_r = p.1 }
+    }
+    let length_mm = z_max - z_min
+    if !length_mm.is_finite() || length_mm < 0.5 || max_r < 0.2 {
+        return .None
+    }
+
+    let id_poly: Vec<(f64, f64)> = match id_prof {
+        .Some(ip) => profile_to_zr_pts(ip),
+        .None => [],
+    }
+
+    let out_n = std.num.clamp((length_mm / 0.25).ceil().to_u64(), 64u64, 600u64)
+    let u_bins: Vec<f64> = Vec.with_capacity(out_n)
+    let out_od: Vec<f64> = Vec.with_capacity(out_n)
+    let out_id: Vec<f64> = Vec.with_capacity(out_n)
+    let const_bore_r = (pre_bore_mm * 0.5).max(0.0)
+
+    for k in 0..out_n {
+        let u = length_mm * k.to_f64() / (out_n - 1).to_f64()
+        let z = z_min + u
+
+        let has_nonvert = false
+        let min_nonvert: f64 = 1e9
+        for i in 1..od_poly.len() {
+            let (az, ar) = od_poly[i - 1]
+            let (bz, br) = od_poly[i]
+            if (bz - az).abs() < 1e-5 { continue }
+            let za = az.min(bz)
+            let zb = az.max(bz)
+            if z >= za - 1e-4 && z <= zb + 1e-4 {
+                let t = ((z - az) / (bz - az)).clamp(0.0, 1.0)
+                let r_here = ar + (br - ar) * t
+                has_nonvert = true
+                if r_here < min_nonvert { min_nonvert = r_here }
+            }
+        }
+        let od_r_val = if has_nonvert {
+            min_nonvert.max(0.0)
+        } else {
+            let best_any: f64 = 0.0
+            for i in 1..od_poly.len() {
+                let (az, ar) = od_poly[i - 1]
+                let (bz, br) = od_poly[i]
+                let za = az.min(bz)
+                let zb = az.max(bz)
+                if z >= za - 1e-4 && z <= zb + 1e-4 {
+                    best_any = best_any.max(ar.max(br))
+                }
+            }
+            best_any
+        }
+
+        let id_r_val = const_bore_r
+        if id_poly.len() >= 2 {
+            for i in 1..id_poly.len() {
+                let (az, ar) = id_poly[i - 1]
+                let (bz, br) = id_poly[i]
+                if (bz - az).abs() < 1e-5 { continue }
+                let za = az.min(bz)
+                let zb = az.max(bz)
+                if z >= za - 1e-4 && z <= zb + 1e-4 {
+                    let t = ((z - az) / (bz - az)).clamp(0.0, 1.0)
+                    let r_here = ar + (br - ar) * t
+                    if r_here > id_r_val { id_r_val = r_here }
+                }
+            }
+        }
+
+        u_bins.push(u)
+        out_od.push(od_r_val)
+        out_id.push(id_r_val.max(0.0).min(od_r_val))
+    }
+
+    .Some(RevolvedBlankSpec {
+        axis: normalize_axis(axis),
+        z_min_mm: z_min,
+        z_max_mm: z_max,
+        length_mm,
+        max_od_mm: max_r * 2.0,
+        u_bins,
+        od_r: out_od,
+        id_r: out_id,
+        from_program: from_program.clone(),
+    })
+}
+
+/// Identifies the upstream and downstream stages/programs in a revolved stock handoff check.
+@derive(Eq, Show, std.Json)
+pub struct StockHandoffTarget {
+    pub source_stage_id: str,
+    pub target_stage_id: str,
+    pub source_program: str,
+    pub target_program: str,
+}
+
+/// Cross-checks this upstream finished blank against an expected downstream blank within `tolerance_mm`.
+pub fn RevolvedBlankSpec.compare_with(
+    b: RevolvedBlankSpec,
+    expected: RevolvedBlankSpec,
+    target: StockHandoffTarget,
+    tolerance_mm: f64,
+) -> StockHandoffCheck {
+    let tol = tolerance_mm.max(0.02)
+    let len_dev = (b.length_mm - expected.length_mm).abs()
+    let cmp_len = b.length_mm.min(expected.length_mm)
+    let samples: u64 = 48
+    let max_od_dev: f64 = 0.0
+    let max_id_dev: f64 = 0.0
+    let mismatches: Vec<StockMismatchPoint> = []
+    let inset = (cmp_len * 0.02).min(0.5)
+    let axial_slop = tol.max(0.55)
+    let probes: [f64; 4] = [-axial_slop, -0.5 * axial_slop, 0.5 * axial_slop, axial_slop]
+
+    for k in 0..=samples {
+        let u = inset + (cmp_len - 2.0 * inset).max(0.0) * k.to_f64() / samples.to_f64()
+        let (up_od_r, up_id_r) = b.radii_at_u(u)
+        let (ex_od_r, ex_id_r) = expected.radii_at_u(u)
+        let od_diff = (up_od_r - ex_od_r).abs() * 2.0
+        let id_diff = (up_id_r - ex_id_r).abs() * 2.0
+        if od_diff > tol || id_diff > tol {
+            for du in probes {
+                let u_probe = (u + du).clamp(0.0, expected.length_mm)
+                let (p_od_r, p_id_r) = expected.radii_at_u(u_probe)
+                od_diff = od_diff.min((up_od_r - p_od_r).abs() * 2.0)
+                id_diff = id_diff.min((up_id_r - p_id_r).abs() * 2.0)
+            }
+        }
+        if od_diff > max_od_dev { max_od_dev = od_diff }
+        if id_diff > max_id_dev { max_id_dev = id_diff }
+        if (od_diff > tol || id_diff > tol) && mismatches.len() < 12 {
+            mismatches.push(StockMismatchPoint {
+                axial_mm: r2(u),
+                upstream_od_mm: r2(up_od_r * 2.0),
+                expected_od_mm: r2(ex_od_r * 2.0),
+                upstream_id_mm: r2(up_id_r * 2.0),
+                expected_id_mm: r2(ex_id_r * 2.0),
+                od_diff_mm: r2(od_diff),
+                id_diff_mm: r2(id_diff),
+            })
+        }
+    }
+
+    let warnings: Vec<str> = []
+    if len_dev > tol {
+        warnings.push("Turned blank length (${std.text.fmt_f64_fixed(b.length_mm, 2)}mm) differs from downstream expected blank length (${std.text.fmt_f64_fixed(expected.length_mm, 2)}mm) by ${std.text.fmt_f64_fixed(len_dev, 2)}mm (tol ${std.text.fmt_f64_fixed(tol, 2)}mm).")
+    }
+    if max_od_dev > tol {
+        warnings.push("Turned OD deviates from downstream expected revolved blank by up to ${std.text.fmt_f64_fixed(max_od_dev, 2)}mm (tol ${std.text.fmt_f64_fixed(tol, 2)}mm).")
+    }
+    if max_id_dev > tol {
+        warnings.push("Turned ID bore deviates from downstream expected revolved blank by up to ${std.text.fmt_f64_fixed(max_id_dev, 2)}mm (tol ${std.text.fmt_f64_fixed(tol, 2)}mm).")
+    }
+    let matched = len_dev <= tol && max_od_dev <= tol && max_id_dev <= tol
+    StockHandoffCheck {
+        source_stage_id: target.source_stage_id.clone(),
+        target_stage_id: target.target_stage_id.clone(),
+        source_program: target.source_program.clone(),
+        target_program: target.target_program.clone(),
+        checked: true,
+        matched,
+        tolerance_mm: tol,
+        upstream_length_mm: r2(b.length_mm),
+        expected_length_mm: .Some(r2(expected.length_mm)),
+        length_deviation_mm: r2(len_dev),
+        max_od_deviation_mm: r2(max_od_dev),
+        max_id_deviation_mm: r2(max_id_dev),
+        warnings,
+        mismatches,
+    }
+}
+
+priv fn map_str_opt(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if m.get_view(key) is .Some(v) { return v.as_str() }
+    .None
+}
+
+priv fn map_f64_opt(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if m.get_view(key) is .Some(v) { return v.as_f64() }
+    .None
+}
+
+/// Extracts a standalone declared stepped revolved blank from `prog.stock` + `prog.profiles`.
+pub fn extract_revolved_stock(prog: clearnc_core.ir.ExpandedProgram) -> Option<RevolvedBlankSpec> {
+    let form = map_str_opt(prog.stock, "form") ?? ""
+    let prof_name: Option<str> = match map_str_opt(prog.stock, "profile") {
+        .Some(p) => .Some(p),
+        .None => map_str_opt(prog.stock, "od_profile"),
+    }
+    let is_rev = form == "revolved" || form == "turned" || form == "lathe_blank"
+    if !is_rev && prof_name.is_none() {
+        return .None
+    }
+    let .Some(pname) = prof_name else { return .None }
+    let .Some(od_prof_v) = prog.profiles.get_view(pname) else { return .None }
+    let od_prof = od_prof_v.to_owned()
+    let bore_name: Option<str> = match map_str_opt(prog.stock, "bore_profile") {
+        .Some(p) => .Some(p),
+        .None => map_str_opt(prog.stock, "id_profile"),
+    }
+    let bore_prof: Option<clearnc_core.ir.EvaluatedProfile> = match bore_name {
+        .Some(bn) => match prog.profiles.get_view(bn) {
+            .Some(bp) => .Some(bp.to_owned()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let pre_bore = match map_f64_opt(prog.stock, "pre_bore") {
+        .Some(v) => v,
+        .None => match map_f64_opt(prog.stock, "id") {
+            .Some(v) => v,
+            .None => map_f64_opt(prog.stock, "bore") ?? 0.0,
+        },
+    }
+    let axis = match map_str_opt(prog.stock, "axis") {
+        .Some(a) => normalize_axis(a),
+        .None => match map_str_opt(prog.stock, "orientation") {
+            .Some(o) => if o.contains("_y") { "y" } else if o.contains("_z") { "z" } else { "x" },
+            .None => "x",
+        },
+    }
+    let from_prog = map_str_opt(prog.stock, "from_program")
+    RevolvedBlankSpec.from_profiles(od_prof, bore_prof, pre_bore, axis, from_prog)
+}
+
+/// Extracts the finished turned revolved solid from an Op 1 lathe or mill-turn `ExpandedProgram`
+/// using its turned OD profile, ID bore profile / drilled bore diameter, and optional `part_off` Z.
+pub fn extract_finished_lathe_revolved_from_program(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<RevolvedBlankSpec> {
+    let od_prof_opt: Option<clearnc_core.ir.EvaluatedProfile> = .None
+    let id_prof_opt: Option<clearnc_core.ir.EvaluatedProfile> = .None
+    let drilled_dia: f64 = 0.0
+    let part_off_z: Option<f64> = .None
+
+    for setup in prog.setups {
+        for step in setup.steps {
+            for op in step.ops {
+                if op.kind == "turn_finish" || op.kind == "turn_rough" {
+                    if map_str_opt(op.fields, "profile") is .Some(pn) {
+                        if prog.profiles.get_view(pn) is .Some(p) {
+                            od_prof_opt = .Some(p.to_owned())
+                        }
+                    }
+                } else if op.kind == "bore_finish" || op.kind == "bore_rough" {
+                    if map_str_opt(op.fields, "profile") is .Some(pn) {
+                        if prog.profiles.get_view(pn) is .Some(p) {
+                            id_prof_opt = .Some(p.to_owned())
+                        }
+                    }
+                } else if op.kind == "drill" || op.kind == "ream" {
+                    if op.work_plane.is_none() && !op.fields.contains("at") {
+                        if map_str_opt(op.fields, "tool") is .Some(tn) {
+                            if prog.tools.get_view(tn) is .Some(td) {
+                                if map_f64_opt(td.fields, "dia") is .Some(d) {
+                                    if d > drilled_dia { drilled_dia = d }
+                                }
+                            }
+                        }
+                    }
+                } else if op.kind == "part_off" || op.kind == "part_transfer" {
+                    if map_f64_opt(op.fields, "at_z") is .Some(az) {
+                        part_off_z = .Some(az)
+                    }
+                }
+            }
+        }
+    }
+
+    if od_prof_opt is .Some(od_prof) {
+        let rev_opt = RevolvedBlankSpec.from_profiles(
+            od_prof,
+            id_prof_opt,
+            drilled_dia,
+            "x",
+            .Some(prog.name.clone()),
+        )
+        if rev_opt is .Some(rev) {
+            if part_off_z is .Some(pz) && pz > rev.z_min_mm + 0.5 && pz < rev.z_max_mm - 0.5 {
+                // Trim to parted-off length `[pz, rev.z_max_mm]`
+                let trim_len = (rev.z_max_mm - pz).abs()
+                if trim_len >= 0.5 {
+                    let out_n = std.num.clamp((trim_len / 0.25).ceil().to_u64(), 64u64, 600u64)
+                    let u_bins: Vec<f64> = Vec.with_capacity(out_n)
+                    let out_od: Vec<f64> = Vec.with_capacity(out_n)
+                    let out_id: Vec<f64> = Vec.with_capacity(out_n)
+                    let max_r: f64 = 0.0
+                    let offset = pz - rev.z_min_mm
+                    for k in 0..out_n {
+                        let u = trim_len * k.to_f64() / (out_n - 1).to_f64()
+                        let (or_v, ir_v) = rev.radii_at_u(offset + u)
+                        if or_v > max_r { max_r = or_v }
+                        u_bins.push(u)
+                        out_od.push(or_v)
+                        out_id.push(ir_v)
+                    }
+                    return .Some(RevolvedBlankSpec {
+                        axis: "x",
+                        z_min_mm: pz,
+                        z_max_mm: rev.z_max_mm,
+                        length_mm: trim_len,
+                        max_od_mm: max_r * 2.0,
+                        u_bins,
+                        od_r: out_od,
+                        id_r: out_id,
+                        from_program: .Some(prog.name.clone()),
+                    })
+                }
+            }
+            return .Some(rev)
+        }
+    }
+
+    // Fallback: cylindrical blank from stock dia + stick_out/length
+    let stock_spec = clearnc_core.compiler_millturn.resolve_turning_stock(prog.stock, 0.0)
+    if stock_spec.envelope_dia_mm > 0.5 {
+        let len = match part_off_z {
+            .Some(pz) => pz.abs(),
+            .None => match map_f64_opt(prog.stock, "length") {
+                .Some(l) => l,
+                .None => map_f64_opt(prog.stock, "stick_out") ?? 50.0,
+            },
+        }
+        if len >= 0.5 {
+            let r_od = stock_spec.envelope_dia_mm * 0.5
+            let r_id = (drilled_dia * 0.5).min(r_od)
+            let z_bins: [f64; 2] = [-len, 0.0]
+            let od_r: [f64; 2] = [r_od, r_od]
+            let id_r: [f64; 2] = [r_id, r_id]
+            return RevolvedBlankSpec.from_lathe_bins(z_bins, od_r, id_r, "x", .Some(prog.name.clone()))
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Multi-Stage Chain Request & Result Types
+// ============================================================================
+
+/// Optional alignment and cross-check controls when handing off finished stock from
+/// an upstream turning stage into a downstream milling stage.
+@derive(Default, Eq, Show, std.Json)
+pub struct ChainHandoffOptions {
+    @std.Json(omit_empty: true)
+    pub axis: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub flip_axial: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub match_tolerance_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub use_upstream_stock: Option<bool> = .None,
+}
+
+/// One ordered process stage in a multi-program manufacturing route.
+@derive(Default, Eq, Show, std.Json)
+pub struct ChainStageInput {
+    @std.Json(omit_empty: true)
+    pub id: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub title: Option<str> = .None,
+    pub source: str = "",
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub program_number: Option<u32> = .None,
+    @std.Json(omit_empty: true)
+    pub optimize_tool_changes: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub handoff: Option<ChainHandoffOptions> = .None,
+}
+
+/// Multi-stage compilation and chained stock-handoff request.
+@derive(Default, Eq, Show, std.Json)
+pub struct ChainRequest {
+    pub stages: Vec<ChainStageInput> = [],
+    @std.Json(omit_empty: true)
+    pub resolution: Option<str> = .None,
+}
+
+/// Result for a single stage inside a `ChainResult`.
+@derive(Eq, Show, std.Json)
+pub struct ChainStageResult {
+    pub id: str,
+    pub title: str,
+    pub ok: bool,
+    @std.Json(omit_empty: true)
+    pub program_name: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub flavor: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub estimated_cycle_seconds: Option<f64> = .None,
+    pub validation: clearnc_core.diagnostics.ValidationReport,
+    pub setup_nc: Map<str, str> = Map.new(),
+    @std.Json(omit_empty: true)
+    pub source_map: Option<clearnc_core.ir.SourceMap> = .None,
+    @std.Json(omit_empty: true)
+    pub handoff_check: Option<StockHandoffCheck> = .None,
+    @std.Json(omit_empty: true)
+    pub finished_revolved_stock: Option<RevolvedBlankSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub carried_upstream_stock: Option<RevolvedBlankSpec> = .None,
+}
+
+/// Aggregated result for an ordered multi-program manufacturing route.
+@derive(Eq, Show, std.Json)
+pub struct ChainResult {
+    pub ok: bool,
+    pub handoff_ok: bool,
+    pub total_cycle_seconds: f64,
+    pub stages: Vec<ChainStageResult> = [],
+    @std.Json(omit_empty: true)
+    pub handoff_checks: Vec<StockHandoffCheck> = [],
+}
+
+// ============================================================================
+// Public Chain Execution Entrypoint
+// ============================================================================
+
+/// Compiles and cross-checks an ordered chain of separate ClearNC programs (for example:
+/// Op 1 Lathe Turning -> Op 2 3-Axis VMC Milling), extracting the finished revolved solid
+/// from Op 1, aligning and cross-checking it against Op 2's expected blank (`CNC-CHAIN01`),
+/// and compiling each stage's G-code and cycle time.
+pub fn compile_and_simulate_chain(req: ChainRequest) -> ChainResult {
+    let stage_results: Vec<ChainStageResult> = Vec.with_capacity(req.stages.len())
+    let handoff_checks: Vec<StockHandoffCheck> = []
+    let all_ok = !req.stages.is_empty()
+    let handoff_ok = true
+    let total_cycle_seconds: f64 = 0.0
+
+    let has_upstream = false
+    let upstream_stage_id = ""
+    let upstream_prog_name = ""
+    let upstream_blank = RevolvedBlankSpec {}
+
+    for idx in 0..req.stages.len() {
+        let st = req.stages[idx]
+        let stage_id = match st.id {
+            .Some(s) if !s.trim().is_empty() => s.trim(),
+            _ => "stage_${idx + 1}",
+        }
+        let prog_no = st.program_number ?? (1000u32 + idx.to_u32() * 100u32)
+        let opt_tc = st.optimize_tool_changes ?? false
+
+        let (exp_opt, report) = clearnc_core.expander.parse_and_expand(st.source)
+        let .Some(exp_raw) = exp_opt else {
+            all_ok = false
+            stage_results.push(ChainStageResult {
+                id: stage_id.clone(),
+                title: match st.title { .Some(t) if !t.trim().is_empty() => t.trim(), _ => stage_id },
+                ok: false,
+                validation: report,
+            })
+            continue
+        }
+
+        let exp = exp_raw
+        let stage_handoff_check: Option<StockHandoffCheck> = .None
+        let aligned_upstream: Option<RevolvedBlankSpec> = .None
+
+        if exp.flavor == "mill_3axis" && has_upstream {
+            let h_opts = match st.handoff {
+                .Some(h) => h.clone(),
+                .None => ChainHandoffOptions {},
+            }
+            let target_axis = match h_opts.axis {
+                .Some(a) => normalize_axis(a),
+                .None => match map_str_opt(exp.stock, "axis") {
+                    .Some(a) => normalize_axis(a),
+                    .None => "x",
+                },
+            }
+            let aligned = upstream_blank.with_axis(target_axis)
+            if h_opts.flip_axial == .Some(true) {
+                aligned = aligned.flipped_axial()
+            }
+
+            if extract_revolved_stock(exp) is .Some(expected_rev) {
+                let default_tol = match req.resolution {
+                    .Some("ultra") => 0.25,
+                    .Some("high") => 0.35,
+                    _ => 0.50,
+                }
+                let tol = (h_opts.match_tolerance_mm ?? default_tol).max(0.05)
+                let check = aligned.compare_with(
+                    expected_rev,
+                    StockHandoffTarget {
+                        source_stage_id: upstream_stage_id.clone(),
+                        target_stage_id: stage_id.clone(),
+                        source_program: upstream_prog_name.clone(),
+                        target_program: exp.name.clone(),
+                    },
+                    tol,
+                )
+                if !check.matched {
+                    handoff_ok = false
+                    let summary = if check.warnings.is_empty() {
+                        "Chained stock mismatch between '${upstream_prog_name}' and '${exp.name}': max OD diff ${std.text.fmt_f64_fixed(check.max_od_deviation_mm, 2)}mm, max ID diff ${std.text.fmt_f64_fixed(check.max_id_deviation_mm, 2)}mm, length diff ${std.text.fmt_f64_fixed(check.length_deviation_mm, 2)}mm (tol ${std.text.fmt_f64_fixed(check.tolerance_mm, 2)}mm)."
+                    } else {
+                        std.text.join(check.warnings, " ")
+                    }
+                    report.add_warning(
+                        "CNC-CHAIN01",
+                        "chained_stock_mismatch",
+                        summary,
+                        .None,
+                        .None,
+                        .None,
+                        .Some("Update the downstream revolved blank profile to match the finished upstream turning profile, or check axial flip/orientation."),
+                    )
+                }
+                handoff_checks.push(check.clone())
+                stage_handoff_check = .Some(check)
+            }
+
+            let use_up = h_opts.use_upstream_stock ?? true
+            if use_up {
+                // Supply upstream bounding box to Op2 stock if `size` was omitted.
+                if !exp.stock.contains("size") {
+                    let (sx, sy, sz) = aligned.bounding_box_dims()
+                    exp.stock.insert(
+                        "size",
+                        clearnc_core.ir.EvalVal.Tuple {
+                            items: [
+                                clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(sx) },
+                                clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(sy) },
+                                clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(sz) },
+                            ],
+                        },
+                    )
+                }
+                aligned_upstream = .Some(aligned)
+            }
+        }
+
+        // Validate expanded program (for mill_3axis; lathe/mill_turn have dedicated rules).
+        if exp.flavor == "mill_3axis" {
+            let val_rep = clearnc_core.validator.validate_expanded(exp, .None)
+            for d in val_rep.diagnostics {
+                report.diagnostics.push(d.clone())
+            }
+        }
+
+        let ctrl_id = match st.controller {
+            .Some(c) if !c.trim().is_empty() => c.trim(),
+            _ => clearnc_core.machines.default_machine_id(exp.flavor),
+        }
+
+        let setup_nc: Map<str, str> = Map.new()
+        let sm_opt: Option<clearnc_core.ir.SourceMap> = .None
+        let cycle_s_opt: Option<f64> = .None
+        let stage_ok = report.ok()
+
+        if stage_ok {
+            let (opt_prog, _) = clearnc_core.optimizer.optimize_program(exp, opt_tc)
+            if opt_prog.flavor == "mill_3axis" {
+                let plan = clearnc_core.compiler_mill3.compile_mill3(opt_prog)
+                cycle_s_opt = .Some(plan.estimate_cycle_seconds(15000.0, 5.0))
+                let post_ok = try {
+                    let (nc, sm) = clearnc_core.post_mill3.post_mill3(plan, ctrl_id, .None, prog_no)?
+                    setup_nc = nc
+                    sm_opt = .Some(sm)
+                    true
+                } catch {
+                    clearnc_core.post_mill3.PostError { message } => {
+                        report.add_error("CNC-MC00", "unknown_machine", message, .None, .None, .None, .None)
+                        false
+                    }
+                }
+                if !post_ok { stage_ok = false }
+            } else if opt_prog.flavor == "mill_turn" {
+                let plan = clearnc_core.compiler_millturn.compile_millturn(opt_prog)
+                cycle_s_opt = .Some(plan.estimate_cycle_seconds(15000.0, 5.0))
+                let post_ok = try {
+                    let (nc, sm) = clearnc_core.post_millturn.post_millturn(plan, ctrl_id, .None, prog_no)?
+                    setup_nc = nc
+                    sm_opt = .Some(sm)
+                    true
+                } catch {
+                    clearnc_core.machines.MachineError { message } => {
+                        report.add_error("CNC-MC00", "unknown_machine", message, .None, .None, .None, .None)
+                        false
+                    }
+                }
+                if !post_ok { stage_ok = false }
+            } else if opt_prog.flavor == "lathe" {
+                let plan = clearnc_core.compiler_millturn.compile_millturn(opt_prog)
+                cycle_s_opt = .Some(plan.estimate_cycle_seconds(12000.0, 3.0))
+                let (nc, sm) = clearnc_core.post_millturn.post_millturn_for_machine(
+                    plan,
+                    clearnc_core.post_millturn.profile_mazak_integrex_i200st(),
+                    ctrl_id,
+                    .None,
+                    prog_no,
+                )
+                setup_nc = nc
+                sm_opt = .Some(sm)
+            }
+        }
+
+        let prog_label = if exp.name.is_empty() { stage_id.clone() } else { exp.name.clone() }
+        let title = match st.title {
+            .Some(t) if !t.trim().is_empty() => t.trim(),
+            _ => prog_label.clone(),
+        }
+
+        let finished_rev: Option<RevolvedBlankSpec> = .None
+        if exp.flavor == "lathe" || exp.flavor == "mill_turn" {
+            if extract_finished_lathe_revolved_from_program(exp) is .Some(rev) {
+                has_upstream = true
+                upstream_stage_id = stage_id.clone()
+                upstream_prog_name = prog_label.clone()
+                upstream_blank = rev.clone()
+                finished_rev = .Some(rev)
+            }
+        }
+
+        if !stage_ok { all_ok = false }
+        if cycle_s_opt is .Some(sec) {
+            if sec.is_finite() && sec > 0.0 {
+                total_cycle_seconds += sec
+            }
+        }
+
+        stage_results.push(ChainStageResult {
+            id: stage_id,
+            title,
+            ok: stage_ok,
+            program_name: .Some(prog_label),
+            flavor: .Some(exp.flavor),
+            controller: .Some(ctrl_id),
+            estimated_cycle_seconds: cycle_s_opt,
+            validation: report,
+            setup_nc,
+            source_map: sm_opt,
+            handoff_check: stage_handoff_check,
+            finished_revolved_stock: finished_rev,
+            carried_upstream_stock: aligned_upstream,
+        })
+    }
+
+    ChainResult {
+        ok: all_ok,
+        handoff_ok,
+        total_cycle_seconds: r2(total_cycle_seconds),
+        stages: stage_results,
+        handoff_checks,
+    }
+}

@@ -1,0 +1,12 @@
+/// ClearNC Blood CLI executable depending on pure `clearnc_core`.
+Package {
+    name: "clearnc_cli"
+    version: "0.1.0"
+    src: "src"
+    entry: "clearnc_cli.main"
+    deps: [
+        Dep { name: "clearnc_core" }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Net, .Process]
+    test_caps: [.Fs, .Env, .Stdio, .Net, .Process]
+}

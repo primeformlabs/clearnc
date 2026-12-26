@@ -1,0 +1,585 @@
+/// First-party `pkg/verify` Formal Modal-FSM Model Checking for ClearNC 5-Axis Milling
+/// (`haas_tr160_ab` `trunnion_ab` A/B without C, Haas `G254`/`G255` DWO vs `G234` RTCP,
+/// `M10`/`M11` + `M12`/`M13` rotary brakes, safe Z retract before pure rotary index,
+/// `M83`/`M84` air blast, and `G187 P1/P2/P3` smoothing).
+namespace clearnc_verify.mill5_fsm
+
+@derive(Copy, Eq, Hash, Show)
+pub enum FiveAxisMode {
+    Off,
+    DwoG254,
+    RtcpG234,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Mill5ModalState {
+    pub metric_g21: bool,
+    pub has_tool: bool,
+    pub z_at_home: bool,
+    pub h_active: bool,
+    pub spindle_on: bool,
+    pub mode: FiveAxisMode,
+    pub brakes_clamped: bool,
+    pub haas_air_active: bool,
+    pub g187_active: bool,
+    pub in_canned: bool,
+    pub finishing: bool,
+    pub ended: bool,
+    /// Ghost safety violation tag:
+    /// 0=clean, 1=twp_rtcp_overlap, 2=brake_clamped_index, 3=index_no_retract,
+    /// 4=g187_into_g84, 5=unsafe_stop_m06_m30.
+    pub violation: u8,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Mill5Action {
+    SafetyHeader,
+    SafeZHome,
+    ToolChange,
+    UnclampBrakes,
+    ClampBrakes,
+    IndexAB,
+    EnableDwoG254,
+    CancelDwoG255,
+    EnableRtcpG234,
+    CancelRtcpG49,
+    ApplyG43,
+    SpindleOn,
+    SpindleOff,
+    HaasAirOn,
+    HaasAirOff,
+    G187SmoothOn,
+    G187SmoothOff,
+    LinearCut,
+    RtcpCutAB,
+    RigidTapG84,
+    CancelG80,
+    BeginShutdown,
+    ProgramEndM30,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mill5Fault {
+    None,
+    OverlapDwoAndRtcp,
+    IndexWhileBrakeClamped,
+    IndexWithoutZRetract,
+    TapWithG187,
+    EndWithHaasAir,
+    MissingM84InShutdown,
+}
+
+@derive(Copy)
+pub struct Mill5Model {
+    pub fault: Mill5Fault,
+}
+
+priv fn init_mill5() -> Mill5ModalState {
+    Mill5ModalState {
+        metric_g21: false,
+        has_tool: false,
+        z_at_home: false,
+        h_active: false,
+        spindle_on: false,
+        mode: .Off,
+        brakes_clamped: true,
+        haas_air_active: false,
+        g187_active: false,
+        in_canned: false,
+        finishing: false,
+        ended: false,
+        violation: 0u8,
+    }
+}
+
+priv fn clean_stop_5x(s: Mill5ModalState) -> bool {
+    s.metric_g21
+        && s.z_at_home
+        && !s.spindle_on
+        && (s.mode is .Off)
+        && !s.haas_air_active
+        && !s.g187_active
+        && !s.in_canned
+}
+
+impl verify.Named<Mill5Action> for Mill5Model {
+    fn action_name(_m: Self, a: Mill5Action) -> str {
+        match a {
+            .SafetyHeader => "G21_G17_G90",
+            .SafeZHome => "G53_G00_Z0",
+            .ToolChange => "T01_M06",
+            .UnclampBrakes => "M11_M13",
+            .ClampBrakes => "M10_M12",
+            .IndexAB => "G00_A30_B45",
+            .EnableDwoG254 => "G254",
+            .CancelDwoG255 => "G255",
+            .EnableRtcpG234 => "G234_H01",
+            .CancelRtcpG49 => "G49",
+            .ApplyG43 => "G00_G43_H01_Z30",
+            .SpindleOn => "S8000_M03",
+            .SpindleOff => "M05",
+            .HaasAirOn => "M83",
+            .HaasAirOff => "M84",
+            .G187SmoothOn => "G187_P2_E0.02",
+            .G187SmoothOff => "G187",
+            .LinearCut => "G01_CUT",
+            .RtcpCutAB => "G01_RTCP_AB",
+            .RigidTapG84 => "G84_TAP",
+            .CancelG80 => "G80",
+            .BeginShutdown => "BEGIN_SHUTDOWN",
+            .ProgramEndM30 => "M30",
+        }
+    }
+}
+
+impl verify.Model<Mill5ModalState, Mill5Action> for Mill5Model {
+    fn init(_m: Self, mut out: Vec<Mill5ModalState>) {
+        out.push(init_mill5())
+    }
+
+    fn actions(m: Self, s: Mill5ModalState, mut out: Vec<Mill5Action>) {
+        if s.ended { return }
+
+        if s.finishing {
+            if !s.metric_g21 { out.push(.SafetyHeader); return }
+            if s.in_canned { out.push(.CancelG80); return }
+            if s.g187_active { out.push(.G187SmoothOff); return }
+            if s.haas_air_active {
+                if !(m.fault is .MissingM84InShutdown) {
+                    out.push(.HaasAirOff)
+                }
+                if (m.fault is .EndWithHaasAir) && s.z_at_home && !s.spindle_on && (s.mode is .Off) {
+                    out.push(.ProgramEndM30)
+                }
+                return
+            }
+            if s.spindle_on { out.push(.SpindleOff); return }
+            if !s.z_at_home { out.push(.SafeZHome); return }
+            if s.mode is .DwoG254 { out.push(.CancelDwoG255); return }
+            if s.mode is .RtcpG234 { out.push(.CancelRtcpG49); return }
+            out.push(.ProgramEndM30)
+            return
+        }
+
+        out.push(.BeginShutdown)
+
+        if !s.metric_g21 {
+            out.push(.SafetyHeader)
+            return
+        }
+        if !s.has_tool {
+            if !s.z_at_home {
+                out.push(.SafeZHome)
+            } else {
+                out.push(.ToolChange)
+                out.push(.ProgramEndM30)
+            }
+            return
+        }
+
+        if s.in_canned {
+            out.push(.CancelG80)
+            return
+        }
+
+        if !s.z_at_home { out.push(.SafeZHome) }
+        if clean_stop_5x(s) {
+            out.push(.ToolChange)
+            out.push(.ProgramEndM30)
+        }
+        if (m.fault is .EndWithHaasAir) && s.z_at_home && !s.spindle_on && (s.mode is .Off) && s.haas_air_active && !s.g187_active {
+            out.push(.ProgramEndM30)
+        }
+
+        // Brakes & pure A/B rotary indexing (trunnion_ab: A/B only, zero C)
+        if s.brakes_clamped && (s.mode is .Off) && !s.spindle_on {
+            out.push(.UnclampBrakes)
+        }
+        if !s.brakes_clamped && (s.mode is .Off) && !s.spindle_on {
+            out.push(.ClampBrakes)
+        }
+        let pure_idx_ok = (s.mode is .Off) && !s.brakes_clamped && s.z_at_home && !s.spindle_on
+        let pure_idx_mut_brake = (m.fault is .IndexWhileBrakeClamped) && (s.mode is .Off) && s.brakes_clamped && s.z_at_home && !s.spindle_on
+        let pure_idx_mut_z = (m.fault is .IndexWithoutZRetract) && (s.mode is .Off) && !s.brakes_clamped && !s.z_at_home && !s.spindle_on
+        if pure_idx_ok || pure_idx_mut_brake || pure_idx_mut_z {
+            out.push(.IndexAB)
+        }
+
+        // 3+2 DWO (G254/G255) vs 5-axis RTCP (G234/G49)
+        if (s.mode is .Off) && s.z_at_home && s.brakes_clamped {
+            out.push(.EnableDwoG254)
+        }
+        if s.mode is .DwoG254 {
+            if s.z_at_home && !s.spindle_on {
+                out.push(.CancelDwoG255)
+            }
+            if m.fault is .OverlapDwoAndRtcp {
+                out.push(.EnableRtcpG234)
+            }
+        }
+        if (s.mode is .Off) && !s.brakes_clamped && s.z_at_home {
+            out.push(.EnableRtcpG234)
+        }
+        if s.mode is .RtcpG234 {
+            if !s.spindle_on {
+                out.push(.CancelRtcpG49)
+            }
+            if m.fault is .OverlapDwoAndRtcp {
+                out.push(.EnableDwoG254)
+            }
+        }
+
+        // Tool length offset, spindle, air blast, G187 smoothing
+        if (s.mode is .Off | .DwoG254) && !s.h_active && s.brakes_clamped {
+            out.push(.ApplyG43)
+        }
+        if !s.spindle_on && (s.h_active || (s.mode is .RtcpG234)) {
+            out.push(.SpindleOn)
+        }
+        if s.spindle_on {
+            out.push(.SpindleOff)
+        }
+        if !s.haas_air_active && s.spindle_on {
+            out.push(.HaasAirOn)
+        }
+        if s.haas_air_active {
+            out.push(.HaasAirOff)
+        }
+        if !s.g187_active && s.spindle_on {
+            out.push(.G187SmoothOn)
+        }
+        if s.g187_active {
+            out.push(.G187SmoothOff)
+        }
+
+        // Cutting & tapping
+        if s.spindle_on && s.h_active && (s.mode is .DwoG254 | .Off) {
+            out.push(.LinearCut)
+            if !s.g187_active || (m.fault is .TapWithG187) {
+                out.push(.RigidTapG84)
+            }
+        }
+        if s.spindle_on && (s.mode is .RtcpG234) && !s.brakes_clamped {
+            out.push(.RtcpCutAB)
+        }
+    }
+
+    fn step(m: Self, s: Mill5ModalState, a: Mill5Action) -> Option<Mill5ModalState> {
+        if s.ended { return .None }
+        match a {
+            .BeginShutdown => if s.finishing { .None } else { .Some(Mill5ModalState { finishing: true, ..s }) }
+            .SafetyHeader => if s.metric_g21 { .None } else { .Some(Mill5ModalState { metric_g21: true, ..s }) }
+            .SafeZHome => if !s.metric_g21 || s.z_at_home || s.in_canned { .None } else { .Some(Mill5ModalState { z_at_home: true, ..s }) }
+            .ToolChange => {
+                if !clean_stop_5x(s) || s.finishing { return .None }
+                .Some(Mill5ModalState { has_tool: true, h_active: false, ..s })
+            }
+            .UnclampBrakes => {
+                if s.finishing || !s.has_tool || !s.brakes_clamped || !(s.mode is .Off) || s.spindle_on || s.in_canned { return .None }
+                .Some(Mill5ModalState { brakes_clamped: false, ..s })
+            }
+            .ClampBrakes => {
+                if s.finishing || !s.has_tool || s.brakes_clamped || !(s.mode is .Off) || s.spindle_on || s.in_canned { return .None }
+                .Some(Mill5ModalState { brakes_clamped: true, ..s })
+            }
+            .IndexAB => {
+                if s.finishing || !s.has_tool || !(s.mode is .Off) || s.spindle_on || s.in_canned { return .None }
+                if !s.brakes_clamped && s.z_at_home {
+                    return .Some(s)
+                }
+                if (m.fault is .IndexWhileBrakeClamped) && s.brakes_clamped && s.z_at_home {
+                    return .Some(Mill5ModalState { violation: 2u8, ..s })
+                }
+                if (m.fault is .IndexWithoutZRetract) && !s.brakes_clamped && !s.z_at_home {
+                    return .Some(Mill5ModalState { violation: 3u8, ..s })
+                }
+                .None
+            }
+            .EnableDwoG254 => {
+                if s.finishing || !s.has_tool || s.in_canned { return .None }
+                if (s.mode is .Off) && s.z_at_home && s.brakes_clamped {
+                    return .Some(Mill5ModalState { mode: .DwoG254, ..s })
+                }
+                if (m.fault is .OverlapDwoAndRtcp) && (s.mode is .RtcpG234) {
+                    return .Some(Mill5ModalState { violation: 1u8, ..s })
+                }
+                .None
+            }
+            .CancelDwoG255 => {
+                if !(s.mode is .DwoG254) || !s.z_at_home || s.spindle_on || s.in_canned { return .None }
+                .Some(Mill5ModalState { mode: .Off, ..s })
+            }
+            .EnableRtcpG234 => {
+                if s.finishing || !s.has_tool || s.in_canned { return .None }
+                if (s.mode is .Off) && !s.brakes_clamped && s.z_at_home {
+                    return .Some(Mill5ModalState { mode: .RtcpG234, h_active: true, z_at_home: false, ..s })
+                }
+                if (m.fault is .OverlapDwoAndRtcp) && (s.mode is .DwoG254) {
+                    return .Some(Mill5ModalState { violation: 1u8, ..s })
+                }
+                .None
+            }
+            .CancelRtcpG49 => {
+                if !(s.mode is .RtcpG234) || s.spindle_on || s.in_canned { return .None }
+                .Some(Mill5ModalState { mode: .Off, h_active: false, ..s })
+            }
+            .ApplyG43 => {
+                if s.finishing || !s.has_tool || s.h_active || !(s.mode is .Off | .DwoG254) || !s.brakes_clamped || s.in_canned { return .None }
+                .Some(Mill5ModalState { h_active: true, z_at_home: false, ..s })
+            }
+            .SpindleOn => {
+                if s.finishing || !s.has_tool || s.spindle_on || s.in_canned || (!s.h_active && !(s.mode is .RtcpG234)) { return .None }
+                .Some(Mill5ModalState { spindle_on: true, ..s })
+            }
+            .SpindleOff => {
+                if !s.spindle_on || s.in_canned { return .None }
+                .Some(Mill5ModalState { spindle_on: false, ..s })
+            }
+            .HaasAirOn => {
+                if s.finishing || !s.spindle_on || s.haas_air_active || s.in_canned { return .None }
+                .Some(Mill5ModalState { haas_air_active: true, ..s })
+            }
+            .HaasAirOff => {
+                if !s.haas_air_active || s.in_canned { return .None }
+                if s.finishing && (m.fault is .MissingM84InShutdown) { return .None }
+                .Some(Mill5ModalState { haas_air_active: false, ..s })
+            }
+            .G187SmoothOn => {
+                if s.finishing || !s.spindle_on || s.g187_active || s.in_canned { return .None }
+                .Some(Mill5ModalState { g187_active: true, ..s })
+            }
+            .G187SmoothOff => {
+                if !s.g187_active || s.in_canned { return .None }
+                .Some(Mill5ModalState { g187_active: false, ..s })
+            }
+            .LinearCut => {
+                if s.finishing || !s.spindle_on || !s.h_active || !(s.mode is .Off | .DwoG254) || s.in_canned { return .None }
+                .Some(Mill5ModalState { z_at_home: false, ..s })
+            }
+            .RtcpCutAB => {
+                if s.finishing || !s.spindle_on || !(s.mode is .RtcpG234) || s.brakes_clamped || s.in_canned { return .None }
+                .Some(Mill5ModalState { z_at_home: false, ..s })
+            }
+            .RigidTapG84 => {
+                if s.finishing || !s.spindle_on || !s.h_active || !(s.mode is .Off | .DwoG254) || s.in_canned { return .None }
+                if !s.g187_active {
+                    return .Some(Mill5ModalState { in_canned: true, z_at_home: false, ..s })
+                }
+                if m.fault is .TapWithG187 {
+                    return .Some(Mill5ModalState { in_canned: true, z_at_home: false, violation: 4u8, ..s })
+                }
+                .None
+            }
+            .CancelG80 => {
+                if !s.in_canned { return .None }
+                .Some(Mill5ModalState { in_canned: false, ..s })
+            }
+            .ProgramEndM30 => {
+                if clean_stop_5x(s) {
+                    return .Some(Mill5ModalState { ended: true, ..s })
+                }
+                if (m.fault is .EndWithHaasAir) && s.metric_g21 && s.z_at_home && !s.spindle_on && (s.mode is .Off) && s.haas_air_active && !s.g187_active && !s.in_canned {
+                    return .Some(Mill5ModalState { ended: true, violation: 5u8, ..s })
+                }
+                .None
+            }
+        }
+    }
+
+    fn check(_m: Self, s: Mill5ModalState, mut broken: Vec<verify.FailureId>) {
+        if s.violation == 1u8 { broken.push(verify.FailureId.invariant("twp_rtcp", .Custom("dwo_rtcp_overlap"))) }
+        if s.violation == 2u8 { broken.push(verify.FailureId.invariant("rotary", .Custom("brake_clamped_index"))) }
+        if s.violation == 3u8 { broken.push(verify.FailureId.invariant("rotary", .Custom("index_without_z_retract"))) }
+        if s.violation == 4u8 { broken.push(verify.FailureId.invariant("tap_g84", .Custom("g187_active_into_g84"))) }
+        if s.violation == 5u8 { broken.push(verify.FailureId.invariant("program_end", .Custom("unsafe_m30"))) }
+
+        if s.in_canned && (s.g187_active || !s.spindle_on || !s.h_active) {
+            broken.push(verify.FailureId.invariant("tap_g84", .Custom("g187_active_into_g84")))
+        }
+        if s.ended && !clean_stop_5x(s) {
+            broken.push(verify.FailureId.invariant("program_end", .Custom("unsafe_m30")))
+        }
+        if (s.mode is .RtcpG234) && s.brakes_clamped {
+            broken.push(verify.FailureId.invariant("rotary", .Custom("rtcp_with_brakes_clamped")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash)
+pub enum Mill5Pred { ShutdownRequested, CleanEnded }
+
+@derive(Copy, Eq, Hash)
+pub enum Mill5Law { BeginShutdown, Teardown }
+
+impl verify.Temporal<Mill5ModalState, Mill5Action, Mill5Pred, Mill5Law> for Mill5Model {
+    fn holds(_m: Self, p: Mill5Pred, s: Mill5ModalState) -> bool {
+        match p {
+            .ShutdownRequested => s.finishing,
+            .CleanEnded => s.ended && clean_stop_5x(s),
+        }
+    }
+
+    fn law(_m: Self, a: Mill5Action) -> Option<Mill5Law> {
+        match a {
+            .BeginShutdown => .Some(.BeginShutdown),
+            .SafetyHeader | .CancelG80 | .G187SmoothOff | .HaasAirOff | .SpindleOff | .SafeZHome | .CancelDwoG255 | .CancelRtcpG49 | .ProgramEndM30 => {
+                .Some(.Teardown)
+            }
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: Mill5Law) -> u8 {
+        match law { .BeginShutdown => 0u8, .Teardown => 1u8 }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<Mill5Pred>>, mut fair: Vec<verify.Fairness<Mill5Law>>) {
+        props.push(.Eventually { pred: .CleanEnded })
+        props.push(.EventuallyAlways { pred: .CleanEnded })
+        props.push(.LeadsTo { trigger: .ShutdownRequested, response: .CleanEnded })
+        fair.push(.Strong { law: .BeginShutdown })
+        fair.push(.Weak { law: .Teardown })
+    }
+}
+
+priv fn mill5_action_gcode(a: Mill5Action) -> Vec<str> {
+    match a {
+        .SafetyHeader => ["G21 G17 G40 G49 G80 G90"],
+        .SafeZHome => ["G53 G00 Z0."],
+        .ToolChange => ["T01 M06"],
+        .UnclampBrakes => ["M11", "M13"],
+        .ClampBrakes => ["M10", "M12"],
+        .IndexAB => ["G00 A30. B45."],
+        .EnableDwoG254 => ["G254"],
+        .CancelDwoG255 => ["G255"],
+        .EnableRtcpG234 => ["G234 H01 X0. Y0. Z30. A15. B30."],
+        .CancelRtcpG49 => ["G49"],
+        .ApplyG43 => ["G00 G43 H01 Z30."],
+        .SpindleOn => ["S8000 M03"],
+        .SpindleOff => ["M05"],
+        .HaasAirOn => ["M83"],
+        .HaasAirOff => ["M84"],
+        .G187SmoothOn => ["G187 P2 E0.02"],
+        .G187SmoothOff => ["G187"],
+        .LinearCut => ["G01 X10. Y5. Z-3. F600."],
+        .RtcpCutAB => ["G01 X12. Y6. Z-2. A20. B35. F500."],
+        .RigidTapG84 => ["G99 G84 X10. Y10. Z-8. R2. F500."],
+        .CancelG80 => ["G80"],
+        .BeginShutdown => ["(BEGIN 5X SHUTDOWN)"],
+        .ProgramEndM30 => ["M30"],
+    }
+}
+
+priv fn verify_mill5_ab_stream(prefix_lines: [str], append_trailer: bool) -> bool {
+    let lines: Vec<str> = []
+    for l in prefix_lines {
+        // Enforce trunnion_ab zero-C invariant directly on every emitted line!
+        if !l.starts_with("(") && l.contains("C") { return false }
+        lines.push(l.clone())
+    }
+    if append_trailer {
+        lines.push("G80")
+        lines.push("G187")
+        lines.push("M84")
+        lines.push("M05")
+        lines.push("G53 G00 Z0.")
+        lines.push("G255")
+        lines.push("G49")
+        lines.push("M30")
+    }
+    let nc_map: Map<str, str> = Map.new()
+    nc_map.insert("setup_1", std.text.join(lines, "\n"))
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "fsm_5x", flavor: "mill_5axis" }
+    let cfg = clearnc_core.gcode_verify_mill5.VerifyMill5Config.haas_trunnion_ab()
+    clearnc_core.gcode_verify_mill5.verify_mill5_gcode(empty_plan, nc_map, cfg).ok()
+}
+
+pub struct Mill5VerifierSut {
+    pub state: Mill5ModalState,
+    pub lines: Vec<str>,
+    pub verifier_calls: u64,
+}
+
+pub fn Mill5VerifierSut.new() -> Mill5VerifierSut {
+    Mill5VerifierSut {
+        state: init_mill5(),
+        lines: ["%", "O5100 (HAAS TR160 AB SUT)"],
+        verifier_calls: 0u64,
+    }
+}
+
+impl verify.Sut<Mill5ModalState, Mill5Action> for Mill5VerifierSut {
+    fn reset(mut sut: Self) {
+        sut.state = init_mill5()
+        sut.lines = ["%", "O5100 (HAAS TR160 AB SUT)"]
+    }
+
+    fn observe(sut: Self) -> Mill5ModalState { sut.state }
+
+    fn apply(mut sut: Self, a: Mill5Action) fails { verify.Refused } {
+        let .Some(next) = verify.Model.step(Mill5Model { fault: .None }, sut.state, a) else {
+            fail verify.Refused {}
+        }
+        let emitted = mill5_action_gcode(a)
+        for l in emitted { sut.lines.push(l.clone()) }
+        sut.verifier_calls += 1u64
+        if !verify_mill5_ab_stream(sut.lines.view_of(), !next.ended) {
+            fail verify.Refused {}
+        }
+        sut.state = next
+    }
+}
+
+test "Mill5 Modal FSM: exhaustive safety, liveness, and conformance against real verify_mill5_gcode" {
+    let sp = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .None })
+    let found = sp.try_explore(.{ name: "mill5_modal_fsm", deadlock: false })
+    let (states_n, edges_n): (u64, u64) = match found.verdict {
+        .Proved { stats: .Graph { states, edges, .. } } => (states, edges),
+        _ => {
+            assert false
+            (0u64, 0u64)
+        }
+    }
+    assert states_n >= 80u64 && edges_n >= 200u64
+    assert found.space.is_exhausted()
+
+    // Temporal liveness proof: safe M30 shutdown reachable from every state
+    let live = sp.try_liveness(found.space.clone(), .{ name: "mill5_liveness" })
+    assert live is .Proved { .. }
+
+    // Exhaustive conformance against real `gcode_verify_mill5.verify_mill5_gcode` (Haas trunnion_ab)
+    let sut = Mill5VerifierSut.new()
+    sp.conform(found.space, mut sut, .{ name: "mill5_conform" })
+    assert sut.verifier_calls >= edges_n
+
+    // Negative oracle: verify real `gcode_verify_mill5` rejects C-axis on trunnion_ab
+    let c_nc: Map<str, str> = Map.new()
+    c_nc.insert("setup_1", "%\nO5101\nG21 G17 G90\nG53 G00 Z0.\nT01 M06\nM11\nM13\nG00 A15. C30.\nM30\n%\n")
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "neg_5x", flavor: "mill_5axis" }
+    assert !clearnc_core.gcode_verify_mill5.verify_mill5_gcode(
+        empty_plan,
+        c_nc,
+        clearnc_core.gcode_verify_mill5.VerifyMill5Config.haas_trunnion_ab(),
+    ).ok()
+}
+
+test "Mill5 Modal FSM: fail-first mutation gate catches all 6 planted 5-axis safety and liveness bugs" {
+    let m1 = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .OverlapDwoAndRtcp }).try_explore(.{ name: "m5_overlap" }).verdict
+    let m2 = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .IndexWhileBrakeClamped }).try_explore(.{ name: "m5_brake" }).verdict
+    let m3 = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .IndexWithoutZRetract }).try_explore(.{ name: "m5_retract" }).verdict
+    let m4 = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .TapWithG187 }).try_explore(.{ name: "m5_g187" }).verdict
+    let m5 = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .EndWithHaasAir }).try_explore(.{ name: "m5_air" }).verdict
+
+    let live_mut = verify.spec<Mill5Model, Mill5ModalState, Mill5Action>(Mill5Model { fault: .MissingM84InShutdown })
+    let live_space = live_mut.explore(.{ name: "m5_live_m84", deadlock: false })
+    let m6 = live_mut.try_liveness(live_space, .{ name: "m5_live_m84" })
+
+    verify.assert_all_break([
+        verify.breaks("dwo_rtcp_overlap", m1, op: .Some("twp_rtcp"), kind: .Some(.Custom("dwo_rtcp_overlap"))),
+        verify.breaks("index_while_brake_clamped", m2, op: .Some("rotary"), kind: .Some(.Custom("brake_clamped_index"))),
+        verify.breaks("index_without_z_retract", m3, op: .Some("rotary"), kind: .Some(.Custom("index_without_z_retract"))),
+        verify.breaks("tap_with_g187", m4, op: .Some("tap_g84"), kind: .Some(.Custom("g187_active_into_g84"))),
+        verify.breaks("end_with_haas_air", m5, op: .Some("program_end"), kind: .Some(.Custom("unsafe_m30"))),
+        verify.breaks("liveness_missing_m84", m6, op: .None, kind: .Some(.Liveness)),
+    ])
+}

@@ -1,0 +1,2117 @@
+/// Cumulative 6-Sided 3D Volumetric Material-Removal Engine for Multi-Setup 3-Axis Milling.
+///
+/// Maintains a single canonical Op-1-frame bit-packed 3D occupancy grid (`VolumetricBlock3D`)
+/// across all 6-sided setups (`+Z`, `-Z`, `+X`, `-X`, `+Y`, `-Y`), powering multi-setup carryover
+/// (including `bearing_plate_two_sided_mill3.cnc`), polygon billets, revolved blanks, undercut
+/// T-slots, 3D connected-component vise load-path auditing (`CNC-SIM07` / `CNC-SIM08`),
+/// 2.5D heightfield projection, and greedy-merged watertight mesh + crease-edge extraction.
+namespace clearnc_core.volumetric_mill3
+
+pub const TAG_STOCK: u8 = 0
+pub const TAG_MACHINED: u8 = 1
+pub const TAG_HOLE: u8 = 2
+pub const TAG_CHAMFER: u8 = 3
+
+/// Signed-permutation 3x3 integer rotation matrix (`det = +1`) mapping setup-local axes
+/// to canonical Op-1 block axes.
+@derive(Copy, Default, Eq, Show)
+pub struct Mat3i {
+    pub r0: [i8; 3] = [1, 0, 0],
+    pub r1: [i8; 3] = [0, 1, 0],
+    pub r2: [i8; 3] = [0, 0, 1],
+}
+
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { min_u64(max_u64(x, lo), hi) }
+priv fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn Mat3i.identity() -> Mat3i {
+    Mat3i {}
+}
+
+pub fn Mat3i.get(m: Mat3i, row: u64, col: u64) -> i8 {
+    match row {
+        0 => m.r0[col],
+        1 => m.r1[col],
+        _ => m.r2[col],
+    }
+}
+
+/// Returns the transpose (inverse) of an orthogonal signed-permutation `Mat3i`.
+pub fn mat3i_transpose(m: Mat3i) -> Mat3i {
+    Mat3i {
+        r0: [m.r0[0], m.r1[0], m.r2[0]],
+        r1: [m.r0[1], m.r1[1], m.r2[1]],
+        r2: [m.r0[2], m.r1[2], m.r2[2]],
+    }
+}
+
+/// Canonical right-handed (`det = +1`) setup-to-Op1 rotation matrix for a declared setup axis.
+pub fn default_rotation_for_axis(axis: str) -> Mat3i {
+    match axis {
+        // Flip around X (front-to-back vise flip): local +X -> +X, +Y -> -Y, +Z -> -Z
+        "-Z" => Mat3i { r0: [1, 0, 0], r1: [0, -1, 0], r2: [0, 0, -1] },
+        // Stand +X face up: local +Z -> +X, +X -> -Z, +Y -> +Y
+        "+X" => Mat3i { r0: [0, 0, 1], r1: [0, 1, 0], r2: [-1, 0, 0] },
+        // Stand -X face up: local +Z -> -X, +X -> +Z, +Y -> +Y
+        "-X" => Mat3i { r0: [0, 0, -1], r1: [0, 1, 0], r2: [1, 0, 0] },
+        // Stand +Y face up: local +Z -> +Y, +X -> +X, +Y -> -Z
+        "+Y" => Mat3i { r0: [1, 0, 0], r1: [0, 0, 1], r2: [0, -1, 0] },
+        // Stand -Y face up: local +Z -> -Y, +X -> +X, +Y -> +Z
+        "-Y" => Mat3i { r0: [1, 0, 0], r1: [0, 0, -1], r2: [0, 1, 0] },
+        // Default +Z identity
+        _ => Mat3i.identity(),
+    }
+}
+
+/// Local-coordinate frame mapping a setup `(sx, sy, sz)` to canonical centered Op-1 space `(px, py, pz)`:
+/// `p = R_S * (s - [sx_center, sy_center, sz_center])`
+/// `s = R_S^T * p + [sx_center, sy_center, sz_center]`
+@derive(Eq, Show)
+pub struct SetupFrame3D {
+    pub rot: Mat3i,
+    pub rot_inv: Mat3i,
+    pub canon_axis: [u64; 3],
+    pub canon_sign: [i8; 3],
+    pub sx_center: f64,
+    pub sy_center: f64,
+    pub sz_center: f64,
+    pub local_raw_dims: [f64; 3],
+}
+
+pub fn SetupFrame3D.new(raw_dims: [f64; 3], rot: Mat3i, raw_top_z: f64) -> SetupFrame3D {
+    SetupFrame3D.new_with_xy_center(raw_dims, rot, raw_top_z, 0.0, 0.0)
+}
+
+pub fn SetupFrame3D.new_with_xy_center(
+    raw_dims: [f64; 3],
+    rot: Mat3i,
+    raw_top_z: f64,
+    sx_center: f64,
+    sy_center: f64,
+) -> SetupFrame3D {
+    let canon_axis: [u64; 3] = [0, 1, 2]
+    let canon_sign: [i8; 3] = [1, 1, 1]
+    for k in 0..3u64 {
+        for r in 0..3u64 {
+            let v = rot.get(r, k)
+            if v != 0 {
+                canon_axis[k] = r
+                canon_sign[k] = v
+                break
+            }
+        }
+    }
+    let local_raw_dims: [f64; 3] = [
+        raw_dims[canon_axis[0]],
+        raw_dims[canon_axis[1]],
+        raw_dims[canon_axis[2]],
+    ]
+    let sz_center = raw_top_z - local_raw_dims[2] * 0.5
+    SetupFrame3D {
+        rot,
+        rot_inv: mat3i_transpose(rot),
+        canon_axis,
+        canon_sign,
+        sx_center,
+        sy_center,
+        sz_center,
+        local_raw_dims,
+    }
+}
+
+pub fn SetupFrame3D.canon_to_local(f: SetupFrame3D, p: [f64; 3]) -> [f64; 3] {
+    [
+        f.canon_sign[0].to_f64() * p[f.canon_axis[0]] + f.sx_center,
+        f.canon_sign[1].to_f64() * p[f.canon_axis[1]] + f.sy_center,
+        f.canon_sign[2].to_f64() * p[f.canon_axis[2]] + f.sz_center,
+    ]
+}
+
+pub fn SetupFrame3D.local_to_canon(f: SetupFrame3D, s: [f64; 3]) -> [f64; 3] {
+    let d: [f64; 3] = [
+        s[0] - f.sx_center,
+        s[1] - f.sy_center,
+        s[2] - f.sz_center,
+    ]
+    let p: [f64; 3] = [0.0, 0.0, 0.0]
+    p[f.canon_axis[0]] = f.canon_sign[0].to_f64() * d[0]
+    p[f.canon_axis[1]] = f.canon_sign[1].to_f64() * d[1]
+    p[f.canon_axis[2]] = f.canon_sign[2].to_f64() * d[2]
+    p
+}
+
+pub fn SetupFrame3D.canon_dir_to_local(f: SetupFrame3D, n: [f64; 3]) -> [f64; 3] {
+    [
+        f.canon_sign[0].to_f64() * n[f.canon_axis[0]],
+        f.canon_sign[1].to_f64() * n[f.canon_axis[1]],
+        f.canon_sign[2].to_f64() * n[f.canon_axis[2]],
+    ]
+}
+
+/// Analytical cutter tip geometry used by 2.5D heightfield and 3D volumetric carving.
+@derive(Copy, Eq, Show)
+pub enum TipShape {
+    Flat,
+    Cone { half_tan: f64, tip_rad: f64 },
+    CenterDrill { pilot_r: f64, pilot_len: f64, cs_half_tan: f64 },
+    Ball { radius: f64 },
+}
+
+priv fn eval_qty_mm(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = fields.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+pub fn TipShape.from_tool_fields(
+    fields: Option<Map<str, clearnc_core.ir.EvalVal>>,
+    tool_r: f64,
+) -> TipShape {
+    let .Some(tf) = fields else { return .Flat }
+    let ttype = if tf.get_view("type") is .Some(v) { v.as_str() ?? "" } else { "" }
+    match ttype {
+        "twist_drill" => {
+            let angle_deg = (eval_qty_mm(tf, "angle") ?? 118.0).clamp(10.0, 179.0)
+            let half_rad = (angle_deg * 0.5) * std.f64.PI / 180.0
+            .Cone { half_tan: half_rad.tan(), tip_rad: 0.0 }
+        }
+        "spot_drill" | "countersink" | "chamfer_mill" | "engraver" => {
+            let tip_rad = match eval_qty_mm(tf, "tip_rad") {
+                .Some(tr) => tr,
+                .None => match eval_qty_mm(tf, "tip_dia") {
+                    .Some(td) => td * 0.5,
+                    .None => if ttype == "engraver" { 0.15 } else { 0.0 },
+                },
+            }
+            let default_ang = if ttype == "engraver" { 60.0 } else { 90.0 }
+            let angle_deg = (eval_qty_mm(tf, "angle") ?? default_ang).clamp(10.0, 179.0)
+            let half_rad = (angle_deg * 0.5) * std.f64.PI / 180.0
+            .Cone { half_tan: half_rad.tan(), tip_rad }
+        }
+        "center_drill" => {
+            let pilot_dia = eval_qty_mm(tf, "dia") ?? 3.15
+            let pilot_r = (pilot_dia * 0.5).max(0.25)
+            let pilot_len = (eval_qty_mm(tf, "pilot_len") ?? pilot_dia).max(pilot_r / 1.664279482)
+            let angle_deg = (eval_qty_mm(tf, "angle") ?? 60.0).clamp(10.0, 179.0)
+            let half_rad = (angle_deg * 0.5) * std.f64.PI / 180.0
+            .CenterDrill { pilot_r, pilot_len, cs_half_tan: half_rad.tan() }
+        }
+        "ball_end_mill" => .Ball { radius: tool_r.max(0.1) },
+        _ => .Flat,
+    }
+}
+
+/// Axial height above the cutter tip at radial distance `dist` (`>= 0`).
+pub fn TipShape.h_at_radius(shape: TipShape, dist: f64) -> f64 {
+    match shape {
+        .Flat => 0.0,
+        .Cone { half_tan, tip_rad } => (dist - tip_rad).max(0.0) / half_tan.max(1e-4),
+        .CenterDrill { pilot_r, pilot_len, cs_half_tan } => {
+            if dist <= pilot_r {
+                dist / 1.664279482
+            } else {
+                pilot_len + (dist - pilot_r) / cs_half_tan.max(1e-4)
+            }
+        }
+        .Ball { radius } => {
+            let r = radius.max(0.1)
+            let d = dist.min(r)
+            r - (r * r - d * d).max(0.0).sqrt()
+        }
+    }
+}
+
+/// Z elevation of the cutter tip profile at radial distance `dist` for tip bottom `tip_z`.
+pub fn TipShape.z_at_radius(shape: TipShape, tip_z: f64, dist: f64) -> f64 {
+    tip_z + shape.h_at_radius(dist)
+}
+
+/// 2D contour primitive for volumetric outer-profile clipping.
+@derive(Eq, Show, std.Json)
+pub enum ContourShape2D {
+    Rect { cx: f64, cy: f64, w: f64, h: f64, corner_rad: f64 },
+    Circle { cx: f64, cy: f64, dia: f64 },
+    Polygon { pts: Vec<clearnc_core.geom2d.Vec2> },
+}
+
+/// One axial station of a revolved Turn->Mill blank profile (`u_mm` measured along spindle axis).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct RevolvedStation {
+    pub u_mm: f64 = 0.0,
+    pub od_r_mm: f64 = 0.0,
+    pub id_r_mm: f64 = 0.0,
+}
+
+/// Self-contained revolved blank specification for Turn -> Mill 3D volumetric carryover.
+@derive(Eq, Show, std.Json)
+pub struct RevolvedBlankSpec {
+    /// Canonical spindle axis: `'x'`, `'y'`, or `'z'` (ASCII byte).
+    pub axis: u8 = 'x',
+    pub length_mm: f64 = 50.0,
+    pub max_od_mm: f64 = 50.0,
+    pub stations: Vec<RevolvedStation> = [],
+}
+
+pub fn RevolvedBlankSpec.bounding_box_dims(spec: RevolvedBlankSpec) -> (f64, f64, f64) {
+    let l = spec.length_mm.max(1.0)
+    let d = spec.max_od_mm.max(1.0)
+    if spec.axis == 'y' {
+        (d, l, d)
+    } else if spec.axis == 'z' {
+        (d, d, l)
+    } else {
+        (l, d, d)
+    }
+}
+
+pub fn RevolvedBlankSpec.radii_at_u(spec: RevolvedBlankSpec, u: f64) -> (f64, f64) {
+    let n = spec.stations.len()
+    if n == 0 {
+        return (spec.max_od_mm * 0.5, 0.0)
+    }
+    if u <= spec.stations[0].u_mm {
+        return (spec.stations[0].od_r_mm, spec.stations[0].id_r_mm)
+    }
+    if u >= spec.stations[n - 1].u_mm {
+        return (spec.stations[n - 1].od_r_mm, spec.stations[n - 1].id_r_mm)
+    }
+    for i in 0..(n - 1) {
+        let a = spec.stations[i]
+        let b = spec.stations[i + 1]
+        if u >= a.u_mm && u <= b.u_mm {
+            let span = b.u_mm - a.u_mm
+            let t = if span.abs() > 1e-9 { ((u - a.u_mm) / span).clamp(0.0, 1.0) } else { 0.0 }
+            let od = a.od_r_mm + (b.od_r_mm - a.od_r_mm) * t
+            let id = a.id_r_mm + (b.id_r_mm - a.id_r_mm) * t
+            return (od.max(0.0), id.max(0.0))
+        }
+    }
+    (spec.stations[n - 1].od_r_mm, spec.stations[n - 1].id_r_mm)
+}
+
+/// Standard Base64 encoding helper using Blood's built-in `std.enc.base64_str`.
+pub fn encode_base64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Standard Base64 decoding helper returning empty `Vec<u8>` on malformed input.
+pub fn decode_base64(b64: str) -> Vec<u8> {
+    try {
+        std.enc.base64_decode_vec(b64, .Standard)?
+    } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+/// Compact binary greedy-merged triangle mesh + staircase-filtered crease edges.
+@derive(Default, Eq, Show, std.Json)
+pub struct GreedyMesh {
+    pub tri_count: u64 = 0,
+    pub edge_count: u64 = 0,
+    pub pos_f32_b64: str = "",
+    pub norm_f32_b64: str = "",
+    pub tag_u8_b64: str = "",
+    pub edges_f32_b64: str = "",
+}
+
+/// Per-step greedy-merged mesh snapshot for interactive 3D playback.
+@derive(Eq, Show, std.Json)
+pub struct VolumetricStepMesh {
+    pub step_index: u64,
+    pub step_title: str,
+    pub after_segment: u64,
+    pub mesh: GreedyMesh,
+}
+
+/// Exact 3D bit-packed voxel snapshot for verification queries.
+@derive(Eq, Show)
+pub struct VolumetricGridQuery {
+    pub raw_dims: [f64; 3],
+    pub dims: [u64; 3],
+    pub occ: Vec<u8>,
+    pub frame: SetupFrame3D,
+}
+
+pub fn VolumetricGridQuery.is_solid_at(q: VolumetricGridQuery, sx: f64, sy: f64, sz: f64) -> bool {
+    let p = q.frame.local_to_canon([sx, sy, sz])
+    let idx: [u64; 3] = [0, 0, 0]
+    for a in 0..3u64 {
+        let half = q.raw_dims[a] * 0.5
+        if p[a] < -half || p[a] > half {
+            return false
+        }
+        let dv = q.raw_dims[a] / max_u64(q.dims[a], 1).to_f64()
+        let i = ((p[a] + half) / dv).floor().to_i64()
+        if i < 0 || i >= q.dims[a].to_i64() {
+            return false
+        }
+        idx[a] = i.to_u64()
+    }
+    let flat = idx[2] * (q.dims[0] * q.dims[1]) + idx[1] * q.dims[0] + idx[0]
+    let byte_idx = flat >> 3
+    if byte_idx >= q.occ.len() { return false }
+    ((q.occ[byte_idx] >> (flat & 7).to_u8()) & 1u8) != 0
+}
+
+priv fn query_local_range(
+    q: VolumetricGridQuery,
+    local_axis: u64,
+    lo: f64,
+    hi: f64,
+) -> Option<(u64, u64)> {
+    let ca = q.frame.canon_axis[local_axis]
+    let sg = q.frame.canon_sign[local_axis].to_f64()
+    let c_off = match local_axis {
+        0 => q.frame.sx_center,
+        1 => q.frame.sy_center,
+        _ => q.frame.sz_center,
+    }
+    let p_a = sg * (lo - c_off)
+    let p_b = sg * (hi - c_off)
+    let p_lo = p_a.min(p_b)
+    let p_hi = p_a.max(p_b)
+    let half = q.raw_dims[ca] * 0.5
+    if p_hi < -half || p_lo > half {
+        return .None
+    }
+    let dv = q.raw_dims[ca] / max_u64(q.dims[ca], 1).to_f64()
+    let max_i = if q.dims[ca] > 0 { (q.dims[ca] - 1).to_f64() } else { 0.0 }
+    let i0 = ((p_lo + half) / dv).floor().clamp(0.0, max_i).to_u64()
+    let i1 = ((p_hi + half) / dv).floor().clamp(0.0, max_i).to_u64()
+    .Some((min_u64(i0, i1), max_u64(i0, i1)))
+}
+
+/// Strictly conservative 3D IPW query: returns `true` ONLY when every voxel overlapping
+/// the vertical cylinder centered at `(sx, sy)` with radius `r_pad` spanning `[z_lo, z_hi]`
+/// (padded by voxel resolution) is already void (air).
+pub fn VolumetricGridQuery.is_cylinder_empty(
+    q: VolumetricGridQuery,
+    sx: f64,
+    sy: f64,
+    r_pad: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> bool {
+    let ax_u = q.frame.canon_axis[0]
+    let ax_v = q.frame.canon_axis[1]
+    let ax_w = q.frame.canon_axis[2]
+    let dv_u = q.raw_dims[ax_u] / max_u64(q.dims[ax_u], 1).to_f64()
+    let dv_v = q.raw_dims[ax_v] / max_u64(q.dims[ax_v], 1).to_f64()
+    let dv_w = q.raw_dims[ax_w] / max_u64(q.dims[ax_w], 1).to_f64()
+
+    let r_eff = r_pad.max(0.1) + 0.75 * dv_u.max(dv_v)
+    let z_pad = 0.75 * dv_w + 0.25
+    let z0 = z_lo.min(z_hi) - z_pad
+    let z1 = z_lo.max(z_hi) + z_pad
+
+    let .Some((iu0, iu1)) = query_local_range(q, 0, sx - r_eff, sx + r_eff) else { return true }
+    let .Some((iv0, iv1)) = query_local_range(q, 1, sy - r_eff, sy + r_eff) else { return true }
+    let .Some((iw0, iw1)) = query_local_range(q, 2, z0, z1) else { return true }
+
+    let half_u = q.raw_dims[ax_u] * 0.5
+    let half_v = q.raw_dims[ax_v] * 0.5
+    let sg_u = q.frame.canon_sign[0].to_f64()
+    let sg_v = q.frame.canon_sign[1].to_f64()
+    let r_check = r_eff + 0.5 * dv_u.hypot(dv_v)
+    let r_check2 = r_check * r_check
+    let n0 = q.dims[0]
+    let n01 = n0 * q.dims[1]
+    let c: [u64; 3] = [0, 0, 0]
+
+    for iu in iu0..=iu1 {
+        let pu = -half_u + (iu.to_f64() + 0.5) * dv_u
+        let lx = sg_u * pu + q.frame.sx_center
+        let dx = lx - sx
+        c[ax_u] = iu
+        for iv in iv0..=iv1 {
+            let pv = -half_v + (iv.to_f64() + 0.5) * dv_v
+            let ly = sg_v * pv + q.frame.sy_center
+            let dy = ly - sy
+            if dx * dx + dy * dy > r_check2 { continue }
+            c[ax_v] = iv
+            for iw in iw0..=iw1 {
+                c[ax_w] = iw
+                let flat = c[2] * n01 + c[1] * n0 + c[0]
+                if ((q.occ[flat >> 3] >> (flat & 7).to_u8()) & 1u8) != 0 {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Cumulative 6-sided 3D volumetric solid meshes attached to a multi-setup 3-axis simulation.
+@derive(Eq, Show, std.Json)
+pub struct MillVolumetricMesh {
+    pub nx: u64,
+    pub ny: u64,
+    pub nz: u64,
+    pub stock_min: clearnc_core.ir.Point3,
+    pub stock_max: clearnc_core.ir.Point3,
+    pub initial_mesh: GreedyMesh,
+    @std.Json(omit_empty: true)
+    pub step_meshes: Vec<VolumetricStepMesh> = [],
+    pub final_mesh: GreedyMesh,
+}
+
+/// Vise jaw clamping contact envelope in setup-local coordinates for mid-cut load-path auditing.
+@derive(Copy, Default, Eq, Show)
+pub struct ViseJawClampSpec {
+    pub front_jaw_y: f64 = 0.0,
+    pub rear_jaw_y: f64 = 0.0,
+    pub z_bot: f64 = 0.0,
+    pub z_top: f64 = 0.0,
+    pub had_front_contact: bool = false,
+    pub had_rear_contact: bool = false,
+}
+
+/// Summary of one 6-connected solid component in setup-local coordinates.
+@derive(Eq, Show)
+pub struct VolumetricComponentSummary {
+    pub voxel_count: u64,
+    pub volume_cm3: f64,
+    pub local_min: [f64; 3],
+    pub local_max: [f64; 3],
+    pub spans_mm: [f64; 3],
+    pub centroid_local: [f64; 3],
+    pub front_jaw_voxels: u64,
+    pub rear_jaw_voxels: u64,
+    pub touches_front_jaw: bool,
+    pub touches_rear_jaw: bool,
+    pub is_kept: bool,
+}
+
+/// Result of 3D connected-component workholding integrity & loose-scrap analysis (`CNC-SIM07`/`CNC-SIM08`).
+@derive(Default, Eq, Show)
+pub struct WorkholdingSplitAudit {
+    pub component_count: u64 = 0,
+    pub load_path_intact: bool = true,
+    pub front_jaw_lost_contact: bool = false,
+    pub rear_jaw_lost_contact: bool = false,
+    pub jaws_on_different_components: bool = false,
+    pub severed_jaw_clamped_blocks: Vec<VolumetricComponentSummary> = [],
+    pub chunky_loose_slugs: Vec<VolumetricComponentSummary> = [],
+}
+
+/// Bit-packed 3D volumetric block in canonical centered Op-1 coordinates:
+/// `px in [-raw_w/2, +raw_w/2]`, `py in [-raw_y/2, +raw_y/2]`, `pz in [-raw_h/2, +raw_h/2]`.
+@derive(Eq, Show)
+pub struct VolumetricBlock3D {
+    pub raw_dims: [f64; 3],
+    pub dims: [u64; 3],
+    pub cell_size: [f64; 3],
+    priv occ: Vec<u8>,
+    priv void_tags: Vec<u8>,
+}
+
+priv fn div_ceil_u64(a: u64, b: u64) -> u64 {
+    if a == 0 { 0 } else { (a + b - 1) / b }
+}
+
+/// Creates a new `VolumetricBlock3D` sized for resolution `"standard"` (96), `"high"` (120), or `"ultra"` (150).
+pub fn VolumetricBlock3D.new_for_resolution(
+    raw_w: f64,
+    raw_y: f64,
+    raw_h: f64,
+    resolution: str,
+) -> VolumetricBlock3D {
+    let max_axis: u64 = match resolution {
+        "standard" | "low" | "fast" => 96,
+        "ultra" | "max" => 150,
+        _ => 120,
+    }
+    VolumetricBlock3D.new_with_max_axis(raw_w, raw_y, raw_h, max_axis)
+}
+
+/// Creates a new isotropic `VolumetricBlock3D` with explicit `max_axis` cell cap (`>= 16`).
+pub fn VolumetricBlock3D.new_with_max_axis(
+    raw_w: f64,
+    raw_y: f64,
+    raw_h: f64,
+    max_axis: u64,
+) -> VolumetricBlock3D {
+    let raw_dims: [f64; 3] = [raw_w.max(1.0), raw_y.max(1.0), raw_h.max(1.0)]
+    let cap = max_u64(max_axis, 16)
+    let longest = raw_dims[0].max(raw_dims[1]).max(raw_dims[2])
+    let target_step = longest / cap.to_f64()
+    let nx = clamp_u64((raw_dims[0] / target_step).round().to_u64(), 16, cap)
+    let ny = clamp_u64((raw_dims[1] / target_step).round().to_u64(), 16, cap)
+    let nz = clamp_u64((raw_dims[2] / target_step).round().to_u64(), 16, cap)
+    let dims: [u64; 3] = [nx, ny, nz]
+    let cell_size: [f64; 3] = [
+        raw_dims[0] / nx.to_f64(),
+        raw_dims[1] / ny.to_f64(),
+        raw_dims[2] / nz.to_f64(),
+    ]
+    let total = nx * ny * nz
+    let occ_bytes = div_ceil_u64(total, 8)
+    let occ: Vec<u8> = Vec.with_capacity(occ_bytes)
+    for _ in 0..occ_bytes {
+        occ.push(0xFFu8)
+    }
+    let rem = total & 7
+    if rem != 0 && occ_bytes > 0 {
+        occ[occ_bytes - 1] = (1u8 << rem.to_u8()) - 1u8
+    }
+    let tag_bytes = div_ceil_u64(total, 4)
+    let void_tags: Vec<u8> = Vec.with_capacity(tag_bytes)
+    for _ in 0..tag_bytes {
+        void_tags.push(0u8)
+    }
+    VolumetricBlock3D {
+        raw_dims,
+        dims,
+        cell_size,
+        occ,
+        void_tags,
+    }
+}
+
+/// Initializes a 3D volumetric billet from a 2D polygon contour in canonical Op-1 XY extruded along `raw_h`.
+pub fn VolumetricBlock3D.new_polygon(
+    poly: [(f64, f64)],
+    raw_h: f64,
+    max_axis: u64,
+) -> Option<VolumetricBlock3D> {
+    if poly.len() < 3 { return .None }
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    for pt in poly {
+        if pt.0 < x0 { x0 = pt.0 }
+        if pt.0 > x1 { x1 = pt.0 }
+        if pt.1 < y0 { y0 = pt.1 }
+        if pt.1 > y1 { y1 = pt.1 }
+    }
+    let raw_w = x1 - x0
+    let raw_y = y1 - y0
+    if !raw_w.is_finite() || !raw_y.is_finite() || raw_w <= 1e-6 || raw_y <= 1e-6 {
+        return .None
+    }
+    let vb = VolumetricBlock3D.new_with_max_axis(raw_w, raw_y, raw_h, max_axis)
+    let nx = vb.dims[0]
+    let ny = vb.dims[1]
+    let nz = vb.dims[2]
+    let dv_x = vb.cell_size[0]
+    let dv_y = vb.cell_size[1]
+    for iy in 0..ny {
+        let py = y0 + (iy.to_f64() + 0.5) * dv_y
+        for ix in 0..nx {
+            let px = x0 + (ix.to_f64() + 0.5) * dv_x
+            if !point_in_poly_tuples(px, py, poly) {
+                for iz in 0..nz {
+                    vb.clear_voxel(ix, iy, iz, TAG_STOCK)
+                }
+            }
+        }
+    }
+    .Some(vb)
+}
+
+/// Initializes a 3D volumetric billet from a stepped revolved blank (`RevolvedBlankSpec`).
+pub fn VolumetricBlock3D.new_revolved(
+    spec: RevolvedBlankSpec,
+    max_axis: u64,
+) -> Option<VolumetricBlock3D> {
+    let (raw_w, raw_y, raw_h) = spec.bounding_box_dims()
+    if !raw_w.is_finite() || !raw_y.is_finite() || !raw_h.is_finite()
+        || raw_w <= 1e-3 || raw_y <= 1e-3 || raw_h <= 1e-3
+    {
+        return .None
+    }
+    let vb = VolumetricBlock3D.new_with_max_axis(raw_w, raw_y, raw_h, max_axis)
+    let nx = vb.dims[0]
+    let ny = vb.dims[1]
+    let nz = vb.dims[2]
+    let dv_x = vb.cell_size[0]
+    let dv_y = vb.cell_size[1]
+    let dv_z = vb.cell_size[2]
+    let hx = raw_w * 0.5
+    let hy = raw_y * 0.5
+    let hz = raw_h * 0.5
+
+    if spec.axis == 'y' {
+        for iy in 0..ny {
+            let u = (iy.to_f64() + 0.5) * dv_y
+            let (od_r, id_r) = spec.radii_at_u(u)
+            let od2 = od_r * od_r
+            let id2 = id_r * id_r
+            let has_bore = id_r > 0.05
+            for iz in 0..nz {
+                let pz = -hz + (iz.to_f64() + 0.5) * dv_z
+                let pz2 = pz * pz
+                for ix in 0..nx {
+                    let px = -hx + (ix.to_f64() + 0.5) * dv_x
+                    let r2 = px * px + pz2
+                    if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                        vb.clear_voxel(ix, iy, iz, TAG_STOCK)
+                    }
+                }
+            }
+        }
+    } else if spec.axis == 'z' {
+        for iz in 0..nz {
+            let u = (iz.to_f64() + 0.5) * dv_z
+            let (od_r, id_r) = spec.radii_at_u(u)
+            let od2 = od_r * od_r
+            let id2 = id_r * id_r
+            let has_bore = id_r > 0.05
+            for iy in 0..ny {
+                let py = -hy + (iy.to_f64() + 0.5) * dv_y
+                let py2 = py * py
+                for ix in 0..nx {
+                    let px = -hx + (ix.to_f64() + 0.5) * dv_x
+                    let r2 = px * px + py2
+                    if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                        vb.clear_voxel(ix, iy, iz, TAG_STOCK)
+                    }
+                }
+            }
+        }
+    } else {
+        for ix in 0..nx {
+            let u = (ix.to_f64() + 0.5) * dv_x
+            let (od_r, id_r) = spec.radii_at_u(u)
+            let od2 = od_r * od_r
+            let id2 = id_r * id_r
+            let has_bore = id_r > 0.05
+            for iz in 0..nz {
+                let pz = -hz + (iz.to_f64() + 0.5) * dv_z
+                let pz2 = pz * pz
+                for iy in 0..ny {
+                    let py = -hy + (iy.to_f64() + 0.5) * dv_y
+                    let r2 = py * py + pz2
+                    if od_r <= 0.05 || r2 > od2 || (has_bore && r2 < id2) {
+                        vb.clear_voxel(ix, iy, iz, TAG_STOCK)
+                    }
+                }
+            }
+        }
+    }
+    .Some(vb)
+}
+
+pub fn VolumetricBlock3D.solid_voxel_count(vb: VolumetricBlock3D) -> u64 {
+    let total: u64 = 0
+    for b in vb.occ {
+        total += std.u8.popcount(b).to_u64()
+    }
+    total
+}
+
+pub fn VolumetricBlock3D.voxel_volume_mm3(vb: VolumetricBlock3D) -> f64 {
+    vb.cell_size[0] * vb.cell_size[1] * vb.cell_size[2]
+}
+
+pub fn VolumetricBlock3D.solid_volume_mm3(vb: VolumetricBlock3D) -> f64 {
+    vb.solid_voxel_count().to_f64() * vb.voxel_volume_mm3()
+}
+
+priv fn vb_flat_idx(vb: VolumetricBlock3D, ix: u64, iy: u64, iz: u64) -> u64 {
+    iz * (vb.dims[0] * vb.dims[1]) + iy * vb.dims[0] + ix
+}
+
+pub fn VolumetricBlock3D.get_occ(vb: VolumetricBlock3D, ix: u64, iy: u64, iz: u64) -> bool {
+    let flat = vb_flat_idx(vb, ix, iy, iz)
+    ((vb.occ[flat >> 3] >> (flat & 7).to_u8()) & 1u8) != 0
+}
+
+priv fn vb_get_occ_checked(vb: VolumetricBlock3D, ix: i64, iy: i64, iz: i64) -> bool {
+    if ix < 0 || iy < 0 || iz < 0
+        || ix >= vb.dims[0].to_i64()
+        || iy >= vb.dims[1].to_i64()
+        || iz >= vb.dims[2].to_i64()
+    {
+        return false
+    }
+    vb.get_occ(ix.to_u64(), iy.to_u64(), iz.to_u64())
+}
+
+pub fn VolumetricBlock3D.get_void_tag(vb: VolumetricBlock3D, ix: u64, iy: u64, iz: u64) -> u8 {
+    let flat = vb_flat_idx(vb, ix, iy, iz)
+    (vb.void_tags[flat >> 2] >> ((flat & 3) * 2).to_u8()) & 0x03u8
+}
+
+pub fn VolumetricBlock3D.clear_voxel(
+    mut vb: VolumetricBlock3D,
+    ix: u64,
+    iy: u64,
+    iz: u64,
+    tag: u8,
+) {
+    let flat = vb_flat_idx(vb, ix, iy, iz)
+    let byte_idx = flat >> 3
+    let mask = 1u8 << (flat & 7).to_u8()
+    if (vb.occ[byte_idx] & mask) != 0 {
+        vb.occ[byte_idx] = vb.occ[byte_idx] & (~mask)
+        let t_byte = flat >> 2
+        let shift = ((flat & 3) * 2).to_u8()
+        let clear_m = ~(0x03u8 << shift)
+        vb.void_tags[t_byte] = (vb.void_tags[t_byte] & clear_m) | ((tag & 0x03u8) << shift)
+    }
+}
+
+pub fn VolumetricBlock3D.snapshot_query(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+) -> VolumetricGridQuery {
+    VolumetricGridQuery {
+        raw_dims: vb.raw_dims,
+        dims: vb.dims,
+        occ: vb.occ.clone(),
+        frame: frame.clone(),
+    }
+}
+
+priv fn vb_local_range_to_canon(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    k: u64,
+    lo: f64,
+    hi: f64,
+) -> Option<(u64, u64)> {
+    let ax = frame.canon_axis[k]
+    let sign = frame.canon_sign[k]
+    let s_off = match k {
+        0 => frame.sx_center,
+        1 => frame.sy_center,
+        _ => frame.sz_center,
+    }
+    let (p_lo, p_hi) = if sign > 0 {
+        (lo - s_off, hi - s_off)
+    } else {
+        (-(hi - s_off), -(lo - s_off))
+    }
+    let half = vb.raw_dims[ax] * 0.5
+    if p_hi < -half || p_lo > half {
+        return .None
+    }
+    let dv = vb.cell_size[ax]
+    let n = vb.dims[ax].to_i64()
+    let i0 = clamp_i64(((p_lo + half) / dv).floor().to_i64(), 0, n - 1)
+    let i1 = clamp_i64(((p_hi + half) / dv).floor().to_i64(), 0, n - 1)
+    if i1 < i0 { .None } else { .Some((i0.to_u64(), i1.to_u64())) }
+}
+
+priv fn vb_canon_idx_to_local_center(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    k: u64,
+    idx: u64,
+) -> f64 {
+    let ax = frame.canon_axis[k]
+    let half = vb.raw_dims[ax] * 0.5
+    let p_c = -half + (idx.to_f64() + 0.5) * vb.cell_size[ax]
+    let s_off = match k {
+        0 => frame.sx_center,
+        1 => frame.sy_center,
+        _ => frame.sz_center,
+    }
+    frame.canon_sign[k].to_f64() * p_c + s_off
+}
+
+/// Carves a single vertical drilling / boring disk at setup-local `(cx, cy)` from `z_top` down to `z_bot`.
+pub fn VolumetricBlock3D.carve_disk(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    cx: f64,
+    cy: f64,
+    tool_r: f64,
+    tip_shape: TipShape,
+    z_bot: f64,
+    z_top: f64,
+    cut_tag: u8,
+) {
+    let .Some((iu0, iu1)) = vb_local_range_to_canon(vb, frame, 0, cx - tool_r, cx + tool_r) else { return }
+    let .Some((iv0, iv1)) = vb_local_range_to_canon(vb, frame, 1, cy - tool_r, cy + tool_r) else { return }
+    let ax_u = frame.canon_axis[0]
+    let ax_v = frame.canon_axis[1]
+    let ax_w = frame.canon_axis[2]
+    let r2 = (tool_r + 1e-6) * (tool_r + 1e-6)
+
+    let c: [u64; 3] = [0, 0, 0]
+    for iu in iu0..=iu1 {
+        let sx = vb_canon_idx_to_local_center(vb, frame, 0, iu)
+        let dx = sx - cx
+        let dx2 = dx * dx
+        if dx2 > r2 { continue }
+        c[ax_u] = iu
+        for iv in iv0..=iv1 {
+            let sy = vb_canon_idx_to_local_center(vb, frame, 1, iv)
+            let dy = sy - cy
+            let d2 = dx2 + dy * dy
+            if d2 > r2 { continue }
+            let dist = d2.sqrt()
+            let z_lo = tip_shape.z_at_radius(z_bot, dist)
+            let z_hi = z_top.max(z_lo)
+            let .Some((iw0, iw1)) = vb_local_range_to_canon(vb, frame, 2, z_lo, z_hi) else { continue }
+            c[ax_v] = iv
+            for iw in iw0..=iw1 {
+                c[ax_w] = iw
+                vb.clear_voxel(c[0], c[1], c[2], cut_tag)
+            }
+        }
+    }
+}
+
+/// Carves a swept linear cutting segment `(x0, y0, z0) -> (x1, y1, z1)` in setup-local coordinates.
+pub fn VolumetricBlock3D.carve_capsule(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    tool_r: f64,
+    tip_shape: TipShape,
+    cut_height: f64,
+    cut_tag: u8,
+) {
+    let sx_lo = x0.min(x1) - tool_r
+    let sx_hi = x0.max(x1) + tool_r
+    let sy_lo = y0.min(y1) - tool_r
+    let sy_hi = y0.max(y1) + tool_r
+    let .Some((iu0, iu1)) = vb_local_range_to_canon(vb, frame, 0, sx_lo, sx_hi) else { return }
+    let .Some((iv0, iv1)) = vb_local_range_to_canon(vb, frame, 1, sy_lo, sy_hi) else { return }
+
+    let seg_dx = x1 - x0
+    let seg_dy = y1 - y0
+    let seg_dz = z1 - z0
+    let seg_len2 = seg_dx * seg_dx + seg_dy * seg_dy
+    let seg_len = seg_len2.sqrt()
+    let r_lim = tool_r + 1e-6
+    let r2 = r_lim * r_lim
+    let is_ramping = seg_dz.abs() > 1e-5 && seg_len > 1e-6
+    let z_top_ceil = z0.max(z1) + cut_height
+
+    let ax_u = frame.canon_axis[0]
+    let ax_v = frame.canon_axis[1]
+    let ax_w = frame.canon_axis[2]
+
+    let c: [u64; 3] = [0, 0, 0]
+    for iu in iu0..=iu1 {
+        let sx = vb_canon_idx_to_local_center(vb, frame, 0, iu)
+        c[ax_u] = iu
+        for iv in iv0..=iv1 {
+            let sy = vb_canon_idx_to_local_center(vb, frame, 1, iv)
+            let (t_c, dist2): (f64, f64) = if seg_len2 > 1e-12 {
+                let t = (((sx - x0) * seg_dx + (sy - y0) * seg_dy) / seg_len2).clamp(0.0, 1.0)
+                let px = x0 + t * seg_dx
+                let py = y0 + t * seg_dy
+                let ddx = sx - px
+                let ddy = sy - py
+                (t, ddx * ddx + ddy * ddy)
+            } else {
+                let ddx = sx - x1
+                let ddy = sy - y1
+                (1.0, ddx * ddx + ddy * ddy)
+            }
+            if dist2 > r2 { continue }
+            let dist = dist2.sqrt()
+            let z_lo = if !is_ramping {
+                tip_shape.z_at_radius(z0.min(z1), dist)
+            } else {
+                let z_at_tc = z0 + t_c * seg_dz
+                let best = tip_shape.z_at_radius(z_at_tc, dist)
+                let half_chord = (tool_r * tool_r - dist2).max(0.0).sqrt()
+                let dt = half_chord / seg_len
+                let t_low = if seg_dz < 0.0 {
+                    (t_c + dt).min(1.0)
+                } else {
+                    (t_c - dt).max(0.0)
+                }
+                let px_l = x0 + t_low * seg_dx
+                let py_l = y0 + t_low * seg_dy
+                let dlx = sx - px_l
+                let dly = sy - py_l
+                let dist_l = (dlx * dlx + dly * dly).sqrt()
+                let z_l = z0 + t_low * seg_dz
+                best.min(tip_shape.z_at_radius(z_l, dist_l))
+            }
+            let .Some((iw0, iw1)) = vb_local_range_to_canon(vb, frame, 2, z_lo, z_top_ceil) else { continue }
+            c[ax_v] = iv
+            for iw in iw0..=iw1 {
+                c[ax_w] = iw
+                vb.clear_voxel(c[0], c[1], c[2], cut_tag)
+            }
+        }
+    }
+}
+
+/// Carves a completed setup's `Move` stream into this 3D IPW block so downstream setups
+/// inherit exact 6-sided carryover material.
+pub fn VolumetricBlock3D.carve_setup_moves(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    moves: [clearnc_core.ir.Move],
+    tools: Map<str, clearnc_core.ir.ToolDef>,
+) {
+    let cur_x: f64 = 0.0
+    let cur_y: f64 = 0.0
+    let cur_z: f64 = 50.0
+    let tool_r: f64 = 5.0
+    let tip_shape: TipShape = .Flat
+    let cut_height: f64 = 60.0
+    let tool_type: str = ""
+
+    for mv in moves {
+        if mv.kind == "tool_change" {
+            if mv.tool_name is .Some(tn) {
+                if tools.get_view(tn) is .Some(tdef) {
+                    let dia = eval_qty_mm(tdef.fields, "dia") ?? 10.0
+                    tool_r = (dia * 0.5).max(0.5)
+                    tip_shape = TipShape.from_tool_fields(.Some(tdef.fields.clone()), tool_r)
+                    let reach_v = match eval_qty_mm(tdef.fields, "reach") {
+                        .Some(r) => r,
+                        .None => match eval_qty_mm(tdef.fields, "flute_len") {
+                            .Some(fl) => fl,
+                            .None => eval_qty_mm(tdef.fields, "max_depth") ?? 60.0,
+                        },
+                    }
+                    cut_height = reach_v.max(5.0)
+                    tool_type = if tdef.fields.get_view("type") is .Some(v) { v.as_str() ?? "" } else { "" }
+                }
+            }
+            continue
+        }
+        let nx = mv.x ?? cur_x
+        let ny = mv.y ?? cur_y
+        let nz = mv.z ?? cur_z
+        match mv.kind {
+            "rapid" => {
+                cur_x = nx
+                cur_y = ny
+                cur_z = nz
+            }
+            "linear" => {
+                let tag = move_cut_tag(mv.kind, mv.op_kind, tool_type)
+                vb.carve_capsule(frame, cur_x, cur_y, cur_z, nx, ny, nz, tool_r, tip_shape, cut_height, tag)
+                cur_x = nx
+                cur_y = ny
+                cur_z = nz
+            }
+            "arc_cw" | "arc_ccw" => {
+                let cw = mv.kind == "arc_cw"
+                let tag = move_cut_tag(mv.kind, mv.op_kind, tool_type)
+                if arc_center_sweep(cur_x, cur_y, nx, ny, mv.i, mv.j, mv.r, cw) is .Some((acx, acy, a0, sweep)) {
+                    let r_arc = (cur_x - acx).hypot(cur_y - acy)
+                    let n_chords = clamp_u64((sweep.abs() * r_arc / 2.0).ceil().max((sweep.abs() / 0.25).ceil()).to_u64(), 2, 24)
+                    let px = cur_x
+                    let py = cur_y
+                    let pz = cur_z
+                    for k in 1..=n_chords {
+                        let t = k.to_f64() / n_chords.to_f64()
+                        let ang = a0 + sweep * t
+                        let qx = if k == n_chords { nx } else { acx + r_arc * ang.cos() }
+                        let qy = if k == n_chords { ny } else { acy + r_arc * ang.sin() }
+                        let qz = cur_z + (nz - cur_z) * t
+                        vb.carve_capsule(frame, px, py, pz, qx, qy, qz, tool_r, tip_shape, cut_height, tag)
+                        px = qx
+                        py = qy
+                        pz = qz
+                    }
+                } else {
+                    vb.carve_capsule(frame, cur_x, cur_y, cur_z, nx, ny, nz, tool_r, tip_shape, cut_height, tag)
+                }
+                cur_x = nx
+                cur_y = ny
+                cur_z = nz
+            }
+            "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                let r_plane = mv.meta.r_plane_mm ?? cur_z
+                let z_bot = mv.meta.z_bottom_mm ?? nz
+                vb.carve_disk(frame, nx, ny, tool_r, tip_shape, z_bot, r_plane, TAG_HOLE)
+                cur_x = nx
+                cur_y = ny
+                cur_z = mv.meta.retract_z_mm ?? r_plane
+            }
+            _ => {}
+        }
+    }
+    let _ = vb.prune_disconnected_scrap(frame, [])
+}
+
+/// Removes exterior billet scrap outside an `outer_profile` contour (inflated by `wall_alw`)
+/// across setup-local Z interval `[z_bottom, z_top]`. Returns the number of voxels cleared.
+pub fn VolumetricBlock3D.clip_outer_profile(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    contour: ContourShape2D,
+    wall_alw: f64,
+    z_bottom: f64,
+    z_top: f64,
+    cut_tag: u8,
+) -> u64 {
+    let z_lo = z_bottom.min(z_top)
+    let z_hi = z_bottom.max(z_top)
+    let .Some((iw0, iw1)) = vb_local_range_to_canon(vb, frame, 2, z_lo, z_hi) else { return 0 }
+    let ax_u = frame.canon_axis[0]
+    let ax_v = frame.canon_axis[1]
+    let ax_w = frame.canon_axis[2]
+    let nu = vb.dims[ax_u]
+    let nv = vb.dims[ax_v]
+
+    let z_slices: Vec<u64> = Vec.with_capacity(iw1 - iw0 + 1)
+    for iw in iw0..=iw1 {
+        let sz = vb_canon_idx_to_local_center(vb, frame, 2, iw)
+        if sz >= z_lo - 1e-6 && sz <= z_hi + 1e-6 {
+            z_slices.push(iw)
+        }
+    }
+    if z_slices.is_empty() { return 0 }
+
+    let alw = wall_alw.max(0.0)
+    let cleared: u64 = 0
+    let c: [u64; 3] = [0, 0, 0]
+    for iu in 0..nu {
+        let sx = vb_canon_idx_to_local_center(vb, frame, 0, iu)
+        c[ax_u] = iu
+        for iv in 0..nv {
+            let sy = vb_canon_idx_to_local_center(vb, frame, 1, iv)
+            if point_in_contour_inflated(sx, sy, contour, alw) { continue }
+            c[ax_v] = iv
+            for iw in z_slices {
+                c[ax_w] = iw
+                if vb.get_occ(c[0], c[1], c[2]) {
+                    vb.clear_voxel(c[0], c[1], c[2], cut_tag)
+                    cleared += 1
+                }
+            }
+        }
+    }
+    cleared
+}
+
+/// Prunes disconnected floating scrap islands using 3D 6-connected-component flood-fill.
+pub fn VolumetricBlock3D.prune_disconnected_scrap(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    anchor_local_pts: [[f64; 3]],
+) -> u64 {
+    let (pruned, _) = vb.audit_and_prune_disconnected_scrap(frame, anchor_local_pts, .None, true)
+    pruned
+}
+
+priv fn vb_collect_axis_range(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    local_axis: u64,
+    lo: f64,
+    hi: f64,
+) -> Option<(u64, u64)> {
+    let ca = frame.canon_axis[local_axis]
+    let n = vb.dims[ca]
+    let found = false
+    let min_i: u64 = 0
+    let max_i: u64 = 0
+    for i in 0..n {
+        let ctr = vb_canon_idx_to_local_center(vb, frame, local_axis, i)
+        if ctr >= lo && ctr <= hi {
+            if !found {
+                min_i = i
+                max_i = i
+                found = true
+            } else {
+                if i < min_i { min_i = i }
+                if i > max_i { max_i = i }
+            }
+        }
+    }
+    if found { .Some((min_i, max_i)) } else { .None }
+}
+
+priv fn vb_local_point_to_flat_idx(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    local: [f64; 3],
+) -> Option<u64> {
+    let p = frame.local_to_canon(local)
+    let idx: [u64; 3] = [0, 0, 0]
+    for a in 0..3u64 {
+        let half = vb.raw_dims[a] * 0.5
+        if p[a] < -half || p[a] > half { return .None }
+        let i = ((p[a] + half) / vb.cell_size[a]).floor().to_i64()
+        if i < 0 || i >= vb.dims[a].to_i64() { return .None }
+        idx[a] = i.to_u64()
+    }
+    .Some(vb_flat_idx(vb, idx[0], idx[1], idx[2]))
+}
+
+priv fn bfs_component(
+    start: u32,
+    nx: u64,
+    ny: u64,
+    nz: u64,
+    nxy: u64,
+    occ: [u8],
+    mut visited: [u8],
+    mut buf: Vec<u32>,
+) {
+    buf.clear()
+    let s = start.to_u64()
+    visited[s >> 3] = visited[s >> 3] | (1u8 << (s & 7).to_u8())
+    buf.push(start)
+    let head: u64 = 0
+    while head < buf.len() {
+        let cur = buf[head].to_u64()
+        head += 1
+        let iz = cur / nxy
+        let rem = cur - iz * nxy
+        let iy = rem / nx
+        let ix = rem - iy * nx
+
+        if ix > 0 {
+            let nb = cur - 1
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+        if ix + 1 < nx {
+            let nb = cur + 1
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+        if iy > 0 {
+            let nb = cur - nx
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+        if iy + 1 < ny {
+            let nb = cur + nx
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+        if iz > 0 {
+            let nb = cur - nxy
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+        if iz + 1 < nz {
+            let nb = cur + nxy
+            let bi = nb >> 3
+            let bm = 1u8 << (nb & 7).to_u8()
+            if (occ[bi] & bm) != 0 && (visited[bi] & bm) == 0 {
+                visited[bi] = visited[bi] | bm
+                buf.push(nb.to_u32())
+            }
+        }
+    }
+}
+
+/// Analyzes 3D 6-connected solid components for vise clamping load-path integrity (`CNC-SIM07`)
+/// and chunky parted-off loose scrap slugs (`CNC-SIM08`), then optionally prunes non-kept
+/// disconnected scrap islands.
+pub fn VolumetricBlock3D.audit_and_prune_disconnected_scrap(
+    mut vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    anchor_local_pts: [[f64; 3]],
+    jaw_spec: Option<ViseJawClampSpec>,
+    prune: bool,
+) -> (u64, WorkholdingSplitAudit) {
+    let audit = WorkholdingSplitAudit { load_path_intact: true }
+    let nx = vb.dims[0]
+    let ny = vb.dims[1]
+    let nz = vb.dims[2]
+    let nxy = nx * ny
+    let total = nxy * nz
+    if total == 0 { return (0, audit) }
+
+    let total_solid = vb.solid_voxel_count()
+    if total_solid <= 1 {
+        if jaw_spec is .Some(spec) {
+            audit.front_jaw_lost_contact = spec.had_front_contact
+            audit.rear_jaw_lost_contact = spec.had_rear_contact
+            audit.load_path_intact = !spec.had_front_contact && !spec.had_rear_contact
+        }
+        return (0, audit)
+    }
+
+    let ax_x = frame.canon_axis[0]
+    let ax_y = frame.canon_axis[1]
+    let ax_z = frame.canon_axis[2]
+
+    let front_y_rng: Option<(u64, u64)> = .None
+    let rear_y_rng: Option<(u64, u64)> = .None
+    let jaw_z_rng: Option<(u64, u64)> = .None
+    if jaw_spec is .Some(spec) {
+        let dv_y = vb.cell_size[ax_y]
+        let dv_z = vb.cell_size[ax_z]
+        let mid_y = 0.5 * (spec.front_jaw_y + spec.rear_jaw_y)
+        let f_hi = (spec.front_jaw_y + 1.85 * dv_y).min(mid_y - 0.1 * dv_y)
+        let r_lo = (spec.rear_jaw_y - 1.85 * dv_y).max(mid_y + 0.1 * dv_y)
+        front_y_rng = vb_collect_axis_range(vb, frame, 1, spec.front_jaw_y - 0.35 * dv_y, f_hi)
+        rear_y_rng = vb_collect_axis_range(vb, frame, 1, r_lo, spec.rear_jaw_y + 0.35 * dv_y)
+        jaw_z_rng = vb_collect_axis_range(vb, frame, 2, spec.z_bot - 0.35 * dv_z, spec.z_top + 0.35 * dv_z)
+    }
+
+    let min_jaw_voxels: u64 = 3
+    let visited: Vec<u8> = Vec.with_capacity(vb.occ.len())
+    for _ in 0..vb.occ.len() { visited.push(0u8) }
+
+    let first_solid: Option<u32> = .None
+    for bi in 0..vb.occ.len() {
+        let b = vb.occ[bi]
+        if b != 0 {
+            let idx = (bi << 3) + std.u8.trailing_zeros(b).to_u64()
+            if idx < total {
+                first_solid = .Some(idx.to_u32())
+                break
+            }
+        }
+    }
+    let .Some(start0) = first_solid else { return (0, audit) }
+
+    let queue: Vec<u32> = Vec.with_capacity(min_u64(total_solid, 65536))
+    bfs_component(start0, nx, ny, nz, nxy, vb.occ.view_of(), mut visited.slice_mut(0, visited.len()), mut queue)
+
+    if queue.len() == total_solid {
+        audit.component_count = 1
+        if jaw_spec is .Some(spec) {
+            let nu = vb.dims[ax_x]
+            let front_voxels: u64 = 0
+            let rear_voxels: u64 = 0
+            if jaw_z_rng is .Some((zw0, zw1)) {
+                let c: [u64; 3] = [0, 0, 0]
+                if front_y_rng is .Some((fv0, fv1)) {
+                    for iw in zw0..=zw1 {
+                        if front_voxels >= min_jaw_voxels { break }
+                        c[ax_z] = iw
+                        for iv in fv0..=fv1 {
+                            if front_voxels >= min_jaw_voxels { break }
+                            c[ax_y] = iv
+                            for iu in 0..nu {
+                                c[ax_x] = iu
+                                if vb.get_occ(c[0], c[1], c[2]) {
+                                    front_voxels += 1
+                                    if front_voxels >= min_jaw_voxels { break }
+                                }
+                            }
+                        }
+                    }
+                }
+                if rear_y_rng is .Some((rv0, rv1)) {
+                    for iw in zw0..=zw1 {
+                        if rear_voxels >= min_jaw_voxels { break }
+                        c[ax_z] = iw
+                        for iv in rv0..=rv1 {
+                            if rear_voxels >= min_jaw_voxels { break }
+                            c[ax_y] = iv
+                            for iu in 0..nu {
+                                c[ax_x] = iu
+                                if vb.get_occ(c[0], c[1], c[2]) {
+                                    rear_voxels += 1
+                                    if rear_voxels >= min_jaw_voxels { break }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let touches_front = front_voxels >= min_jaw_voxels
+            let touches_rear = rear_voxels >= min_jaw_voxels
+            audit.front_jaw_lost_contact = spec.had_front_contact && !touches_front
+            audit.rear_jaw_lost_contact = spec.had_rear_contact && !touches_rear
+            audit.load_path_intact = !audit.front_jaw_lost_contact && !audit.rear_jaw_lost_contact
+        }
+        return (0, audit)
+    }
+
+    // Multiple components: collect all of them.
+    let components: Vec<Vec<u32>> = Vec.with_capacity(4)
+    let found_solid = queue.len()
+    components.push(move queue)
+
+    for bi in 0..vb.occ.len() {
+        if found_solid >= total_solid { break }
+        let rem_bits = vb.occ[bi] & (~visited[bi])
+        while rem_bits != 0 {
+            let bit = std.u8.trailing_zeros(rem_bits).to_u64()
+            let idx = (bi << 3) + bit
+            if idx >= total { break }
+            let comp: Vec<u32> = []
+            bfs_component(idx.to_u32(), nx, ny, nz, nxy, vb.occ.view_of(), mut visited.slice_mut(0, visited.len()), mut comp)
+            found_solid += comp.len()
+            components.push(move comp)
+            rem_bits = vb.occ[bi] & (~visited[bi])
+        }
+    }
+
+    audit.component_count = components.len()
+    if components.len() <= 1 { return (0, audit) }
+
+    // Map anchor points to solid voxel indices.
+    let anchor_flats: Vec<u32> = []
+    for pt in anchor_local_pts {
+        if vb_local_point_to_flat_idx(vb, frame, pt) is .Some(flat) {
+            if ((vb.occ[flat >> 3] >> (flat & 7).to_u8()) & 1u8) != 0 {
+                anchor_flats.push(flat.to_u32())
+            }
+        }
+    }
+
+    let keep: Vec<bool> = Vec.with_capacity(components.len())
+    for _ in 0..components.len() { keep.push(false) }
+    let any_anchor_hit = false
+    if !anchor_flats.is_empty() {
+        for ci in 0..components.len() {
+            for f in components[ci] {
+                if anchor_flats.contains(f) {
+                    keep[ci] = true
+                    any_anchor_hit = true
+                    break
+                }
+            }
+        }
+    }
+    if !any_anchor_hit {
+        let best_i: u64 = 0
+        let best_len: u64 = 0
+        for ci in 0..components.len() {
+            if components[ci].len() > best_len {
+                best_len = components[ci].len()
+                best_i = ci
+            }
+        }
+        keep[best_i] = true
+    }
+
+    let voxel_vol_cm3 = vb.voxel_volume_mm3() / 1000.0
+    let summaries: Vec<VolumetricComponentSummary> = Vec.with_capacity(components.len())
+    for ci in 0..components.len() {
+        let min_c: [u64; 3] = [std.u64.MAX, std.u64.MAX, std.u64.MAX]
+        let max_c: [u64; 3] = [0, 0, 0]
+        let sum_c: [u64; 3] = [0, 0, 0]
+        let front_voxels: u64 = 0
+        let rear_voxels: u64 = 0
+
+        for flat_u32 in components[ci] {
+            let flat = flat_u32.to_u64()
+            let iz = flat / nxy
+            let rem = flat - iz * nxy
+            let iy = rem / nx
+            let ix = rem - iy * nx
+            let c: [u64; 3] = [ix, iy, iz]
+            for a in 0..3u64 {
+                if c[a] < min_c[a] { min_c[a] = c[a] }
+                if c[a] > max_c[a] { max_c[a] = c[a] }
+                sum_c[a] += c[a]
+            }
+            if jaw_z_rng is .Some((zw0, zw1)) {
+                let iw = c[ax_z]
+                if iw >= zw0 && iw <= zw1 {
+                    let iv = c[ax_y]
+                    if front_y_rng is .Some((fv0, fv1)) {
+                        if iv >= fv0 && iv <= fv1 { front_voxels += 1 }
+                    }
+                    if rear_y_rng is .Some((rv0, rv1)) {
+                        if iv >= rv0 && iv <= rv1 { rear_voxels += 1 }
+                    }
+                }
+            }
+        }
+
+        let vcount = components[ci].len()
+        let local_min: [f64; 3] = [0.0, 0.0, 0.0]
+        let local_max: [f64; 3] = [0.0, 0.0, 0.0]
+        let spans_mm: [f64; 3] = [0.0, 0.0, 0.0]
+        let centroid_local: [f64; 3] = [0.0, 0.0, 0.0]
+        if vcount > 0 {
+            for k in 0..3u64 {
+                let ca = frame.canon_axis[k]
+                let c0 = vb_canon_idx_to_local_center(vb, frame, k, min_c[ca])
+                let c1 = vb_canon_idx_to_local_center(vb, frame, k, max_c[ca])
+                let half_dv = 0.5 * vb.cell_size[ca]
+                local_min[k] = c0.min(c1) - half_dv
+                local_max[k] = c0.max(c1) + half_dv
+                spans_mm[k] = (local_max[k] - local_min[k]).max(0.0)
+
+                let mean_idx = sum_c[ca].to_f64() / vcount.to_f64()
+                let p_c = -0.5 * vb.raw_dims[ca] + (mean_idx + 0.5) * vb.cell_size[ca]
+                let s_off = match k {
+                    0 => frame.sx_center,
+                    1 => frame.sy_center,
+                    _ => frame.sz_center,
+                }
+                centroid_local[k] = frame.canon_sign[k].to_f64() * p_c + s_off
+            }
+        }
+
+        summaries.push(VolumetricComponentSummary {
+            voxel_count: vcount,
+            volume_cm3: vcount.to_f64() * voxel_vol_cm3,
+            local_min,
+            local_max,
+            spans_mm,
+            centroid_local,
+            front_jaw_voxels: front_voxels,
+            rear_jaw_voxels: rear_voxels,
+            touches_front_jaw: front_voxels >= min_jaw_voxels,
+            touches_rear_jaw: rear_voxels >= min_jaw_voxels,
+            is_kept: keep[ci],
+        })
+    }
+
+    if jaw_spec is .Some(spec) {
+        let any_both = false
+        let any_front = false
+        let any_rear = false
+        for s in summaries {
+            if s.touches_front_jaw && s.touches_rear_jaw { any_both = true }
+            if s.touches_front_jaw { any_front = true }
+            if s.touches_rear_jaw { any_rear = true }
+        }
+        audit.front_jaw_lost_contact = spec.had_front_contact && !any_front
+        audit.rear_jaw_lost_contact = spec.had_rear_contact && !any_rear
+        audit.jaws_on_different_components = spec.had_front_contact
+            && spec.had_rear_contact
+            && any_front
+            && any_rear
+            && !any_both
+        audit.load_path_intact = if spec.had_front_contact && spec.had_rear_contact {
+            any_both
+        } else {
+            !audit.front_jaw_lost_contact && !audit.rear_jaw_lost_contact
+        }
+    }
+
+    for s in summaries {
+        if s.is_kept { continue }
+        let max_span = s.spans_mm[0].max(s.spans_mm[1]).max(s.spans_mm[2])
+        let is_jaw_clamped = jaw_spec.is_some() && (s.touches_front_jaw || s.touches_rear_jaw)
+        if is_jaw_clamped && (s.volume_cm3 >= 1.5 || max_span >= 10.0) {
+            audit.severed_jaw_clamped_blocks.push(s.clone())
+        } else if !is_jaw_clamped
+            && s.voxel_count >= 16
+            && s.volume_cm3 >= 5.0
+            && max_span >= 12.0
+        {
+            audit.chunky_loose_slugs.push(s.clone())
+        }
+    }
+
+    let pruned: u64 = 0
+    if prune {
+        for ci in 0..components.len() {
+            if keep[ci] { continue }
+            for flat_u32 in components[ci] {
+                let flat = flat_u32.to_u64()
+                let iz = flat / nxy
+                let rem = flat - iz * nxy
+                let iy = rem / nx
+                let ix = rem - iy * nx
+                vb.clear_voxel(ix, iy, iz, TAG_MACHINED)
+                pruned += 1
+            }
+        }
+    }
+    (pruned, audit)
+}
+
+/// Projects the 3D occupancy grid onto a setup's 2.5D `(heights, bottom_z)` heightfield
+/// so 3-axis collision checks (`CNC-SIM01`, `CNC-SIM03`) see the exact cumulative material envelope.
+pub fn VolumetricBlock3D.project_to_heightfield(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+    stock_min: [f64; 3],
+    stock_max: [f64; 3],
+    nx: u64,
+    ny: u64,
+    mut heights: [f64],
+    mut bottom_z: [f64],
+) {
+    let sx = (stock_max[0] - stock_min[0]).max(1e-6)
+    let sy = (stock_max[1] - stock_min[1]).max(1e-6)
+    let dx = sx / max_u64(nx, 1).to_f64()
+    let dy = sy / max_u64(ny, 1).to_f64()
+
+    let ax_u = frame.canon_axis[0]
+    let ax_v = frame.canon_axis[1]
+    let ax_w = frame.canon_axis[2]
+    let nw = vb.dims[ax_w]
+    let sign_w = frame.canon_sign[2]
+    let half_w = vb.raw_dims[ax_w] * 0.5
+    let dv_w = vb.cell_size[ax_w]
+
+    for iy in 0..ny {
+        let cy = stock_min[1] + (iy.to_f64() + 0.5) * dy
+        let iv_opt: Option<u64> = match vb_local_range_to_canon(vb, frame, 1, cy, cy) {
+            .Some((a, _)) => .Some(a),
+            .None => .None,
+        }
+        let row = iy * nx
+        for ix in 0..nx {
+            let cx = stock_min[0] + (ix.to_f64() + 0.5) * dx
+            let idx = row + ix
+            let iu_opt: Option<u64> = match vb_local_range_to_canon(vb, frame, 0, cx, cx) {
+                .Some((a, _)) => .Some(a),
+                .None => .None,
+            }
+            let (.Some(iu), .Some(iv)) = (iu_opt, iv_opt) else {
+                heights[idx] = stock_min[2]
+                bottom_z[idx] = stock_min[2]
+                continue
+            }
+            let c: [u64; 3] = [0, 0, 0]
+            c[ax_u] = iu
+            c[ax_v] = iv
+            let z_hi = std.f64.NEG_INFINITY
+            let z_lo = std.f64.INFINITY
+            for iw in 0..nw {
+                c[ax_w] = iw
+                if vb.get_occ(c[0], c[1], c[2]) {
+                    let p0 = -half_w + iw.to_f64() * dv_w
+                    let p1 = p0 + dv_w
+                    let (sz0, sz1) = if sign_w > 0 {
+                        (p0 + frame.sz_center, p1 + frame.sz_center)
+                    } else {
+                        (-p1 + frame.sz_center, -p0 + frame.sz_center)
+                    }
+                    if sz1 > z_hi { z_hi = sz1 }
+                    if sz0 < z_lo { z_lo = sz0 }
+                }
+            }
+            if z_hi.is_finite() && z_lo.is_finite() && z_hi > z_lo + 0.02 {
+                heights[idx] = z_hi.clamp(stock_min[2], stock_max[2])
+                bottom_z[idx] = z_lo.clamp(stock_min[2], stock_max[2])
+            } else {
+                heights[idx] = stock_min[2]
+                bottom_z[idx] = stock_min[2]
+            }
+        }
+    }
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
+    b.push_u32_le(std.f32.to_bits(v.to_f32()))
+}
+
+priv fn push_tri_bytes(
+    mut pos_bytes: std.bytes.Bytes,
+    mut norm_bytes: std.bytes.Bytes,
+    mut tag_bytes: std.bytes.Bytes,
+    a: [f64; 3],
+    b: [f64; 3],
+    c: [f64; 3],
+    n: [f64; 3],
+    tag: u8,
+) {
+    let verts: [[f64; 3]; 3] = [a, b, c]
+    for v in verts {
+        push_f32_le(mut pos_bytes, v[0])
+        push_f32_le(mut pos_bytes, v[1])
+        push_f32_le(mut pos_bytes, v[2])
+        push_f32_le(mut norm_bytes, n[0])
+        push_f32_le(mut norm_bytes, n[1])
+        push_f32_le(mut norm_bytes, n[2])
+    }
+    tag_bytes.push_byte(tag)
+}
+
+/// Extracts a greedy-merged watertight triangle mesh + staircase-filtered sharp 90-degree crease
+/// edges transformed into `frame`'s setup-local coordinates.
+pub fn VolumetricBlock3D.extract_greedy_mesh(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+) -> GreedyMesh {
+    let pos_bytes = std.bytes.Bytes.with_capacity(4096)
+    let norm_bytes = std.bytes.Bytes.with_capacity(4096)
+    let tag_bytes = std.bytes.Bytes.with_capacity(512)
+    let tri_count: u64 = 0
+
+    let half: [f64; 3] = [
+        vb.raw_dims[0] * 0.5,
+        vb.raw_dims[1] * 0.5,
+        vb.raw_dims[2] * 0.5,
+    ]
+    let faces: [(u64, i64, u64, u64); 6] = [
+        (0, 1, 1, 2),
+        (0, -1, 1, 2),
+        (1, 1, 0, 2),
+        (1, -1, 0, 2),
+        (2, 1, 0, 1),
+        (2, -1, 0, 1),
+    ]
+
+    for face in faces {
+        let ax_d = face.0
+        let dir = face.1
+        let ax_u = face.2
+        let ax_v = face.3
+        let nd = vb.dims[ax_d]
+        let nu = vb.dims[ax_u]
+        let nv = vb.dims[ax_v]
+        let n_canon: [f64; 3] = [0.0, 0.0, 0.0]
+        n_canon[ax_d] = dir.to_f64()
+        let n_local = frame.canon_dir_to_local(n_canon)
+
+        let mask: Vec<u8> = Vec.with_capacity(nu * nv)
+        for _ in 0..(nu * nv) { mask.push(0u8) }
+
+        for d in 0..nd {
+            let nb_d = d.to_i64() + dir
+            let out_of_bounds = nb_d < 0 || nb_d >= nd.to_i64()
+            let any_exposed = false
+            let c: [u64; 3] = [0, 0, 0]
+            c[ax_d] = d
+            for iv in 0..nv {
+                c[ax_v] = iv
+                let row = iv * nu
+                for iu in 0..nu {
+                    c[ax_u] = iu
+                    if !vb.get_occ(c[0], c[1], c[2]) {
+                        mask[row + iu] = 0
+                        continue
+                    }
+                    if out_of_bounds {
+                        mask[row + iu] = TAG_STOCK + 1
+                        any_exposed = true
+                    } else {
+                        let nb: [u64; 3] = [c[0], c[1], c[2]]
+                        nb[ax_d] = nb_d.to_u64()
+                        if !vb.get_occ(nb[0], nb[1], nb[2]) {
+                            let t = vb.get_void_tag(nb[0], nb[1], nb[2])
+                            mask[row + iu] = t + 1
+                            any_exposed = true
+                        } else {
+                            mask[row + iu] = 0
+                        }
+                    }
+                }
+            }
+            if !any_exposed { continue }
+
+            let plane_p = -half[ax_d] + (if dir > 0 { d + 1 } else { d }).to_f64() * vb.cell_size[ax_d]
+            let flip_winding = (ax_d == 0 && dir == -1) || (ax_d == 1 && dir == 1) || (ax_d == 2 && dir == -1)
+
+            for iv in 0..nv {
+                let iu: u64 = 0
+                while iu < nu {
+                    let val = mask[iv * nu + iu]
+                    if val == 0 {
+                        iu += 1
+                        continue
+                    }
+                    let w: u64 = 1
+                    while iu + w < nu && mask[iv * nu + iu + w] == val {
+                        w += 1
+                    }
+                    let h: u64 = 1
+                    while iv + h < nv {
+                        let r_off = (iv + h) * nu + iu
+                        let row_ok = for k in 0..w {
+                            if mask[r_off + k] != val { break false }
+                        } else {
+                            true
+                        }
+                        if !row_ok { break }
+                        h += 1
+                    }
+                    for dv_i in 0..h {
+                        let r_off = (iv + dv_i) * nu + iu
+                        for k in 0..w {
+                            mask[r_off + k] = 0
+                        }
+                    }
+
+                    let u0 = -half[ax_u] + iu.to_f64() * vb.cell_size[ax_u]
+                    let u1 = -half[ax_u] + (iu + w).to_f64() * vb.cell_size[ax_u]
+                    let v0 = -half[ax_v] + iv.to_f64() * vb.cell_size[ax_v]
+                    let v1 = -half[ax_v] + (iv + h).to_f64() * vb.cell_size[ax_v]
+
+                    let p00_c: [f64; 3] = [0.0, 0.0, 0.0]
+                    p00_c[ax_d] = plane_p
+                    p00_c[ax_u] = u0
+                    p00_c[ax_v] = v0
+                    let p00 = frame.canon_to_local(p00_c)
+
+                    let p10_c: [f64; 3] = [0.0, 0.0, 0.0]
+                    p10_c[ax_d] = plane_p
+                    p10_c[ax_u] = u1
+                    p10_c[ax_v] = v0
+                    let p10 = frame.canon_to_local(p10_c)
+
+                    let p11_c: [f64; 3] = [0.0, 0.0, 0.0]
+                    p11_c[ax_d] = plane_p
+                    p11_c[ax_u] = u1
+                    p11_c[ax_v] = v1
+                    let p11 = frame.canon_to_local(p11_c)
+
+                    let p01_c: [f64; 3] = [0.0, 0.0, 0.0]
+                    p01_c[ax_d] = plane_p
+                    p01_c[ax_u] = u0
+                    p01_c[ax_v] = v1
+                    let p01 = frame.canon_to_local(p01_c)
+
+                    let tag = val - 1
+                    if flip_winding {
+                        push_tri_bytes(mut pos_bytes, mut norm_bytes, mut tag_bytes, p00, p01, p11, n_local, tag)
+                        push_tri_bytes(mut pos_bytes, mut norm_bytes, mut tag_bytes, p00, p11, p10, n_local, tag)
+                    } else {
+                        push_tri_bytes(mut pos_bytes, mut norm_bytes, mut tag_bytes, p00, p10, p11, n_local, tag)
+                        push_tri_bytes(mut pos_bytes, mut norm_bytes, mut tag_bytes, p00, p11, p01, n_local, tag)
+                    }
+                    tri_count += 2
+                    iu += w
+                }
+            }
+        }
+    }
+
+    let (edge_bytes, edge_count) = vb_extract_crease_edges(vb, frame)
+
+    GreedyMesh {
+        tri_count,
+        edge_count,
+        pos_f32_b64: encode_base64(pos_bytes.view_of()),
+        norm_f32_b64: encode_base64(norm_bytes.view_of()),
+        tag_u8_b64: encode_base64(tag_bytes.view_of()),
+        edges_f32_b64: encode_base64(edge_bytes.view_of()),
+    }
+}
+
+priv fn vb_edge_class(
+    vb: VolumetricBlock3D,
+    ax_e: u64,
+    ax_p: u64,
+    ax_q: u64,
+    k: u64,
+    ip: i64,
+    iq: i64,
+) -> u8 {
+    let c00: [i64; 3] = [0, 0, 0]
+    c00[ax_e] = k.to_i64()
+    c00[ax_p] = ip - 1
+    c00[ax_q] = iq - 1
+    let v00: u8 = if vb_get_occ_checked(vb, c00[0], c00[1], c00[2]) { 1 } else { 0 }
+
+    let c10: [i64; 3] = [0, 0, 0]
+    c10[ax_e] = k.to_i64()
+    c10[ax_p] = ip
+    c10[ax_q] = iq - 1
+    let v10: u8 = if vb_get_occ_checked(vb, c10[0], c10[1], c10[2]) { 1 } else { 0 }
+
+    let c01: [i64; 3] = [0, 0, 0]
+    c01[ax_e] = k.to_i64()
+    c01[ax_p] = ip - 1
+    c01[ax_q] = iq
+    let v01: u8 = if vb_get_occ_checked(vb, c01[0], c01[1], c01[2]) { 1 } else { 0 }
+
+    let c11: [i64; 3] = [0, 0, 0]
+    c11[ax_e] = k.to_i64()
+    c11[ax_p] = ip
+    c11[ax_q] = iq
+    let v11: u8 = if vb_get_occ_checked(vb, c11[0], c11[1], c11[2]) { 1 } else { 0 }
+
+    let sum = v00 + v10 + v01 + v11
+    if sum == 1 {
+        1
+    } else if sum == 3 {
+        2
+    } else if sum == 2 && v00 == v11 {
+        3
+    } else {
+        0
+    }
+}
+
+priv fn vb_extract_crease_edges(
+    vb: VolumetricBlock3D,
+    frame: SetupFrame3D,
+) -> (std.bytes.Bytes, u64) {
+    let edge_bytes = std.bytes.Bytes.with_capacity(2048)
+    let edge_count: u64 = 0
+    let half: [f64; 3] = [
+        vb.raw_dims[0] * 0.5,
+        vb.raw_dims[1] * 0.5,
+        vb.raw_dims[2] * 0.5,
+    ]
+    let axes: [(u64, u64, u64); 3] = [(0, 1, 2), (1, 0, 2), (2, 0, 1)]
+
+    for ax in axes {
+        let ax_e = ax.0
+        let ax_p = ax.1
+        let ax_q = ax.2
+        let ne = vb.dims[ax_e]
+        let np = vb.dims[ax_p] + 1
+        let nq = vb.dims[ax_q] + 1
+        let grid_n = np * nq
+        let slice_cls: Vec<u8> = Vec.with_capacity(grid_n)
+        let active: Vec<bool> = Vec.with_capacity(grid_n)
+        let run_start: Vec<u64> = Vec.with_capacity(grid_n)
+        for _ in 0..grid_n {
+            slice_cls.push(0u8)
+            active.push(false)
+            run_start.push(0u64)
+        }
+
+        for k in 0..ne {
+            for iq in 0..nq {
+                let row = iq * np
+                for ip in 0..np {
+                    slice_cls[row + ip] = vb_edge_class(vb, ax_e, ax_p, ax_q, k, ip.to_i64(), iq.to_i64())
+                }
+            }
+            for iq in 0..nq {
+                let row = iq * np
+                for ip in 0..np {
+                    let idx = row + ip
+                    let cls = slice_cls[idx]
+                    let keep = cls != 0
+                    if keep && (cls == 1 || cls == 2) {
+                        let opp: u8 = if cls == 1 { 2 } else { 1 }
+                        let adj_opp = (ip > 0 && slice_cls[idx - 1] == opp)
+                            || (ip + 1 < np && slice_cls[idx + 1] == opp)
+                            || (iq > 0 && slice_cls[idx - np] == opp)
+                            || (iq + 1 < nq && slice_cls[idx + np] == opp)
+                        if adj_opp { keep = false }
+                    }
+                    if keep {
+                        if !active[idx] {
+                            active[idx] = true
+                            run_start[idx] = k
+                        }
+                    } else if active[idx] {
+                        let k0 = run_start[idx]
+                        if k > k0 {
+                            let p0: [f64; 3] = [0.0, 0.0, 0.0]
+                            p0[ax_p] = -half[ax_p] + ip.to_f64() * vb.cell_size[ax_p]
+                            p0[ax_q] = -half[ax_q] + iq.to_f64() * vb.cell_size[ax_q]
+                            let p1: [f64; 3] = [p0[0], p0[1], p0[2]]
+                            p0[ax_e] = -half[ax_e] + k0.to_f64() * vb.cell_size[ax_e]
+                            p1[ax_e] = -half[ax_e] + k.to_f64() * vb.cell_size[ax_e]
+                            let l0 = frame.canon_to_local(p0)
+                            let l1 = frame.canon_to_local(p1)
+                            push_f32_le(mut edge_bytes, l0[0])
+                            push_f32_le(mut edge_bytes, l0[1])
+                            push_f32_le(mut edge_bytes, l0[2])
+                            push_f32_le(mut edge_bytes, l1[0])
+                            push_f32_le(mut edge_bytes, l1[1])
+                            push_f32_le(mut edge_bytes, l1[2])
+                            edge_count += 1
+                        }
+                        active[idx] = false
+                    }
+                }
+            }
+        }
+        for iq in 0..nq {
+            let row = iq * np
+            for ip in 0..np {
+                let idx = row + ip
+                if active[idx] {
+                    let k0 = run_start[idx]
+                    if ne > k0 {
+                        let p0: [f64; 3] = [0.0, 0.0, 0.0]
+                        p0[ax_p] = -half[ax_p] + ip.to_f64() * vb.cell_size[ax_p]
+                        p0[ax_q] = -half[ax_q] + iq.to_f64() * vb.cell_size[ax_q]
+                        let p1: [f64; 3] = [p0[0], p0[1], p0[2]]
+                        p0[ax_e] = -half[ax_e] + k0.to_f64() * vb.cell_size[ax_e]
+                        p1[ax_e] = -half[ax_e] + ne.to_f64() * vb.cell_size[ax_e]
+                        let l0 = frame.canon_to_local(p0)
+                        let l1 = frame.canon_to_local(p1)
+                        push_f32_le(mut edge_bytes, l0[0])
+                        push_f32_le(mut edge_bytes, l0[1])
+                        push_f32_le(mut edge_bytes, l0[2])
+                        push_f32_le(mut edge_bytes, l1[0])
+                        push_f32_le(mut edge_bytes, l1[1])
+                        push_f32_le(mut edge_bytes, l1[2])
+                        edge_count += 1
+                    }
+                }
+            }
+        }
+    }
+
+    (edge_bytes, edge_count)
+}
+
+priv fn point_in_poly_tuples(x: f64, y: f64, pts: [(f64, f64)]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = pts[i].0
+        let yi = pts[i].1
+        let xj = pts[j].0
+        let yj = pts[j].1
+        let denom = yj - yi
+        if ((yi > y) != (yj > y)) && denom.abs() > 1e-12 {
+            let x_int = (xj - xi) * (y - yi) / denom + xi
+            if x < x_int { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn point_in_poly_vec2(x: f64, y: f64, pts: [clearnc_core.geom2d.Vec2]) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let inside = false
+    let j = n - 1
+    for i in 0..n {
+        let xi = pts[i].x
+        let yi = pts[i].y
+        let xj = pts[j].x
+        let yj = pts[j].y
+        let denom = yj - yi
+        if ((yi > y) != (yj > y)) && denom.abs() > 1e-12 {
+            let x_int = (xj - xi) * (y - yi) / denom + xi
+            if x < x_int { inside = !inside }
+        }
+        j = i
+    }
+    inside
+}
+
+priv fn dist_sq_point_to_seg(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
+    let dx = bx - ax
+    let dy = by - ay
+    let len2 = dx * dx + dy * dy
+    let t = if len2 > 1e-12 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+    let ex = px - (ax + t * dx)
+    let ey = py - (ay + t * dy)
+    ex * ex + ey * ey
+}
+
+/// Tests whether `(x, y)` lies inside `contour` inflated outward by `wall_alw`.
+pub fn point_in_contour_inflated(
+    x: f64,
+    y: f64,
+    contour: ContourShape2D,
+    wall_alw: f64,
+) -> bool {
+    match contour {
+        .Rect { cx, cy, w, h, corner_rad } => {
+            let hw = (w * 0.5 + wall_alw).max(0.0)
+            let hh = (h * 0.5 + wall_alw).max(0.0)
+            let dx = (x - cx).abs()
+            let dy = (y - cy).abs()
+            if dx > hw + 1e-6 || dy > hh + 1e-6 { return false }
+            let cr = if corner_rad > 1e-6 {
+                (corner_rad + wall_alw).min(hw).min(hh)
+            } else {
+                0.0
+            }
+            if cr > 1e-6 && dx > hw - cr && dy > hh - cr {
+                let cx_c = dx - (hw - cr)
+                let cy_c = dy - (hh - cr)
+                return cx_c * cx_c + cy_c * cy_c <= (cr + 1e-6) * (cr + 1e-6)
+            }
+            true
+        }
+        .Circle { cx, cy, dia } => {
+            let r = (dia * 0.5 + wall_alw).max(0.0) + 1e-6
+            let dx = x - cx
+            let dy = y - cy
+            dx * dx + dy * dy <= r * r
+        }
+        .Polygon { pts } => {
+            if point_in_poly_vec2(x, y, pts.view_of()) { return true }
+            if wall_alw > 1e-6 && pts.len() >= 2 {
+                let r2 = (wall_alw + 1e-6) * (wall_alw + 1e-6)
+                let n = pts.len()
+                for i in 0..n {
+                    let a = pts[i]
+                    let b = pts[(i + 1) % n]
+                    if dist_sq_point_to_seg(x, y, a.x, a.y, b.x, b.y) <= r2 {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// Determines the 2-bit surface material tag (`TAG_MACHINED`, `TAG_HOLE`, `TAG_CHAMFER`) for a cut move.
+pub fn move_cut_tag(move_kind: str, op_kind: str, tool_type: str) -> u8 {
+    match tool_type {
+        "chamfer_mill" | "countersink" | "engraver" => return TAG_CHAMFER,
+        _ => {}
+    }
+    match op_kind {
+        "chamfer" | "edge_break" | "engrave" => return TAG_CHAMFER,
+        _ => {}
+    }
+    match move_kind {
+        "cycle_drill" | "cycle_peck" | "cycle_tap" => return TAG_HOLE,
+        _ => {}
+    }
+    match tool_type {
+        "twist_drill" | "spot_drill" | "center_drill" | "tap" | "rigid_tap" | "thread_mill" | "reamer" | "boring_bar" => TAG_HOLE,
+        _ => TAG_MACHINED,
+    }
+}
+
+priv fn arc_center_sweep(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    i_opt: Option<f64>,
+    j_opt: Option<f64>,
+    r_opt: Option<f64>,
+    cw: bool,
+) -> Option<(f64, f64, f64, f64)> {
+    let (cx, cy) = if i_opt.is_some() || j_opt.is_some() {
+        (x0 + (i_opt ?? 0.0), y0 + (j_opt ?? 0.0))
+    } else if r_opt is .Some(r_raw) {
+        let dx = x1 - x0
+        let dy = y1 - y0
+        let chord = dx.hypot(dy)
+        if chord < 1e-5 { return .None }
+        let r_abs = r_raw.abs().max(chord * 0.5)
+        let h = (r_abs * r_abs - 0.25 * chord * chord).max(0.0).sqrt()
+        let left_c = (!cw && r_raw > 0.0) || (cw && r_raw < 0.0)
+        let sign = if left_c { 1.0 } else { -1.0 }
+        (
+            0.5 * (x0 + x1) - sign * (dy / chord) * h,
+            0.5 * (y0 + y1) + sign * (dx / chord) * h,
+        )
+    } else {
+        return .None
+    }
+    let a0 = (y0 - cy).atan2(x0 - cx)
+    let a1 = (y1 - cy).atan2(x1 - cx)
+    let d = a1 - a0
+    if (x1 - x0).hypot(y1 - y0) < 1e-4 {
+        d = if cw { -std.f64.TAU } else { std.f64.TAU }
+    } else if cw {
+        while d >= -1e-6 { d -= std.f64.TAU }
+    } else {
+        while d <= 1e-6 { d += std.f64.TAU }
+    }
+    .Some((cx, cy, a0, d))
+}

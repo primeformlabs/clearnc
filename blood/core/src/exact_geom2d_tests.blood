@@ -1,0 +1,68 @@
+namespace clearnc_core.exact_geom2d
+
+test "exact 2D boolean difference (pocket inside stock), union, intersection, and shared-edge" {
+    let stock = rect_region(-50.0, -30.0, 50.0, 30.0) // 100 x 60 = 6000 mm^2
+    let pocket = rect_region(-20.0, -10.0, 20.0, 10.0) // 40 x 20 = 800 mm^2
+
+    let with_hole = region_difference(stock, pocket)
+    assert with_hole.shapes.len() == 1
+    assert with_hole.shapes[0].rings.len() == 2 // 1 outer + 1 hole
+    assert (region_area_mm2(with_hole) - 5200.0).abs() < 1e-3
+    assert point_in_region(pt_mm(40.0, 0.0), with_hole)
+    assert !point_in_region(pt_mm(0.0, 0.0), with_hole)
+
+    // Overlapping union: [0,20]x[0,20] U [10,30]x[0,20] = 600 mm^2
+    let r1 = rect_region(0.0, 0.0, 20.0, 20.0)
+    let r2 = rect_region(10.0, 0.0, 30.0, 20.0)
+    let uni = region_union(r1, r2)
+    assert (region_area_mm2(uni) - 600.0).abs() < 1e-3
+
+    // Intersection: [10,20]x[0,20] = 200 mm^2
+    let inter = region_intersection(r1, r2)
+    assert (region_area_mm2(inter) - 200.0).abs() < 1e-3
+
+    // Shared-edge union: [0,10]x[0,10] U [10,20]x[0,10] = 200 mm^2
+    let a = rect_region(0.0, 0.0, 10.0, 10.0)
+    let b = rect_region(10.0, 0.0, 20.0, 10.0)
+    let ab = region_union(a, b)
+    assert (region_area_mm2(ab) - 200.0).abs() < 1e-3
+}
+
+test "triangulate_region conserves exact area on shapes with holes and islands" {
+    let stock = rect_region(-50.0, -30.0, 50.0, 30.0)
+    let hole = rect_region(-20.0, -10.0, 20.0, 10.0)
+    let boss = circle_region(0.0, 0.0, 5.0, 24)
+
+    let carved = region_difference(stock, hole)
+    let with_boss = region_union(carved, boss)
+    let expected_area = region_area_mm2(with_boss)
+
+    let tri = triangulate_region(with_boss)
+    assert tri.indices.len() >= 9 && tri.indices.len() % 3 == 0
+    let tri_area_um2: f64 = 0.0
+    let k: u64 = 0
+    while k < tri.indices.len() {
+        let p0 = tri.points[tri.indices[k]]
+        let p1 = tri.points[tri.indices[k + 1]]
+        let p2 = tri.points[tri.indices[k + 2]]
+        let a2 = (p1.x - p0.x).to_f64() * (p2.y - p0.y).to_f64() - (p1.y - p0.y).to_f64() * (p2.x - p0.x).to_f64()
+        assert a2 > 0.0
+        tri_area_um2 += 0.5 * a2
+        k += 3
+    }
+    let tri_area_mm2 = tri_area_um2 / (UM_PER_MM * UM_PER_MM)
+    assert (tri_area_mm2 - expected_area).abs() < 1e-3
+}
+
+test "capsule_contour, offset_region_mm, and transform_region_int" {
+    let cap = region_from_contour(capsule_contour(0.0, 0.0, 20.0, 0.0, 5.0, 12))
+    let expected = 20.0 * 10.0 + std.f64.PI * 25.0
+    assert (region_area_mm2(cap) - expected).abs() < 2.0
+
+    let sq = rect_region(0.0, 0.0, 20.0, 20.0)
+    let shrunk = offset_region_mm(sq, -2.0)
+    assert (region_area_mm2(shrunk) - 256.0).abs() < 1e-2
+
+    let mirrored = transform_region_int(sq, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    assert (region_area_mm2(mirrored) - 400.0).abs() < 1e-3
+}

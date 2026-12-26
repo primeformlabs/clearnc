@@ -1,0 +1,71 @@
+namespace clearnc_core.vector_font
+
+test "all required characters generate strokes" {
+    let required = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-./_:+ #(),=*"
+    for ch in required.chars() {
+        assert is_supported_char(ch)
+        let s = std.text.from_scalar(ch)
+        let lay = layout_text(s, 6.0, 1.0, "left", (0.0, 0.0), 0.0)
+        assert lay.unsupported_chars.is_empty()
+        if ch != ' ' {
+            assert !lay.strokes.is_empty()
+        } else {
+            assert lay.strokes.is_empty()
+        }
+    }
+}
+
+test "lowercase letters map to uppercase glyphs" {
+    let upper = layout_text("MOCHA", 6.0, 1.0, "left", (0.0, 0.0), 0.0)
+    let lower = layout_text("mocha", 6.0, 1.0, "left", (0.0, 0.0), 0.0)
+    assert lower.unsupported_chars.is_empty()
+    assert lower.strokes.len() == upper.strokes.len()
+    assert (lower.width_mm - upper.width_mm).abs() < 1e-9
+    for ch in "abcdefghijklmnopqrstuvwxyz".chars() {
+        assert is_supported_char(ch)
+    }
+}
+
+test "center align and rotation bounds are accurate" {
+    let lay = layout_text("MOCHA-01 REV C", 6.0, 1.0, "center", (0.0, 0.0), 0.0)
+    assert lay.unsupported_chars.is_empty()
+    assert lay.width_mm > 50.0 && lay.width_mm < 90.0
+    let cx = 0.5 * (lay.bounds.0 + lay.bounds.1)
+    let cy = 0.5 * (lay.bounds.2 + lay.bounds.3)
+    assert cx.abs() < 1.0
+    assert cy.abs() < 0.5
+
+    let rot = layout_text("MOCHA-01 REV C", 6.0, 1.0, "center", (10.0, -5.0), 90.0)
+    let rcx = 0.5 * (rot.bounds.0 + rot.bounds.1)
+    let rcy = 0.5 * (rot.bounds.2 + rot.bounds.3)
+    assert (rcx - 10.0).abs() < 0.5
+    assert (rcy - (-5.0)).abs() < 1.0
+    let span_y = rot.bounds.3 - rot.bounds.2
+    assert span_y > 50.0
+}
+
+test "right align, spacing, and unsupported characters" {
+    let right = layout_text("AB", 10.0, 1.0, "right", (20.0, 5.0), 0.0)
+    assert right.bounds.1 <= 20.0 + 1e-6
+    assert right.bounds.0 < 20.0
+
+    let wide = layout_text("AB", 10.0, 2.0, "left", (0.0, 0.0), 0.0)
+    let tight = layout_text("AB", 10.0, 0.5, "left", (0.0, 0.0), 0.0)
+    assert wide.width_mm > tight.width_mm
+
+    assert !is_supported_char('@')
+    assert !is_supported_char('!')
+    let bad = layout_text("A@!@B", 6.0, 1.0, "left", (0.0, 0.0), 0.0)
+    assert bad.unsupported_chars.len() == 2
+    assert bad.unsupported_chars[0] == '@'
+    assert bad.unsupported_chars[1] == '!'
+    assert !bad.strokes.is_empty()
+}
+
+test "empty text returns anchor bounds and zero strokes" {
+    let lay = layout_text("", 6.0, 1.0, "center", (12.0, -7.0), 45.0)
+    assert lay.strokes.is_empty()
+    assert lay.width_mm == 0.0
+    assert lay.bounds == (12.0, 12.0, -7.0, -7.0)
+    assert lay.unsupported_chars.is_empty()
+}

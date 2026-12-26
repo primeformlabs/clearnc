@@ -1,0 +1,829 @@
+/// Lathe finishing paths, corner chamfer/fillet expansion, nose-radius compensation
+/// (without controller G41/G42), rough boring pass planning, and freeform curve fitting
+/// (Catmull-Rom splines, elliptical arcs, and sampled polylines -> arc/line profile segments).
+///
+/// Geometry is in the `(z, r)` half-plane with `z` to the right and `r` (radius) up,
+/// the view in which `G02` is clockwise on a lathe.
+namespace clearnc_core.lathe_path
+
+priv const EPS: f64 = 1e-9
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// 2D point/vector in the lathe `(z, r)` half-plane (mm).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct P {
+    pub z: f64 = 0.0,
+    pub r: f64 = 0.0,
+}
+
+pub fn P.new(z: f64, r: f64) -> P {
+    P { z, r }
+}
+
+pub fn P.add(a: P, o: P) -> P {
+    P { z: a.z + o.z, r: a.r + o.r }
+}
+
+pub fn P.sub(a: P, o: P) -> P {
+    P { z: a.z - o.z, r: a.r - o.r }
+}
+
+pub fn P.mul(a: P, k: f64) -> P {
+    P { z: a.z * k, r: a.r * k }
+}
+
+pub fn P.len(a: P) -> f64 {
+    a.z.hypot(a.r)
+}
+
+pub fn P.unit(a: P) -> P {
+    let l = a.len().max(EPS)
+    a.mul(1.0 / l)
+}
+
+pub fn P.cross(a: P, o: P) -> f64 {
+    a.z * o.r - a.r * o.z
+}
+
+pub fn P.dot(a: P, o: P) -> f64 {
+    a.z * o.z + a.r * o.r
+}
+
+/// The normal to the right of a travel direction in `(z, r)`.
+pub fn P.right(a: P) -> P {
+    P { z: a.r, r: -a.z }
+}
+
+/// Arc specification `(center, radius, cw)` on a `Seg`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct SegArc {
+    pub center: P,
+    pub radius: f64,
+    pub cw: bool,
+}
+
+/// One element of a lathe path: a line, or an arc about `center` (clockwise if `cw`), from `a` to `b`.
+@derive(Eq, Show, std.Json)
+pub struct Seg {
+    pub a: P,
+    pub b: P,
+    pub arc: Option<SegArc> = .None,
+}
+
+pub fn Seg.line(a: P, b: P) -> Seg {
+    Seg { a, b, arc: .None }
+}
+
+/// The travel direction unit vector at `p` on this element.
+pub fn Seg.tangent_at(s: Seg, p: P) -> P {
+    match s.arc {
+        .None => s.b.sub(s.a).unit(),
+        .Some(arc) => {
+            let radial = p.sub(arc.center).unit()
+            if arc.cw {
+                radial.right()
+            } else {
+                radial.right().mul(-1.0)
+            }
+        }
+    }
+}
+
+/// Arc parameter `(radius, cw)` on a `Move2`.
+@derive(Copy, Eq, Show, std.Json)
+pub struct MoveArc {
+    pub radius: f64,
+    pub cw: bool,
+}
+
+/// A finishing move: where it ends, and its arc radius and direction if it is an arc.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Move2 {
+    pub to: P,
+    pub arc: Option<MoveArc> = .None,
+}
+
+/// The centre of the minor arc from `a` to `b` of radius `rad`, clockwise if `cw`.
+priv fn arc_centre(a: P, b: P, rad: f64, cw: bool) -> Option<P> {
+    let chord = b.sub(a)
+    let l = chord.len()
+    if l < EPS || rad < l / 2.0 - 1e-7 {
+        return .None
+    }
+    let h = (rad * rad - l * l / 4.0).max(0.0).sqrt()
+    let mid = a.add(chord.mul(0.5))
+    let side = if cw { chord.unit().right() } else { chord.unit().right().mul(-1.0) }
+    .Some(mid.add(side.mul(h)))
+}
+
+/// The profile as explicit elements, with corner chamfers and fillets cut in.
+/// A modifier on a segment applies at its end, between two lines; elsewhere it is left out.
+pub fn explicit(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<Seg> {
+    let segs = prof.segments.view_of()
+    if segs.len() < 2 {
+        return []
+    }
+    let out_segs: Vec<Seg> = []
+    let out_vi: Vec<u64> = []
+    for i in 1..segs.len() {
+        let a = P { z: segs[i - 1].z_mm, r: segs[i - 1].dia_mm / 2.0 }
+        let b = P { z: segs[i].z_mm, r: segs[i].dia_mm / 2.0 }
+        if b.sub(a).len() < EPS {
+            continue
+        }
+        let arc: Option<SegArc> = if segs[i].kind == "arc" {
+            match segs[i].radius_mm {
+                .Some(rad) => {
+                    let cw = match segs[i].direction {
+                        .Some(d) => d != "ccw",
+                        .None => true,
+                    }
+                    match arc_centre(a, b, rad, cw) {
+                        .Some(c) => .Some(SegArc { center: c, radius: rad, cw }),
+                        .None => .None,
+                    }
+                }
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+        out_segs.push(Seg { a, b, arc })
+        out_vi.push(i)
+    }
+
+    let result: Vec<Seg> = []
+    let next_start: Option<P> = .None
+    for k in 0..out_segs.len() {
+        let cur = out_segs[k].clone()
+        let vi = out_vi[k]
+        if next_start is .Some(a) {
+            cur.a = a
+            next_start = .None
+        }
+        result.push(cur.clone())
+        if k + 1 >= out_segs.len() {
+            continue
+        }
+        let next = out_segs[k + 1]
+        let chamfer = segs[vi].chamfer_mm
+        let fillet = segs[vi].fillet_mm
+        if cur.arc.is_some() || next.arc.is_some() || (chamfer.is_none() && fillet.is_none()) {
+            continue
+        }
+        let v = cur.b
+        let d_in = cur.b.sub(cur.a).unit()
+        let d_out = next.b.sub(next.a).unit()
+        let turn = d_in.cross(d_out)
+        if turn.abs() < 1e-9 {
+            continue
+        }
+        let trim: f64 = 0.0
+        let insert_rad: Option<f64> = .None
+        let has_mod = false
+        if chamfer is .Some(c) && c > EPS {
+            trim = c
+            has_mod = true
+        } else if fillet is .Some(rad) && rad > EPS {
+            let alpha = d_in.dot(d_out).clamp(-1.0, 1.0).acos()
+            trim = rad * (alpha / 2.0).tan()
+            insert_rad = .Some(rad)
+            has_mod = true
+        }
+        if !has_mod {
+            continue
+        }
+        if trim >= cur.b.sub(cur.a).len() - EPS || trim >= next.b.sub(next.a).len() - EPS {
+            continue
+        }
+        let p_in = v.sub(d_in.mul(trim))
+        let p_out = v.add(d_out.mul(trim))
+        let last_idx = result.len() - 1
+        result[last_idx].b = p_in
+        match insert_rad {
+            .None => result.push(Seg.line(p_in, p_out)),
+            .Some(rad) => {
+                let left = turn > 0.0
+                let n = if left { d_in.right().mul(-1.0) } else { d_in.right() }
+                let ctr = p_in.add(n.mul(rad))
+                result.push(Seg {
+                    a: p_in,
+                    b: p_out,
+                    arc: .Some(SegArc { center: ctr, radius: rad, cw: !left }),
+                })
+            }
+        }
+        next_start = .Some(p_out)
+    }
+    result
+}
+
+priv fn pick_nearest(c0: P, c1: P, near: P) -> P {
+    if c0.sub(near).len() <= c1.sub(near).len() { c0 } else { c1 }
+}
+
+/// The intersection of two elements, as full lines and circles, nearest `near`.
+priv fn intersect(x: Seg, y: Seg, near: P) -> Option<P> {
+    match (x.arc, y.arc) {
+        (.None, .None) => {
+            let d1 = x.b.sub(x.a)
+            let d2 = y.b.sub(y.a)
+            let den = d1.cross(d2)
+            if den.abs() < EPS {
+                return .None
+            }
+            let t = y.a.sub(x.a).cross(d2) / den
+            .Some(x.a.add(d1.mul(t)))
+        }
+        (.None, .Some(arc)) => {
+            let d = x.b.sub(x.a).unit()
+            let f = x.a.sub(arc.center)
+            let b = f.dot(d)
+            let disc = b * b - (f.dot(f) - arc.radius * arc.radius)
+            if disc < -1e-9 {
+                return .None
+            }
+            let s = disc.max(0.0).sqrt()
+            .Some(pick_nearest(x.a.add(d.mul(-b - s)), x.a.add(d.mul(-b + s)), near))
+        }
+        (.Some(arc), .None) => {
+            let d = y.b.sub(y.a).unit()
+            let f = y.a.sub(arc.center)
+            let b = f.dot(d)
+            let disc = b * b - (f.dot(f) - arc.radius * arc.radius)
+            if disc < -1e-9 {
+                return .None
+            }
+            let s = disc.max(0.0).sqrt()
+            .Some(pick_nearest(y.a.add(d.mul(-b - s)), y.a.add(d.mul(-b + s)), near))
+        }
+        (.Some(a1), .Some(a2)) => {
+            let d = a2.center.sub(a1.center)
+            let dist = d.len()
+            if dist < EPS
+                || dist > a1.radius + a2.radius + 1e-9
+                || dist < (a1.radius - a2.radius).abs() - 1e-9
+            {
+                return .None
+            }
+            let a = (a1.radius * a1.radius - a2.radius * a2.radius + dist * dist) / (2.0 * dist)
+            let h = (a1.radius * a1.radius - a * a).max(0.0).sqrt()
+            let m = a1.center.add(d.mul(a / dist))
+            let off = d.unit().right().mul(h)
+            .Some(pick_nearest(m.add(off), m.sub(off), near))
+        }
+    }
+}
+
+/// The imaginary-tip path that puts a `nose_r` nose on the profile, as a start point and moves.
+/// Returns `.None` where the nose cannot follow it (a concave corner tighter than the nose).
+pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
+    if segs.len() == 0 {
+        return .None
+    }
+    if nose_r <= EPS {
+        let moves: Vec<Move2> = Vec.with_capacity(segs.len())
+        for s in segs {
+            let ma: Option<MoveArc> = match s.arc {
+                .Some(a) => .Some(MoveArc { radius: a.radius, cw: a.cw }),
+                .None => .None,
+            }
+            moves.push(Move2 { to: s.b, arc: ma })
+        }
+        return .Some((segs[0].a, moves))
+    }
+
+    let off_segs: Vec<Seg> = []
+    let off_orig: Vec<P> = []
+    for s in segs {
+        match s.arc {
+            .None => {
+                let n = s.b.sub(s.a).unit().right().mul(nose_r)
+                off_segs.push(Seg.line(s.a.add(n), s.b.add(n)))
+                off_orig.push(s.a)
+            }
+            .Some(arc) => {
+                let rr = if arc.cw { arc.radius - nose_r } else { arc.radius + nose_r }
+                if rr <= 1e-6 {
+                    continue
+                }
+                let k = rr / arc.radius
+                let oa = arc.center.add(s.a.sub(arc.center).mul(k))
+                let ob = arc.center.add(s.b.sub(arc.center).mul(k))
+                off_segs.push(Seg {
+                    a: oa,
+                    b: ob,
+                    arc: .Some(SegArc { center: arc.center, radius: rr, cw: arc.cw }),
+                })
+                off_orig.push(s.a)
+            }
+        }
+    }
+
+    let path: Vec<Seg> = []
+    for i in 0..off_segs.len() {
+        let cur = off_segs[i].clone()
+        if path.len() > 0 {
+            let last_idx = path.len() - 1
+            let prev = path[last_idx].clone()
+            let v = off_orig[i]
+            let turn = prev.tangent_at(prev.b).cross(cur.tangent_at(cur.a))
+            let gap = prev.b.sub(cur.a).len()
+            if gap < 1e-7 {
+                cur.a = prev.b
+            } else if gap < 5e-3 && turn.abs() < 5e-3 {
+                let mid = prev.b.add(cur.a).mul(0.5)
+                path[last_idx].b = mid
+                cur.a = mid
+            } else if turn > 0.0 {
+                // Convex corner: nose rolls around vertex `v`.
+                path.push(Seg {
+                    a: prev.b,
+                    b: cur.a,
+                    arc: .Some(SegArc { center: v, radius: nose_r, cw: false }),
+                })
+            } else {
+                // Concave corner: offsets cross; both end at intersection.
+                let mid = prev.b.add(cur.a).mul(0.5)
+                let x = match intersect(prev, cur, mid) {
+                    .Some(pt) => pt,
+                    .None => {
+                        if gap < 0.02 {
+                            mid
+                        } else {
+                            return .None
+                        }
+                    }
+                }
+                path[last_idx].b = x
+                cur.a = x
+            }
+        }
+        path.push(cur)
+    }
+    if path.len() == 0 {
+        return .None
+    }
+    let shift = P { z: -nose_r, r: -nose_r }
+    let start = path[0].a.add(shift)
+    let moves: Vec<Move2> = Vec.with_capacity(path.len())
+    for s in path {
+        if s.b.sub(s.a).len() > 1e-7 {
+            let ma: Option<MoveArc> = match s.arc {
+                .Some(a) => .Some(MoveArc { radius: a.radius, cw: a.cw }),
+                .None => .None,
+            }
+            moves.push(Move2 { to: s.b.add(shift), arc: ma })
+        }
+    }
+    .Some((start, moves))
+}
+
+/// The elements as sampled points along them, each arc in steps of at most 5 degrees.
+pub fn polyline(segs: [Seg]) -> Vec<P> {
+    if segs.len() == 0 {
+        return []
+    }
+    let pts: Vec<P> = [segs[0].a]
+    let step_rad = deg_to_rad(5.0)
+    for s in segs {
+        if s.arc is .Some(arc) {
+            let a0 = (s.a.r - arc.center.r).atan2(s.a.z - arc.center.z)
+            let a1 = (s.b.r - arc.center.r).atan2(s.b.z - arc.center.z)
+            let tau = std.f64.TAU
+            let sweep = if arc.cw {
+                -(a0 - a1).rem_euclid(tau)
+            } else {
+                (a1 - a0).rem_euclid(tau)
+            }
+            let n = (sweep.abs() / step_rad).ceil().max(1.0).to_u64()
+            for k in 1..n {
+                let t = a0 + sweep * k.to_f64() / n.to_f64()
+                pts.push(P {
+                    z: arc.center.z + arc.radius * t.cos(),
+                    r: arc.center.r + arc.radius * t.sin(),
+                })
+            }
+        }
+        pts.push(s.b)
+    }
+    pts
+}
+
+/// The diameters rough boring takes its passes at, from the drilled `start_dia` out to `max_dia`:
+/// steps of `2 * doc`, plus a pass at each cylindrical bore diameter less `leave_dia`.
+pub fn bore_pass_diameters(
+    path: [P],
+    start_dia: f64,
+    max_dia: f64,
+    doc: f64,
+    leave_dia: f64,
+) -> Vec<f64> {
+    let levels: Vec<f64> = []
+    if path.len() >= 2 {
+        for i in 0..(path.len() - 1) {
+            let a = path[i]
+            let b = path[i + 1]
+            if (a.z - b.z).abs() > 1e-4 && (a.r - b.r).abs() < 1e-6 {
+                let d = 2.0 * a.r - leave_dia
+                if d > start_dia + 0.05 && d < max_dia - 0.05 {
+                    levels.push(d)
+                }
+            }
+        }
+    }
+    levels.sort_by { a, b => cmp_f64(a, b) }
+
+    let out: Vec<f64> = []
+    let cur = start_dia
+    while cur < max_dia - 1e-6 && out.len() < 200 {
+        let nominal = (cur + 2.0 * doc).min(max_dia)
+        let next = nominal
+        for d in levels {
+            if d > cur + 0.05 && d <= nominal {
+                next = d
+                break
+            }
+        }
+        out.push(next)
+        cur = next
+    }
+    out
+}
+
+/// Where a boring pass of radius `r` has to stop, running in from the mouth at `path[0]`:
+/// the first Z at which the finished bore is narrower than `r`, or the far end of the bore.
+pub fn bore_reach(path: [P], r: f64) -> Option<f64> {
+    if path.len() == 0 {
+        return .None
+    }
+    let mouth = path[0]
+    let start_idx: u64 = 0
+    while start_idx + 1 < path.len()
+        && (path[start_idx + 1].z - mouth.z).abs() < 1e-4
+        && path[start_idx + 1].r >= path[start_idx].r - 1e-6
+    {
+        start_idx += 1
+    }
+    let eff_mouth = path[start_idx]
+    let reach = path[path.len() - 1].z
+    if start_idx + 1 < path.len() {
+        for i in start_idx..(path.len() - 1) {
+            let a = path[i]
+            let b = path[i + 1]
+            if a.r < r - 1e-6 {
+                reach = a.z
+                break
+            }
+            if b.r < r - 1e-6 {
+                let t = if (a.r - b.r).abs() > EPS {
+                    (a.r - r) / (a.r - b.r)
+                } else {
+                    0.0
+                }
+                reach = a.z + t.clamp(0.0, 1.0) * (b.z - a.z)
+                break
+            }
+        }
+    }
+    if (reach - eff_mouth.z).abs() > 0.05 {
+        .Some(reach)
+    } else {
+        .None
+    }
+}
+
+// ============================================================================
+// Freeform Turning Curve Fitting (Splines, Ellipses, Sampled Curves -> Arcs/Lines)
+// ============================================================================
+
+/// Distance from point `p` to line segment `a..b`.
+priv fn point_to_seg_dist(p: P, a: P, b: P) -> f64 {
+    let ab = b.sub(a)
+    let len2 = ab.dot(ab)
+    if len2 < 1e-18 {
+        return p.sub(a).len()
+    }
+    let t = (p.sub(a).dot(ab) / len2).clamp(0.0, 1.0)
+    p.sub(a.add(ab.mul(t))).len()
+}
+
+/// Circumcircle `(center, radius)` through three non-collinear points `a, b, c`.
+priv fn circumcircle(a: P, b: P, c: P) -> Option<(P, f64)> {
+    let ax = a.z
+    let ay = a.r
+    let bx = b.z
+    let by = b.r
+    let cx = c.z
+    let cy = c.r
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d.abs() < 1e-10 {
+        return .None
+    }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let uz = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let ur = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let ctr = P { z: uz, r: ur }
+    let rad = ctr.sub(a).len()
+    if rad.is_finite() && rad > 0.1 {
+        .Some((ctr, rad))
+    } else {
+        .None
+    }
+}
+
+/// Verify that minor arc `(pts[lo] -> pts[hi], rad, cw)` approximates every interior point
+/// within `tol_mm` and sweeps monotonically without exceeding 155 degrees.
+priv fn verify_minor_arc_fit(pts: [P], lo: u64, hi: u64, rad: f64, cw: bool, tol_mm: f64) -> bool {
+    if hi < lo + 2 || rad < 0.25 || rad > 2500.0 {
+        return false
+    }
+    let a = pts[lo]
+    let b = pts[hi]
+    let .Some(c) = arc_centre(a, b, rad, cw) else { return false }
+    let a0 = (a.r - c.r).atan2(a.z - c.z)
+    let a1 = (b.r - c.r).atan2(b.z - c.z)
+    let tau = std.f64.TAU
+    let sweep = if cw {
+        (a0 - a1).rem_euclid(tau)
+    } else {
+        (a1 - a0).rem_euclid(tau)
+    }
+    if sweep <= 1e-4 || sweep > deg_to_rad(155.0) {
+        return false
+    }
+    let prev_u: f64 = 0.0
+    for idx in (lo + 1)..hi {
+        let p = pts[idx]
+        let d_rad = (p.sub(c).len() - rad).abs()
+        if d_rad > tol_mm {
+            return false
+        }
+        let ap = (p.r - c.r).atan2(p.z - c.z)
+        let prog = if cw {
+            (a0 - ap).rem_euclid(tau)
+        } else {
+            (ap - a0).rem_euclid(tau)
+        }
+        if prog > sweep + 0.05 || prog + 0.02 < prev_u {
+            return false
+        }
+        prev_u = prog
+    }
+    true
+}
+
+/// Check if straight line `pts[lo] -> pts[hi]` fits all interior points within `tol_mm`.
+priv fn verify_line_fit(pts: [P], lo: u64, hi: u64, tol_mm: f64) -> bool {
+    if hi <= lo + 1 {
+        return true
+    }
+    let a = pts[lo]
+    let b = pts[hi]
+    for idx in (lo + 1)..hi {
+        if point_to_seg_dist(pts[idx], a, b) > tol_mm {
+            return false
+        }
+    }
+    true
+}
+
+/// Fit an ordered sequence of `(z_mm, r_mm)` curve points into compact, tolerance-guaranteed
+/// ClearNC `EvaluatedProfileSeg`s (`arc` G02/G03 and `line` G01) within `tol_mm`.
+pub fn fit_curve_to_profile_segs(
+    raw_pts: [P],
+    tol_mm: f64,
+) -> Vec<clearnc_core.ir.EvaluatedProfileSeg> {
+    let tol = tol_mm.clamp(0.001, 0.5)
+    let pts: Vec<P> = Vec.with_capacity(raw_pts.len())
+    for p in raw_pts {
+        if pts.len() == 0 || p.sub(pts[pts.len() - 1]).len() > 1e-5 {
+            pts.push(p)
+        }
+    }
+    if pts.len() < 2 {
+        return []
+    }
+
+    let pts_view = pts.view_of()
+    let out: Vec<clearnc_core.ir.EvaluatedProfileSeg> = []
+    let i: u64 = 0
+    let n = pts_view.len()
+    while i + 1 < n {
+        let best_line_j = i + 1
+        for j in (i + 2)..n {
+            if verify_line_fit(pts_view, i, j, tol) {
+                best_line_j = j
+            } else {
+                break
+            }
+        }
+
+        let best_arc_j: u64 = 0
+        let best_arc_rad: f64 = 0.0
+        let best_arc_cw = false
+        let has_best_arc = false
+        for j in (i + 2)..n {
+            let mid = (i + j) / 2
+            let .Some(cc) = circumcircle(pts_view[i], pts_view[mid], pts_view[j]) else {
+                continue
+            }
+            let c = cc.0
+            let rad = cc.1
+            let cw = pts_view[j].sub(pts_view[i]).cross(c.sub(pts_view[i])) < 0.0
+            let rad_r = (rad * 1000.0).round() / 1000.0
+            if verify_minor_arc_fit(pts_view, i, j, rad_r, cw, tol) {
+                best_arc_j = j
+                best_arc_rad = rad_r
+                best_arc_cw = cw
+                has_best_arc = true
+            } else if has_best_arc && j > best_arc_j + 3 {
+                break
+            }
+        }
+
+        if has_best_arc && best_arc_j > best_line_j {
+            let end = pts_view[best_arc_j]
+            let dir_str = if best_arc_cw { "cw" } else { "ccw" }
+            out.push(clearnc_core.ir.EvaluatedProfileSeg {
+                kind: "arc",
+                dia_mm: (end.r * 2.0 * 10000.0).round() / 10000.0,
+                z_mm: (end.z * 10000.0).round() / 10000.0,
+                radius_mm: .Some(best_arc_rad),
+                chamfer_mm: .None,
+                fillet_mm: .None,
+                direction: .Some(dir_str),
+            })
+            i = best_arc_j
+            continue
+        }
+
+        let end = pts_view[best_line_j]
+        out.push(clearnc_core.ir.EvaluatedProfileSeg {
+            kind: "line",
+            dia_mm: (end.r * 2.0 * 10000.0).round() / 10000.0,
+            z_mm: (end.z * 10000.0).round() / 10000.0,
+            radius_mm: .None,
+            chamfer_mm: .None,
+            fillet_mm: .None,
+            direction: .None,
+        })
+        i = best_line_j
+    }
+    out
+}
+
+priv fn lerp_p(a: P, b: P, ta: f64, tb: f64, t: f64) -> P {
+    let den = (tb - ta).max(1e-9)
+    a.mul((tb - t) / den).add(b.mul((t - ta) / den))
+}
+
+/// Evaluate one centripetal Catmull-Rom spline span between `p1` and `p2` at parameter `u in [0, 1]`.
+priv fn catmull_rom_centripetal(p0: P, p1: P, p2: P, p3: P, u: f64) -> P {
+    let alpha = 0.5
+    let t0 = 0.0
+    let t1 = t0 + p0.sub(p1).len().max(1e-6).pow(alpha)
+    let t2 = t1 + p1.sub(p2).len().max(1e-6).pow(alpha)
+    let t3 = t2 + p2.sub(p3).len().max(1e-6).pow(alpha)
+    let t = t1 + u * (t2 - t1)
+
+    let a1 = lerp_p(p0, p1, t0, t1, t)
+    let a2 = lerp_p(p1, p2, t1, t2, t)
+    let a3 = lerp_p(p2, p3, t2, t3, t)
+    let b1 = lerp_p(a1, a2, t0, t2, t)
+    let b2 = lerp_p(a2, a3, t1, t3, t)
+    lerp_p(b1, b2, t1, t2, t)
+}
+
+@derive(Copy, Eq, Show)
+priv struct SubdivFrame {
+    u0: f64,
+    u1: f64,
+    a: P,
+    b: P,
+    depth: u64,
+}
+
+/// Adaptively sample a centripetal Catmull-Rom spline through `waypoints` until the midpoint
+/// sagitta error of every sub-chord is within `tol_mm * 0.25`.
+pub fn sample_catmull_rom_zr(waypoints: [P], tol_mm: f64) -> Vec<P> {
+    let clean: Vec<P> = Vec.with_capacity(waypoints.len())
+    for p in waypoints {
+        if clean.len() == 0 || p.sub(clean[clean.len() - 1]).len() > 1e-6 {
+            clean.push(p)
+        }
+    }
+    if clean.len() <= 2 {
+        return clean
+    }
+    let sub_tol = (tol_mm * 0.25).clamp(0.0005, 0.1)
+    let n = clean.len()
+    let out: Vec<P> = [clean[0]]
+    for s in 0..(n - 1) {
+        let p1 = clean[s]
+        let p2 = clean[s + 1]
+        let p0 = if s == 0 {
+            p1.add(p1.sub(p2))
+        } else {
+            clean[s - 1]
+        }
+        let p3 = if s + 2 >= n {
+            p2.add(p2.sub(p1))
+        } else {
+            clean[s + 2]
+        }
+
+        let stack: Vec<SubdivFrame> = [SubdivFrame { u0: 0.0, u1: 1.0, a: p1, b: p2, depth: 0 }]
+        let span_pts: Vec<(f64, P)> = []
+        while (try stack.pop()).ok() is .Some(fr) {
+            let um = 0.5 * (fr.u0 + fr.u1)
+            let pm = catmull_rom_centripetal(p0, p1, p2, p3, um)
+            let err = point_to_seg_dist(pm, fr.a, fr.b)
+            if (err > sub_tol || fr.depth < 2) && fr.depth < 10 {
+                stack.push(SubdivFrame { u0: um, u1: fr.u1, a: pm, b: fr.b, depth: fr.depth + 1 })
+                stack.push(SubdivFrame { u0: fr.u0, u1: um, a: fr.a, b: pm, depth: fr.depth + 1 })
+            } else {
+                span_pts.push((um, pm))
+                span_pts.push((fr.u1, fr.b))
+            }
+        }
+        span_pts.sort_by { x, y => cmp_f64(x.0, y.0) }
+        for item in span_pts {
+            let pt = item.1
+            if out.len() == 0 || pt.sub(out[out.len() - 1]).len() > 1e-5 {
+                out.push(pt)
+            }
+        }
+    }
+    out
+}
+
+/// Sample an axis-aligned minor elliptical arc from `p0` to `p1` with radial semi-axis `rx`
+/// and axial semi-axis `rz`, clockwise if `cw` (in the `(z, r)` plane where G02 is CW).
+pub fn sample_ellipse_zr(
+    p0: P,
+    p1: P,
+    rx_in: f64,
+    rz_in: f64,
+    cw: bool,
+    tol_mm: f64,
+) -> Option<Vec<P>> {
+    if rx_in <= 1e-6 || rz_in <= 1e-6 || p0.sub(p1).len() <= 1e-6 {
+        return .None
+    }
+    let rx = rx_in
+    let rz = rz_in
+    let dz = (p1.z - p0.z) * 0.5
+    let dr = (p1.r - p0.r) * 0.5
+    let lambda = (dz * dz) / (rz * rz) + (dr * dr) / (rx * rx)
+    if lambda > 1.0 {
+        let scale = lambda.sqrt()
+        rx *= scale
+        rz *= scale
+    }
+    let uz = (p0.z - p1.z) * 0.5 / rz
+    let ur = (p0.r - p1.r) * 0.5 / rx
+    let q = ((1.0 - (uz * uz + ur * ur)).max(0.0) / (uz * uz + ur * ur).max(1e-12)).sqrt()
+    let sign = if cw { -1.0 } else { 1.0 }
+    let cz = 0.5 * (p0.z + p1.z) + sign * q * (rz * ur)
+    let cr = 0.5 * (p0.r + p1.r) - sign * q * (rx * uz)
+
+    let a0 = ((p0.r - cr) / rx).atan2((p0.z - cz) / rz)
+    let a1 = ((p1.r - cr) / rx).atan2((p1.z - cz) / rz)
+    let tau = std.f64.TAU
+    let sweep = if cw {
+        -(a0 - a1).rem_euclid(tau)
+    } else {
+        (a1 - a0).rem_euclid(tau)
+    }
+    let max_r = rx.max(rz)
+    let step_angle = (2.0 * (1.0 - (tol_mm * 0.25 / max_r).min(0.5)).acos()).clamp(0.01, 0.15)
+    let n_raw = (sweep.abs() / step_angle).ceil().to_u64()
+    let n = if n_raw < 8 { 8 } else if n_raw > 256 { 256 } else { n_raw }
+    let out: Vec<P> = Vec.with_capacity(n + 1)
+    out.push(p0)
+    for k in 1..n {
+        let th = a0 + sweep * k.to_f64() / n.to_f64()
+        out.push(P {
+            z: cz + rz * th.cos(),
+            r: (cr + rx * th.sin()).max(0.0),
+        })
+    }
+    out.push(p1)
+    .Some(out)
+}

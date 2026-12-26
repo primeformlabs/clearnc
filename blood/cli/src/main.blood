@@ -1,0 +1,641 @@
+/// ClearNC Blood Full 13-Command CLI (`validate`, `compile`, `simulate`, `certify`, `inspect`,
+/// `trace`, `setup-card`, `verify-nc`, `schema`, `examples-json`, `machines`, `chain`, `serve`).
+namespace clearnc_cli
+
+pub fn version_banner() -> str {
+    "clearnc-blood 0.2.0 (4-flavor pure core caps: [], 59 built-in machines)\n"
+}
+
+pub fn usage_text() -> str {
+    """
+ClearNC Blood CLI (0.2.0)
+Usage:
+  clearnc-blood validate <file> [--controller <id>] [--json]
+  clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--json] [--no-optimize]
+  clearnc-blood simulate <file> [--controller <id>] [--resolution low|standard|high|ultra] [--json]
+  clearnc-blood certify <file> [--controller <id>] [--json]
+  clearnc-blood certify --gcode <nc_file> [--flavor <f>] [--controller <id>] [--json]
+  clearnc-blood inspect <file> [--controller <id>] [--json]
+  clearnc-blood trace <file> [--controller <id>] [--line <n>] [--setup <k>] [--json]
+  clearnc-blood setup-card <file> [--controller <id>] [--format md|text|json]
+  clearnc-blood verify-nc <nc_file> [--controller <id>] [--flavor <f>] [--no-macros] [--json]
+  clearnc-blood schema [--json]
+  clearnc-blood examples-json [--examples-dir <dir>]
+  clearnc-blood machines [--flavor <f>] [--json]
+  clearnc-blood chain <op1.cnc> <op2.cnc> [...] [--resolution <res>] [--json]
+  clearnc-blood serve [--port <p>] [--web-dir <dir>] [--examples-dir <dir>]
+  clearnc-blood --version | --help
+"""
+}
+
+priv struct ParsedFlags {
+    positional: Vec<str> = [],
+    controller: str = "",
+    flavor: str = "",
+    out_dir: str = "",
+    gcode_file: str = "",
+    format: str = "md",
+    resolution: str = "high",
+    web_dir: str = "web",
+    examples_dir: str = "examples",
+    setup_key: str = "setup_1",
+    line_num: u64 = 0,
+    port: u16 = 8080u16,
+    json: bool = false,
+    no_optimize: bool = false,
+    no_macros: bool = false,
+}
+
+priv fn parse_u64_flag(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
+    let f = ParsedFlags {}
+    let i = start
+    while i < args.len() {
+        let a = args[i]
+        if a == "--controller" || a == "-c" {
+            if i + 1 >= args.len() { return .Err("--controller requires a value") }
+            f.controller = args[i + 1].clone()
+            i += 2
+        } else if a == "--flavor" {
+            if i + 1 >= args.len() { return .Err("--flavor requires mill_3axis|lathe|mill_5axis|mill_turn") }
+            f.flavor = args[i + 1].clone()
+            i += 2
+        } else if a == "--out" || a == "-o" {
+            if i + 1 >= args.len() { return .Err("--out requires a directory path") }
+            f.out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--gcode" {
+            if i + 1 >= args.len() { return .Err("--gcode requires an NC file path") }
+            f.gcode_file = args[i + 1].clone()
+            i += 2
+        } else if a == "--format" || a == "-f" {
+            if i + 1 >= args.len() { return .Err("--format requires md|text|json") }
+            f.format = args[i + 1].clone()
+            i += 2
+        } else if a == "--resolution" || a == "-r" {
+            if i + 1 >= args.len() { return .Err("--resolution requires low|standard|high|ultra") }
+            f.resolution = args[i + 1].clone()
+            i += 2
+        } else if a == "--web-dir" {
+            if i + 1 >= args.len() { return .Err("--web-dir requires a path") }
+            f.web_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--examples-dir" {
+            if i + 1 >= args.len() { return .Err("--examples-dir requires a path") }
+            f.examples_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--setup" {
+            if i + 1 >= args.len() { return .Err("--setup requires setup key (e.g. setup_1)") }
+            f.setup_key = args[i + 1].clone()
+            i += 2
+        } else if a == "--line" {
+            if i + 1 >= args.len() { return .Err("--line requires a 1-based line number") }
+            let .Some(ln) = parse_u64_flag(args[i + 1]) else { return .Err("Invalid --line value") }
+            f.line_num = ln
+            i += 2
+        } else if a == "--port" || a == "-p" {
+            if i + 1 >= args.len() { return .Err("--port requires a TCP port number") }
+            let .Some(pv) = parse_u64_flag(args[i + 1]) else { return .Err("Invalid --port value") }
+            if pv == 0 || pv > 65535 { return .Err("--port must be in 1..65535") }
+            f.port = pv.to_u16()
+            i += 2
+        } else if a == "--json" {
+            f.json = true
+            i += 1
+        } else if a == "--no-optimize" || a == "--strict" {
+            f.no_optimize = true
+            i += 1
+        } else if a == "--no-macros" {
+            f.no_macros = true
+            i += 1
+        } else if a.starts_with("-") {
+            return .Err("Unknown flag '${a}'")
+        } else {
+            f.positional.push(a.clone())
+            i += 1
+        }
+    }
+    .Ok(move f)
+}
+
+priv fn ctrl_opt(raw: str) -> Option<str> {
+    if raw.is_empty() { .None } else { .Some(raw.clone()) }
+}
+
+priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn read_source_file(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    try {
+        .Ok(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { path: p, kind } => .Err("Cannot read '${p}': ${kind.message()}"),
+        std.Malformed { .. } => .Err("File '${path}' is not valid UTF-8"),
+    }
+}
+
+priv fn cmd_validate(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: validate requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let (report, _, _) = clearnc_core.pipeline.validate_program_full(src, ctrl_opt(flags.controller))
+    let out = if flags.json {
+        "${std.json.encode(report)}\n"
+    } else {
+        "${report.format_human()}\n"
+    }
+    let _ = write_stdout(out)
+    if report.ok() { 0 } else { 1 }
+}
+
+priv fn cmd_compile(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: compile requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    if !flags.out_dir.is_empty() && !res.setup_nc.is_empty() {
+        let ext = match clearnc_core.machines.MachineRegistry.resolve(res.controller) {
+            .Some(m) => m.resolved_file_extension(),
+            .None => ".nc",
+        }
+        try {
+            std.sys.Fs.make_dir_all(flags.out_dir)?
+            let keys = res.setup_nc.keys_view()
+            for i in 0..keys.len() {
+                let k = keys[i]
+                if res.setup_nc.get_view(k) is .Some(nc_text) {
+                    let out_path = std.path.join(flags.out_dir, "${k}${ext}")
+                    std.sys.write_text(out_path, nc_text)?
+                }
+            }
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                return 1
+            }
+        }
+    }
+
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(res)}\n")
+    } else if !res.ok {
+        std.sys.Stdio.eprintln(res.validation.format_human())
+        if res.gcode_verification is .Some(gv) {
+            if !gv.ok() { std.sys.Stdio.eprintln(gv.format_human()) }
+        }
+        let ckeys = res.certify_verdicts.keys_view()
+        for i in 0..ckeys.len() {
+            let ck = ckeys[i]
+            if res.certify_verdicts.get_view(ck) is .Some(cv) {
+                if cv.rejection is .Some(rej) {
+                    std.sys.Stdio.eprintln("[CERTIFY ${ck} line ${rej.line}] ${rej.code}: ${rej.message}")
+                }
+            }
+        }
+    } else if !flags.out_dir.is_empty() {
+        let _ = write_stdout("OK: compiled ${res.setup_nc.len()} setup(s) (${res.flavor}) for ${res.controller} -> ${flags.out_dir}\n")
+    } else {
+        let keys = res.setup_nc.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if res.setup_nc.get_view(k) is .Some(nc_text) {
+                if keys.len() > 1 {
+                    let _ = write_stdout("; === ${k} ===\n")
+                }
+                let _ = write_stdout(nc_text)
+                if !nc_text.ends_with("\n") { let _ = write_stdout("\n") }
+            }
+        }
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+priv fn cmd_simulate(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: simulate requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else {
+        std.sys.Stdio.eprintln(rep.format_human())
+        return 1
+    }
+    let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .None)
+    let plan: clearnc_core.ir.MotionPlan = match prog.flavor {
+        "lathe" => clearnc_core.compiler_lathe.compile_lathe(prog),
+        "mill_5axis" => clearnc_core.compiler_mill5.compile_mill5(prog),
+        "mill_turn" => clearnc_core.compiler_millturn.compile_millturn(prog),
+        _ => clearnc_core.compiler_mill3.compile_mill3(prog),
+    }
+    let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, sim_res)
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(sim)}\n")
+    } else {
+        let status = if sim.ok { "PASS" } else { "COLLISION" }
+        let _ = write_stdout("SIMULATE ${status}: flavor=${sim.flavor}, setups=${sim.setups.len()}, collisions=${sim.collision_count}\n")
+    }
+    if sim.ok { 0 } else { 1 }
+}
+
+priv fn cmd_certify(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if !flags.gcode_file.is_empty() {
+        let nc = match read_source_file(flags.gcode_file) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+        let ctrl_id = if flags.controller.is_empty() { "mitsubishi_m80" } else { flags.controller.clone() }
+        let flavor = clearnc_core.gcode_verify_external.normalize_external_flavor(flags.flavor, ctrl_id)
+        let verdict = match flavor {
+            "lathe" => clearnc_core.certify.verify_lathe_safety_gate(nc, clearnc_core.certify.LatheSafetyEnv {}),
+            "mill_5axis" => {
+                let env5 = if ctrl_id.contains("tr160") {
+                    clearnc_core.certify.Mill5SafetyEnv.haas_trunnion_ab()
+                } else {
+                    clearnc_core.certify.Mill5SafetyEnv {}
+                }
+                clearnc_core.certify.verify_mill5_safety_gate(nc, env5)
+            }
+            "mill_turn" => {
+                let mtd: clearnc_core.certify.MillTurnDialectKind = if ctrl_id.contains("okuma") {
+                    .OkumaMultus
+                } else {
+                    .MazakIntegrex
+                }
+                clearnc_core.certify.verify_millturn_safety_gate(nc, clearnc_core.certify.MillTurnSafetyEnv { dialect: mtd })
+            }
+            _ => {
+                let dialect: clearnc_core.certify.Mill3DialectKind = match clearnc_core.machines.MachineRegistry.resolve(ctrl_id) {
+                    .Some(m) => clearnc_core.pipeline.dialect_to_certify_kind(m.dialect),
+                    .None => .IsoGeneric,
+                }
+                let env = clearnc_core.certify.Mill3SafetyEnv {
+                    dialect,
+                    retract_z_um: 50_000,
+                    clearance_z_um: 1_000,
+                    vise_z_um: -250_000,
+                }
+                clearnc_core.certify.verify_mill3_safety_gate(nc, env)
+            }
+        }
+        if flags.json {
+            let _ = write_stdout("${std.json.encode(verdict)}\n")
+        } else if verdict.certified {
+            let _ = write_stdout("CERTIFIED (${verdict.blocks_checked} blocks checked, flavor=${flavor}, controller=${ctrl_id})\n")
+        } else if verdict.rejection is .Some(rej) {
+            std.sys.Stdio.eprintln("REJECTED line ${rej.line} [${rej.code}]: ${rej.message}")
+        }
+        return if verdict.certified { 0 } else { 1 }
+    }
+
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: certify requires <file> or --gcode <nc_file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(res.certify_verdicts)}\n")
+    } else if res.ok {
+        let _ = write_stdout("CERTIFIED: ${res.setup_nc.len()} setup(s) (${res.flavor}) passed validation, modal verification, and exact-integer safety gate (${res.controller})\n")
+    } else {
+        std.sys.Stdio.eprintln("CERTIFICATION FAILED (${res.controller})")
+        if !res.validation.ok() { std.sys.Stdio.eprintln(res.validation.format_human()) }
+        if res.gcode_verification is .Some(gv) {
+            if !gv.ok() { std.sys.Stdio.eprintln(gv.format_human()) }
+        }
+        let ckeys = res.certify_verdicts.keys_view()
+        for i in 0..ckeys.len() {
+            let ck = ckeys[i]
+            if res.certify_verdicts.get_view(ck) is .Some(cv) {
+                if cv.rejection is .Some(rej) {
+                    std.sys.Stdio.eprintln("[${ck} line ${rej.line}] ${rej.code}: ${rej.message}")
+                }
+            }
+        }
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct InspectSummary {
+    ok: bool,
+    flavor: str,
+    controller: str,
+    machine_name: str,
+    setup_count: u64,
+    simulation_collisions: u64,
+    gouge_count: u64,
+    @std.Json(omit_empty: true)
+    process_health_summary: Option<str> = .None,
+}
+
+priv fn cmd_inspect(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: inspect requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    let summary = InspectSummary {
+        ok: res.ok,
+        flavor: res.flavor.clone(),
+        controller: res.controller.clone(),
+        machine_name: res.machine_name.clone(),
+        setup_count: res.setup_nc.len(),
+        simulation_collisions: res.simulation_collisions,
+        gouge_count: res.gouge_count,
+        process_health_summary: res.process_health_summary.clone(),
+    }
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(summary)}\n")
+    } else {
+        let health = res.process_health_summary ?? "n/a"
+        let _ = write_stdout("Program inspect: ok=${res.ok}, flavor=${res.flavor}, controller=${res.controller} (${res.machine_name}), setups=${res.setup_nc.len()}, collisions=${res.simulation_collisions}, gouges=${res.gouge_count}, health=${health}\n")
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+priv fn cmd_trace(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: trace requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    let .Some(smap) = res.source_map else {
+        std.sys.Stdio.eprintln("error: no source map available (compile failed)")
+        return 1
+    }
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(smap)}\n")
+        return 0
+    }
+    let lines: Vec<str> = []
+    for ent in smap.entries {
+        if flags.line_num > 0 && (flags.line_num < ent.gcode_start_line || flags.line_num > ent.gcode_end_line) {
+            continue
+        }
+        lines.push("NC L${ent.gcode_start_line}..L${ent.gcode_end_line} -> src L${ent.source_line} (${ent.step_title})")
+    }
+    let _ = write_stdout("${std.text.join(lines, "\n")}\n")
+    0
+}
+
+priv fn cmd_setup_card(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: setup-card requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    let .Some(card) = res.setup_card else {
+        std.sys.Stdio.eprintln(res.validation.format_human())
+        return 1
+    }
+    let rendered = match flags.format {
+        "json" => clearnc_core.setup_card.render_setup_card_json(card),
+        "text" | "txt" => clearnc_core.setup_card.render_setup_card_text(card),
+        _ => clearnc_core.setup_card.render_setup_card_markdown(card),
+    }
+    let _ = write_stdout("${rendered}\n")
+    0
+}
+
+priv fn cmd_verify_nc(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: verify-nc requires <nc_file>")
+        return 2
+    }
+    let gcode = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let ctrl = if flags.controller.is_empty() { "fanuc_mill" } else { flags.controller.clone() }
+    let req = clearnc_core.gcode_verify_external.ExternalNcVerifyRequest {
+        gcode,
+        controller: ctrl,
+        flavor: flags.flavor.clone(),
+        emulate_macros: !flags.no_macros,
+    }
+    let rep = clearnc_core.gcode_verify_external.verify_external_nc(req)
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(rep)}\n")
+    } else {
+        let status = if rep.ok { "PASS" } else { "FAIL" }
+        let _ = write_stdout("VERIFY-NC ${status}: flavor=${rep.flavor}, controller=${rep.controller}, lines=${rep.lines_checked}, moves=${rep.replayed_moves}\n")
+        if !rep.ok { std.sys.Stdio.eprintln(rep.report.format_human()) }
+    }
+    if rep.ok { 0 } else { 1 }
+}
+
+priv fn cmd_schema(flags: ParsedFlags) -> u8 needs { std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    let sc = clearnc_core.schema.build_schema_with_registry()
+    let _ = flags.json
+    write_stdout("${clearnc_core.schema.schema_to_json(sc)}\n")
+}
+
+@derive(Eq, Show, std.Json)
+priv struct ExampleEntry {
+    name: str,
+    path: str,
+    size_bytes: u64,
+}
+
+priv fn cmd_examples_json(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let entries: Vec<ExampleEntry> = []
+    try {
+        let dir_entries = std.sys.Fs.list(flags.examples_dir)?
+        for ent in dir_entries {
+            let nm = ent.name
+            if nm.ends_with(".cnc") {
+                let p = std.path.join(flags.examples_dir, nm)
+                let txt = std.sys.Fs.read_text(p) ?? ""
+                entries.push(ExampleEntry { name: nm.clone(), path: move p, size_bytes: txt.len() })
+            }
+        }
+    } catch {
+        std.sys.IoError { path: p, kind } => {
+            std.sys.Stdio.eprintln("error: cannot list '${p}': ${kind.message()}")
+            return 1
+        }
+    }
+    write_stdout("${std.json.encode(entries)}\n")
+}
+
+priv fn cmd_machines(flags: ParsedFlags) -> u8 needs { std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    let all = if flags.flavor.is_empty() {
+        clearnc_core.machines.MachineRegistry.all_machines()
+    } else {
+        clearnc_core.machines.MachineRegistry.machines_for_flavor(flags.flavor)
+    }
+    if flags.json {
+        return write_stdout("${std.json.encode(all)}\n")
+    }
+    let lines: Vec<str> = []
+    for m in all {
+        let label = if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+        lines.push("${m.id}\t${m.flavor}\t${m.kinematics.max_spindle_rpm} rpm\t${label}")
+    }
+    write_stdout("${std.text.join(lines, "\n")}\n")
+}
+
+priv fn cmd_chain(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if flags.positional.len() < 2 {
+        std.sys.Stdio.eprintln("error: chain requires at least 2 ClearNC files (<op1.cnc> <op2.cnc> ...)")
+        return 2
+    }
+    let stages: Vec<clearnc_core.chain.ChainStageInput> = []
+    for i in 0..flags.positional.len() {
+        let p = flags.positional[i]
+        let src = match read_source_file(p) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+        stages.push(clearnc_core.chain.ChainStageInput {
+            id: .Some("stage_${i + 1}"),
+            title: .Some(p.clone()),
+            source: move src,
+            controller: ctrl_opt(flags.controller),
+        })
+    }
+    let req = clearnc_core.chain.ChainRequest {
+        stages: move stages,
+        resolution: .Some(flags.resolution.clone()),
+    }
+    let res = clearnc_core.chain.compile_and_simulate_chain(req)
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(res)}\n")
+    } else {
+        let st = if res.ok { "OK" } else { "FAILED" }
+        let _ = write_stdout("CHAIN ${st}: ${res.stages.len()} stage(s), handoff_ok=${res.handoff_ok}\n")
+    }
+    if res.ok { 0 } else { 1 }
+}
+
+/// Testable offline CLI dispatcher (handles all 12 non-network subcommands cleanly with MemFs).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if args.is_empty() {
+        return write_stdout(usage_text())
+    }
+    let cmd = args[0]
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        return write_stdout(usage_text())
+    }
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        return write_stdout(version_banner())
+    }
+    let flags = match parse_flags(args, 1) {
+        .Ok(f) => f,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 2
+        }
+    }
+    match cmd {
+        "validate" => cmd_validate(flags),
+        "compile" => cmd_compile(flags),
+        "simulate" => cmd_simulate(flags),
+        "certify" => cmd_certify(flags),
+        "inspect" => cmd_inspect(flags),
+        "trace" => cmd_trace(flags),
+        "setup-card" => cmd_setup_card(flags),
+        "verify-nc" => cmd_verify_nc(flags),
+        "schema" => cmd_schema(flags),
+        "examples-json" => cmd_examples_json(flags),
+        "machines" => cmd_machines(flags),
+        "chain" => cmd_chain(flags),
+        other => {
+            std.sys.Stdio.eprintln("error: unknown command '${other}'\n${usage_text()}")
+            2
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Net, clearnc_core.machines.MachineRegistry } {
+    let args = std.os.args()
+    if !args.is_empty() && args[0] == "serve" {
+        let flags = match parse_flags(args.view_of(), 1) {
+            .Ok(f) => f,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 2
+            }
+        }
+        return clearnc_cli.serve.run_server(flags.port, flags.web_dir, flags.examples_dir)
+    }
+    run_cli(args.view_of())
+}

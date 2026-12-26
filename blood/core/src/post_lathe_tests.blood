@@ -1,0 +1,216 @@
+/// End-to-end post-processor tests for `clearnc_core.post_lathe`:
+/// Syntec 22TA, Fanuc Lathe, Haas ST-20/25 (1-line G74 Z.. K.., M88/M89, G53),
+/// Siemens 828D Lathe (DIAMON, LIMS=, CR=, G33, SUPA, semicolon comments),
+/// Okuma LB3000 EX II (G71 threading, 6-digit T, M02, M56/M55 tailstock, strictly NO M51),
+/// G70/G71/G72/G74/G75/G76/G92 cycles, SourceMap traceability, sanitize compliance,
+/// and sealed `UnverifiedPlan` -> `VerifiedGCode` minting.
+namespace clearnc_core.post_lathe
+
+priv fn sample_drive_shaft_plan() -> clearnc_core.ir.MotionPlan {
+    let src = "clearnc v1
+program \"Drive_Shaft_Op1\" {
+  flavor:   lathe
+  units:    metric
+  material: \"EN8\" (180 HB)
+}
+stock { form: round_bar, dia: 45mm, stick_out: 98.5mm }
+tools {
+  tool od_rough   { type: od_turn,     insert: \"CNMG120408\", hand: right, nose_rad: 0.8mm, approach: 95deg }
+  tool od_finish  { type: od_turn,     insert: \"VNMG160404\", hand: right, nose_rad: 0.4mm, approach: 93deg }
+  tool od_groove  { type: od_groove,   width: 3.0mm, max_depth: 10mm }
+  tool od_thread  { type: od_thread,   form: \"ISO_60\", pitch_range: 1.0mm..3.0mm }
+  tool drill_14   { type: twist_drill, dia: 14mm, max_depth: 95mm }
+  tool bore_bar   { type: id_bore,     min_bore: 13mm, max_reach: 50mm, nose_rad: 0.4mm }
+  tool cutoff     { type: part_off,    width: 3.0mm, max_dia: 50mm }
+}
+profile od_shaft (side: od) {
+  start dia 0mm,  z 0mm
+  line  dia 24mm, z 0mm   chamfer 1.5mm
+  line  dia 24mm, z -26mm
+  line  dia 34mm, z -26mm fillet rad 1.5mm
+  line  dia 34mm, z -58mm
+  line  dia 42mm, z -58mm
+  line  dia 42mm, z -85mm
+}
+profile id_bore_prof (side: id) {
+  start dia 18mm, z 0mm
+  line  dia 18mm, z -32mm
+  line  dia 14mm, z -32mm
+}
+setup \"Op 1 - Main Turning\" {
+  workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm }
+  datum { z_zero: finished_front_face }
+  safety { safe_index: (dia 180mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm, max_spindle: 2500 rpm }
+  step \"Face\" {
+    face { tool: od_rough, from_z: 1.5mm, to_z: 0mm, doc: 1.0mm, speed: 180 m/min, feed: 0.22 mm/rev, coolant: flood }
+  }
+  step \"Turn OD\" {
+    turn_rough { tool: od_rough, profile: od_shaft, doc: 2.0mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 180 m/min, feed: 0.28 mm/rev, coolant: flood }
+    turn_finish { tool: od_finish, profile: od_shaft, speed: 220 m/min, feed: 0.12 mm/rev, coolant: flood }
+  }
+  step \"Groove and Thread\" {
+    groove { tool: od_groove, side: od, z_start: -23mm, width: 3.0mm, to_dia: dia 21.5mm, peck: 1.5mm, speed: 110 m/min, feed: 0.08 mm/rev, coolant: flood }
+    thread { tool: od_thread, side: od, spec: \"M24x1.5\", z_start: -1.5mm, z_end: -23mm, infeed: flank_29deg, first_pass: 0.28mm, min_pass: 0.06mm, spring_passes: 2, speed: 900 rpm, coolant: flood }
+  }
+  step \"Drill and Bore\" {
+    drill { tool: drill_14, depth: 89mm, peck: 6mm, speed: 1100 rpm, feed: 0.16 mm/rev, coolant: flood }
+    bore_rough { tool: bore_bar, profile: id_bore_prof, doc: 1.0mm, leave_dia: 0.3mm, speed: 140 m/min, feed: 0.16 mm/rev, coolant: flood }
+    bore_finish { tool: bore_bar, profile: id_bore_prof, speed: 170 m/min, feed: 0.09 mm/rev, coolant: flood }
+  }
+  step \"Part Off\" {
+    part_off { tool: cutoff, at_z: -85mm, to_dia: dia 12mm, back_chamfer: 0.5mm, slow_feed_below: dia 18mm, speed: 120 m/min, feed: 0.10 mm/rev, coolant: flood }
+  }
+}
+"
+    let parsed = clearnc_core.expander.parse_and_expand(src)
+    assert parsed.1.ok()
+    let .Some(prog) = parsed.0 else {
+        assert false
+        return clearnc_core.ir.MotionPlan {}
+    }
+    clearnc_core.compiler_lathe.compile_lathe(prog)
+}
+
+test "post syntec_22ta and fanuc_lathe emit CSS clamp, 2-line G74, G92/G76, SourceMap and 0 compliance issues" {
+    let plan = sample_drive_shaft_plan()
+    let res = try { post_lathe(plan, "syntec_22ta", .None, 1001)? } catch { LathePostError { .. } => { assert false; return } }
+    let nc = res.0
+    let sm = res.1
+
+    assert nc.contains("O1001")
+    assert nc.contains("G21 G40 G99 G18")
+    assert nc.contains("G50 S2500")
+    assert nc.contains("G96 S180 M03")
+    assert nc.contains("G74 R1.")
+    assert nc.contains("Q6000")
+    assert nc.contains("G92 X")
+    assert nc.contains("M30")
+    assert sm.entries.len() == 5
+    assert sm.step_for_gcode_line(sm.entries[0].gcode_start_line).is_some()
+    let issues = clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .SyntecTurn)
+    assert issues.is_empty()
+
+    // Fanuc G76 two-line threading override
+    let opts = clearnc_core.ir.LathePostOptions {
+        thread_cycle: .Some(.G76TwoLine),
+    }
+    let fres = try { post_lathe_with_options(plan, "fanuc_lathe", .None, 2001, opts)? } catch { LathePostError { .. } => { assert false; return } }
+    assert fres.0.contains("G76 P021060")
+    assert fres.0.contains("G76 X")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(fres.0, .FanucIso).is_empty()
+}
+
+test "post haas_st20 emits 1-line G74 Z.. K.., 5-digit O-number, G53 safe home, and no G187" {
+    let plan = sample_drive_shaft_plan()
+    let res = try { post_lathe(plan, "haas_st20", .None, 1)? } catch { LathePostError { .. } => { assert false; return } }
+    let nc = res.0
+    assert nc.contains("O00001")
+    assert nc.contains("G21 G18 G40 G80 G99")
+    assert nc.contains("G74 Z-89. K6.")
+    assert !nc.contains("G74 R1.")
+    assert nc.contains("G53 G00 X0.")
+    assert nc.contains("G53 G00 Z0.")
+    assert !nc.contains("G187")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .HaasNgc).is_empty()
+}
+
+test "post siemens_828d_lathe emits MPF header, DIAMON, LIMS=, CR=, G33, SUPA, and semicolon comments only" {
+    let plan = sample_drive_shaft_plan()
+    let res = try { post_lathe(plan, "siemens_828d_lathe", .None, 1)? } catch { LathePostError { .. } => { assert false; return } }
+    let nc = res.0
+    assert nc.starts_with("%_N_DRIVE_SHAFT_OP1_MPF")
+    assert nc.contains("G18 G40 G90 G71 G95 DIAMON")
+    assert nc.contains("LIMS=2500")
+    assert nc.contains("T1 D1")
+    assert nc.contains("CR=")
+    assert nc.contains("G33 Z-23. K1.5")
+    assert nc.contains("SUPA G00 X300. Z300. D0")
+    assert nc.contains("M30")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .Siemens840d).is_empty()
+}
+
+test "post okuma_lb3000_ex2 emits .MIN%, 6-digit T, G71 threading, M56/M55 tailstock, M02, and strictly NO M51" {
+    let plan = sample_drive_shaft_plan()
+    // Append a tailstock engage/retract to verify Okuma M56/M55
+    let ts_eng = clearnc_core.ir.Move {
+        kind: "tailstock",
+        step_index: 6,
+        step_title: "Tailstock",
+        op_kind: "tailstock",
+    }
+    ts_eng.meta.action = .Some("engage")
+    let ts_ret = clearnc_core.ir.Move {
+        kind: "tailstock",
+        step_index: 6,
+        step_title: "Tailstock",
+        op_kind: "tailstock",
+    }
+    ts_ret.meta.action = .Some("retract")
+    plan.setups[0].moves.push(ts_eng)
+    plan.setups[0].moves.push(ts_ret)
+
+    let res = try { post_lathe(plan, "okuma_lb3000_ex2", .None, 1)? } catch { LathePostError { .. } => { assert false; return } }
+    let nc = res.0
+    assert nc.starts_with("$$DRIVE_SHAFT_OP1.MIN%")
+    assert nc.contains("G140")
+    assert nc.contains("T010101")
+    assert nc.contains("G71 X")
+    assert nc.contains("M32 M73")
+    assert nc.contains("M56 (TAILSTOCK ENGAGE)")
+    assert nc.contains("M55 (TAILSTOCK RETRACT)")
+    assert nc.contains("M02")
+    assert !nc.contains("M51")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .OkumaOsp).is_empty()
+}
+
+test "canned cycles G70, G71, G72, G75 and sealed UnverifiedPlan -> VerifiedGCode pipeline" {
+    let m_g71 = clearnc_core.ir.Move { kind: "cycle_turn_rough", feed: .Some(0.25), feed_mode: .Some("mm_rev"), step_index: 1, step_title: "Rough", op_kind: "turn_rough" }
+    m_g71.meta.extra_num.insert("doc_mm", 2.0)
+    m_g71.meta.extra_num.insert("retract_mm", 1.0)
+    m_g71.meta.extra_num.insert("p_block", 100.0)
+    m_g71.meta.extra_num.insert("q_block", 200.0)
+    let m_g72 = clearnc_core.ir.Move { kind: "cycle_face_rough", feed: .Some(0.20), feed_mode: .Some("mm_rev"), step_index: 2, step_title: "Face", op_kind: "face" }
+    let m_g70 = clearnc_core.ir.Move { kind: "cycle_finish", feed: .Some(0.10), feed_mode: .Some("mm_rev"), step_index: 3, step_title: "Finish", op_kind: "turn_finish" }
+    let m_g75 = clearnc_core.ir.Move { kind: "cycle_groove_peck", dia: .Some(20.0), z: .Some(-30.0), feed: .Some(0.08), feed_mode: .Some("mm_rev"), step_index: 4, step_title: "Groove", op_kind: "groove" }
+    m_g75.meta.peck_mm = .Some(1.5)
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Canned_Cycles_Test",
+        flavor: "lathe",
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Op 1",
+                work_offset: "G54",
+                moves: [m_g71, m_g72, m_g70, m_g75],
+            },
+        ],
+    }
+    let unverified = clearnc_core.ir.UnverifiedPlan.wrap(move plan)
+    let plan_copy = unverified.plan_view().to_owned()
+    let res = try {
+        post_lathe(plan_copy, "fanuc_lathe", .None, 3001)?
+    } catch {
+        LathePostError { .. } => {
+            clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+            assert false
+            return
+        }
+    }
+    let nc = res.0
+    assert nc.contains("G71 U2. R1.")
+    assert nc.contains("G71 P100 Q200")
+    assert nc.contains("G72 W1. R1.")
+    assert nc.contains("G70 P100 Q200")
+    assert nc.contains("G75 R1.")
+    assert nc.contains("G75 X20. Z-30. P1500 Q2000 F0.08")
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let verified = try {
+        clearnc_core.ir.UnverifiedPlan.into_verified(move unverified, "fanuc_lathe", nc, move res.1, move report)?
+    } catch {
+        clearnc_core.ir.VerificationFailed { .. } => { assert false; return }
+    }
+    assert verified.controller() == "fanuc_lathe"
+    assert verified.gcode().contains("G75 X20.")
+}

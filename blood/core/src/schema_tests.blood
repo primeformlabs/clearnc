@@ -1,0 +1,124 @@
+/// Tests for `clearnc_core.schema` (canonical JSON schema across all flavors, ops, blocks, and 59 machines).
+namespace clearnc_core.schema
+
+test "schema covers all lathe ops, mill3 ops, mill_turn ops, and core blocks" {
+    let schema = build_schema()
+    assert schema.spec_version == "v1"
+    assert schema.flavors.len() == 4
+    assert schema.units.len() == 10
+    assert schema.transforms.len() == 6
+
+    let lathe_ops: Set<str> = Set.new()
+    let mill3_ops: Set<str> = Set.new()
+    let has_part_transfer = false
+    for entry in schema.operations {
+        if entry.flavor == "lathe" {
+            let _ = lathe_ops.insert(entry.name.clone())
+        } else if entry.flavor == "mill_3axis" {
+            let _ = mill3_ops.insert(entry.name.clone())
+        } else if entry.flavor == "mill_turn" && entry.name == "part_transfer" {
+            has_part_transfer = true
+        }
+    }
+    for name in LATHE_OP_NAMES {
+        assert lathe_ops.contains(name)
+    }
+    for name in MILL3_OP_NAMES {
+        assert mill3_ops.contains(name)
+    }
+    assert has_part_transfer
+
+    let block_set: Set<str> = Set.new()
+    for blk in schema.blocks {
+        let _ = block_set.insert(blk.name.clone())
+    }
+    for name in BLOCK_NAMES {
+        assert block_set.contains(name)
+    }
+
+    // Verify every operation and block has non-empty metadata & params
+    for entry in schema.operations {
+        assert !entry.summary.is_empty()
+        assert !entry.category.is_empty()
+        assert !entry.params.is_empty()
+        for param in entry.params {
+            assert !param.name.is_empty()
+            assert !param.unit_type.is_empty()
+            assert !param.placeholder.is_empty()
+            assert !param.description.is_empty()
+        }
+    }
+    for blk in schema.blocks {
+        assert !blk.summary.is_empty()
+        assert !blk.category.is_empty()
+        assert !blk.params.is_empty()
+    }
+}
+
+test "schema includes all 59 controllers, trunnion_ab, coolant air/mist, and serializes cleanly to JSON" {
+    let schema = build_schema()
+    assert schema.machines.len() == 59
+
+    let .Some(m3_ctrls) = schema.controllers.get_view("mill_3axis") else {
+        assert false
+        return
+    }
+    let .Some(m5_ctrls) = schema.controllers.get_view("mill_5axis") else {
+        assert false
+        return
+    }
+    let .Some(lt_ctrls) = schema.controllers.get_view("lathe") else {
+        assert false
+        return
+    }
+    let .Some(mt_ctrls) = schema.controllers.get_view("mill_turn") else {
+        assert false
+        return
+    }
+    assert m3_ctrls.len() == 26
+    assert m5_ctrls.len() == 18
+    assert lt_ctrls.len() == 12
+    assert mt_ctrls.len() == 3
+
+    // Verify trunnion_ab in machine block kinematics choices
+    let has_trunnion_ab = false
+    for blk in schema.blocks {
+        if blk.name == "machine" {
+            for param in blk.params {
+                if param.name == "kinematics" && param.choices.contains("trunnion_ab") {
+                    has_trunnion_ab = true
+                }
+            }
+        }
+    }
+    assert has_trunnion_ab
+
+    // Verify coolant choices include both air and mist
+    let has_coolant_air_mist = false
+    for entry in schema.operations {
+        if entry.name == "pocket" {
+            for param in entry.params {
+                if param.name == "coolant"
+                    && param.choices.contains("air")
+                    && param.choices.contains("mist")
+                {
+                    has_coolant_air_mist = true
+                }
+            }
+        }
+    }
+    assert has_coolant_air_mist
+
+    // Verify JSON serialization round-trip
+    let json_text = schema_to_json(schema)
+    assert json_text.contains("\"spec_version\": \"v1\"")
+    assert json_text.contains("\"haas_vf_tr160_2\"")
+    assert json_text.contains("\"trunnion_ab\"")
+    assert json_text.contains("\"air\"")
+    assert json_text.contains("\"mist\"")
+
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let reg_schema = build_schema_with_registry()
+        assert reg_schema.machines.len() == 59
+    }
+}

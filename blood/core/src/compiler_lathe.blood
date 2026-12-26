@@ -1,0 +1,2899 @@
+/// 2-Axis CNC Lathe CAM compiler: lowers validated `ExpandedProgram` into a
+/// controller-neutral `MotionPlan` (and sealed linear `UnverifiedPlan`).
+///
+/// Supports:
+/// - Non-monotonic & undercut OD/ID profiles (multi-interval scanline roughing + exact arc sampling)
+/// - Tool-nose radius `G40` imaginary-tip compensation (`lathe_path` corner rolling + ISO tips 1..8)
+///   and opt-in controller TNRC (`G41`/`G42`/`G40`)
+/// - Multi-pass threading (`G92`, `G76` 1-line & 2-line, Okuma `G71`, Siemens `G33`) for OD & ID
+/// - Wide groove plunge-and-turn roughing + profile-following rough cleanup passes (`lathe_opt`)
+/// - `face`, `turn_rough`, `turn_finish`, `bore_rough`, `bore_finish`, `groove`, `thread`,
+///   `center_drill`, `drill`, `ream`, `tap`, `knurl`, `corner_break`, `part_off`, `tailstock`,
+///   `bar_stop`, `bar_pull`, `locate_datum`, `check_tool`, `dwell`, and `raw_toolpath`.
+namespace clearnc_core.compiler_lathe
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn cmp_f64_desc(a: f64, b: f64) -> Ordering {
+    if b < a {
+        .Less
+    } else if b > a {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn fmt_f64_csv(vals: [f64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 8)
+    for i in 0..vals.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        b.push_str(std.text.fmt_f64_fixed_ties_even(vals[i], 3))
+    }
+    b.to_str() ?? ""
+}
+
+priv fn vec_contains_str(xs: [str], target: str) -> bool {
+    for x in xs {
+        if x == target { return true }
+    }
+    false
+}
+
+priv fn q_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, default: f64) -> f64 {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            return q.value
+        }
+    }
+    default
+}
+
+priv fn q_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            return .Some(q.value)
+        }
+    }
+    .None
+}
+
+priv fn str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn bool_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn get_tool_fields(
+    prog: clearnc_core.ir.ExpandedProgram,
+    name: str,
+) -> Map<str, clearnc_core.ir.EvalVal> {
+    if prog.tools.get_view(name) is .Some(td) {
+        return td.fields.clone()
+    }
+    Map.new()
+}
+
+// ============================================================================
+// ISO Tip Quadrants, Nose Compensation & Referencing Helpers
+// ============================================================================
+
+/// ISO/Fanuc lathe imaginary tool-tip quadrant vector `(dr, dz)` in `(radius, Z)` coordinates.
+pub fn tip_vector(direction: i64) -> Option<(i64, i64)> {
+    match direction {
+        1 => .Some((1, 1)),
+        2 => .Some((1, -1)),
+        3 => .Some((-1, -1)),
+        4 => .Some((-1, 1)),
+        5 => .Some((0, 1)),
+        6 => .Some((1, 0)),
+        7 => .Some((0, -1)),
+        8 => .Some((-1, 0)),
+        _ => .None,
+    }
+}
+
+/// Default ISO tip quadrant for a turning tool given effective hand and ID/OD side.
+pub fn default_tip_direction(hand: clearnc_core.turning_geom.TurningHand, is_id: bool) -> i64 {
+    match (is_id, hand) {
+        (false, .Right) => 3,
+        (false, .Left) => 4,
+        (false, .Neutral) => 8,
+        (true, .Right) => 2,
+        (true, .Left) => 1,
+        (true, .Neutral) => 6,
+    }
+}
+
+/// Controller TNRC G-code (`G41`/`G42`) for an ISO tip quadrant and cut direction.
+priv fn tnrc_code_for_tip(tip_dir: i64, is_id: bool, reversed: bool) -> str {
+    match (is_id, tip_dir) {
+        (false, 3) => "G42",
+        (false, 4) => "G41",
+        (true, 2) => "G41",
+        (true, 1) => "G42",
+        (false, _) => if reversed { "G41" } else { "G42" },
+        (true, _) => if reversed { "G42" } else { "G41" },
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct NoseComp {
+    nose_rad: f64,
+    tip_dir: i64,
+    dr: f64,
+    dz: f64,
+    shift_from_centre: bool,
+}
+
+priv fn nose_comp_from_tool(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    side: str,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> Option<NoseComp> {
+    let nose_rad = q_or(tool, "nose_rad", 0.0)
+    if nose_rad <= 1e-6 {
+        return .None
+    }
+    let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tool, turret, default_mounting)
+    let explicit_comp = bool_opt(tool, "nose_comp") ?? false
+    let ref_pt = str_opt(tool, "reference_point") ?? ""
+    let has_tip_dir = q_opt(tool, "tip_direction").is_some()
+    let auto_non_right_id = side == "id" && !(hand is .Right)
+    if !explicit_comp && ref_pt != "nose_centre" && !has_tip_dir && !auto_non_right_id {
+        return .None
+    }
+    let tip_dir = match q_opt(tool, "tip_direction") {
+        .Some(v) => v.round().to_i64(),
+        .None => default_tip_direction(hand, side == "id"),
+    }
+    let .Some(tv) = tip_vector(tip_dir) else { return .None }
+    .Some(NoseComp {
+        nose_rad,
+        tip_dir,
+        dr: tv.0.to_f64(),
+        dz: tv.1.to_f64(),
+        shift_from_centre: ref_pt == "nose_centre",
+    })
+}
+
+priv fn apply_comp(
+    comp: Option<NoseComp>,
+    dia: f64,
+    z: f64,
+    normal_rz: Option<(f64, f64)>,
+) -> (f64, f64) {
+    let .Some(c) = comp else { return (dia, z) }
+    let r = dia / 2.0
+    if c.shift_from_centre {
+        let nr = r + c.nose_rad * c.dr
+        let nz = z + c.nose_rad * c.dz
+        return (nr * 2.0, nz)
+    }
+    if normal_rz is .Some(n) {
+        let r_comp = r + c.nose_rad * (n.0 + c.dr)
+        let z_comp = z + c.nose_rad * (n.1 + c.dz)
+        return (r_comp * 2.0, z_comp)
+    }
+    (dia, z)
+}
+
+priv fn parse_tool_hand(tool: Map<str, clearnc_core.ir.EvalVal>) -> clearnc_core.turning_geom.TurningHand {
+    match str_opt(tool, "hand") {
+        .Some(h) => try {
+            clearnc_core.turning_geom.TurningHand.parse(h)?
+        } catch {
+            clearnc_core.turning_geom.TurningGeomError { .. } => .Right
+        },
+        .None => .Right,
+    }
+}
+
+priv fn build_turning_envelope_on(
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    is_id: bool,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+) -> Option<clearnc_core.turning_geom.TurningToolEnvelope> {
+    let insert_code = str_opt(tool, "insert")
+    let eff_hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tool, turret, default_mounting)
+    let approach_deg = q_opt(tool, "approach")
+    let nose_r = q_or(tool, "nose_rad", 0.0).max(0.0)
+    try {
+        .Some(clearnc_core.turning_geom.TurningToolEnvelope.from_tool_params(
+            insert_code,
+            .Some(eff_hand.as_str()),
+            approach_deg,
+            nose_r,
+            is_id,
+        )?)
+    } catch {
+        clearnc_core.turning_geom.TurningGeomError { .. } => .None
+    }
+}
+
+priv fn is_udrill_type(tt: str) -> bool {
+    let l = ascii_lower_str(tt)
+    l == "u_drill" || l == "indexable_drill" || l == "insert_drill"
+}
+
+priv fn tool_is_udrill(tool: Map<str, clearnc_core.ir.EvalVal>) -> bool {
+    match str_opt(tool, "type") {
+        .Some(t) => is_udrill_type(t),
+        .None => false,
+    }
+}
+
+priv fn is_back_datum_setup(setup: clearnc_core.ir.ExpandedSetup) -> bool {
+    match str_opt(setup.datum, "z_zero") {
+        .Some(s) => {
+            let l = ascii_lower_str(s)
+            l == "chuck_face" || l == "jaw_face" || l == "back_face" || l == "part_back"
+        }
+        .None => false,
+    }
+}
+
+priv fn z_zero_header_label(setup: clearnc_core.ir.ExpandedSetup) -> str {
+    match str_opt(setup.datum, "z_zero") {
+        .Some(s) => {
+            let l = ascii_lower_str(s)
+            if l == "chuck_face" || l == "jaw_face" {
+                "CHUCK JAW FACE (Z=0 AT JAWS)"
+            } else if l == "back_face" || l == "part_back" {
+                "PART BACK FACE (Z=0 AT BACK)"
+            } else {
+                "FINISHED FRONT FACE (Z=0 AT FRONT)"
+            }
+        }
+        .None => "FINISHED FRONT FACE (Z=0 AT FRONT)",
+    }
+}
+
+priv fn lathe_front_face_z(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> f64 {
+    if is_back_datum_setup(setup) {
+        if q_opt(setup.datum, "part_length") is .Some(pl) {
+            return pl
+        }
+        if q_opt(prog.stock, "length") is .Some(sl) {
+            return sl
+        }
+        if q_opt(prog.stock, "stick_out") is .Some(so) {
+            return so
+        }
+    }
+    0.0
+}
+
+priv fn lathe_setup_flipped(setup: clearnc_core.ir.ExpandedSetup) -> bool {
+    if bool_opt(setup.workholding, "flipped") is .Some(b) {
+        return b
+    }
+    match str_opt(setup.workholding, "orientation") {
+        .Some(s) => ascii_lower_str(s) == "flipped",
+        .None => false,
+    }
+}
+
+priv fn lathe_setup_face_allowance(setup: clearnc_core.ir.ExpandedSetup) -> f64 {
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "face" {
+                let fz = q_or(op.fields, "from_z", 0.0)
+                let tz = q_or(op.fields, "to_z", 0.0)
+                return (fz - tz).abs()
+            }
+        }
+    }
+    0.0
+}
+
+priv fn resolve_workpiece_mode(setup: clearnc_core.ir.ExpandedSetup) -> str {
+    match str_opt(setup.workholding, "workpiece") {
+        .Some(s) => ascii_lower_str(s),
+        .None => "stock",
+    }
+}
+
+priv fn resolve_comp_mode(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> str {
+    if str_opt(op.fields, "comp_mode") is .Some(s) {
+        return ascii_lower_str(s)
+    }
+    if str_opt(tool, "comp_mode") is .Some(s) {
+        return ascii_lower_str(s)
+    }
+    "cam"
+}
+
+priv fn resolve_ref_edge(tool: Map<str, clearnc_core.ir.EvalVal>) -> str {
+    match str_opt(tool, "ref_edge") {
+        .Some(s) => ascii_lower_str(s),
+        .None => "front",
+    }
+}
+
+priv fn ref_edge_blade_z_shift(ref_edge: str, blade_w: f64) -> f64 {
+    match ref_edge {
+        "back" | "rear" | "left" => -blade_w,
+        "center" | "centre" => -0.5 * blade_w,
+        _ => 0.0,
+    }
+}
+
+priv fn ref_edge_header_label(ref_edge: str) -> str {
+    match ref_edge {
+        "back" | "rear" | "left" => "BACK EDGE",
+        "center" | "centre" => "CENTER",
+        _ => "FRONT EDGE",
+    }
+}
+
+priv fn resolve_explicit_depth_ref(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> Option<str> {
+    if str_opt(op.fields, "depth_ref") is .Some(s) {
+        return .Some(ascii_lower_str(s))
+    }
+    if str_opt(tool, "depth_ref") is .Some(s) {
+        return .Some(ascii_lower_str(s))
+    }
+    .None
+}
+
+priv fn program_uses_lathe_referencing(prog: clearnc_core.ir.ExpandedProgram) -> bool {
+    for setup in prog.setups {
+        if is_back_datum_setup(setup) || resolve_workpiece_mode(setup) == "remaining_stock" {
+            return true
+        }
+        for st in setup.steps {
+            for op in st.ops {
+                if op.kind == "locate_datum" || op.kind == "bar_stop" || op.kind == "bar_pull" {
+                    return true
+                }
+                if str_opt(op.fields, "comp_mode") is .Some(cm) && ascii_lower_str(cm) == "controller" {
+                    return true
+                }
+                if str_opt(op.fields, "depth_ref").is_some() {
+                    return true
+                }
+            }
+        }
+    }
+    let found_tool_ref = false
+    prog.tools.for_each { _, td =>
+        if td.fields.contains("comp_mode") || td.fields.contains("ref_edge") || td.fields.contains("depth_ref") {
+            found_tool_ref = true
+        }
+    }
+    found_tool_ref
+}
+
+/// Expand corner `chamfer` and `fillet` modifiers into explicit profile segments.
+priv fn with_explicit_corners(prof: clearnc_core.ir.EvaluatedProfile) -> clearnc_core.ir.EvaluatedProfile {
+    let has_blend = for s in prof.segments {
+        if s.chamfer_mm is .Some(c) && c > 1e-9 { break true }
+        if s.fillet_mm is .Some(f) && f > 1e-9 { break true }
+    } else {
+        false
+    }
+    if !has_blend {
+        return prof.clone()
+    }
+    let segs = clearnc_core.lathe_path.explicit(prof)
+    if segs.is_empty() {
+        return prof.clone()
+    }
+    let out: Vec<clearnc_core.ir.EvaluatedProfileSeg> = Vec.with_capacity(segs.len() + 1)
+    let first = segs[0]
+    out.push(clearnc_core.ir.EvaluatedProfileSeg {
+        kind: prof.segments[0].kind.clone(),
+        dia_mm: first.a.r * 2.0,
+        z_mm: first.a.z,
+        radius_mm: prof.segments[0].radius_mm,
+        chamfer_mm: .None,
+        fillet_mm: .None,
+        direction: prof.segments[0].direction.clone(),
+    })
+    for s in segs {
+        let kind: str = if s.arc.is_some() { "arc" } else { "line" }
+        let radius_mm: Option<f64> = match s.arc {
+            .Some(a) => .Some(a.radius),
+            .None => .None,
+        }
+        let direction: Option<str> = match s.arc {
+            .Some(a) => .Some(if a.cw { "cw" } else { "ccw" }),
+            .None => .None,
+        }
+        out.push(clearnc_core.ir.EvaluatedProfileSeg {
+            kind,
+            dia_mm: s.b.r * 2.0,
+            z_mm: s.b.z,
+            radius_mm,
+            chamfer_mm: .None,
+            fillet_mm: .None,
+            direction,
+        })
+    }
+    clearnc_core.ir.EvaluatedProfile {
+        name: prof.name.clone(),
+        side: prof.side.clone(),
+        segments: out,
+        span: prof.span,
+    }
+}
+
+/// Compute exact corner-rolled nose-radius compensated OD finish path for `right` (Tip 3),
+/// `left` (Tip 4), and `neutral` (Tip 8).
+pub fn compensated_od_finish_path(
+    prof: clearnc_core.ir.EvaluatedProfile,
+    nose_r: f64,
+    hand: clearnc_core.turning_geom.TurningHand,
+) -> Option<(clearnc_core.lathe_path.P, Vec<clearnc_core.lathe_path.Move2>)> {
+    let segs = clearnc_core.lathe_path.explicit(prof)
+    if segs.is_empty() {
+        return .None
+    }
+    let reversed = segs[0].a.z < segs[segs.len() - 1].b.z - 1e-6
+    if hand is .Right && !reversed {
+        return match clearnc_core.lathe_path.nose_compensated(segs.view_of(), nose_r) {
+            .Some(res) => .Some(res),
+            .None => clearnc_core.lathe_path.nose_compensated(segs.view_of(), 0.0),
+        }
+    }
+
+    let work_segs: Vec<clearnc_core.lathe_path.Seg> = if reversed {
+        let rev: Vec<clearnc_core.lathe_path.Seg> = Vec.with_capacity(segs.len())
+        let idx = segs.len()
+        while idx > 0 {
+            idx -= 1
+            let s = segs[idx]
+            let na: Option<clearnc_core.lathe_path.SegArc> = match s.arc {
+                .Some(a) => .Some(clearnc_core.lathe_path.SegArc { center: a.center, radius: a.radius, cw: !a.cw }),
+                .None => .None,
+            }
+            rev.push(clearnc_core.lathe_path.Seg { a: s.b, b: s.a, arc: na })
+        }
+        rev
+    } else {
+        segs
+    }
+
+    let start = clearnc_core.lathe_path.P {}
+    let path_moves: Vec<clearnc_core.lathe_path.Move2> = []
+    let used_nose_r = nose_r
+    match clearnc_core.lathe_path.nose_compensated(work_segs.view_of(), nose_r) {
+        .Some(res) => { start = res.0; path_moves = res.1 }
+        .None => match clearnc_core.lathe_path.nose_compensated(work_segs.view_of(), 0.0) {
+            .Some(res) => { start = res.0; path_moves = res.1; used_nose_r = 0.0 }
+            .None => return .None,
+        },
+    }
+
+    let z_shift = if used_nose_r > 1e-9 {
+        match hand {
+            .Right => 0.0,
+            .Left => 2.0 * used_nose_r,
+            .Neutral => used_nose_r,
+        }
+    } else {
+        0.0
+    }
+    if z_shift.abs() > 1e-9 {
+        start.z += z_shift
+        for pm in mut path_moves {
+            pm.to.z += z_shift
+        }
+    }
+
+    if reversed && !path_moves.is_empty() {
+        let pts: Vec<clearnc_core.lathe_path.P> = Vec.with_capacity(path_moves.len() + 1)
+        pts.push(start)
+        for pm in path_moves {
+            pts.push(pm.to)
+        }
+        let rev_start = pts[pts.len() - 1]
+        let rev_moves: Vec<clearnc_core.lathe_path.Move2> = Vec.with_capacity(path_moves.len())
+        let idx = path_moves.len()
+        while idx > 0 {
+            idx -= 1
+            let ma: Option<clearnc_core.lathe_path.MoveArc> = match path_moves[idx].arc {
+                .Some(a) => .Some(clearnc_core.lathe_path.MoveArc { radius: a.radius, cw: !a.cw }),
+                .None => .None,
+            }
+            rev_moves.push(clearnc_core.lathe_path.Move2 { to: pts[idx], arc: ma })
+        }
+        .Some((rev_start, rev_moves))
+    } else {
+        .Some((start, path_moves))
+    }
+}
+
+priv fn compute_profile_normals(prof: clearnc_core.ir.EvaluatedProfile, is_od: bool) -> Vec<(f64, f64)> {
+    let n = prof.segments.len()
+    if n == 0 {
+        return []
+    }
+    let net_dz = prof.segments[n - 1].z_mm - prof.segments[0].z_mm
+    let dir_flip = if net_dz > 1e-6 { -1.0 } else { 1.0 }
+    let seg_n: Vec<(f64, f64)> = Vec.with_capacity(if n > 0 { n - 1 } else { 0 })
+    if n >= 2 {
+        for i in 0..(n - 1) {
+            let dr = (prof.segments[i + 1].dia_mm - prof.segments[i].dia_mm) / 2.0
+            let dz = prof.segments[i + 1].z_mm - prof.segments[i].z_mm
+            let len = (dr * dr + dz * dz).sqrt()
+            if len < 1e-6 {
+                seg_n.push(if is_od { (1.0, 0.0) } else { (-1.0, 0.0) })
+            } else {
+                let nr = (-dz / len) * dir_flip
+                let nz = (dr / len) * dir_flip
+                if !is_od {
+                    nr = -nr
+                    nz = -nz
+                }
+                seg_n.push((nr, nz))
+            }
+        }
+    }
+    let fallback: (f64, f64) = if is_od { (1.0, 0.0) } else { (-1.0, 0.0) }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        if i == 0 {
+            out.push(if seg_n.len() > 0 { seg_n[0] } else { fallback })
+        } else if i == n - 1 {
+            out.push(if seg_n.len() > 0 { seg_n[seg_n.len() - 1] } else { fallback })
+        } else {
+            let a = seg_n[i - 1]
+            let b = seg_n[i]
+            let sx = a.0 + b.0
+            let sz = a.1 + b.1
+            let dot = a.0 * b.0 + a.1 * b.1
+            if (1.0 + dot).abs() > 1e-4 {
+                out.push((sx / (1.0 + dot), sz / (1.0 + dot)))
+            } else {
+                out.push(b)
+            }
+        }
+    }
+    out
+}
+
+priv fn sample_profile_polyline(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, f64)> {
+    let e = clearnc_core.lathe_path.explicit(prof)
+    let poly = clearnc_core.lathe_path.polyline(e.view_of())
+    if poly.len() >= 2 {
+        let out: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+        for p in poly {
+            out.push((p.z, p.r * 2.0))
+        }
+        return out
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(prof.segments.len())
+    for s in prof.segments {
+        out.push((s.z_mm, s.dia_mm))
+    }
+    out
+}
+
+priv fn eval_polyline_dia_at_z(sampled: [(f64, f64)], z: f64, take_max: bool) -> f64 {
+    if sampled.len() < 2 {
+        return if sampled.len() > 0 { sampled[sampled.len() - 1].1 } else { 0.0 }
+    }
+    let best: Option<f64> = .None
+    for i in 0..(sampled.len() - 1) {
+        let z0 = sampled[i].0
+        let d0 = sampled[i].1
+        let z1 = sampled[i + 1].0
+        let d1 = sampled[i + 1].1
+        let lo = z0.min(z1)
+        let hi = z0.max(z1)
+        if z >= lo - 1e-6 && z <= hi + 1e-6 {
+            let d = if (z1 - z0).abs() > 1e-6 {
+                let t = ((z - z0) / (z1 - z0)).clamp(0.0, 1.0)
+                d0 + t * (d1 - d0)
+            } else if take_max {
+                d0.max(d1)
+            } else {
+                d0.min(d1)
+            }
+            best = match best {
+                .None => .Some(d),
+                .Some(b) => .Some(if take_max { b.max(d) } else { b.min(d) }),
+            }
+        }
+    }
+    best ?? sampled[sampled.len() - 1].1
+}
+
+priv fn od_dia_at_z(
+    prof_opt: Option<clearnc_core.ir.EvaluatedProfile>,
+    z_opt: Option<f64>,
+    stock_dia: f64,
+) -> f64 {
+    let .Some(prof) = prof_opt else { return stock_dia }
+    let .Some(z) = z_opt else { return stock_dia }
+    let sampled = sample_profile_polyline(prof)
+    if sampled.len() < 2 {
+        return stock_dia
+    }
+    let d = eval_polyline_dia_at_z(sampled.view_of(), z, true)
+    if d > 1e-3 { d } else { stock_dia }
+}
+
+priv fn profile_finish_min_z(
+    setup: clearnc_core.ir.ExpandedSetup,
+    prog: clearnc_core.ir.ExpandedProgram,
+    profile_name: str,
+    prof: clearnc_core.ir.EvaluatedProfile,
+) -> Option<f64> {
+    let min_z: Option<f64> = .None
+    let layout = clearnc_core.turning_geom.resolve_lathe_machine_layout(prog.machine, .None)
+    let turret = layout.1
+    let default_mounting = layout.2
+    for st in setup.steps {
+        for op in st.ops {
+            if op.kind == "turn_finish" {
+                if str_opt(op.fields, "profile") is .Some(pn) && pn == profile_name {
+                    let tname = str_opt(op.fields, "tool") ?? ""
+                    let tf = get_tool_fields(prog, tname)
+                    let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tf, turret, default_mounting)
+                    let std_tip = default_tip_direction(hand, false)
+                    let comp = nose_comp_from_tool(tf, "od", turret, default_mounting)
+                    let use_custom = match comp {
+                        .Some(c) => c.shift_from_centre || c.tip_dir != std_tip,
+                        .None => false,
+                    }
+                    if use_custom {
+                        let seg_normals = compute_profile_normals(prof, true)
+                        for idx in 0..prof.segments.len() {
+                            let n_opt: Option<(f64, f64)> = if idx < seg_normals.len() { .Some(seg_normals[idx]) } else { .None }
+                            let pt = apply_comp(comp, prof.segments[idx].dia_mm, prof.segments[idx].z_mm, n_opt)
+                            min_z = match min_z {
+                                .Some(cur) => .Some(cur.min(pt.1)),
+                                .None => .Some(pt.1),
+                            }
+                        }
+                    } else {
+                        let nose_r = q_or(tf, "nose_rad", 0.0)
+                        if compensated_od_finish_path(prof, nose_r, hand) is .Some(res) {
+                            let sz = res.0.z
+                            min_z = match min_z {
+                                .Some(cur) => .Some(cur.min(sz)),
+                                .None => .Some(sz),
+                            }
+                            for pm in res.1 {
+                                min_z = match min_z {
+                                    .Some(cur) => .Some(cur.min(pm.to.z)),
+                                    .None => .Some(pm.to.z),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    min_z
+}
+
+priv fn dedup_sorted_f64(move xs: Vec<f64>, tol: f64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len())
+    for v in xs {
+        if out.is_empty() || (out[out.len() - 1] - v).abs() >= tol {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Compute exact cutting Z intervals `(z_right, z_left)` respecting physical insert trailing-edge
+/// clearance from `TurningToolEnvelope` on behind-flange valleys.
+priv fn od_rough_z_intervals_with_tool(
+    sampled: [(f64, f64)],
+    target_dia: f64,
+    leave_z: f64,
+    z_back_clear: f64,
+    nose_r: f64,
+    tool_env: Option<clearnc_core.turning_geom.TurningToolEnvelope>,
+) -> Vec<(f64, f64)> {
+    if sampled.len() < 2 {
+        return []
+    }
+    let z_max: f64 = std.f64.NEG_INFINITY
+    let z_min: f64 = std.f64.INFINITY
+    for pt in sampled {
+        z_max = z_max.max(pt.0)
+        z_min = z_min.min(pt.0)
+    }
+    if z_max <= z_min + 1e-6 {
+        return []
+    }
+
+    let crit_z: Vec<f64> = Vec.with_capacity(sampled.len() * 2)
+    for pt in sampled {
+        crit_z.push(pt.0)
+    }
+    for i in 0..(sampled.len() - 1) {
+        let z0 = sampled[i].0
+        let d0 = sampled[i].1
+        let z1 = sampled[i + 1].0
+        let d1 = sampled[i + 1].1
+        if (z1 - z0).abs() > 1e-6 && (d1 - d0).abs() > 1e-6 {
+            let t = (target_dia - d0) / (d1 - d0)
+            if t > 1e-5 && t < 1.0 - 1e-5 {
+                crit_z.push(z0 + t * (z1 - z0))
+            }
+        }
+    }
+    crit_z.sort_by { a, b => cmp_f64_desc(a, b) }
+    let crit_clean = dedup_sorted_f64(move crit_z, 1e-5)
+
+    let raw: Vec<(f64, f64)> = []
+    if crit_clean.len() >= 2 {
+        for i in 0..(crit_clean.len() - 1) {
+            let z_hi = crit_clean[i]
+            let z_lo = crit_clean[i + 1]
+            if z_hi <= z_lo + 1e-5 {
+                continue
+            }
+            let mid_z = 0.5 * (z_hi + z_lo)
+            let prof_d = eval_polyline_dia_at_z(sampled, mid_z, true)
+            if prof_d <= target_dia + 1e-5 {
+                if raw.len() > 0 && (raw[raw.len() - 1].1 - z_hi).abs() < 1e-4 {
+                    raw[raw.len() - 1].1 = z_lo
+                } else {
+                    raw.push((z_hi, z_lo))
+                }
+            }
+        }
+    }
+
+    let back_is_open = eval_polyline_dia_at_z(sampled, z_min, true) <= target_dia + 1e-5
+    let intervals: Vec<(f64, f64)> = Vec.with_capacity(raw.len())
+    for pair in raw {
+        let zr_raw = pair.0
+        let zl_raw = pair.1
+        let open_front = (zr_raw - z_max).abs() < 1e-3
+        let open_back = (zl_raw - z_min).abs() < 1e-3 && back_is_open
+        let zr = if open_front {
+            zr_raw
+        } else {
+            let z_start = zr_raw - leave_z - 2.0 * nose_r
+            if tool_env is .Some(env) {
+                if !(env.hand is .Left) {
+                    let max_z_protrusion = if env.insert.is_round {
+                        let ins_r = (env.edge_len_mm * 0.5).max(env.nose_rad_mm).max(0.5)
+                        if env.hand is .Neutral { ins_r } else { 2.0 * ins_r }
+                    } else {
+                        let kr_p = deg_to_rad(env.trailing_clearance_deg.clamp(1.0, 89.0))
+                        let nose_z = if env.hand is .Neutral {
+                            env.nose_rad_mm * kr_p.sin()
+                        } else {
+                            env.nose_rad_mm * (1.0 + kr_p.sin())
+                        }
+                        (nose_z + env.edge_len_mm * kr_p.cos()).max(2.0 * env.nose_rad_mm)
+                    }
+                    for pt in sampled {
+                        let zk = pt.0
+                        let dk = pt.1
+                        if zk >= zr_raw - 1e-3 && dk > target_dia + 1e-3 {
+                            let dr_k = (dk - target_dia) * 0.5
+                            let base_sb = env.roughing_trailing_clearance_z(dr_k)
+                            let setback = if env.insert.is_round {
+                                base_sb.max(max_z_protrusion).min(max_z_protrusion + 0.15)
+                            } else {
+                                base_sb.min(max_z_protrusion + 0.15)
+                            }
+                            z_start = z_start.min(zk - leave_z - setback)
+                        }
+                    }
+                }
+            }
+            z_start
+        }
+        let zl = if open_back {
+            z_back_clear.min(zl_raw)
+        } else {
+            zl_raw + leave_z
+        }
+        if zr > zl + 0.05 {
+            intervals.push((zr, zl))
+        }
+    }
+    intervals
+}
+
+priv fn id_rough_z_intervals(sampled: [(f64, f64)], target_dia: f64, leave_z: f64) -> Vec<(f64, f64)> {
+    if sampled.len() < 2 {
+        return []
+    }
+    let z_max: f64 = std.f64.NEG_INFINITY
+    let z_min: f64 = std.f64.INFINITY
+    for pt in sampled {
+        z_max = z_max.max(pt.0)
+        z_min = z_min.min(pt.0)
+    }
+    if z_max <= z_min + 1e-6 {
+        return []
+    }
+    let st_raw = ((z_max - z_min) / 0.25).ceil().to_u64()
+    let steps = if st_raw < 16 { 16 } else if st_raw > 800 { 800 } else { st_raw }
+    let dz = (z_max - z_min) / steps.to_f64()
+    let intervals: Vec<(f64, f64)> = []
+    let cur_start: Option<f64> = .None
+
+    for k in 0..=steps {
+        let z = z_max - k.to_f64() * dz
+        let prof_d = eval_polyline_dia_at_z(sampled, z, false)
+        let can_cut = prof_d >= target_dia - 1e-5
+        if cur_start.is_none() && can_cut {
+            cur_start = .Some(z)
+        } else if cur_start is .Some(zr) && !can_cut {
+            let zl = (z + dz + leave_z).min(zr)
+            let zr_adj = if (zr - z_max).abs() < dz * 1.5 { zr } else { (zr - leave_z).max(zl) }
+            if zr_adj > zl + 0.05 {
+                intervals.push((zr_adj, zl))
+            }
+            cur_start = .None
+        }
+    }
+    if cur_start is .Some(zr) {
+        let zl = (z_min + leave_z).min(zr)
+        let zr_adj = if (zr - z_max).abs() < dz * 1.5 { zr } else { (zr - leave_z).max(zl) }
+        if zr_adj > zl + 0.05 {
+            intervals.push((zr_adj, zl))
+        }
+    }
+    intervals
+}
+
+/// Compute per-pass Z start positions for threading infeed strategies.
+priv fn thread_pass_z_starts_ext(
+    lead_z: f64,
+    depths: [f64],
+    infeed_mode: str,
+    spring_passes: u64,
+    half_flank_deg: f64,
+    cut_dir: f64,
+) -> Vec<f64> {
+    let n_total = depths.len()
+    let n_cut = if n_total > spring_passes { n_total - spring_passes } else { 0 }
+    let tan_flank = deg_to_rad(half_flank_deg.max(0.0)).tan()
+    let out: Vec<f64> = Vec.with_capacity(n_total)
+    let last_cut_z = lead_z
+    for idx in 0..n_total {
+        let dv = depths[idx]
+        let zp = match infeed_mode {
+            "radial" => lead_z,
+            "alternating" => {
+                if idx >= n_cut {
+                    lead_z
+                } else {
+                    let sign = if idx % 2 == 0 { cut_dir } else { -cut_dir }
+                    lead_z + sign * dv * tan_flank * 0.5
+                }
+            }
+            _ => {
+                if idx >= n_cut {
+                    last_cut_z
+                } else {
+                    let z = lead_z + cut_dir * dv * tan_flank
+                    last_cut_z = z
+                    z
+                }
+            }
+        }
+        out.push(round3(zp))
+    }
+    out
+}
+
+priv fn feed_args(op: clearnc_core.ir.ExpandedOp) -> (f64, str) {
+    if op.fields.get_view("feed") is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            let mode = if q.dimension is .FeedPerRev { "mm_rev" } else { "mm_min" }
+            return (q.value, mode)
+        }
+    }
+    (0.15, "mm_rev")
+}
+
+priv fn mv_copy(base: clearnc_core.ir.Move, kind: str) -> clearnc_core.ir.Move {
+    clearnc_core.ir.Move {
+        kind: kind.clone(),
+        setup_title: base.setup_title.clone(),
+        step_index: base.step_index,
+        step_title: base.step_title.clone(),
+        op_kind: base.op_kind.clone(),
+        source_line: base.source_line,
+        transform_label: base.transform_label.clone(),
+    }
+}
+
+priv fn push_rapid(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    dia: Option<f64>,
+    z: Option<f64>,
+) {
+    let m = mv_copy(base, "rapid")
+    m.dia = dia
+    m.z = z
+    moves.push(m)
+}
+
+priv fn push_rapid_meta(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    dia: Option<f64>,
+    z: Option<f64>,
+    meta: clearnc_core.ir.MoveMeta,
+) {
+    let m = mv_copy(base, "rapid")
+    m.dia = dia
+    m.z = z
+    m.meta = meta.clone()
+    moves.push(m)
+}
+
+priv fn push_linear(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    dia: Option<f64>,
+    z: Option<f64>,
+    feed: f64,
+    fmode: str,
+) {
+    let m = mv_copy(base, "linear")
+    m.dia = dia
+    m.z = z
+    m.feed = .Some(feed)
+    m.feed_mode = .Some(fmode.clone())
+    moves.push(m)
+}
+
+priv fn push_linear_meta(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    dia: Option<f64>,
+    z: Option<f64>,
+    feed: f64,
+    fmode: str,
+    meta: clearnc_core.ir.MoveMeta,
+) {
+    let m = mv_copy(base, "linear")
+    m.dia = dia
+    m.z = z
+    m.feed = .Some(feed)
+    m.feed_mode = .Some(fmode.clone())
+    m.meta = meta.clone()
+    moves.push(m)
+}
+
+priv fn push_coolant(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    state: str,
+) {
+    let m = mv_copy(base, "coolant")
+    m.coolant = .Some(state.clone())
+    moves.push(m)
+}
+
+priv fn push_spindle_stop(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+) {
+    let m = mv_copy(base, "spindle")
+    m.spindle_dir = .Some("stop")
+    moves.push(m)
+}
+
+priv fn build_tool_change_meta(
+    tname: str,
+    tf: Map<str, clearnc_core.ir.EvalVal>,
+    is_id_op: bool,
+    turret: clearnc_core.machines.TurretPosition,
+    default_mounting: clearnc_core.machines.ToolMounting,
+    uses_phase1_ref: bool,
+    tool_ctrl_tnrc: Map<str, (str, i64)>,
+    tool_depth_ref_used: Map<str, str>,
+) -> clearnc_core.ir.MoveMeta {
+    let meta = clearnc_core.ir.MoveMeta {}
+    let nc = nose_comp_from_tool(tf, if is_id_op { "id" } else { "od" }, turret, default_mounting)
+    meta.extra_bool.insert("nose_comp", nc.is_some())
+    if nc is .Some(c) {
+        meta.extra_num.insert("tip_direction", c.tip_dir.to_f64())
+    }
+    if uses_phase1_ref {
+        let tt = str_opt(tf, "type") ?? ""
+        meta.tool_type = .Some(tt.clone())
+        if tt == "od_turn" || tt == "id_bore" {
+            let is_id = tt == "id_bore"
+            let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tf, turret, default_mounting)
+            let eff_tip = match q_opt(tf, "tip_direction") {
+                .Some(v) => v.round().to_i64(),
+                .None => default_tip_direction(hand, is_id),
+            }
+            let nr = q_or(tf, "nose_rad", 0.0).max(0.0)
+            meta.extra_num.insert("eff_tip_direction", eff_tip.to_f64())
+            meta.extra_num.insert("nose_rad_mm", nr)
+            if tool_ctrl_tnrc.get_view(tname) is .Some(pair) {
+                meta.comp_mode = .Some("controller")
+                meta.extra_str.insert("tnrc", pair.0.clone())
+                meta.extra_num.insert("eff_tip_direction", pair.1.to_f64())
+            } else if str_opt(tf, "comp_mode") is .Some(cm) && ascii_lower_str(cm) == "controller" {
+                meta.comp_mode = .Some("controller")
+                meta.extra_str.insert("tnrc", tnrc_code_for_tip(eff_tip, is_id, false))
+            } else {
+                meta.comp_mode = .Some("cam")
+            }
+        } else if tt == "part_off" || tt == "od_groove" || tt == "id_groove" || tt == "face_groove" {
+            let re = resolve_ref_edge(tf)
+            let bw = q_or(tf, "width", 3.0)
+            meta.extra_str.insert("ref_edge", re.clone())
+            meta.extra_str.insert("ref_edge_label", ref_edge_header_label(re))
+            meta.extra_num.insert("blade_width_mm", bw)
+        } else if tt == "twist_drill" || tt == "center_drill" || tt == "spot_drill" || is_udrill_type(tt) {
+            if tool_depth_ref_used.get_view(tname) is .Some(dr) {
+                meta.extra_str.insert("depth_ref", dr.to_owned())
+            } else if str_opt(tf, "depth_ref") is .Some(dr) {
+                meta.extra_str.insert("depth_ref", ascii_lower_str(dr))
+            }
+        }
+    }
+    meta
+}
+
+// ============================================================================
+// Public Lathe Compiler Entrypoints
+// ============================================================================
+
+/// Compile a validated ClearNC lathe `ExpandedProgram` into a controller-neutral `MotionPlan`.
+pub fn compile_lathe(prog: clearnc_core.ir.ExpandedProgram) -> clearnc_core.ir.MotionPlan {
+    compile_lathe_with_machine(prog, .None)
+}
+
+/// Compile a lathe `ExpandedProgram` into a Blood `linear UnverifiedPlan` requiring verification.
+pub fn compile_lathe_unverified(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> clearnc_core.ir.UnverifiedPlan {
+    clearnc_core.ir.UnverifiedPlan.wrap(move compile_lathe(prog))
+}
+
+/// Compile a lathe `ExpandedProgram` with an optional `MachineProfile` into a `linear UnverifiedPlan`.
+pub fn compile_lathe_with_machine_unverified(
+    prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.machines.MachineProfile>,
+) -> clearnc_core.ir.UnverifiedPlan {
+    clearnc_core.ir.UnverifiedPlan.wrap(move compile_lathe_with_machine(prog, machine))
+}
+
+@derive(Copy, Eq, Show)
+priv struct PartOffRecord {
+    at_z: f64,
+    blade_w: f64,
+    front_z: f64,
+}
+
+@derive(Eq, Show)
+priv struct PrevSetupInfo {
+    work_offset: str,
+    cum_g52_z: f64,
+    part_off: Option<PartOffRecord> = .None,
+}
+
+/// Compile a lathe `ExpandedProgram` with an optional `MachineProfile` into a `MotionPlan`.
+pub fn compile_lathe_with_machine(
+    prog: clearnc_core.ir.ExpandedProgram,
+    machine: Option<clearnc_core.machines.MachineProfile>,
+) -> clearnc_core.ir.MotionPlan {
+    let stock_spec = clearnc_core.turning_geom.resolve_turning_stock(prog.stock, 40.0)
+    let stock_dia = stock_spec.envelope_dia_mm
+    let layout = clearnc_core.turning_geom.resolve_lathe_machine_layout(prog.machine, machine)
+    let headstock = layout.0
+    let turret = layout.1
+    let default_mounting = layout.2
+
+    let machine_tailstock_override: Option<clearnc_core.machines.TailstockMode> = match str_opt(prog.machine, "tailstock") {
+        .Some(s) => clearnc_core.turning_geom.parse_tailstock_mode(s),
+        .None => match str_opt(prog.machine, "tailstock_mode") {
+            .Some(s) => clearnc_core.turning_geom.parse_tailstock_mode(s),
+            .None => .None,
+        },
+    }
+
+    let uses_phase1_ref = program_uses_lathe_referencing(prog)
+    let tools_used: Vec<str> = []
+    let setups: Vec<clearnc_core.ir.SetupMotion> = []
+    let prev_setup_info: Map<u64, PrevSetupInfo> = Map.new()
+    let setup_bores: Map<u64, (f64, f64)> = Map.new()
+
+    let stock_bore = match q_opt(prog.stock, "id") {
+        .Some(v) => v.max(0.0),
+        .None => match q_opt(prog.stock, "pre_bore") {
+            .Some(v) => v.max(0.0),
+            .None => q_or(prog.stock, "bore", 0.0).max(0.0),
+        },
+    }
+
+    for setup in prog.setups {
+        let is_back_datum = is_back_datum_setup(setup)
+        let front_z = lathe_front_face_z(prog, setup)
+        let si_dia = stock_dia + 80.0
+        let si_z = front_z + 50.0
+        if setup.safety.get_view("safe_index") is .Some(siv) {
+            if siv.as_xy() is .Some(pair) {
+                si_dia = pair.0
+                si_z = pair.1
+            }
+        }
+        let clr_r = q_or(setup.safety, "clearance_rad", 2.0)
+        let clr_z = q_or(setup.safety, "clearance_z", 2.0)
+        let front_clr_z = front_z + clr_z
+        let max_rpm = q_or(setup.safety, "max_spindle", 2500.0)
+        let jaw_face_z: Option<f64> = match q_opt(setup.workholding, "jaw_face_z") {
+            .Some(v) => .Some(v),
+            .None => if is_back_datum { .Some(0.0) } else { .None },
+        }
+        let jaw_margin = q_or(setup.safety, "jaw_margin", 2.0)
+        let flipped = lathe_setup_flipped(setup)
+
+        let wp_mode = resolve_workpiece_mode(setup)
+        let from_setup_idx: Option<u64> = match q_opt(setup.workholding, "from_setup") {
+            .Some(v) => .Some(v.round().to_u64()),
+            .None => if setup.index > 1 { .Some(setup.index - 1) } else { .None },
+        }
+        let explicit_wo = str_opt(setup.datum, "work_offset")
+        let z_shift_mode = match str_opt(setup.datum, "z_shift") {
+            .Some(s) => ascii_lower_str(s),
+            .None => "auto",
+        }
+        let setup_face_alw = lathe_setup_face_allowance(setup)
+        let setup_pause = str_opt(setup.workholding, "pause")
+
+        let prev_info: Option<PrevSetupInfo> = match from_setup_idx {
+            .Some(idx) => match prev_setup_info.get_view(idx) {
+                .Some(pi) => .Some(pi.to_owned()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        let default_wo = "G${53 + setup.index}"
+        let work_offset = match explicit_wo {
+            .Some(wo) => wo,
+            .None => {
+                if setup.index > 1 && wp_mode == "remaining_stock" && z_shift_mode != "manual" {
+                    match prev_info {
+                        .Some(pi) => pi.work_offset.clone(),
+                        .None => default_wo,
+                    }
+                } else {
+                    default_wo
+                }
+            }
+        }
+
+        let g52_shift: Option<clearnc_core.ir.Point3> = if setup.index > 1
+            && wp_mode == "remaining_stock"
+            && z_shift_mode != "manual"
+        {
+            match prev_info {
+                .Some(pi) => match pi.part_off {
+                    .Some(po) => {
+                        let same_wo = work_offset == pi.work_offset || z_shift_mode == "auto"
+                        if same_wo {
+                            let base_z = if work_offset == pi.work_offset { pi.cum_g52_z } else { 0.0 }
+                            let part_off_len = (po.front_z - po.at_z).abs()
+                            let shift_z = round3(base_z - (part_off_len + po.blade_w + setup_face_alw))
+                            .Some(clearnc_core.ir.Point3 { x: 0.0, y: 0.0, z: shift_z })
+                        } else {
+                            .None
+                        }
+                    }
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+
+        let tool_ctrl_tnrc: Map<str, (str, i64)> = Map.new()
+        let tool_depth_ref_used: Map<str, str> = Map.new()
+        let bore_finish_profiles: Set<str> = Set.new()
+
+        for st in setup.steps {
+            for op in st.ops {
+                if op.kind == "bore_finish" {
+                    if str_opt(op.fields, "profile") is .Some(pn) {
+                        let _ = bore_finish_profiles.insert(pn)
+                    }
+                }
+                if uses_phase1_ref {
+                    let tn = str_opt(op.fields, "tool") ?? ""
+                    if !tn.is_empty() && prog.tools.contains(tn) {
+                        let tf = get_tool_fields(prog, tn)
+                        if (op.kind == "turn_finish" || op.kind == "bore_finish")
+                            && resolve_comp_mode(op, tf) == "controller"
+                        {
+                            let is_id = op.kind == "bore_finish"
+                            let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tf, turret, default_mounting)
+                            let tip_dir = match q_opt(tf, "tip_direction") {
+                                .Some(v) => v.round().to_i64(),
+                                .None => default_tip_direction(hand, is_id),
+                            }
+                            let reversed = false
+                            if str_opt(op.fields, "profile") is .Some(pn) {
+                                if prog.profiles.get_view(pn) is .Some(pr) {
+                                    if pr.segments.len() >= 2 {
+                                        reversed = pr.segments[0].z_mm < pr.segments[pr.segments.len() - 1].z_mm - 1e-6
+                                    }
+                                }
+                            }
+                            tool_ctrl_tnrc.insert(tn.clone(), (tnrc_code_for_tip(tip_dir, is_id, reversed), tip_dir))
+                        }
+                        if op.kind == "drill" {
+                            if resolve_explicit_depth_ref(op, tf) is .Some(dref) {
+                                tool_depth_ref_used.insert(tn.clone(), dref)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let moves: Vec<clearnc_core.ir.Move> = []
+        let active_tool: Option<str> = .None
+        let turned_od_profile: Option<clearnc_core.ir.EvaluatedProfile> = .None
+        let turned_id_profile: Option<clearnc_core.ir.EvaluatedProfile> = .None
+
+        let carried_bore: Option<(f64, f64)> = match from_setup_idx {
+            .Some(k) => match setup_bores.get_view(k) {
+                .Some(b) => {
+                    let dia = b.0
+                    let depth = b.1
+                    if wp_mode == "stock" {
+                        .None
+                    } else if wp_mode == "remaining_stock" {
+                        match prev_info {
+                            .Some(pi) => match pi.part_off {
+                                .Some(po) => {
+                                    let rest = depth - ((po.front_z - po.at_z).abs() + po.blade_w)
+                                    if rest > 0.01 { .Some((dia, rest)) } else { .None }
+                                }
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                    } else if !flipped {
+                        .Some((dia, depth))
+                    } else {
+                        match prev_info {
+                            .Some(pi) => match pi.part_off {
+                                .Some(po) => {
+                                    let plen = (po.front_z - po.at_z).abs()
+                                    if depth >= plen - 0.01 { .Some((dia, plen)) } else { .None }
+                                }
+                                .None => .None,
+                            },
+                            .None => .None,
+                        }
+                    }
+                }
+                .None => .None,
+            },
+            .None => .None,
+        }
+
+        let drilled_bore_dia: f64 = stock_bore.max(match carried_bore { .Some(b) => b.0, .None => 0.0 })
+        let drilled_bore_depth: f64 = if stock_bore > 0.0 {
+            std.f64.INFINITY
+        } else {
+            match carried_bore { .Some(b) => b.1, .None => 0.0 }
+        }
+        let actual_drill_dia: f64 = match carried_bore {
+            .Some(b) if b.1.is_finite() && b.1 > 1e-3 => b.0,
+            _ => 0.0,
+        }
+        let actual_drill_depth: f64 = match carried_bore {
+            .Some(b) if b.1.is_finite() && b.1 > 1e-3 => b.1,
+            _ => 0.0,
+        }
+        let setup_part_off: Option<PartOffRecord> = .None
+
+        for step in setup.steps {
+            for op in step.ops {
+                let base = clearnc_core.ir.Move {
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                    transform_label: op.transform.label.clone(),
+                }
+
+                // ---- Tailstock ----
+                if op.kind == "tailstock" {
+                    let action = str_opt(op.fields, "action") ?? "retract"
+                    let center_z = q_opt(op.fields, "center_z")
+                    let mode_opt = str_opt(op.fields, "mode")
+                    push_coolant(mut moves, base, "off")
+                    push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    push_spindle_stop(mut moves, base)
+                    let ts_meta = clearnc_core.ir.MoveMeta {}
+                    ts_meta.action = .Some(action)
+                    if center_z is .Some(cz) {
+                        ts_meta.extra_num.insert("center_z_mm", cz)
+                    }
+                    if mode_opt is .Some(m) {
+                        ts_meta.mode = .Some(m)
+                    } else if machine_tailstock_override is .Some(tm) {
+                        if tm == .ManualOperator {
+                            ts_meta.mode = .Some("manual")
+                        } else if tm.is_programmable() {
+                            ts_meta.mode = .Some("auto")
+                        }
+                    }
+                    let ts_mv = mv_copy(base, "tailstock")
+                    ts_mv.meta = ts_meta
+                    moves.push(ts_mv)
+                    continue
+                }
+
+                // ---- Dwell ----
+                if op.kind == "dwell" {
+                    let secs = q_or(op.fields, "seconds", 0.5).max(0.0)
+                    let dm = mv_copy(base, "dwell")
+                    dm.meta.seconds = .Some(secs)
+                    moves.push(dm)
+                    continue
+                }
+
+                // ---- Bar stop / Bar pull ----
+                if op.kind == "bar_stop" || op.kind == "bar_pull" {
+                    let stop_tool = str_opt(op.fields, "tool") ?? ""
+                    let tf = get_tool_fields(prog, stop_tool)
+                    if !stop_tool.is_empty() && !vec_contains_str(tools_used.view_of(), stop_tool) {
+                        tools_used.push(stop_tool.clone())
+                    }
+                    let stop_z = q_or(op.fields, "z", front_z)
+                    let stop_dia = q_or(op.fields, "dia", 0.0)
+                    let pull_len = q_or(op.fields, "pull_length", 0.0).max(0.0)
+                    let stop_feed = q_or(op.fields, "feed", 200.0).max(1.0)
+                    let clr_stop_z = stop_z + clr_z.max(10.0)
+                    let note = match str_opt(op.fields, "pause_note") {
+                        .Some(s) if !s.trim().is_empty() => s,
+                        _ => if op.kind == "bar_pull" {
+                            "BAR PULL: UNCLAMP CHUCK, PULL ${round3(pull_len)}MM TO Z=${round3(stop_z + pull_len)}MM & RECLAMP"
+                        } else {
+                            "PULL BAR AGAINST STOP AT Z=${round3(stop_z)}MM & CLAMP"
+                        },
+                    }
+                    push_coolant(mut moves, base, "off")
+                    push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    push_spindle_stop(mut moves, base)
+                    let is_same_tool = match active_tool {
+                        .Some(at) => at == stop_tool,
+                        .None => false,
+                    }
+                    if !stop_tool.is_empty() && !is_same_tool {
+                        let tc = mv_copy(base, "tool_change")
+                        tc.tool_name = .Some(stop_tool.clone())
+                        tc.meta = build_tool_change_meta(
+                            stop_tool, tf, false, turret, default_mounting,
+                            uses_phase1_ref, tool_ctrl_tnrc, tool_depth_ref_used,
+                        )
+                        moves.push(tc)
+                        active_tool = .Some(stop_tool.clone())
+                    }
+                    let bs_meta = clearnc_core.ir.MoveMeta {}
+                    bs_meta.extra_bool.insert("bar_stop", true)
+                    push_rapid_meta(mut moves, base, .Some(stop_dia), .Some(clr_stop_z), bs_meta)
+                    push_linear_meta(mut moves, base, .Some(stop_dia), .Some(stop_z), stop_feed, "mm_min", bs_meta)
+                    if op.kind == "bar_pull" && pull_len > 1e-4 {
+                        let p_mv = mv_copy(base, "pause")
+                        p_mv.meta = bs_meta.clone()
+                        p_mv.meta.reason = .Some(note)
+                        p_mv.meta.extra_num.insert("z_mm", stop_z)
+                        p_mv.meta.extra_num.insert("pull_length_mm", pull_len)
+                        moves.push(p_mv)
+                        push_linear_meta(mut moves, base, .Some(stop_dia), .Some(stop_z + pull_len), stop_feed, "mm_min", bs_meta)
+                        push_rapid_meta(mut moves, base, .Some(stop_dia), .Some(stop_z + pull_len + clr_z.max(10.0)), bs_meta)
+                    } else {
+                        let p_mv = mv_copy(base, "pause")
+                        p_mv.meta = bs_meta.clone()
+                        p_mv.meta.reason = .Some(note)
+                        p_mv.meta.extra_num.insert("z_mm", stop_z)
+                        p_mv.meta.dia_mm = .Some(stop_dia)
+                        moves.push(p_mv)
+                        push_rapid_meta(mut moves, base, .Some(stop_dia), .Some(clr_stop_z), bs_meta)
+                    }
+                    push_rapid_meta(mut moves, base, .Some(si_dia), .Some(si_z), bs_meta)
+                    continue
+                }
+
+                // ---- Locate datum (manual Z0 pause) ----
+                if op.kind == "locate_datum" {
+                    let loc_wo = match str_opt(op.fields, "work_offset") {
+                        .Some(s) if !s.is_empty() => s,
+                        _ => work_offset.clone(),
+                    }
+                    let manual_method = str_opt(op.fields, "manual_method") ?? "touch_face"
+                    let manual_note = str_opt(op.fields, "manual_note") ?? ""
+                    let expected_z = q_or(op.fields, "expected_z", front_z)
+                    let z_tol = q_or(op.fields, "tol", 0.5)
+                    push_coolant(mut moves, base, "off")
+                    push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    push_spindle_stop(mut moves, base)
+                    let reason = if !manual_note.trim().is_empty() {
+                        "MANUAL Z0 LOCATE: ${manual_note.trim()} SET ${loc_wo} Z0 EXPECTED Z=${round3(expected_z)}MM"
+                    } else {
+                        "MANUAL Z0 LOCATE (${manual_method}): SET ${loc_wo} Z0 EXPECTED Z=${round3(expected_z)}MM"
+                    }
+                    let pm = mv_copy(base, "pause")
+                    pm.meta.reason = .Some(reason)
+                    pm.meta.extra_bool.insert("locate_datum", true)
+                    pm.meta.extra_str.insert("work_offset", loc_wo)
+                    pm.meta.extra_num.insert("expected_z_mm", expected_z)
+                    pm.meta.extra_num.insert("tol_mm", z_tol)
+                    moves.push(pm)
+                    continue
+                }
+
+                // ---- Check tool ----
+                if op.kind == "check_tool" {
+                    let chk_tool = str_opt(op.fields, "tool") ?? ""
+                    let mode = str_opt(op.fields, "mode") ?? "breakage"
+                    let tol = q_or(op.fields, "tol", 0.1)
+                    let manual_note = str_opt(op.fields, "manual_note") ?? ""
+                    if !chk_tool.is_empty() && !vec_contains_str(tools_used.view_of(), chk_tool) {
+                        tools_used.push(chk_tool.clone())
+                    }
+                    push_coolant(mut moves, base, "off")
+                    push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    push_spindle_stop(mut moves, base)
+                    let reason = if !manual_note.trim().is_empty() {
+                        manual_note.trim()
+                    } else {
+                        "OPERATOR CHECK: INSPECT TOOL '${std.text.ascii_upper_str(chk_tool)}' FOR ${std.text.ascii_upper_str(mode)}"
+                    }
+                    let om = mv_copy(base, "optional_stop")
+                    om.tool_name = .Some(chk_tool.clone())
+                    om.meta.reason = .Some(reason)
+                    om.meta.mode = .Some(mode)
+                    om.meta.extra_num.insert("tol_mm", tol)
+                    moves.push(om)
+                    continue
+                }
+
+                // ---- Cutting operations: Tool Change ----
+                let tool_name = str_opt(op.fields, "tool") ?? ""
+                let tool = get_tool_fields(prog, tool_name)
+                if !tool_name.is_empty() && !vec_contains_str(tools_used.view_of(), tool_name) {
+                    tools_used.push(tool_name.clone())
+                }
+
+                let same_active = match active_tool {
+                    .Some(at) => at == tool_name,
+                    .None => false,
+                }
+                if !tool_name.is_empty() && !same_active {
+                    if active_tool.is_some() {
+                        push_coolant(mut moves, base, "off")
+                        push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    }
+                    push_rapid(mut moves, base, .Some(si_dia), .Some(si_z))
+                    let is_id_tool = op.kind == "bore_rough" || op.kind == "bore_finish"
+                    let tc = mv_copy(base, "tool_change")
+                    tc.tool_name = .Some(tool_name.clone())
+                    tc.meta = build_tool_change_meta(
+                        tool_name, tool, is_id_tool, turret, default_mounting,
+                        uses_phase1_ref, tool_ctrl_tnrc, tool_depth_ref_used,
+                    )
+                    moves.push(tc)
+                    active_tool = .Some(tool_name.clone())
+                }
+
+                // ---- Spindle & Coolant ----
+                let op_spindle_rpm: Option<f64> = .None
+                if op.fields.get_view("speed") is .Some(sv) {
+                    if sv.as_qty() is .Some(sp) {
+                        let is_centerline_op = op.kind == "center_drill"
+                            || op.kind == "drill"
+                            || op.kind == "ream"
+                            || op.kind == "tap"
+                        let explicit_mounting: Option<clearnc_core.machines.ToolMounting> = match str_opt(tool, "mounting") {
+                            .Some(m) => clearnc_core.turning_geom.parse_tool_mounting(m),
+                            .None => .None,
+                        }
+                        let sdir = if is_centerline_op && explicit_mounting.is_none() {
+                            "cw"
+                        } else {
+                            let hand = parse_tool_hand(tool)
+                            let mounting = clearnc_core.turning_geom.resolve_tool_mounting(tool, default_mounting)
+                            clearnc_core.turning_geom.required_spindle_dir(headstock, turret, hand, mounting)
+                        }
+                        if op.kind == "thread" && explicit_mounting.is_none() {
+                            if clearnc_core.turning_geom.resolve_lathe_thread_spec(op.fields) is .Some(tspec) {
+                                let zs = q_or(op.fields, "z_start", 0.0)
+                                let ze = q_or(op.fields, "z_end", -10.0)
+                                if tspec.hand is .Left && ze < zs {
+                                    sdir = if sdir == "cw" { "ccw" } else { "cw" }
+                                }
+                            }
+                        }
+                        if op.kind == "tap" && sp.dimension is .SurfaceSpeed {
+                            let spec_s = match str_opt(op.fields, "spec") {
+                                .Some(s) => s,
+                                .None => str_opt(tool, "spec") ?? "",
+                            }
+                            let major_dia = match clearnc_core.turning_geom.parse_thread_spec(spec_s) {
+                                .Some(t) => t.major_dia_mm.max(0.5),
+                                .None => q_or(tool, "dia", 10.0).max(0.5),
+                            }
+                            let resolved_rpm = ((1000.0 * sp.value) / (std.f64.PI * major_dia))
+                                .clamp(1.0, max_rpm)
+                                .round()
+                            op_spindle_rpm = .Some(resolved_rpm)
+                            let sm = mv_copy(base, "spindle")
+                            sm.spindle_rpm = .Some(resolved_rpm)
+                            sm.spindle_dir = .Some(sdir)
+                            moves.push(sm)
+                        } else if sp.dimension is .SurfaceSpeed {
+                            let sm = mv_copy(base, "spindle")
+                            sm.surface_speed_m_min = .Some(sp.value)
+                            sm.max_rpm = .Some(max_rpm)
+                            sm.spindle_dir = .Some(sdir)
+                            moves.push(sm)
+                        } else if sp.dimension is .SpindleSpeed {
+                            op_spindle_rpm = .Some(sp.value)
+                            let sm = mv_copy(base, "spindle")
+                            sm.spindle_rpm = .Some(sp.value)
+                            sm.spindle_dir = .Some(sdir)
+                            moves.push(sm)
+                        }
+                    }
+                }
+                if str_opt(op.fields, "coolant") is .Some(c) {
+                    push_coolant(mut moves, base, c)
+                }
+
+                let fa = feed_args(op)
+                let feed = fa.0
+                let fmode = fa.1
+
+                match op.kind {
+                    "face" => {
+                        let from_z = q_or(op.fields, "from_z", 1.0)
+                        let to_z = q_or(op.fields, "to_z", 0.0)
+                        let doc = q_or(op.fields, "doc", 1.0).max(0.1)
+                        let start_dia = stock_dia + 2.0 * clr_r
+                        let z_cur = from_z
+                        while z_cur > to_z + 1e-6 {
+                            let z_next = (z_cur - doc).max(to_z)
+                            push_rapid(mut moves, base, .Some(start_dia), .Some(z_next + clr_z))
+                            push_rapid(mut moves, base, .Some(start_dia), .Some(z_next))
+                            push_linear(mut moves, base, .Some(-1.0), .Some(z_next), feed, fmode)
+                            push_rapid(mut moves, base, .Some(start_dia), .Some(z_next + clr_z))
+                            z_cur = z_next
+                        }
+                    }
+                    "turn_rough" => {
+                        if str_opt(op.fields, "profile") is .Some(pname) {
+                            if prog.profiles.get_view(pname) is .Some(prof_v) {
+                                let prof = prof_v.to_owned()
+                                turned_od_profile = .Some(prof.clone())
+                                let doc = q_or(op.fields, "doc", 2.0).max(0.1)
+                                let leave_dia = q_or(op.fields, "leave_dia", 0.4).max(0.0)
+                                let leave_z = q_or(op.fields, "leave_z", 0.1).max(0.0)
+                                let sampled = sample_profile_polyline(prof)
+                                if sampled.len() >= 2 {
+                                    let min_d_raw: f64 = std.f64.INFINITY
+                                    for i in 1..sampled.len() {
+                                        let d = sampled[i].1
+                                        if d > 1e-3 && d < min_d_raw {
+                                            min_d_raw = d
+                                        }
+                                    }
+                                    let min_d = (if min_d_raw.is_finite() { min_d_raw } else { 10.0 }) + leave_dia
+                                    let safe_od = stock_dia + 2.0 * clr_r
+                                    let z_prof_min: f64 = std.f64.INFINITY
+                                    for pt in sampled {
+                                        if pt.0 < z_prof_min { z_prof_min = pt.0 }
+                                    }
+                                    let z_back_clear = match profile_finish_min_z(setup, prog, pname, prof) {
+                                        .Some(zf) => zf.min(z_prof_min),
+                                        .None => z_prof_min,
+                                    }
+                                    if jaw_face_z is .Some(jfz) {
+                                        z_back_clear = z_back_clear.max(jfz + jaw_margin + 0.15)
+                                    }
+
+                                    let step_levels_raw: Vec<f64> = []
+                                    for i in 0..(sampled.len() - 1) {
+                                        if (sampled[i].0 - sampled[i + 1].0).abs() > 1e-4
+                                            && (sampled[i].1 - sampled[i + 1].1).abs() < 1e-3
+                                            && sampled[i].1 > 1e-3
+                                        {
+                                            let lvl = sampled[i].1 + leave_dia
+                                            if lvl > min_d + 0.05 && lvl < stock_dia - 0.05 {
+                                                step_levels_raw.push(lvl)
+                                            }
+                                        }
+                                    }
+                                    step_levels_raw.sort_by { a, b => cmp_f64_desc(a, b) }
+                                    let step_levels = dedup_sorted_f64(move step_levels_raw, 0.05)
+
+                                    let raw_nose_r = q_or(tool, "nose_rad", 0.0).max(0.0)
+                                    let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tool, turret, default_mounting)
+                                    let ref_pt = str_opt(tool, "reference_point") ?? ""
+                                    let tip_dir = match q_opt(tool, "tip_direction") {
+                                        .Some(v) => v.round().to_i64(),
+                                        .None => default_tip_direction(hand, false),
+                                    }
+                                    let nose_r = if ref_pt == "nose_centre" || tip_dir == 8 {
+                                        0.5 * raw_nose_r
+                                    } else if tip_dir == 3 {
+                                        raw_nose_r
+                                    } else {
+                                        0.0
+                                    }
+                                    let tool_env = build_turning_envelope_on(tool, false, turret, default_mounting)
+
+                                    let cur_d = stock_dia
+                                    let passes: u64 = 0
+                                    let at_safe_od = false
+                                    let at_front_clr_z = false
+                                    let samp_v = sampled.view_of()
+
+                                    while cur_d > min_d + 1e-6 && passes < 200 {
+                                        passes += 1
+                                        let nominal_next = (cur_d - 2.0 * doc).max(min_d)
+                                        let next_d = nominal_next
+                                        for lvl in step_levels {
+                                            if lvl < cur_d - 0.05 && lvl > nominal_next + 0.05 {
+                                                next_d = lvl
+                                                break
+                                            }
+                                        }
+                                        let target_d = next_d - leave_dia
+                                        let intervals = od_rough_z_intervals_with_tool(
+                                            samp_v, target_d, leave_z, z_back_clear, nose_r, tool_env,
+                                        )
+                                        for idx_iv in 0..intervals.len() {
+                                            let z_right = intervals[idx_iv].0
+                                            let z_left = intervals[idx_iv].1
+                                            if z_right <= z_left + 0.05 {
+                                                continue
+                                            }
+                                            let is_front_open = idx_iv == 0
+                                                && z_right >= front_z - leave_z - 0.5
+                                                && z_right >= samp_v[0].0 - leave_z - 0.5
+                                            if is_front_open {
+                                                if !at_front_clr_z {
+                                                    if !at_safe_od {
+                                                        push_rapid(mut moves, base, .Some(safe_od), .None)
+                                                    }
+                                                    push_rapid(mut moves, base, .Some(safe_od), .Some(front_clr_z))
+                                                }
+                                                push_rapid(mut moves, base, .Some(next_d), .Some(front_clr_z))
+                                                push_linear(mut moves, base, .Some(next_d), .Some(z_left), feed, fmode)
+                                                let retract_d = (next_d + 2.0 * clr_r).min(safe_od)
+                                                let retract_z = (z_left + clr_r).min(front_clr_z)
+                                                push_linear(mut moves, base, .Some(retract_d), .Some(retract_z), feed, fmode)
+                                                push_rapid(mut moves, base, .Some(retract_d), .Some(front_clr_z))
+                                                at_front_clr_z = true
+                                                at_safe_od = retract_d >= safe_od - 1e-4
+                                            } else {
+                                                if !at_safe_od {
+                                                    push_rapid(mut moves, base, .Some(safe_od), .None)
+                                                }
+                                                let plunge_feed = round3(feed * 0.5)
+                                                push_rapid(mut moves, base, .Some(safe_od), .Some(z_right))
+                                                push_linear(mut moves, base, .Some(next_d), .Some(z_right), plunge_feed, fmode)
+                                                push_linear(mut moves, base, .Some(next_d), .Some(z_left), feed, fmode)
+                                                let pull_z = (z_left + clr_r.min((z_right - z_left) * 0.25)).min(z_right)
+                                                push_linear(mut moves, base, .Some(safe_od), .Some(pull_z), feed, fmode)
+                                                at_safe_od = true
+                                                at_front_clr_z = false
+                                            }
+                                        }
+                                        cur_d = next_d
+                                    }
+
+                                    let run_cleanup = match bool_opt(op.fields, "cleanup_pass") {
+                                        .Some(v) => v,
+                                        .None => clearnc_core.lathe_opt.profile_has_taper_chamfer_or_fillet(prof),
+                                    }
+                                    if run_cleanup {
+                                        let cleanup_params = clearnc_core.lathe_opt.OdCleanupParams {
+                                            prof: prof.clone(),
+                                            leave_dia,
+                                            leave_z,
+                                            stock_dia,
+                                            front_z,
+                                            front_clr_z,
+                                            clr_r,
+                                            jaw_face_z,
+                                            jaw_margin,
+                                            raw_nose_r,
+                                            tip_dir,
+                                            is_nose_centre: ref_pt == "nose_centre",
+                                            tool_env,
+                                            headstock,
+                                            feed,
+                                            feed_mode: fmode.clone(),
+                                        }
+                                        let cstate = clearnc_core.lathe_opt.OdCleanupState {
+                                            at_safe_od,
+                                            at_front_clr_z,
+                                        }
+                                        let _ = clearnc_core.lathe_opt.emit_od_rough_cleanup_pass(
+                                            cleanup_params, base, mut cstate, mut moves,
+                                        )
+                                        at_safe_od = cstate.at_safe_od
+                                        at_front_clr_z = cstate.at_front_clr_z
+                                    }
+                                    if !at_safe_od {
+                                        push_rapid(mut moves, base, .Some(safe_od), .None)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "turn_finish" => {
+                        if str_opt(op.fields, "profile") is .Some(pname) {
+                            if prog.profiles.get_view(pname) is .Some(prof_v) {
+                                let raw_prof = prof_v.to_owned()
+                                turned_od_profile = .Some(raw_prof.clone())
+                                let prof = with_explicit_corners(raw_prof)
+                                let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tool, turret, default_mounting)
+                                let comp_mode = resolve_comp_mode(op, tool)
+                                let std_tip = default_tip_direction(hand, false)
+
+                                if comp_mode == "controller" {
+                                    let nose_r = q_or(tool, "nose_rad", 0.0).max(0.0)
+                                    let tip_dir = match q_opt(tool, "tip_direction") {
+                                        .Some(v) => v.round().to_i64(),
+                                        .None => std_tip,
+                                    }
+                                    let tnrc_clr = clr_r.max(2.5 * nose_r).max(2.0)
+                                    let tnrc_z_clr = clr_z.max(2.5 * nose_r).max(2.0)
+                                    if compensated_od_finish_path(prof, 0.0, hand) is .Some(path) {
+                                        let start = path.0
+                                        let path_moves = path.1
+                                        let d0 = 2.0 * start.r
+                                        let z0 = start.z
+                                        let back_to_front = prof.segments.len() >= 2
+                                            && prof.segments[0].z_mm < prof.segments[prof.segments.len() - 1].z_mm - 1e-6
+                                        let tnrc_on = tnrc_code_for_tip(tip_dir, false, back_to_front)
+                                        let safe_od = stock_dia.max(d0) + 2.0 * tnrc_clr
+                                        let lead_d = (d0 + 2.0 * tnrc_clr).min(safe_od)
+                                        let mid_shaft_start = z0 < front_z - 1e-3
+                                        let approach_z = if back_to_front || mid_shaft_start { z0 } else { z0 + tnrc_z_clr }
+                                        push_rapid(mut moves, base, .Some(safe_od), .None)
+                                        push_rapid(mut moves, base, .Some(safe_od), .Some(approach_z))
+                                        push_rapid(mut moves, base, .Some(lead_d), .Some(approach_z))
+                                        let on_meta = clearnc_core.ir.MoveMeta {}
+                                        on_meta.comp_mode = .Some("controller")
+                                        on_meta.crc = .Some(tnrc_on.clone())
+                                        on_meta.extra_str.insert("tnrc", tnrc_on)
+                                        push_linear_meta(mut moves, base, .Some(d0), .Some(z0), feed, fmode, on_meta)
+                                        let body_meta = clearnc_core.ir.MoveMeta {}
+                                        body_meta.comp_mode = .Some("controller")
+                                        for pm in path_moves {
+                                            let kind: str = match pm.arc {
+                                                .Some(a) => if a.cw { "arc_cw" } else { "arc_ccw" },
+                                                .None => "linear",
+                                            }
+                                            let m = mv_copy(base, kind)
+                                            m.dia = .Some(2.0 * pm.to.r)
+                                            m.z = .Some(pm.to.z)
+                                            m.r = match pm.arc { .Some(a) => .Some(a.radius), .None => .None }
+                                            m.feed = .Some(feed)
+                                            m.feed_mode = .Some(fmode.clone())
+                                            m.meta = body_meta.clone()
+                                            moves.push(m)
+                                        }
+                                        let last = if path_moves.len() > 0 { path_moves[path_moves.len() - 1].to } else { start }
+                                        let retract_od = safe_od.max(2.0 * last.r + 2.0 * tnrc_clr)
+                                        let off_meta = clearnc_core.ir.MoveMeta {}
+                                        off_meta.comp_mode = .Some("controller")
+                                        off_meta.crc = .Some("G40")
+                                        off_meta.extra_str.insert("tnrc", "G40")
+                                        push_linear_meta(mut moves, base, .Some(retract_od), .Some(last.z), feed, fmode, off_meta)
+                                        push_rapid(mut moves, base, .Some(retract_od), .Some(last.z + tnrc_z_clr))
+                                    }
+                                } else {
+                                    let comp = nose_comp_from_tool(tool, "od", turret, default_mounting)
+                                    let use_custom = match comp {
+                                        .Some(c) => c.shift_from_centre || c.tip_dir != std_tip,
+                                        .None => false,
+                                    }
+                                    if use_custom {
+                                        let seg_normals = compute_profile_normals(prof, true)
+                                        if prof.segments.len() > 0 {
+                                            let first = prof.segments[0]
+                                            let n0: Option<(f64, f64)> = if seg_normals.len() > 0 { .Some(seg_normals[0]) } else { .None }
+                                            let fpt = apply_comp(comp, first.dia_mm, first.z_mm, n0)
+                                            let fd = fpt.0
+                                            let fz = fpt.1
+                                            let safe_od = stock_dia.max(first.dia_mm) + 2.0 * clr_r
+                                            let approach_z = if fz < front_z - 1e-3 { fz } else { fz + clr_z }
+                                            push_rapid(mut moves, base, .Some(safe_od), .None)
+                                            push_rapid(mut moves, base, .Some(safe_od), .Some(approach_z))
+                                            push_rapid(mut moves, base, .Some((fd + 2.0 * clr_r).min(safe_od)), .Some(approach_z))
+                                            push_linear(mut moves, base, .Some(fd), .Some(fz), feed, fmode)
+                                            for idx in 1..prof.segments.len() {
+                                                let seg = prof.segments[idx]
+                                                let is_ccw = match seg.direction { .Some(d) => d == "ccw", .None => false }
+                                                let kind: str = if seg.kind == "arc" && seg.radius_mm.is_some() {
+                                                    if is_ccw { "arc_ccw" } else { "arc_cw" }
+                                                } else {
+                                                    "linear"
+                                                }
+                                                let ni: Option<(f64, f64)> = if idx < seg_normals.len() { .Some(seg_normals[idx]) } else { .None }
+                                                let cpt = apply_comp(comp, seg.dia_mm, seg.z_mm, ni)
+                                                let adj_r: Option<f64> = match seg.radius_mm {
+                                                    .Some(r) => match comp {
+                                                        .Some(c) if !c.shift_from_centre => {
+                                                            .Some(if is_ccw { (r - c.nose_rad).max(0.05) } else { r + c.nose_rad })
+                                                        }
+                                                        _ => .Some(r),
+                                                    },
+                                                    .None => .None,
+                                                }
+                                                let m = mv_copy(base, kind)
+                                                m.dia = .Some(cpt.0)
+                                                m.z = .Some(cpt.1)
+                                                m.r = adj_r
+                                                m.feed = .Some(feed)
+                                                m.feed_mode = .Some(fmode.clone())
+                                                moves.push(m)
+                                            }
+                                            let last_seg = prof.segments[prof.segments.len() - 1]
+                                            let nl: Option<(f64, f64)> = if seg_normals.len() > 0 { .Some(seg_normals[seg_normals.len() - 1]) } else { .None }
+                                            let lpt = apply_comp(comp, last_seg.dia_mm, last_seg.z_mm, nl)
+                                            let retract_od = safe_od.max(lpt.0 + 2.0 * clr_r)
+                                            push_linear(mut moves, base, .Some(retract_od), .Some(lpt.1), feed, fmode)
+                                            push_rapid(mut moves, base, .Some(retract_od), .Some(lpt.1 + clr_z))
+                                        }
+                                    } else {
+                                        let nose_r = q_or(tool, "nose_rad", 0.0)
+                                        if compensated_od_finish_path(prof, nose_r, hand) is .Some(path) {
+                                            let start = path.0
+                                            let path_moves = path.1
+                                            let d0 = 2.0 * start.r
+                                            let z0 = start.z
+                                            let safe_od = stock_dia.max(d0) + 2.0 * clr_r
+                                            let back_to_front = prof.segments.len() >= 2
+                                                && prof.segments[0].z_mm < prof.segments[prof.segments.len() - 1].z_mm - 1e-6
+                                            let mid_shaft_start = z0 < front_z - 1e-3
+                                            let approach_z = if back_to_front || mid_shaft_start { z0 } else { z0 + clr_z }
+                                            push_rapid(mut moves, base, .Some(safe_od), .None)
+                                            push_rapid(mut moves, base, .Some(safe_od), .Some(approach_z))
+                                            push_rapid(mut moves, base, .Some((d0 + 2.0 * clr_r).min(safe_od)), .Some(approach_z))
+                                            push_linear(mut moves, base, .Some(d0), .Some(z0), feed, fmode)
+                                            for pm in path_moves {
+                                                let kind: str = match pm.arc {
+                                                    .Some(a) => if a.cw { "arc_cw" } else { "arc_ccw" },
+                                                    .None => "linear",
+                                                }
+                                                let m = mv_copy(base, kind)
+                                                m.dia = .Some(2.0 * pm.to.r)
+                                                m.z = .Some(pm.to.z)
+                                                m.r = match pm.arc { .Some(a) => .Some(a.radius), .None => .None }
+                                                m.feed = .Some(feed)
+                                                m.feed_mode = .Some(fmode.clone())
+                                                moves.push(m)
+                                            }
+                                            let last = if path_moves.len() > 0 { path_moves[path_moves.len() - 1].to } else { start }
+                                            let retract_od = safe_od.max(2.0 * last.r + 2.0 * clr_r)
+                                            push_linear(mut moves, base, .Some(retract_od), .Some(last.z), feed, fmode)
+                                            push_rapid(mut moves, base, .Some(retract_od), .Some(last.z + clr_z))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "bore_rough" => {
+                        if str_opt(op.fields, "profile") is .Some(pname) {
+                            if prog.profiles.get_view(pname) is .Some(prof_v) {
+                                let prof = prof_v.to_owned()
+                                turned_id_profile = .Some(prof.clone())
+                                let is_udrill = tool_is_udrill(tool)
+                                let udrill_dia = q_or(tool, "dia", 0.0)
+                                let has_following_finish = bore_finish_profiles.contains(prof.name)
+                                let doc = q_or(op.fields, "doc", 1.0).max(0.1)
+                                let def_ld = if is_udrill && !has_following_finish { 0.0 } else { 0.3 }
+                                let def_lz = if is_udrill && !has_following_finish { 0.0 } else { 0.1 }
+                                let leave_dia = q_or(op.fields, "leave_dia", def_ld).max(0.0)
+                                let leave_z = q_or(op.fields, "leave_z", def_lz).max(0.0)
+                                if prof.segments.len() >= 2 {
+                                    let prof_min_d = prof.segments[0].dia_mm
+                                    let prof_max_d = prof.segments[0].dia_mm
+                                    for s in prof.segments {
+                                        prof_min_d = prof_min_d.min(s.dia_mm)
+                                        prof_max_d = prof_max_d.max(s.dia_mm)
+                                    }
+                                    let max_d = prof_max_d - leave_dia
+                                    let e = clearnc_core.lathe_path.explicit(prof)
+                                    let path = clearnc_core.lathe_path.polyline(e.view_of())
+                                    if path.len() >= 2 && path[0].z < path[path.len() - 1].z {
+                                        path.reverse()
+                                    }
+                                    let sampled: Vec<(f64, f64)> = Vec.with_capacity(path.len())
+                                    for p in path { sampled.push((p.z, p.r * 2.0)) }
+                                    let start_d = if drilled_bore_dia > 1e-3 {
+                                        prof_min_d.min(drilled_bore_dia)
+                                    } else if is_udrill && udrill_dia > 1e-3 {
+                                        udrill_dia.min(prof_min_d)
+                                    } else {
+                                        prof_min_d
+                                    }
+                                    let eff_doc = if is_udrill && drilled_bore_dia <= 1e-3 {
+                                        doc.max(((max_d - start_d).abs() * 0.5) + 0.05)
+                                    } else {
+                                        doc
+                                    }
+                                    let path_v = path.view_of()
+                                    let pass_dias = clearnc_core.lathe_path.bore_pass_diameters(
+                                        path_v, start_d, max_d, eff_doc, leave_dia,
+                                    )
+                                    if is_udrill && pass_dias.is_empty() && max_d >= udrill_dia - 1e-6 && max_d > 0.5 {
+                                        pass_dias.push(max_d)
+                                    }
+                                    for next_d in pass_dias {
+                                        if clearnc_core.lathe_path.bore_reach(path_v, (next_d + leave_dia) / 2.0) is .Some(z_end) {
+                                            let retract_d = if is_udrill {
+                                                (next_d - 0.5).max(udrill_dia)
+                                            } else {
+                                                (next_d - 2.0 * clr_r).max(0.0)
+                                            }
+                                            push_rapid(mut moves, base, .Some(next_d), .Some(front_clr_z))
+                                            push_linear(mut moves, base, .Some(next_d), .Some(z_end), feed, fmode)
+                                            push_linear(mut moves, base, .Some(retract_d), .Some(z_end), feed, fmode)
+                                            push_rapid(mut moves, base, .Some(retract_d), .Some(front_clr_z))
+                                        }
+                                        let intervals = id_rough_z_intervals(sampled.view_of(), next_d + leave_dia, leave_z)
+                                        for iv_i in 1..intervals.len() {
+                                            let z_right = intervals[iv_i].0
+                                            let z_left = intervals[iv_i].1
+                                            if z_right <= z_left + 0.05 { continue }
+                                            let safe_id = if is_udrill {
+                                                (start_d - 0.5).max(udrill_dia)
+                                            } else {
+                                                (start_d - 2.0 * clr_r).max(0.0)
+                                            }
+                                            let plunge_feed = round3(feed * 0.5)
+                                            push_rapid(mut moves, base, .Some(safe_id), .Some(front_clr_z))
+                                            push_rapid(mut moves, base, .Some(safe_id), .Some(z_right))
+                                            push_linear(mut moves, base, .Some(next_d), .Some(z_right), plunge_feed, fmode)
+                                            push_linear(mut moves, base, .Some(next_d), .Some(z_left), feed, fmode)
+                                            push_linear(mut moves, base, .Some(safe_id), .Some(z_left), feed, fmode)
+                                            push_rapid(mut moves, base, .Some(safe_id), .Some(front_clr_z))
+                                        }
+                                    }
+                                    if max_d > 0.5 {
+                                        drilled_bore_dia = drilled_bore_dia.max(max_d)
+                                    }
+                                    let run_cleanup = match bool_opt(op.fields, "cleanup_pass") {
+                                        .Some(v) => v,
+                                        .None => clearnc_core.lathe_opt.profile_has_taper_chamfer_or_fillet(prof),
+                                    }
+                                    if run_cleanup {
+                                        let id_env = build_turning_envelope_on(tool, true, turret, default_mounting)
+                                        let cleanup_params = clearnc_core.lathe_opt.IdCleanupParams {
+                                            prof: prof.clone(),
+                                            leave_dia,
+                                            leave_z,
+                                            front_z,
+                                            front_clr_z,
+                                            clr_r,
+                                            start_d,
+                                            drilled_bore_depth,
+                                            jaw_face_z,
+                                            jaw_margin,
+                                            tool_max_reach: q_opt(tool, "max_reach"),
+                                            tool_env: id_env,
+                                            headstock,
+                                            feed,
+                                            feed_mode: fmode.clone(),
+                                        }
+                                        let _ = clearnc_core.lathe_opt.emit_id_rough_cleanup_pass(cleanup_params, base, mut moves)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "bore_finish" => {
+                        if str_opt(op.fields, "profile") is .Some(pname) {
+                            if prog.profiles.get_view(pname) is .Some(prof_v) {
+                                let raw_prof = prof_v.to_owned()
+                                turned_id_profile = .Some(raw_prof.clone())
+                                let prof = with_explicit_corners(raw_prof)
+                                let comp_mode = resolve_comp_mode(op, tool)
+                                if comp_mode == "controller" {
+                                    if prof.segments.len() > 0 {
+                                        let first = prof.segments[0]
+                                        let nose_r = q_or(tool, "nose_rad", 0.0).max(0.0)
+                                        let hand = clearnc_core.turning_geom.resolve_effective_tool_hand(tool, turret, default_mounting)
+                                        let tip_dir = match q_opt(tool, "tip_direction") {
+                                            .Some(v) => v.round().to_i64(),
+                                            .None => default_tip_direction(hand, true),
+                                        }
+                                        let tnrc_on = tnrc_code_for_tip(tip_dir, true, false)
+                                        let tnrc_clr = clr_r.max(2.5 * nose_r).max(2.0)
+                                        let tnrc_z_clr = clr_z.max(2.5 * nose_r).max(2.0)
+                                        let lead_d = (first.dia_mm - 2.0 * tnrc_clr).max(0.5)
+                                        let entry_z = (first.z_mm + tnrc_z_clr).max(front_clr_z)
+                                        push_rapid(mut moves, base, .Some(lead_d), .Some(entry_z))
+                                        let on_meta = clearnc_core.ir.MoveMeta {}
+                                        on_meta.comp_mode = .Some("controller")
+                                        on_meta.crc = .Some(tnrc_on.clone())
+                                        on_meta.extra_str.insert("tnrc", tnrc_on)
+                                        push_linear_meta(mut moves, base, .Some(first.dia_mm), .Some(first.z_mm), feed, fmode, on_meta)
+                                        let body_meta = clearnc_core.ir.MoveMeta {}
+                                        body_meta.comp_mode = .Some("controller")
+                                        for idx in 1..prof.segments.len() {
+                                            let seg = prof.segments[idx]
+                                            let is_ccw = match seg.direction { .Some(d) => d == "ccw", .None => false }
+                                            let kind: str = if seg.kind == "arc" && seg.radius_mm.is_some() {
+                                                if is_ccw { "arc_ccw" } else { "arc_cw" }
+                                            } else {
+                                                "linear"
+                                            }
+                                            let m = mv_copy(base, kind)
+                                            m.dia = .Some(seg.dia_mm)
+                                            m.z = .Some(seg.z_mm)
+                                            m.r = seg.radius_mm
+                                            m.feed = .Some(feed)
+                                            m.feed_mode = .Some(fmode.clone())
+                                            m.meta = body_meta.clone()
+                                            moves.push(m)
+                                        }
+                                        let last = prof.segments[prof.segments.len() - 1]
+                                        let safe_id_retract = (last.dia_mm - 2.0 * tnrc_clr).max(0.5)
+                                        let off_meta = clearnc_core.ir.MoveMeta {}
+                                        off_meta.comp_mode = .Some("controller")
+                                        off_meta.crc = .Some("G40")
+                                        off_meta.extra_str.insert("tnrc", "G40")
+                                        push_linear_meta(mut moves, base, .Some(safe_id_retract), .Some(last.z_mm), feed, fmode, off_meta)
+                                        push_rapid(mut moves, base, .Some(safe_id_retract), .Some(entry_z))
+                                    }
+                                } else {
+                                    let is_udrill = tool_is_udrill(tool)
+                                    let udrill_dia = q_or(tool, "dia", 0.0)
+                                    let comp: Option<NoseComp> = if is_udrill {
+                                        .None
+                                    } else {
+                                        nose_comp_from_tool(tool, "id", turret, default_mounting)
+                                    }
+                                    let seg_normals = compute_profile_normals(prof, false)
+                                    if prof.segments.len() > 0 {
+                                        let first = prof.segments[0]
+                                        let n0: Option<(f64, f64)> = if seg_normals.len() > 0 { .Some(seg_normals[0]) } else { .None }
+                                        let fd = apply_comp(comp, first.dia_mm, first.z_mm, n0).0
+                                        let lead_in_d = if is_udrill { fd } else { (fd - 2.0 * clr_r).max(0.0) }
+                                        push_rapid(mut moves, base, .Some(lead_in_d), .Some(front_clr_z))
+                                        for idx in 0..prof.segments.len() {
+                                            let seg = prof.segments[idx]
+                                            let is_ccw = match seg.direction { .Some(d) => d == "ccw", .None => false }
+                                            let kind: str = if idx > 0 && seg.kind == "arc" && seg.radius_mm.is_some() {
+                                                if is_ccw { "arc_ccw" } else { "arc_cw" }
+                                            } else {
+                                                "linear"
+                                            }
+                                            let ni: Option<(f64, f64)> = if idx < seg_normals.len() { .Some(seg_normals[idx]) } else { .None }
+                                            let cpt = apply_comp(comp, seg.dia_mm, seg.z_mm, ni)
+                                            let m = mv_copy(base, kind)
+                                            m.dia = .Some(cpt.0)
+                                            m.z = .Some(cpt.1)
+                                            m.r = if idx > 0 { seg.radius_mm } else { .None }
+                                            m.feed = .Some(feed)
+                                            m.feed_mode = .Some(fmode.clone())
+                                            moves.push(m)
+                                        }
+                                        let last = prof.segments[prof.segments.len() - 1]
+                                        let nl: Option<(f64, f64)> = if seg_normals.len() > 0 { .Some(seg_normals[seg_normals.len() - 1]) } else { .None }
+                                        let lpt = apply_comp(comp, last.dia_mm, last.z_mm, nl)
+                                        let safe_id_retract = if is_udrill {
+                                            (lpt.0 - 0.5).max(udrill_dia)
+                                        } else {
+                                            (lpt.0 - 2.0 * clr_r).max(0.0)
+                                        }
+                                        if comp.is_some() || is_udrill {
+                                            push_linear(mut moves, base, .Some(safe_id_retract), .Some(lpt.1), feed, fmode)
+                                        }
+                                        push_rapid(mut moves, base, .Some(safe_id_retract), .Some(front_clr_z))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "groove" => {
+                        let .Some(z_start_raw) = q_opt(op.fields, "z_start") else { continue }
+                        let .Some(to_dia) = q_opt(op.fields, "to_dia") else { continue }
+                        let z_start = z_start_raw + op.transform.dz
+                        let width = q_or(op.fields, "width", 3.0)
+                        let tw = q_or(tool, "width", 3.0)
+                        let peck = q_or(op.fields, "peck", 2.0).max(0.2)
+                        let edge_chamfer = q_or(op.fields, "edge_chamfer", 0.0).max(0.0)
+                        let tool_type = str_opt(tool, "type") ?? ""
+                        let side = match str_opt(op.fields, "side") {
+                            .Some(s) => s,
+                            .None => if tool_type == "id_groove" { "id" } else if tool_type == "face_groove" { "face" } else { "od" },
+                        }
+                        let is_face = side == "face" || tool_type == "face_groove"
+                        let is_id = !is_face && (side == "id" || tool_type == "id_groove")
+                        let ref_edge = resolve_ref_edge(tool)
+                        let blade_z_shift = if is_face { 0.0 } else { ref_edge_blade_z_shift(ref_edge, tw) }
+                        let blade_meta = clearnc_core.ir.MoveMeta {}
+                        if !is_face && tool.contains("ref_edge") {
+                            blade_meta.extra_str.insert("ref_edge", ref_edge)
+                            blade_meta.extra_num.insert("blade_z_shift_mm", blade_z_shift)
+                        }
+
+                        let stations: Vec<f64> = [z_start]
+                        if width > tw + 0.05 {
+                            let step_w = (tw * 0.75).max(0.5)
+                            let cur_z = z_start - step_w
+                            let end_z = z_start - (width - tw)
+                            while cur_z > end_z + 1e-6 {
+                                stations.push(cur_z)
+                                cur_z -= step_w
+                            }
+                            stations.push(end_z)
+                        }
+
+                        if is_face {
+                            let z_face = q_or(op.fields, "z_face", front_z) + op.transform.dz
+                            let z_end = q_or(op.fields, "z_end", z_start)
+                            let z_entry = z_face + clr_z
+                            let dia_stations: Vec<f64> = [to_dia]
+                            if width > tw + 0.05 {
+                                let step_w = (tw * 0.75).max(0.5)
+                                let end_d = (to_dia - 2.0 * (width - tw)).max(2.0 * tw)
+                                let cur_d = to_dia - 2.0 * step_w
+                                while cur_d > end_d + 1e-6 {
+                                    dia_stations.push(cur_d)
+                                    cur_d -= 2.0 * step_w
+                                }
+                                dia_stations.push(end_d)
+                            }
+                            let recessed_face = z_entry < front_z - 1e-6
+                            let safe_od_dia = (stock_dia + 2.0 * clr_r).max(to_dia + 2.0 * clr_r)
+                            if recessed_face {
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .None)
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .Some(z_entry))
+                            }
+                            for d_pos in dia_stations {
+                                push_rapid(mut moves, base, .Some(d_pos), .Some(z_entry))
+                                let cur_zp = z_face
+                                while cur_zp > z_end + 1e-6 {
+                                    let next_zp = (cur_zp - peck).max(z_end)
+                                    push_linear(mut moves, base, .Some(d_pos), .Some(next_zp), feed, fmode)
+                                    if next_zp > z_end + 1e-6 {
+                                        push_rapid(mut moves, base, .Some(d_pos), .Some((next_zp + 1.0).min(z_entry)))
+                                    }
+                                    cur_zp = next_zp
+                                }
+                                push_rapid(mut moves, base, .Some(d_pos), .Some(z_entry))
+                            }
+                            if recessed_face {
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .Some(z_entry))
+                            }
+                        } else if is_id {
+                            let min_z_station = z_start
+                            for zs in stations { min_z_station = min_z_station.min(zs) }
+                            let throat_id = match turned_id_profile {
+                                .Some(prof) => {
+                                    let samp = sample_profile_polyline(prof)
+                                    let md: f64 = std.f64.INFINITY
+                                    for pt in samp {
+                                        if pt.0 >= min_z_station - 0.1 && pt.0 <= front_z + 0.1 && pt.1 > 1e-3 {
+                                            md = md.min(pt.1)
+                                        }
+                                    }
+                                    if md.is_finite() { md } else { drilled_bore_dia }
+                                }
+                                .None => drilled_bore_dia,
+                            }
+                            if throat_id <= 1e-3 {
+                                throat_id = (to_dia - 4.0).max(2.0)
+                            }
+                            let clr_gap = (2.0 * clr_r).min((throat_id - 1.0).max(0.4))
+                            let safe_id_dia = (throat_id - clr_gap).max(0.5)
+                            let local_id = throat_id.min(to_dia)
+
+                            let bore_min_z: Option<f64> = match turned_id_profile {
+                                .Some(prof) => {
+                                    let samp = sample_profile_polyline(prof)
+                                    let mz: f64 = std.f64.INFINITY
+                                    for pt in samp { mz = mz.min(pt.0) }
+                                    if mz.is_finite() { .Some(mz) } else { .None }
+                                }
+                                .None => {
+                                    if drilled_bore_depth.is_finite() && drilled_bore_depth > 0.1 {
+                                        .Some(front_z - drilled_bore_depth)
+                                    } else {
+                                        .None
+                                    }
+                                }
+                            }
+
+                            let wide_handled = if clearnc_core.lathe_opt.is_wide_groove(width, tw) {
+                                let wg = clearnc_core.lathe_opt.WideGrooveParams {
+                                    z_start,
+                                    width,
+                                    tool_width: tw,
+                                    to_dia,
+                                    local_surface_dia: local_id,
+                                    clearance_dia: safe_id_dia,
+                                    safe_dia: safe_id_dia,
+                                    front_clr_z,
+                                    peck,
+                                    edge_chamfer,
+                                    blade_z_shift,
+                                    feed,
+                                    feed_mode: fmode.clone(),
+                                    jaw_face_z,
+                                    jaw_margin,
+                                    bore_min_z,
+                                }
+                                clearnc_core.lathe_opt.emit_wide_id_groove_moves(wg, base, blade_meta, mut moves)
+                            } else {
+                                false
+                            }
+
+                            if !wide_handled {
+                                push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(front_clr_z), blade_meta)
+                                for z_pos_phys in stations {
+                                    let z_pos = z_pos_phys + blade_z_shift
+                                    push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(z_pos), blade_meta)
+                                    let cur_d = local_id
+                                    if to_dia > cur_d + 1e-6 {
+                                        while cur_d < to_dia - 1e-6 {
+                                            let next_d = (cur_d + 2.0 * peck).min(to_dia)
+                                            push_linear_meta(mut moves, base, .Some(next_d), .Some(z_pos), feed, fmode, blade_meta)
+                                            if next_d < to_dia - 1e-6 {
+                                                let chip_ret = (next_d - 2.0).max(safe_id_dia)
+                                                push_rapid_meta(mut moves, base, .Some(chip_ret), .Some(z_pos), blade_meta)
+                                            }
+                                            cur_d = next_d
+                                        }
+                                    } else {
+                                        push_linear_meta(mut moves, base, .Some(to_dia), .Some(z_pos), feed, fmode, blade_meta)
+                                    }
+                                    push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(z_pos), blade_meta)
+                                }
+                                if edge_chamfer > 1e-4 {
+                                    let ec = edge_chamfer.min(((to_dia - local_id) * 0.5).max(0.0))
+                                    if ec > 1e-4 {
+                                        let z_ch = z_start + ec + blade_z_shift
+                                        let z_st_prog = z_start + blade_z_shift
+                                        push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(z_ch), blade_meta)
+                                        push_linear_meta(mut moves, base, .Some(local_id), .Some(z_ch), feed, fmode, blade_meta)
+                                        push_linear_meta(mut moves, base, .Some(local_id + 2.0 * ec), .Some(z_st_prog), feed, fmode, blade_meta)
+                                        push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(z_st_prog), blade_meta)
+                                    }
+                                }
+                                push_rapid_meta(mut moves, base, .Some(safe_id_dia), .Some(front_clr_z), blade_meta)
+                            }
+                        } else {
+                            let local_od = od_dia_at_z(turned_od_profile, .Some(z_start), stock_dia)
+                            let start_dia = local_od + 2.0 * clr_r
+                            let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia)
+
+                            let wide_handled = if clearnc_core.lathe_opt.is_wide_groove(width, tw) {
+                                let wg = clearnc_core.lathe_opt.WideGrooveParams {
+                                    z_start,
+                                    width,
+                                    tool_width: tw,
+                                    to_dia,
+                                    local_surface_dia: local_od,
+                                    clearance_dia: start_dia,
+                                    safe_dia: safe_od_dia,
+                                    front_clr_z,
+                                    peck,
+                                    edge_chamfer,
+                                    blade_z_shift,
+                                    feed,
+                                    feed_mode: fmode.clone(),
+                                    jaw_face_z,
+                                    jaw_margin,
+                                    bore_min_z: .None,
+                                }
+                                clearnc_core.lathe_opt.emit_wide_od_groove_moves(wg, base, blade_meta, mut moves)
+                            } else {
+                                false
+                            }
+
+                            if !wide_handled {
+                                for z_pos_phys in stations {
+                                    let z_pos = z_pos_phys + blade_z_shift
+                                    push_rapid_meta(mut moves, base, .Some(safe_od_dia), .None, blade_meta)
+                                    push_rapid_meta(mut moves, base, .None, .Some(z_pos), blade_meta)
+                                    push_rapid_meta(mut moves, base, .Some(start_dia), .Some(z_pos), blade_meta)
+                                    let cur_d = local_od
+                                    while cur_d > to_dia + 1e-6 {
+                                        let next_d = (cur_d - 2.0 * peck).max(to_dia)
+                                        push_linear_meta(mut moves, base, .Some(next_d), .Some(z_pos), feed, fmode, blade_meta)
+                                        push_rapid_meta(mut moves, base, .Some((next_d + 2.0).min(start_dia)), .Some(z_pos), blade_meta)
+                                        cur_d = next_d
+                                    }
+                                    push_rapid_meta(mut moves, base, .Some(start_dia), .Some(z_pos), blade_meta)
+                                }
+                                if edge_chamfer > 1e-4 {
+                                    let ec = edge_chamfer.min(((local_od - to_dia) * 0.5).max(0.0))
+                                    if ec > 1e-4 {
+                                        let z_ch = z_start + ec + blade_z_shift
+                                        let z_st_prog = z_start + blade_z_shift
+                                        push_rapid_meta(mut moves, base, .Some(safe_od_dia), .None, blade_meta)
+                                        push_rapid_meta(mut moves, base, .Some(safe_od_dia), .Some(z_ch), blade_meta)
+                                        push_rapid_meta(mut moves, base, .Some(start_dia), .Some(z_ch), blade_meta)
+                                        push_linear_meta(mut moves, base, .Some(local_od), .Some(z_ch), feed, fmode, blade_meta)
+                                        push_linear_meta(mut moves, base, .Some(local_od - 2.0 * ec), .Some(z_st_prog), feed, fmode, blade_meta)
+                                        push_rapid_meta(mut moves, base, .Some(start_dia), .Some(z_st_prog), blade_meta)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "thread" => {
+                        let .Some(tspec) = clearnc_core.turning_geom.resolve_lathe_thread_spec(op.fields) else {
+                            continue
+                        }
+                        let spec = str_opt(op.fields, "spec") ?? tspec.label.clone()
+                        let major = tspec.major_dia_mm
+                        let pitch = tspec.pitch_mm
+                        let .Some(z_end) = q_opt(op.fields, "z_end") else { continue }
+                        let side = str_opt(op.fields, "side") ?? "od"
+                        let is_id = side == "id"
+                        let tdepth = tspec.thread_depth_mm(is_id)
+                        let minor = (major - 2.0 * tdepth).max(0.1)
+                        let z_start = q_or(op.fields, "z_start", 0.0)
+                        let cut_dir = if z_end < z_start { -1.0 } else { 1.0 }
+                        let first_pass = q_or(op.fields, "first_pass", 0.25).max(0.05)
+                        let min_pass = q_or(op.fields, "min_pass", 0.05).max(0.02)
+                        let spring = q_or(op.fields, "spring_passes", 2.0).clamp(0.0, 99.0).to_u64()
+                        let chamfer = q_or(op.fields, "chamfer", 10.0).clamp(0.0, 99.0).to_i64()
+                        let finish_allowance = q_or(op.fields, "finish_allowance", 0.05).max(0.0)
+                        let infeed_opt = str_opt(op.fields, "infeed")
+                        let infeed_mode: str = match infeed_opt {
+                            .Some(s) => s.clone(),
+                            .None => "radial",
+                        }
+                        let explicit_ia: Option<f64> = match q_opt(op.fields, "infeed_angle") {
+                            .Some(v) => .Some(v),
+                            .None => match q_opt(op.fields, "angle") {
+                                .Some(v) => .Some(v),
+                                .None => q_opt(op.fields, "flank_angle"),
+                            },
+                        }
+                        let infeed_angle: i64 = match explicit_ia {
+                            .Some(v) => v.round().to_i64(),
+                            .None => match infeed_opt {
+                                .Some("radial") => 0,
+                                _ => tspec.default_infeed_angle_deg(),
+                            },
+                        }
+                        let cycle_str = str_opt(op.fields, "cycle") ?? "g92"
+                        let class_str = str_opt(op.fields, "class") ?? tspec.default_class(is_id)
+                        let run_in = q_or(op.fields, "run_in", 2.0 * pitch).max(pitch)
+                        let def_tip = if is_id { (2.0 * pitch).max(2.0) } else { (1.5 * pitch).max(1.5) }
+                        let tip_offset = q_or(tool, "tip_offset", def_tip).max(0.0)
+
+                        let depths: Vec<f64> = []
+                        let mc_raw = (tdepth / min_pass).ceil().to_u64() + 2
+                        let max_cut_passes = if mc_raw < 40 { 40 } else if mc_raw > 1000 { 1000 } else { mc_raw }
+                        let n: u64 = 1
+                        loop {
+                            let d = (first_pass * n.to_f64().sqrt()).min(tdepth)
+                            if depths.len() > 0 {
+                                let prev = depths[depths.len() - 1]
+                                if d - prev < min_pass {
+                                    d = (prev + min_pass).min(tdepth)
+                                }
+                            }
+                            depths.push(round3(d))
+                            if d >= tdepth - 1e-6 || n >= max_cut_passes {
+                                break
+                            }
+                            n += 1
+                        }
+                        for _ in 0..spring {
+                            depths.push(round3(tdepth))
+                        }
+                        let lead_z = z_start - cut_dir * run_in
+                        let taper = if op.fields.contains("taper") {
+                            q_or(op.fields, "taper", 0.0)
+                        } else {
+                            tspec.default_radial_taper_mm((z_end - lead_z).abs(), is_id, cut_dir)
+                        }
+                        let half_flank_deg = if infeed_angle == 60 {
+                            29.5
+                        } else if infeed_angle > 2 {
+                            infeed_angle.to_f64() * 0.5 - 0.5
+                        } else {
+                            0.0
+                        }
+                        let pass_z_starts = thread_pass_z_starts_ext(
+                            lead_z, depths.view_of(), infeed_mode, spring, half_flank_deg, cut_dir,
+                        )
+                        let start_dia = if is_id {
+                            let min_safe = (minor * 0.5).min(1.0).max(0.0)
+                            (minor - 2.0 * clr_r).max(min_safe).min((minor - 0.05).max(0.0))
+                        } else {
+                            major + 2.0 * clr_r
+                        }
+                        let final_dia = if is_id { major } else { minor }
+                        let behind_front_face = lead_z < front_z - 1e-6
+                        let safe_od_dia = (stock_dia + 2.0 * clr_r).max(start_dia)
+
+                        if behind_front_face {
+                            if is_id {
+                                push_rapid(mut moves, base, .Some(start_dia), .Some(front_clr_z))
+                                push_rapid(mut moves, base, .Some(start_dia), .Some(lead_z))
+                            } else {
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .None)
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .Some(lead_z))
+                                push_rapid(mut moves, base, .Some(start_dia), .Some(lead_z))
+                            }
+                        } else {
+                            push_rapid(mut moves, base, .Some(start_dia), .Some(lead_z))
+                        }
+
+                        let tm = mv_copy(base, "cycle_thread")
+                        tm.dia = .Some(final_dia)
+                        tm.z = .Some(z_end)
+                        tm.meta.pitch_mm = .Some(pitch)
+                        tm.meta.length_mm = .Some((z_end - lead_z).abs())
+                        tm.meta.passes = .Some(depths.len())
+                        tm.meta.extra_str.insert("spec", spec)
+                        tm.meta.extra_str.insert("form", tspec.form.as_str())
+                        tm.meta.extra_str.insert("hand", tspec.hand.as_str())
+                        tm.meta.extra_str.insert("class", class_str)
+                        tm.meta.extra_str.insert("side", side)
+                        tm.meta.extra_str.insert("cycle", cycle_str)
+                        tm.meta.extra_str.insert("infeed", infeed_mode)
+                        tm.meta.extra_str.insert("pass_depths_csv", fmt_f64_csv(depths.view_of()))
+                        tm.meta.extra_str.insert("pass_z_starts_csv", fmt_f64_csv(pass_z_starts.view_of()))
+                        tm.meta.extra_num.insert("flank_angle_deg", tspec.flank_angle_deg)
+                        tm.meta.extra_num.insert("major_dia_mm", major)
+                        tm.meta.extra_num.insert("minor_dia_mm", minor)
+                        tm.meta.extra_num.insert("final_dia_mm", final_dia)
+                        tm.meta.extra_num.insert("thread_depth_mm", round3(tdepth))
+                        tm.meta.extra_num.insert("front_z_mm", front_z)
+                        tm.meta.extra_num.insert("raw_z_start_mm", z_start)
+                        tm.meta.extra_num.insert("run_in_mm", run_in)
+                        tm.meta.extra_num.insert("tip_offset_mm", tip_offset)
+                        tm.meta.extra_num.insert("z_start_mm", lead_z)
+                        tm.meta.extra_num.insert("z_end_mm", z_end)
+                        tm.meta.extra_num.insert("first_pass_mm", first_pass)
+                        tm.meta.extra_num.insert("min_pass_mm", min_pass)
+                        tm.meta.extra_num.insert("spring_passes", spring.to_f64())
+                        tm.meta.extra_num.insert("chamfer", chamfer.to_f64())
+                        tm.meta.extra_num.insert("infeed_angle_deg", infeed_angle.to_f64())
+                        tm.meta.extra_num.insert("finish_allowance_mm", finish_allowance)
+                        tm.meta.extra_num.insert("taper_mm", taper)
+                        moves.push(tm)
+
+                        if behind_front_face {
+                            if is_id {
+                                push_rapid(mut moves, base, .Some(start_dia), .Some(front_clr_z))
+                            } else {
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .None)
+                                push_rapid(mut moves, base, .Some(safe_od_dia), .Some(lead_z.max(z_end) + clr_z))
+                            }
+                        } else {
+                            push_rapid(mut moves, base, .Some(start_dia), .Some(lead_z + clr_z))
+                        }
+                    }
+                    "center_drill" | "drill" | "ream" | "tap" => {
+                        let .Some(depth) = q_opt(op.fields, "depth") else { continue }
+                        let raw_peck = q_or(op.fields, "peck", 0.0)
+                        let td = q_or(tool, "dia", 0.0)
+                        if (op.kind == "drill" || op.kind == "ream") && td > 0.0 {
+                            drilled_bore_dia = drilled_bore_dia.max(td)
+                            actual_drill_dia = actual_drill_dia.max(td)
+                        }
+                        let tool_type = str_opt(tool, "type") ?? ""
+                        let explicit_dref: Option<str> = if op.kind == "drill" {
+                            resolve_explicit_depth_ref(op, tool)
+                        } else {
+                            .None
+                        }
+                        let drill_angle = if is_udrill_type(tool_type) {
+                            180.0
+                        } else {
+                            q_or(tool, "angle", 118.0)
+                        }
+                        let tip_h = if op.kind == "drill" && tool_type == "twist_drill" && td > 1e-6 {
+                            clearnc_core.turning_geom.drill_point_cone_mm(td, drill_angle)
+                        } else {
+                            0.0
+                        }
+                        let is_full_dia = match explicit_dref {
+                            .Some(d) => d == "full_dia",
+                            .None => false,
+                        }
+                        let prog_depth = if is_full_dia && tool_type == "twist_drill" {
+                            round3(depth + tip_h)
+                        } else {
+                            depth
+                        }
+                        let peck = if raw_peck > 1e-6 && raw_peck < prog_depth - 1e-6 {
+                            raw_peck
+                        } else {
+                            0.0
+                        }
+                        if (op.kind == "drill" || op.kind == "ream") && td > 0.0 {
+                            let full_depth = (prog_depth - tip_h).max(0.0)
+                            drilled_bore_depth = drilled_bore_depth.max(full_depth)
+                            actual_drill_depth = actual_drill_depth.max(full_depth)
+                        }
+                        let z_bottom = if is_back_datum { front_z - prog_depth } else { -prog_depth }
+                        let dmeta = clearnc_core.ir.MoveMeta {}
+                        dmeta.depth_mm = .Some(prog_depth)
+                        dmeta.peck_mm = .Some(peck)
+                        dmeta.retract_z_mm = .Some(front_clr_z)
+                        dmeta.z_bottom_mm = .Some(z_bottom)
+                        if explicit_dref is .Some(dref) {
+                            dmeta.extra_str.insert("depth_ref", dref)
+                            dmeta.extra_num.insert("full_dia_depth_mm", depth)
+                            dmeta.extra_num.insert("tip_cone_mm", round3(tip_h))
+                        }
+                        if is_back_datum {
+                            dmeta.extra_num.insert("z_start_mm", front_z)
+                        }
+
+                        let ckind: str = if op.kind == "tap" {
+                            "cycle_tap"
+                        } else if peck > 0.0 {
+                            "cycle_peck"
+                        } else {
+                            "cycle_drill"
+                        }
+                        let cycle_feed = feed
+                        let cycle_fmode = fmode.clone()
+                        if op.kind == "tap" {
+                            let spec = match str_opt(op.fields, "spec") {
+                                .Some(s) => s,
+                                .None => str_opt(tool, "spec") ?? "",
+                            }
+                            let pitch = match clearnc_core.turning_geom.parse_thread_spec(spec) {
+                                .Some(t) => t.pitch_mm,
+                                .None => {
+                                    if fmode == "mm_rev" {
+                                        feed
+                                    } else if op_spindle_rpm is .Some(rpm) && rpm > 1.0 {
+                                        round3(feed / rpm)
+                                    } else {
+                                        1.0
+                                    }
+                                }
+                            }
+                            dmeta.pitch_mm = .Some(pitch)
+                            cycle_feed = pitch
+                            cycle_fmode = "mm_rev"
+                        }
+                        push_rapid(mut moves, base, .Some(0.0), .Some(front_clr_z))
+                        let cm = mv_copy(base, ckind)
+                        cm.dia = .Some(0.0)
+                        cm.z = .Some(z_bottom)
+                        cm.feed = .Some(cycle_feed)
+                        cm.feed_mode = .Some(cycle_fmode)
+                        cm.spindle_rpm = if op.kind == "tap" { op_spindle_rpm } else { .None }
+                        cm.meta = dmeta
+                        moves.push(cm)
+                        push_rapid(mut moves, base, .Some(0.0), .Some(front_clr_z))
+                    }
+                    "knurl" => {
+                        let z_start = q_or(op.fields, "z_start", 0.0)
+                        let z_end = q_or(op.fields, "z_end", z_start - 10.0)
+                        let mode = match str_opt(op.fields, "mode") {
+                            .Some(s) => s,
+                            .None => str_opt(tool, "mode") ?? "form",
+                        }
+                        let pitch = match q_opt(op.fields, "pitch") {
+                            .Some(v) => v.max(0.2),
+                            .None => q_or(tool, "pitch", 0.8).max(0.2),
+                        }
+                        let wheel_w = q_or(tool, "width", 8.0).max(1.0)
+                        let default_depth = if mode == "cut" { 0.50 * pitch } else { 0.45 * pitch }
+                        let depth = q_or(op.fields, "depth", default_depth).clamp(0.05, 3.0)
+                        let dwell_s = q_or(op.fields, "dwell", 0.5).max(0.0)
+                        let knurl_feed = if op.fields.contains("feed") { feed } else { 0.15 }
+                        let knurl_fmode = if op.fields.contains("feed") { fmode.clone() } else { "mm_rev" }
+                        let mid_z = 0.5 * (z_start + z_end)
+                        let blank_dia = match q_opt(op.fields, "dia") {
+                            .Some(v) => v.max(2.0),
+                            .None => od_dia_at_z(turned_od_profile, .Some(mid_z), stock_dia).max(2.0),
+                        }
+                        let start_dia = (blank_dia + 2.0 * clr_r).max(stock_dia + 2.0 * clr_r)
+                        let target_dia = (blank_dia - 2.0 * depth).max(1.0)
+                        let axial_span = (z_end - z_start).abs()
+
+                        push_rapid(mut moves, base, .Some(start_dia), .None)
+                        push_rapid(mut moves, base, .Some(start_dia), .Some(z_start))
+                        push_linear(mut moves, base, .Some(target_dia), .Some(z_start), (knurl_feed * 0.5).max(0.03), knurl_fmode)
+                        if dwell_s > 1e-4 {
+                            let dm = mv_copy(base, "dwell")
+                            dm.meta.seconds = .Some(dwell_s)
+                            moves.push(dm)
+                        }
+                        if axial_span > wheel_w + 0.1 {
+                            push_linear(mut moves, base, .Some(target_dia), .Some(z_end), knurl_feed, knurl_fmode)
+                            if dwell_s > 1e-4 {
+                                let dm = mv_copy(base, "dwell")
+                                dm.meta.seconds = .Some((dwell_s * 0.5).max(0.2))
+                                moves.push(dm)
+                            }
+                        }
+                        push_rapid(mut moves, base, .Some(start_dia), .None)
+                    }
+                    "corner_break" => {
+                        let corner_dia_opt: Option<f64> = match q_opt(op.fields, "at_dia") {
+                            .Some(v) => .Some(v),
+                            .None => q_opt(op.fields, "dia"),
+                        }
+                        let .Some(corner_dia) = corner_dia_opt else { continue }
+                        let .Some(at_z_raw) = q_opt(op.fields, "at_z") else { continue }
+                        let .Some(size) = q_opt(op.fields, "size") else { continue }
+                        if size > 1e-4 {
+                            let at_z = at_z_raw + op.transform.dz
+                            let side = str_opt(op.fields, "side") ?? "od"
+                            let kind = str_opt(op.fields, "kind") ?? "chamfer"
+                            let is_radius = kind == "radius" || kind == "fillet"
+                            if side == "id" {
+                                let d_start = corner_dia + 2.0 * size
+                                let z_end = at_z - size
+                                let safe_id = (corner_dia - 2.0 * clr_r).max(0.5)
+                                let z_app = at_z + clr_z
+                                let deep_id = z_app < front_z - 1e-6
+                                if deep_id {
+                                    push_rapid(mut moves, base, .Some(safe_id), .Some(front_clr_z))
+                                }
+                                push_rapid(mut moves, base, .Some(safe_id), .Some(z_app))
+                                if at_z >= -0.05 {
+                                    push_rapid(mut moves, base, .Some(d_start), .Some(z_app))
+                                } else {
+                                    push_linear(mut moves, base, .Some(d_start), .Some(z_app), feed, fmode)
+                                }
+                                push_linear(mut moves, base, .Some(d_start), .Some(at_z), feed, fmode)
+                                if is_radius {
+                                    let am = mv_copy(base, "arc_cw")
+                                    am.dia = .Some(corner_dia)
+                                    am.z = .Some(z_end)
+                                    am.r = .Some(size)
+                                    am.feed = .Some(feed)
+                                    am.feed_mode = .Some(fmode.clone())
+                                    moves.push(am)
+                                } else {
+                                    push_linear(mut moves, base, .Some(corner_dia), .Some(z_end), feed, fmode)
+                                }
+                                push_linear(mut moves, base, .Some(safe_id), .Some(z_end), feed, fmode)
+                                push_rapid(mut moves, base, .Some(safe_id), .Some(if deep_id { front_clr_z } else { z_app }))
+                            } else {
+                                let d_start = (corner_dia - 2.0 * size).max(0.0)
+                                let z_end = at_z - size
+                                let safe_od = stock_dia.max(corner_dia) + 2.0 * clr_r
+                                let z_app = at_z + clr_z
+                                push_rapid(mut moves, base, .Some(safe_od), .None)
+                                push_rapid(mut moves, base, .Some(safe_od), .Some(z_app))
+                                if at_z >= -0.05 {
+                                    push_rapid(mut moves, base, .Some(d_start), .Some(z_app))
+                                } else {
+                                    push_linear(mut moves, base, .Some(d_start), .Some(z_app), feed, fmode)
+                                }
+                                push_linear(mut moves, base, .Some(d_start), .Some(at_z), feed, fmode)
+                                if is_radius {
+                                    let am = mv_copy(base, "arc_ccw")
+                                    am.dia = .Some(corner_dia)
+                                    am.z = .Some(z_end)
+                                    am.r = .Some(size)
+                                    am.feed = .Some(feed)
+                                    am.feed_mode = .Some(fmode.clone())
+                                    moves.push(am)
+                                } else {
+                                    push_linear(mut moves, base, .Some(corner_dia), .Some(z_end), feed, fmode)
+                                }
+                                push_linear(mut moves, base, .Some(safe_od), .Some(z_end), feed, fmode)
+                                push_rapid(mut moves, base, .Some(safe_od), .Some(z_app))
+                            }
+                        }
+                    }
+                    "part_off" => {
+                        let .Some(at_z) = q_opt(op.fields, "at_z") else { continue }
+                        let to_dia = q_or(op.fields, "to_dia", 0.0)
+                        let slow_below = q_or(op.fields, "slow_feed_below", 12.0)
+                        let back_chamfer = q_or(op.fields, "back_chamfer", 0.0).max(0.0)
+                        let blade_w = q_or(tool, "width", 3.0)
+                        let ref_edge = resolve_ref_edge(tool)
+                        let blade_z_shift = ref_edge_blade_z_shift(ref_edge, blade_w)
+                        let prog_at_z = at_z + blade_z_shift
+                        let blade_meta = clearnc_core.ir.MoveMeta {}
+                        if tool.contains("ref_edge") {
+                            blade_meta.extra_str.insert("ref_edge", ref_edge)
+                            blade_meta.extra_num.insert("blade_z_shift_mm", blade_z_shift)
+                        }
+                        setup_part_off = .Some(PartOffRecord { at_z, blade_w, front_z })
+                        let local_od = od_dia_at_z(turned_od_profile, .Some(at_z), stock_dia)
+                        let start_dia = stock_dia.max(local_od) + 2.0 * clr_r
+                        push_rapid_meta(mut moves, base, .Some(start_dia), .Some(prog_at_z), blade_meta)
+                        let bc = back_chamfer.min(((local_od - to_dia) * 0.5 - 0.1).max(0.0))
+                        let slow_feed = (feed * 500.0).round() / 1000.0
+                        if bc > 1e-4 {
+                            let pre_d = (local_od - 2.0 * bc - 1.0).max(to_dia)
+                            push_linear_meta(mut moves, base, .Some(pre_d), .Some(prog_at_z), feed, fmode, blade_meta)
+                            push_rapid_meta(mut moves, base, .Some(start_dia), .Some(prog_at_z), blade_meta)
+                            push_rapid_meta(mut moves, base, .Some(start_dia), .Some(prog_at_z + bc), blade_meta)
+                            push_linear_meta(mut moves, base, .Some(local_od), .Some(prog_at_z + bc), feed, fmode, blade_meta)
+                            push_linear_meta(mut moves, base, .Some(local_od - 2.0 * bc), .Some(prog_at_z), feed, fmode, blade_meta)
+                            if slow_below > to_dia && slow_below < local_od - 2.0 * bc - 1e-4 {
+                                push_linear_meta(mut moves, base, .Some(slow_below), .Some(prog_at_z), feed, fmode, blade_meta)
+                                push_linear_meta(mut moves, base, .Some(to_dia), .Some(prog_at_z), slow_feed, fmode, blade_meta)
+                            } else {
+                                push_linear_meta(mut moves, base, .Some(to_dia), .Some(prog_at_z), feed, fmode, blade_meta)
+                            }
+                        } else if slow_below > to_dia {
+                            push_linear_meta(mut moves, base, .Some(slow_below), .Some(prog_at_z), feed, fmode, blade_meta)
+                            push_linear_meta(mut moves, base, .Some(to_dia), .Some(prog_at_z), slow_feed, fmode, blade_meta)
+                        } else {
+                            push_linear_meta(mut moves, base, .Some(to_dia), .Some(prog_at_z), feed, fmode, blade_meta)
+                        }
+                        push_rapid_meta(mut moves, base, .Some(start_dia), .Some(prog_at_z), blade_meta)
+                    }
+                    "raw_toolpath" => {
+                        if op.fields.get_view("moves") is .Some(mv_val) {
+                            if mv_val is .List(raw_items) {
+                                for item in raw_items {
+                                    if item is .Call { name, args, kwargs } {
+                                        if name == "dwell" {
+                                            let secs = match q_opt(kwargs, "seconds") {
+                                                .Some(v) => v,
+                                                .None => if args.len() > 0 { args[0].as_f64() ?? 0.5 } else { 0.5 },
+                                            }
+                                            let dm = mv_copy(base, "dwell")
+                                            dm.meta.seconds = .Some(secs)
+                                            moves.push(dm)
+                                        } else if name == "rapid" || name == "line" || name == "linear"
+                                            || name == "cut" || name == "arc_cw" || name == "arc_ccw"
+                                        {
+                                            let d: Option<f64> = match q_opt(kwargs, "dia") {
+                                                .Some(v) => .Some(v),
+                                                .None => match q_opt(kwargs, "x") {
+                                                    .Some(v) => .Some(v),
+                                                    .None => if args.len() > 0 { args[0].as_f64() } else { .None },
+                                                },
+                                            }
+                                            let z_raw: Option<f64> = match q_opt(kwargs, "z") {
+                                                .Some(v) => .Some(v),
+                                                .None => if args.len() > 1 { args[1].as_f64() } else { .None },
+                                            }
+                                            let z: Option<f64> = match z_raw {
+                                                .Some(v) => .Some(v + op.transform.dz),
+                                                .None => .None,
+                                            }
+                                            let r = q_opt(kwargs, "r")
+                                            let mf = q_opt(kwargs, "feed")
+                                            let kind: str = match name {
+                                                "rapid" => "rapid",
+                                                "arc_cw" => "arc_cw",
+                                                "arc_ccw" => "arc_ccw",
+                                                _ => "linear",
+                                            }
+                                            let m = mv_copy(base, kind)
+                                            m.dia = d
+                                            m.z = z
+                                            m.r = r
+                                            if kind != "rapid" {
+                                                m.feed = .Some(mf ?? feed)
+                                                m.feed_mode = .Some(fmode.clone())
+                                            }
+                                            moves.push(m)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        if !moves.is_empty() {
+            let last_step_idx: u64 = if setup.steps.len() > 0 { setup.steps[setup.steps.len() - 1].index } else { 0 }
+            let last_step_title: str = if setup.steps.len() > 0 { setup.steps[setup.steps.len() - 1].title.clone() } else { "" }
+            let tail = clearnc_core.ir.Move {
+                setup_title: setup.title.clone(),
+                step_index: last_step_idx,
+                step_title: last_step_title,
+                op_kind: "setup_end",
+                source_line: setup.span.line,
+            }
+            push_coolant(mut moves, tail, "off")
+            push_rapid(mut moves, tail, .Some(si_dia), .Some(si_z))
+            push_spindle_stop(mut moves, tail)
+        }
+
+        let datum_comments: Vec<str> = []
+        if uses_phase1_ref {
+            datum_comments.push("DATUM: ${work_offset} = ${z_zero_header_label(setup)}")
+            if g52_shift is .Some(sh) {
+                datum_comments.push("WORK SHIFT: Z${std.text.fmt_f64_fixed_ties_even(sh.z, 3)}MM (REMAINING STOCK)")
+            }
+        }
+
+        let cur_cum_z = match g52_shift { .Some(sh) => sh.z, .None => 0.0 }
+        prev_setup_info.insert(setup.index, PrevSetupInfo {
+            work_offset: work_offset.clone(),
+            cum_g52_z: cur_cum_z,
+            part_off: setup_part_off,
+        })
+        setup_bores.insert(setup.index, (actual_drill_dia, actual_drill_depth))
+
+        setups.push(clearnc_core.ir.SetupMotion {
+            index: setup.index,
+            title: setup.title.clone(),
+            orientation: "Z",
+            work_offset,
+            g52_shift,
+            datum_comments,
+            flipped,
+            setup_pause,
+            moves,
+        })
+    }
+
+    clearnc_core.ir.MotionPlan {
+        program_name: prog.name.clone(),
+        flavor: prog.flavor.clone(),
+        material: prog.material.clone(),
+        tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
+        setups,
+    }
+}

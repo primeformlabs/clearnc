@@ -1,0 +1,1632 @@
+/// Native 3-Axis Milling `engrave` (Single-Line Part-Number / Text Engraving)
+/// and `t_slot` (Undercut T-Slot / Keyseat Milling) validation & toolpath compiler.
+namespace clearnc_core.engrave_tslot
+
+// ============================================================================
+// Private EvalVal, Numeric, and 6-Sided Setup Orientation Helpers
+// ============================================================================
+
+priv fn q_val(v: clearnc_core.ir.EvalVal, dims: [clearnc_core.units.Dimension]) -> Option<f64> {
+    let .Some(q) = v.as_qty() else { return .None }
+    for d in dims {
+        if d == q.dimension {
+            return .Some(q.value)
+        }
+    }
+    .None
+}
+
+priv fn q_field(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    dims: [clearnc_core.units.Dimension],
+) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        q_val(v, dims)
+    } else {
+        .None
+    }
+}
+
+priv fn str_field(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+priv fn eval_xy_tuple(v: clearnc_core.ir.EvalVal) -> Option<(f64, f64)> {
+    match v {
+        .Tuple(items) => {
+            if items.len() >= 2 {
+                let .Some(x) = q_val(items[0], [.Length]) else { return .None }
+                let .Some(y) = q_val(items[1], [.Length]) else { return .None }
+                return .Some((x, y))
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn eval_xy_or_named_point(
+    v: clearnc_core.ir.EvalVal,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<(f64, f64)> {
+    if eval_xy_tuple(v) is .Some(xy) {
+        return .Some(xy)
+    }
+    if v.as_str() is .Some(name) {
+        if prog.points.get_view(name) is .Some(pts) {
+            if !pts.is_empty() {
+                return .Some(pts[0])
+            }
+        }
+    }
+    match v {
+        .List(items) => {
+            if !items.is_empty() {
+                return eval_xy_or_named_point(items[0], prog)
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+priv fn field_xy_or_named_point(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<(f64, f64)> {
+    if fields.get_view(key) is .Some(v) {
+        eval_xy_or_named_point(v, prog)
+    } else {
+        .None
+    }
+}
+
+priv fn r3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn f1(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 1)
+}
+
+priv fn f2(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 2)
+}
+
+priv fn f3(v: f64) -> str {
+    std.text.fmt_f64_fixed(v, 3)
+}
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn make_comment_meta(text: str) -> clearnc_core.ir.MoveMeta {
+    let meta = clearnc_core.ir.MoveMeta {}
+    meta.extra_str.insert("text", text.clone())
+    meta
+}
+
+// ---- 6-sided setup orientation helpers (mirrors ClearNC motion.rs) ----
+
+priv const MAT3I_IDENTITY: [[i8; 3]; 3] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+
+priv const CANONICAL_FLIP_MODES: [str; 10] = [
+    "none",
+    "flip_front_to_back",
+    "flip_left_to_right",
+    "stand_right_up",
+    "stand_left_up",
+    "stand_front_up",
+    "stand_back_up",
+    "turn_90_cw",
+    "turn_90_ccw",
+    "turn_180",
+]
+
+priv fn normalize_flip_mode(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "none" => .Some("none"),
+        "flip_front_to_back" | "180deg_about_x" | "flip_180_x" => .Some("flip_front_to_back"),
+        "flip_left_to_right" | "180deg_about_y" | "flip_180_y" => .Some("flip_left_to_right"),
+        "stand_right_up" | "-90deg_about_y" => .Some("stand_right_up"),
+        "stand_left_up" | "90deg_about_y" | "+90deg_about_y" => .Some("stand_left_up"),
+        "stand_front_up" | "-90deg_about_x" => .Some("stand_front_up"),
+        "stand_back_up" | "90deg_about_x" | "+90deg_about_x" => .Some("stand_back_up"),
+        "turn_90_cw" | "-90deg_about_z" => .Some("turn_90_cw"),
+        "turn_90_ccw" | "90deg_about_z" | "+90deg_about_z" | "rotate_90_z" => .Some("turn_90_ccw"),
+        "turn_180" | "180deg_about_z" | "flip_180_z" => .Some("turn_180"),
+        _ => .None,
+    }
+}
+
+priv fn normalize_orient_mode(raw: str) -> Option<str> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "+x_up" | "x_up" | "+x" | "right_up" => .Some("+x_up"),
+        "-x_up" | "-x" | "left_up" => .Some("-x_up"),
+        "+y_up" | "y_up" | "+y" | "rear_up" | "back_up" => .Some("+y_up"),
+        "-y_up" | "-y" | "front_up" => .Some("-y_up"),
+        "+z_up" | "z_up" | "+z" | "top_up" => .Some("+z_up"),
+        "-z_up" | "-z" | "bottom_up" => .Some("-z_up"),
+        _ => .None,
+    }
+}
+
+priv fn normalize_axis_label(raw: str) -> str {
+    let up = std.text.ascii_upper_str(raw.trim())
+    match up {
+        "+X" | "X" => "+X",
+        "-X" => "-X",
+        "+Y" | "Y" => "+Y",
+        "-Y" => "-Y",
+        "-Z" => "-Z",
+        _ => "+Z",
+    }
+}
+
+priv fn is_side_axis(axis: str) -> bool {
+    let norm = normalize_axis_label(axis)
+    norm == "+X" || norm == "-X" || norm == "+Y" || norm == "-Y"
+}
+
+priv fn axis_to_vec(axis: str) -> [i8; 3] {
+    match normalize_axis_label(axis) {
+        "+X" => [1, 0, 0],
+        "-X" => [-1, 0, 0],
+        "+Y" => [0, 1, 0],
+        "-Y" => [0, -1, 0],
+        "-Z" => [0, 0, -1],
+        _ => [0, 0, 1],
+    }
+}
+
+priv fn vec_to_axis_label(v: [i8; 3]) -> str {
+    if v[0] == 1 && v[1] == 0 && v[2] == 0 {
+        "+X"
+    } else if v[0] == -1 && v[1] == 0 && v[2] == 0 {
+        "-X"
+    } else if v[0] == 0 && v[1] == 1 && v[2] == 0 {
+        "+Y"
+    } else if v[0] == 0 && v[1] == -1 && v[2] == 0 {
+        "-Y"
+    } else if v[0] == 0 && v[1] == 0 && v[2] == -1 {
+        "-Z"
+    } else {
+        "+Z"
+    }
+}
+
+priv fn is_opposite_axis(a: str, b: str) -> bool {
+    let va = axis_to_vec(a)
+    let vb = axis_to_vec(b)
+    va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] == -1
+}
+
+priv fn flip_rotation_matrix(raw_flip: str) -> [[i8; 3]; 3] {
+    let norm = normalize_flip_mode(raw_flip) ?? "none"
+    match norm {
+        "none" => [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+        "flip_front_to_back" => [[1, 0, 0], [0, -1, 0], [0, 0, -1]],
+        "flip_left_to_right" => [[-1, 0, 0], [0, 1, 0], [0, 0, -1]],
+        "stand_right_up" => [[0, 0, 1], [0, 1, 0], [-1, 0, 0]],
+        "stand_left_up" => [[0, 0, -1], [0, 1, 0], [1, 0, 0]],
+        "stand_front_up" => [[1, 0, 0], [0, 0, -1], [0, 1, 0]],
+        "stand_back_up" => [[1, 0, 0], [0, 0, 1], [0, -1, 0]],
+        "turn_90_cw" => [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
+        "turn_90_ccw" => [[0, 1, 0], [-1, 0, 0], [0, 0, 1]],
+        "turn_180" => [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],
+        _ => MAT3I_IDENTITY,
+    }
+}
+
+priv fn mat3i_mul(a: [[i8; 3]; 3], b: [[i8; 3]; 3]) -> [[i8; 3]; 3] {
+    let out: [[i8; 3]; 3] = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c]
+        }
+    }
+    out
+}
+
+priv fn mat3i_transpose(m: [[i8; 3]; 3]) -> [[i8; 3]; 3] {
+    [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ]
+}
+
+priv fn mat3i_up_axis_label(r: [[i8; 3]; 3]) -> str {
+    vec_to_axis_label([r[0][2], r[1][2], r[2][2]])
+}
+
+priv fn default_flip_for_axis(axis: str) -> str {
+    match normalize_axis_label(axis) {
+        "-Z" => "flip_front_to_back",
+        "+X" => "stand_right_up",
+        "-X" => "stand_left_up",
+        "-Y" => "stand_front_up",
+        "+Y" => "stand_back_up",
+        _ => "none",
+    }
+}
+
+priv fn default_rotation_for_axis(axis: str) -> [[i8; 3]; 3] {
+    flip_rotation_matrix(default_flip_for_axis(axis))
+}
+
+priv fn find_flip_between(r_from: [[i8; 3]; 3], target_axis: str) -> str {
+    let target = normalize_axis_label(target_axis)
+    let from_axis = mat3i_up_axis_label(r_from)
+    if from_axis == target {
+        return "none"
+    }
+    if is_opposite_axis(from_axis, target) {
+        return "flip_front_to_back"
+    }
+    for f in CANONICAL_FLIP_MODES {
+        let cand = mat3i_mul(r_from, flip_rotation_matrix(f))
+        if mat3i_up_axis_label(cand) == target {
+            return f
+        }
+    }
+    default_flip_for_axis(target)
+}
+
+priv fn i8_abs_f64(v: i8) -> f64 {
+    if v < 0 {
+        (-v).to_f64()
+    } else {
+        v.to_f64()
+    }
+}
+
+priv fn setup_local_extents(rot: [[i8; 3]; 3], dims: [f64; 3]) -> [f64; 3] {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3 {
+        let s: f64 = 0.0
+        for j in 0..3 {
+            s += i8_abs_f64(rot[j][i]) * dims[j]
+        }
+        out[i] = s
+    }
+    out
+}
+
+priv fn resolve_setup_rot(
+    setups: [clearnc_core.ir.ExpandedSetup],
+    target_setup_index: u64,
+) -> [[i8; 3]; 3] {
+    let by_index: Map<u64, [[i8; 3]; 3]> = Map.new()
+
+    for setup in setups {
+        let declared_axis = normalize_axis_label(setup.orientation)
+        let norm_flip_opt: Option<str> = match str_field(setup.workholding, "flip") {
+            .Some(raw) => normalize_flip_mode(raw),
+            .None => .None,
+        }
+        let norm_orient_opt: Option<str> = match str_field(setup.workholding, "orient") {
+            .Some(raw) => normalize_orient_mode(raw),
+            .None => .None,
+        }
+
+        let rot: [[i8; 3]; 3] = if setup.index <= 1 {
+            default_rotation_for_axis(declared_axis)
+        } else {
+            let from_idx: u64 = match setup.workholding.get_view("from_setup") {
+                .Some(fv) => match fv.as_qty() {
+                    .Some(q) => {
+                        let k = q.value.round().to_i64()
+                        if k >= 1 && k.to_u64() < setup.index && by_index.contains(k.to_u64()) {
+                            k.to_u64()
+                        } else {
+                            1
+                        }
+                    }
+                    .None => 1,
+                },
+                .None => 1,
+            }
+            let r_from: [[i8; 3]; 3] = match by_index.get_view(from_idx) {
+                .Some(m) => m.to_owned(),
+                .None => MAT3I_IDENTITY,
+            }
+
+            if norm_flip_opt is .Some(nf) {
+                let r_cand = mat3i_mul(r_from, flip_rotation_matrix(nf))
+                if mat3i_up_axis_label(r_cand) == declared_axis {
+                    r_cand
+                } else {
+                    default_rotation_for_axis(declared_axis)
+                }
+            } else if norm_orient_opt.is_some() {
+                default_rotation_for_axis(declared_axis)
+            } else {
+                let inferred_flip = find_flip_between(r_from, declared_axis)
+                let r_cand = mat3i_mul(r_from, flip_rotation_matrix(inferred_flip))
+                let canonical_rot = default_rotation_for_axis(declared_axis)
+                let probe: [f64; 3] = [1.0, 2.0, 4.0]
+                let e_cand = setup_local_extents(r_cand, probe)
+                let e_canon = setup_local_extents(canonical_rot, probe)
+                let same_extents = e_cand[0] == e_canon[0] && e_cand[1] == e_canon[1] && e_cand[2] == e_canon[2]
+                if mat3i_up_axis_label(r_cand) == declared_axis && (!is_side_axis(declared_axis) || same_extents) {
+                    r_cand
+                } else {
+                    canonical_rot
+                }
+            }
+        }
+
+        by_index.insert(setup.index, rot)
+        if setup.index == target_setup_index {
+            return rot
+        }
+    }
+
+    MAT3I_IDENTITY
+}
+
+// ============================================================================
+// FEATURE A: SINGLE-LINE TEXT ENGRAVING (`engrave`)
+// ============================================================================
+
+/// Parsed `engrave` operation specification in local part coordinates.
+@derive(Eq, Show)
+pub struct EngraveSpec {
+    pub text: str,
+    pub at: (f64, f64),
+    pub height_mm: f64,
+    pub depth_mm: f64,
+    pub z_face: f64,
+    pub angle_deg: f64,
+    pub align: str,
+    pub spacing: f64,
+}
+
+/// Parses an `engrave` operation into an `EngraveSpec`.
+pub fn parse_engrave_spec(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<EngraveSpec> {
+    let .Some(text) = str_field(op.fields, "text") else { return .None }
+    let .Some(height_mm) = q_field(op.fields, "height", [.Length]) else { return .None }
+    let .Some(depth_mm) = q_field(op.fields, "depth", [.Length]) else { return .None }
+    let at = field_xy_or_named_point(op.fields, "at", prog) ?? (0.0, 0.0)
+    let z_face = q_field(op.fields, "z_face", [.Length])
+        ?? (q_field(op.fields, "z_top", [.Length]) ?? 0.0)
+    let angle_deg = q_field(op.fields, "angle", [.Angle, .Count]) ?? 0.0
+    let align_raw = str_field(op.fields, "align") ?? "left"
+    let align = std.text.ascii_lower_str(align_raw)
+    let spacing = q_field(op.fields, "spacing", [.Count]) ?? 1.0
+    .Some(EngraveSpec {
+        text,
+        at,
+        height_mm,
+        depth_mm,
+        z_face,
+        angle_deg,
+        align,
+        spacing,
+    })
+}
+
+/// Lay out `engrave` strokes and apply the active `op.transform` (`Transform2D`).
+pub fn engrave_strokes_world(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<(EngraveSpec, clearnc_core.vector_font.EngravedTextLayout)> {
+    let .Some(spec) = parse_engrave_spec(op, prog) else { return .None }
+    let layout = clearnc_core.vector_font.layout_text(
+        spec.text,
+        spec.height_mm,
+        spec.spacing,
+        spec.align,
+        spec.at,
+        spec.angle_deg,
+    )
+
+    let min_x = std.f64.INFINITY
+    let max_x = std.f64.NEG_INFINITY
+    let min_y = std.f64.INFINITY
+    let max_y = std.f64.NEG_INFINITY
+
+    let transformed_strokes: Vec<clearnc_core.vector_font.StrokePolyline> =
+        Vec.with_capacity(layout.strokes.len())
+    for st in layout.strokes {
+        let pts: Vec<(f64, f64)> = Vec.with_capacity(st.points.len())
+        for pt in st.points {
+            let txy = op.transform.apply_xy(pt.0, pt.1)
+            min_x = min_x.min(txy.0)
+            max_x = max_x.max(txy.0)
+            min_y = min_y.min(txy.1)
+            max_y = max_y.max(txy.1)
+            pts.push(txy)
+        }
+        transformed_strokes.push(clearnc_core.vector_font.StrokePolyline { points: move pts })
+    }
+
+    let bounds = if min_x.is_finite() {
+        (min_x, max_x, min_y, max_y)
+    } else {
+        let axy = op.transform.apply_xy(spec.at.0, spec.at.1)
+        (axy.0, axy.0, axy.1, axy.1)
+    }
+
+    let world_layout = clearnc_core.vector_font.EngravedTextLayout {
+        strokes: move transformed_strokes,
+        width_mm: layout.width_mm,
+        height_mm: layout.height_mm,
+        bounds,
+        unsupported_chars: layout.unsupported_chars,
+    }
+    .Some((move spec, move world_layout))
+}
+
+/// Effective cutting diameter for `engrave` Vc/physics checks based on tip geometry and engraving depth.
+pub fn engrave_effective_dia_mm(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+) -> f64 {
+    let tdia = q_field(tool, "dia", [.Length, .Diameter]) ?? 6.0
+    let depth = (q_field(op.fields, "depth", [.Length]) ?? 0.25).max(0.05)
+    let ttype = str_field(tool, "type") ?? ""
+    let eff = if ttype == "ball_end_mill" {
+        let r = (tdia * 0.5).max(0.25)
+        let d = depth.min(r)
+        2.0 * (d * (2.0 * r - d)).max(0.0).sqrt()
+    } else {
+        let default_ang = if ttype == "engraver" { 60.0 } else { 90.0 }
+        let ang = (q_field(tool, "angle", [.Angle, .Count]) ?? default_ang).clamp(15.0, 160.0)
+        let tip_d = match q_field(tool, "tip_dia", [.Length, .Diameter]) {
+            .Some(d) => d,
+            .None => match q_field(tool, "tip_rad", [.Length]) {
+                .Some(r) => r * 2.0,
+                .None => 0.2,
+            },
+        }
+        tip_d + 2.0 * depth * deg_to_rad(ang * 0.5).tan()
+    }
+    eff.clamp(0.4, tdia.max(0.4))
+}
+
+/// Validates a single-line `engrave` operation and appends diagnostics to `report`.
+pub fn validate_engrave_op(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_name: str,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    match str_field(op.fields, "text") {
+        .None => {
+            report.add_error(
+                "CNC-M17",
+                "engrave_missing_text",
+                "Operation 'engrave' requires a non-empty `text: \"...\"` string.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Add `text: \"PART-01\"` to the engrave operation."),
+            )
+        }
+        .Some(t) if t.trim().is_empty() => {
+            report.add_error(
+                "CNC-M17",
+                "engrave_empty_text",
+                "Operation 'engrave' has empty or whitespace-only `text`.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Provide at least one visible ASCII character in `text: \"...\"`."),
+            )
+        }
+        .Some(t) => {
+            let bad_str: str = ""
+            for ch in t.chars() {
+                if !clearnc_core.vector_font.is_supported_char(ch) {
+                    bad_str.push(std.text.from_scalar(ch))
+                }
+            }
+            if !bad_str.is_empty() {
+                report.add_warning(
+                    "CNC-M17",
+                    "engrave_unsupported_chars",
+                    "Operation 'engrave' contains unsupported character(s) '${bad_str}' which will be skipped as blank spaces.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Use supported ASCII characters: A-Z, 0-9, -, ., /, _, :, +, #, (, ), and space."),
+                )
+            }
+        }
+    }
+
+    match q_field(op.fields, "height", [.Length]) {
+        .Some(h) if h > 0.0 => {
+            if h < 0.8 {
+                report.add_warning(
+                    "CNC-M17",
+                    "engrave_very_small_height",
+                    "Operation 'engrave' height (${f2(h)}mm) is very small and may not be legible after machining.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Typical CNC part-number engraving uses height 3mm..12mm."),
+                )
+            }
+        }
+        _ => {
+            report.add_error(
+                "CNC-M17",
+                "engrave_invalid_height",
+                "Operation 'engrave' requires a positive length `height` (e.g. `height: 6mm`).",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Specify `height: 6mm` (positive mm)."),
+            )
+        }
+    }
+
+    match q_field(op.fields, "depth", [.Length]) {
+        .Some(d) if d > 0.0 => {
+            if d > 1.5 {
+                report.add_warning(
+                    "CNC-M17",
+                    "engrave_unusually_deep",
+                    "Operation 'engrave' depth (${f2(d)}mm) is unusually deep for single-pass engraving (> 1.5mm); risks tip breakage on '${tool_name}'.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Typical CNC engraving depth is 0.1mm..0.5mm (<= 1.5mm)."),
+                )
+            }
+            if q_field(tool, "reach", [.Length]) is .Some(rc) {
+                if d > rc + 1e-4 {
+                    report.add_error(
+                        "CNC-M03",
+                        "mill_depth_exceeds_reach",
+                        "Engrave depth (${f2(d)}mm) exceeds tool '${tool_name}' reach (${f2(rc)}mm).",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+            }
+        }
+        _ => {
+            report.add_error(
+                "CNC-M17",
+                "engrave_invalid_depth",
+                "Operation 'engrave' requires a positive length `depth` (e.g. `depth: 0.25mm`).",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Specify `depth: 0.25mm` (positive mm below z_face)."),
+            )
+        }
+    }
+
+    if op.fields.get_view("at") is .Some(at_v) {
+        if eval_xy_or_named_point(at_v, prog).is_none() {
+            report.add_error(
+                "CNC-M17",
+                "engrave_invalid_at",
+                "Operation 'engrave' field `at` must be an `(x mm, y mm)` coordinate tuple or named points block.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Example: `at: (0mm, 0mm)`."),
+            )
+        }
+    }
+
+    if op.fields.get_view("align") is .Some(align_v) {
+        let align_s = align_v.as_str()
+        let ok = match align_s {
+            .Some(s) => {
+                let low = std.text.ascii_lower_str(s)
+                low == "left" || low == "center" || low == "centre" || low == "right"
+            }
+            .None => false,
+        }
+        if !ok {
+            let shown = align_s ?? "<non-string>"
+            report.add_error(
+                "CNC-M17",
+                "engrave_invalid_align",
+                "Operation 'engrave' has unknown align '${shown}'. Expected 'left', 'center', or 'right'.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Set `align: left`, `align: center`, or `align: right`."),
+            )
+        }
+    }
+
+    if op.fields.get_view("spacing") is .Some(sp_v) {
+        match q_val(sp_v, [.Count]) {
+            .Some(s) if s >= 0.1 && s <= 5.0 => {}
+            _ => {
+                report.add_error(
+                    "CNC-M17",
+                    "engrave_invalid_spacing",
+                    "Operation 'engrave' field `spacing` must be a positive dimensionless multiplier between 0.1 and 5.0 (default 1.0).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Example: `spacing: 1.0` or `spacing: 1.15`."),
+                )
+            }
+        }
+    }
+
+    if op.fields.get_view("angle") is .Some(ang_v) {
+        if q_val(ang_v, [.Angle, .Count]).is_none() {
+            report.add_error(
+                "CNC-U01",
+                "unit_mismatch",
+                "Operation 'engrave' field `angle` must be an angle (e.g. `angle: 90deg`).",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .None,
+            )
+        }
+    }
+}
+
+/// Compiles a single-line `engrave` operation into controller-neutral CNC moves.
+pub fn compile_engrave_op(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    retract_z: f64,
+    clearance_z: f64,
+    feed: f64,
+) {
+    let .Some((spec, layout)) = engrave_strokes_world(op, prog) else { return }
+    if layout.strokes.is_empty() {
+        return
+    }
+
+    let z_cut = r3(spec.z_face - spec.depth_mm)
+    let z_lift = r3(spec.z_face + clearance_z.min(2.0).max(0.5))
+    let z_approach = r3((spec.z_face + clearance_z).max(clearance_z).max(z_lift).max(0.5))
+    let can_rapid_between_strokes = z_lift >= clearance_z - 1e-6
+
+    let plunge_feed = q_field(op.fields, "plunge_feed", [.FeedPerMin]) ?? (feed * 0.5).max(30.0)
+    let pos_feed = (feed * 4.0).max(1200.0)
+
+    let first_pt = layout.strokes[0].points[0]
+    let comment_msg = "ENGRAVE \"${spec.text}\" H=${f2(spec.height_mm)}mm D=${f3(spec.depth_mm)}mm (${layout.strokes.len()} strokes)"
+    moves.push(clearnc_core.ir.Move {
+        kind: "comment",
+        meta: make_comment_meta(comment_msg),
+        ..base.clone()
+    })
+
+    // Approach over first stroke at retract_z, then drop to safe approach Z
+    moves.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        x: .Some(r3(first_pt.0)),
+        y: .Some(r3(first_pt.1)),
+        ..base.clone()
+    })
+    moves.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        z: .Some(z_approach),
+        ..base.clone()
+    })
+    if z_approach > z_lift + 0.05 {
+        moves.push(clearnc_core.ir.Move {
+            kind: "linear",
+            z: .Some(z_lift),
+            feed: .Some(r3(pos_feed)),
+            ..base.clone()
+        })
+    }
+
+    for idx in 0..layout.strokes.len() {
+        let stroke = layout.strokes[idx]
+        if stroke.points.len() < 2 {
+            continue
+        }
+        let start = stroke.points[0]
+        if idx > 0 {
+            // Lift cleanly above engraved face
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some(z_lift),
+                ..base.clone()
+            })
+            // Move to next stroke start (rapid when >= clearance_z; fast G01 when inside recessed pocket)
+            if can_rapid_between_strokes {
+                moves.push(clearnc_core.ir.Move {
+                    kind: "rapid",
+                    x: .Some(r3(start.0)),
+                    y: .Some(r3(start.1)),
+                    ..base.clone()
+                })
+            } else {
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(r3(start.0)),
+                    y: .Some(r3(start.1)),
+                    feed: .Some(r3(pos_feed)),
+                    ..base.clone()
+                })
+            }
+        }
+
+        // Smooth plunge into surface
+        moves.push(clearnc_core.ir.Move {
+            kind: "linear",
+            z: .Some(z_cut),
+            feed: .Some(r3(plunge_feed)),
+            ..base.clone()
+        })
+
+        // Trace polyline stroke at cutting feed
+        let prev_x = r3(start.0)
+        let prev_y = r3(start.1)
+        for p_idx in 1..stroke.points.len() {
+            let pt = stroke.points[p_idx]
+            let rx = r3(pt.0)
+            let ry = r3(pt.1)
+            if (rx - prev_x).abs() < 1e-4 && (ry - prev_y).abs() < 1e-4 {
+                continue
+            }
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(rx),
+                y: .Some(ry),
+                feed: .Some(r3(feed)),
+                ..base.clone()
+            })
+            prev_x = rx
+            prev_y = ry
+        }
+    }
+
+    // Retract cleanly to retract_z after final stroke
+    moves.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        z: .Some(r3(retract_z)),
+        ..base.clone()
+    })
+}
+
+// ============================================================================
+// FEATURE B: T-SLOT / UNDERCUT MILLING (`t_slot_cutter` + `t_slot`)
+// ============================================================================
+
+/// Cutting head, neck, and reach dimensions of a T-slot or keyseat cutter.
+@derive(Copy, Eq, Show)
+pub struct TSlotToolDims {
+    pub dia: f64,
+    pub cut_width: f64,
+    pub neck_dia: f64,
+    pub reach: Option<f64>,
+}
+
+/// Resolves T-slot cutter geometry dimensions from a tool definition's evaluated fields.
+pub fn resolve_tslot_tool_dims(tool: Map<str, clearnc_core.ir.EvalVal>) -> Option<TSlotToolDims> {
+    let .Some(dia) = q_field(tool, "dia", [.Length, .Diameter]) else { return .None }
+    let cut_width = q_field(tool, "cut_width", [.Length])
+        ?? (q_field(tool, "flute_len", [.Length])
+            ?? (q_field(tool, "thickness", [.Length]) ?? (dia * 0.4).max(2.0)))
+    let neck_dia = q_field(tool, "neck_dia", [.Length, .Diameter])
+        ?? (q_field(tool, "shank_dia", [.Length, .Diameter]) ?? (dia * 0.55))
+    let reach: Option<f64> = match q_field(tool, "reach", [.Length]) {
+        .Some(v) => .Some(v),
+        .None => match q_field(tool, "max_depth", [.Length]) {
+            .Some(v) => .Some(v),
+            .None => q_field(tool, "max_reach", [.Length]),
+        },
+    }
+    .Some(TSlotToolDims {
+        dia,
+        cut_width,
+        neck_dia,
+        reach,
+    })
+}
+
+/// Safe non-plunging entry strategy for a T-slot cutter.
+@derive(Eq, Show)
+pub enum TSlotEntry {
+    OpenEdge,
+    PreBore {
+        at: Option<(f64, f64)>,
+        dia: Option<f64>,
+    },
+    Unsupported(str),
+    Missing,
+}
+
+/// Parsed `t_slot` operation specification in world (transformed) setup XY coordinates.
+@derive(Eq, Show)
+pub struct TSlotSpec {
+    pub from: (f64, f64),
+    pub to: (f64, f64),
+    pub z_top: f64,
+    pub z_bottom: f64,
+    pub slot_width: f64,
+    pub neck_width: f64,
+    pub entry: TSlotEntry,
+    pub step_over: Option<f64>,
+}
+
+/// Parses the `entry` strategy (plus optional `entry_at`/`entry_dia`) for a `t_slot` op.
+pub fn parse_tslot_entry(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> TSlotEntry {
+    let explicit_at: Option<(f64, f64)> = match field_xy_or_named_point(op.fields, "entry_at", prog) {
+        .Some(xy) => .Some(op.transform.apply_xy(xy.0, xy.1)),
+        .None => .None,
+    }
+    let explicit_dia = q_field(op.fields, "entry_dia", [.Length, .Diameter])
+
+    match op.fields.get_view("entry") {
+        .None => .Missing,
+        .Some(ev) => match ev {
+            .Call { name, args: _, kwargs } => {
+                let name_s = name.clone()
+                let low = std.text.ascii_lower_str(name_s)
+                match low {
+                    "open_edge" => .OpenEdge,
+                    "pre_bore" | "pre_drill" => {
+                        let kw_at: Option<(f64, f64)> = match field_xy_or_named_point(kwargs, "at", prog) {
+                            .Some(xy) => .Some(op.transform.apply_xy(xy.0, xy.1)),
+                            .None => .None,
+                        }
+                        let kw_dia = q_field(kwargs, "dia", [.Length, .Diameter])
+                        let chosen_at = if kw_at.is_some() { kw_at } else { explicit_at }
+                        let chosen_dia = if kw_dia.is_some() { kw_dia } else { explicit_dia }
+                        .PreBore { at: chosen_at, dia: chosen_dia }
+                    }
+                    _ => .Unsupported(low),
+                }
+            }
+            _ => {
+                let raw = ev.as_str() ?? ""
+                let low = std.text.ascii_lower_str(raw)
+                match low {
+                    "open_edge" => .OpenEdge,
+                    "pre_bore" | "pre_drill" => .PreBore { at: explicit_at, dia: explicit_dia },
+                    _ => .Unsupported(low),
+                }
+            }
+        },
+    }
+}
+
+/// Parses a `t_slot` operation into a world-transformed `TSlotSpec`.
+pub fn parse_tslot_spec(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool: Option<Map<str, clearnc_core.ir.EvalVal>>,
+) -> Option<TSlotSpec> {
+    let from_opt = field_xy_or_named_point(op.fields, "from", prog)
+    let to_opt = field_xy_or_named_point(op.fields, "to", prog)
+
+    let raw_ends: ((f64, f64), (f64, f64)) = match (from_opt, to_opt) {
+        (.Some(f), .Some(t)) => (f, t),
+        _ => {
+            let .Some(c) = field_xy_or_named_point(op.fields, "center", prog) else { return .None }
+            let .Some(len) = q_field(op.fields, "length", [.Length]) else { return .None }
+            let ang_deg = q_field(op.fields, "angle", [.Angle, .Count]) ?? 0.0
+            let ang = deg_to_rad(ang_deg)
+            let half = 0.5 * len
+            let dx = half * ang.cos()
+            let dy = half * ang.sin()
+            ((c.0 - dx, c.1 - dy), (c.0 + dx, c.1 + dy))
+        }
+    }
+
+    let from = op.transform.apply_xy(raw_ends.0.0, raw_ends.0.1)
+    let to = op.transform.apply_xy(raw_ends.1.0, raw_ends.1.1)
+
+    let z_top = q_field(op.fields, "z_top", [.Length]) ?? 0.0
+    let z_bottom: f64 = match q_field(op.fields, "z_bottom", [.Length]) {
+        .Some(zb) => zb,
+        .None => match q_field(op.fields, "depth", [.Length]) {
+            .Some(d) => z_top - d,
+            .None => return .None,
+        },
+    }
+
+    let tool_dia: f64 = match tool {
+        .Some(tf) => q_field(tf, "dia", [.Length, .Diameter]) ?? 0.0,
+        .None => 0.0,
+    }
+    let slot_width = q_field(op.fields, "slot_width", [.Length]) ?? tool_dia
+    let neck_width = q_field(op.fields, "neck_width", [.Length]) ?? 0.0
+    let entry = parse_tslot_entry(op, prog)
+    let step_over = q_field(op.fields, "step_over", [.Length])
+
+    .Some(TSlotSpec {
+        from,
+        to,
+        z_top,
+        z_bottom,
+        slot_width,
+        neck_width,
+        entry,
+        step_over,
+    })
+}
+
+/// Stock XY bounding box `(min_x, max_x, min_y, max_y)` in setup-local centered coordinates.
+pub fn stock_xy_bounds_for_setup(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Option<(f64, f64, f64, f64)> {
+    let raw_dims: [f64; 3] = if prog.stock.get_view("size") is .Some(sv) {
+        match sv {
+            .Tuple(t) => {
+                if t.len() >= 3 {
+                    let .Some(sx) = q_val(t[0], [.Length]) else { return .None }
+                    let .Some(sy) = q_val(t[1], [.Length]) else { return .None }
+                    let .Some(sz) = q_val(t[2], [.Length]) else { return .None }
+                    [sx, sy, sz]
+                } else {
+                    return .None
+                }
+            }
+            _ => return .None,
+        }
+    } else {
+        let dia_opt: Option<f64> = match q_field(prog.stock, "dia", [.Length, .Diameter]) {
+            .Some(d) => .Some(d),
+            .None => q_field(prog.stock, "od", [.Length, .Diameter]),
+        }
+        let .Some(d) = dia_opt else { return .None }
+        let h = q_field(prog.stock, "height", [.Length])
+            ?? (q_field(prog.stock, "length", [.Length]) ?? d)
+        [d, d, h]
+    }
+
+    let rot = resolve_setup_rot(prog.setups.view_of(), setup.index)
+    let rot_inv = mat3i_transpose(rot)
+    let local_dims: [f64; 3] = [0.0, 0.0, 0.0]
+    for r in 0..3 {
+        let s: f64 = 0.0
+        for c in 0..3 {
+            s += i8_abs_f64(rot_inv[r][c]) * raw_dims[c]
+        }
+        local_dims[r] = s
+    }
+    .Some((-0.5 * local_dims[0], 0.5 * local_dims[0], -0.5 * local_dims[1], 0.5 * local_dims[1]))
+}
+
+/// Signed distance from point `(x, y)` to the stock XY box:
+/// positive = outside the stock box (air gap), 0.0 = on or inside the stock box.
+priv fn dist_outside_stock_box(p: (f64, f64), box_xy: (f64, f64, f64, f64)) -> f64 {
+    let dx = (box_xy.0 - p.0).max(0.0).max(p.0 - box_xy.1)
+    let dy = (box_xy.2 - p.1).max(0.0).max(p.1 - box_xy.3)
+    dx.hypot(dy)
+}
+
+/// Checks if extending past `end_pt` in outward unit direction `out_dir` by `dia/2 + 3mm`
+/// clears the stock box so the cutter disk has >= `2.0mm` air clearance during vertical descent.
+/// Returns the safe open-air approach point if reachable.
+priv fn resolve_open_edge_approach(
+    end_pt: (f64, f64),
+    out_dir: (f64, f64),
+    dia: f64,
+    stock_box: Option<(f64, f64, f64, f64)>,
+) -> Option<(f64, f64)> {
+    let r = dia * 0.5
+    let nominal_ext = r + 3.0
+    let p_nom = (end_pt.0 + out_dir.0 * nominal_ext, end_pt.1 + out_dir.1 * nominal_ext)
+
+    let .Some(sbox) = stock_box else { return .Some(p_nom) }
+
+    let dist_nom = dist_outside_stock_box(p_nom, sbox)
+    if dist_nom >= r + 2.0 - 0.15 {
+        let extra = (r + 3.0 - dist_nom).max(0.0)
+        .Some((p_nom.0 + out_dir.0 * extra, p_nom.1 + out_dir.1 * extra))
+    } else {
+        .None
+    }
+}
+
+priv fn dist_point_to_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let vx = b.0 - a.0
+    let vy = b.1 - a.1
+    let l2 = vx * vx + vy * vy
+    if l2 < 1e-12 {
+        return (p.0 - a.0).hypot(p.1 - a.1)
+    }
+    let t = (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).clamp(0.0, 1.0)
+    (a.0 + t * vx - p.0).hypot(a.1 + t * vy - p.1)
+}
+
+/// Validates a `t_slot` operation (cutter geometry, throat clearance, depth/reach, and safe entry).
+pub fn validate_tslot_op(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    tool_name: str,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    drilled_holes: Map<(i64, i64), (f64, f64, f64)>,
+    circular_pockets: Map<(i64, i64), (f64, f64)>,
+    s_title: str,
+    st_title: str,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let .Some(td) = resolve_tslot_tool_dims(tool) else {
+        report.add_error(
+            "CNC-M18",
+            "tslot_tool_missing_dia",
+            "T-slot tool '${tool_name}' must declare positive `dia`.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+        return
+    }
+
+    if td.neck_dia >= td.dia - 1e-4 {
+        report.add_error(
+            "CNC-M18",
+            "invalid_tslot_cutter_geometry",
+            "T-slot cutter '${tool_name}' neck_dia (${f2(td.neck_dia)}mm) must be smaller than cutting head dia (${f2(td.dia)}mm).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Set `neck_dia` strictly smaller than `dia` (e.g. dia: 18mm, neck_dia: 10mm)."),
+        )
+    }
+
+    let .Some(spec) = parse_tslot_spec(op, prog, .Some(tool.clone())) else {
+        report.add_error(
+            "CNC-M18",
+            "tslot_missing_geometry",
+            "Operation 't_slot' requires either `from` + `to` or `center` + `length`, plus `z_bottom` (or `depth`).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Specify `from: (-80mm, 0mm), to: (80mm, 0mm), z_top: 0mm, z_bottom: -14mm`."),
+        )
+        return
+    }
+
+    let slot_len = (spec.to.0 - spec.from.0).hypot(spec.to.1 - spec.from.1)
+    if slot_len < 1e-3 {
+        report.add_error(
+            "CNC-M18",
+            "tslot_zero_length",
+            "Operation 't_slot' has zero centerline length (`from` and `to` coincide).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+        return
+    }
+
+    // 1. Validate slot_width >= tool.dia
+    if spec.slot_width < td.dia - 1e-4 {
+        report.add_error(
+            "CNC-M18",
+            "tslot_cutter_too_wide",
+            "T-slot cutter '${tool_name}' (Ø${f2(td.dia)}mm) is wider than requested `slot_width` (${f2(spec.slot_width)}mm).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Use a smaller-diameter t_slot_cutter or increase `slot_width` to >= tool.dia."),
+        )
+    }
+
+    // 2. Validate neck_width >= tool.neck_dia + 0.2mm (prevent neck rubbing upper throat walls)
+    if !op.fields.contains("neck_width") || spec.neck_width <= 0.0 {
+        report.add_error(
+            "CNC-M18",
+            "tslot_missing_neck_width",
+            "Operation 't_slot' requires `neck_width` specifying the pre-milled upper throat width.",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Specify `neck_width` >= tool `neck_dia + 0.2mm`."),
+        )
+    } else if spec.neck_width < td.neck_dia + 0.2 - 1e-4 {
+        report.add_error(
+            "CNC-M18",
+            "tslot_neck_interference",
+            "T-slot `neck_width` (${f2(spec.neck_width)}mm) leaves insufficient clearance for '${tool_name}' neck_dia (${f2(td.neck_dia)}mm; requires >= ${f2(td.neck_dia + 0.2)}mm to prevent rubbing upper throat walls).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .Some("Widen the pre-milled upper throat (`neck_width >= neck_dia + 0.4mm`) or choose a T-slot cutter with a slimmer neck."),
+        )
+    }
+
+    // 3. Validate Z depth, reach, and upper throat clearance for cutter head cut_width
+    let total_depth = spec.z_top - spec.z_bottom
+    if total_depth <= 1e-4 {
+        report.add_error(
+            "CNC-M18",
+            "tslot_invalid_depth",
+            "T-slot `z_bottom` (${f2(spec.z_bottom)}mm) must be below `z_top` (${f2(spec.z_top)}mm).",
+            .Some(op.span),
+            .Some(s_title.clone()),
+            .Some(st_title.clone()),
+            .None,
+        )
+    } else {
+        if td.reach is .Some(rc) {
+            if total_depth > rc + 1e-4 {
+                report.add_error(
+                    "CNC-M18",
+                    "tslot_exceeds_reach",
+                    "T-slot depth (${f2(total_depth)}mm from z_top ${f2(spec.z_top)}mm to z_bottom ${f2(spec.z_bottom)}mm) exceeds '${tool_name}' reach (${f2(rc)}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Use a longer-reach t_slot_cutter or raise `z_bottom`."),
+                )
+            }
+        }
+        if total_depth < td.cut_width - 1e-4 {
+            report.add_error(
+                "CNC-M18",
+                "tslot_insufficient_head_depth",
+                "T-slot depth (${f2(total_depth)}mm) is shallower than '${tool_name}' cutting head height `cut_width` (${f2(td.cut_width)}mm); top of cutter head would protrude above `z_top`.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Lower `z_bottom` so `z_top - z_bottom >= cut_width` (leaving an overhanging upper lip)."),
+            )
+        } else if total_depth < td.cut_width + 0.5 {
+            report.add_warning(
+                "CNC-M18",
+                "tslot_thin_upper_lip",
+                "T-slot upper overhang lip thickness is only ${f2(total_depth - td.cut_width)}mm (depth ${f2(total_depth)}mm vs cutter head ${f2(td.cut_width)}mm).",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Ensure at least 1.0–2.0mm upper overhang thickness above the cutter head."),
+            )
+        }
+    }
+
+    // 4. Validate safe non-plunging entry (NEVER allow vertical plunge into solid metal!)
+    let u = ((spec.to.0 - spec.from.0) / slot_len, (spec.to.1 - spec.from.1) / slot_len)
+    let stock_box = stock_xy_bounds_for_setup(prog, setup)
+
+    match spec.entry {
+        .Missing => {
+            report.add_error(
+                "CNC-M18",
+                "tslot_vertical_plunge_forbidden",
+                "T-slot cutter '${tool_name}' cannot plunge vertically into solid metal; explicit `entry: open_edge` or `entry: pre_bore` is required.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Set `entry: open_edge` (when the slot exits a stock edge) or `entry: pre_bore` with `entry_at` and `entry_dia >= tool.dia + 0.5mm`."),
+            )
+        }
+        .Unsupported(bad) => {
+            report.add_error(
+                "CNC-M18",
+                "tslot_vertical_plunge_forbidden",
+                "T-slot cutter '${tool_name}' forbids `entry: ${bad}` — T-slot cutters must NEVER plunge vertically into solid metal.",
+                .Some(op.span),
+                .Some(s_title.clone()),
+                .Some(st_title.clone()),
+                .Some("Use `entry: open_edge` or `entry: pre_bore` (with pre-drilled/bored hole >= tool.dia + 0.5mm)."),
+            )
+        }
+        .OpenEdge => {
+            let from_open = resolve_open_edge_approach(spec.from, (-u.0, -u.1), td.dia, stock_box)
+            let to_open = resolve_open_edge_approach(spec.to, u, td.dia, stock_box)
+            if from_open.is_none() && to_open.is_none() {
+                report.add_error(
+                    "CNC-M18",
+                    "tslot_open_edge_inside_stock",
+                    "T-slot with `entry: open_edge` cannot plunge safely: neither `from` (${f1(spec.from.0)}, ${f1(spec.from.1)})mm nor `to` (${f1(spec.to.0)}, ${f1(spec.to.1)})mm opens outside the stock boundary by `dia/2 + 2mm` (${f1(td.dia * 0.5 + 2.0)}mm).",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Extend `from` or `to` to an open stock edge, or switch to `entry: pre_bore` with a pre-bored entry hole >= tool.dia + 0.5mm."),
+                )
+            }
+        }
+        .PreBore { at, dia } => {
+            let entry_pt = at ?? spec.from
+            let seg_d = dist_point_to_segment(entry_pt, spec.from, spec.to)
+            if seg_d > (spec.slot_width * 0.5 + 0.5) {
+                report.add_error(
+                    "CNC-M18",
+                    "tslot_entry_off_centerline",
+                    "T-slot `entry_at` (${f1(entry_pt.0)}, ${f1(entry_pt.1)})mm lies ${f1(seg_d)}mm away from the T-slot centerline.",
+                    .Some(op.span),
+                    .Some(s_title.clone()),
+                    .Some(st_title.clone()),
+                    .Some("Place `entry_at` directly on the T-slot centerline (e.g. at `from` or `to`)."),
+                )
+            }
+
+            let req_dia = td.dia + 0.5
+            let found_dia: Option<f64> = dia
+            if found_dia.is_none() {
+                let best_prior: Option<f64> = .None
+                drilled_holes.for_each { k, v =>
+                    let hx = k.0.to_f64() * 0.01
+                    let hy = k.1.to_f64() * 0.01
+                    if (hx - entry_pt.0).hypot(hy - entry_pt.1) <= 0.6 && v.1 >= total_depth - 0.25 {
+                        best_prior = match best_prior {
+                            .Some(b) => .Some(b.max(v.0)),
+                            .None => .Some(v.0),
+                        }
+                    }
+                }
+                circular_pockets.for_each { k, v =>
+                    let px = k.0.to_f64() * 0.01
+                    let py = k.1.to_f64() * 0.01
+                    if (px - entry_pt.0).hypot(py - entry_pt.1) <= 0.6 && v.1 >= total_depth - 0.25 {
+                        best_prior = match best_prior {
+                            .Some(b) => .Some(b.max(v.0)),
+                            .None => .Some(v.0),
+                        }
+                    }
+                }
+                found_dia = best_prior
+            }
+
+            match found_dia {
+                .None => {
+                    report.add_error(
+                        "CNC-M18",
+                        "tslot_missing_pre_bore",
+                        "T-slot with `entry: pre_bore` at (${f1(entry_pt.0)}, ${f1(entry_pt.1)})mm has no declared `entry_dia` and no preceding drilled/bored entry hole >= Ø${f2(req_dia)}mm down to depth ${f2(total_depth)}mm.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Pre-drill or circle-mill an entry bore >= tool.dia + 0.5mm at `entry_at` (or declare `entry_dia: ...`)."),
+                    )
+                }
+                .Some(ed) if ed < req_dia - 1e-4 => {
+                    report.add_error(
+                        "CNC-M18",
+                        "tslot_pre_bore_too_small",
+                        "T-slot `entry: pre_bore` hole diameter (Ø${f2(ed)}mm) is smaller than required clearance Ø${f2(req_dia)}mm (`tool.dia` ${f2(td.dia)}mm + 0.5mm) — cutter head would crash during vertical descent.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Increase the pre-bore entry hole diameter to at least `tool.dia + 0.5mm`."),
+                    )
+                }
+                .Some(_) => {}
+            }
+        }
+    }
+}
+
+/// Extract sample XY points along a `t_slot` op for multi-stage workholding clamp clearance routing.
+pub fn tslot_sample_points_world(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool: Option<Map<str, clearnc_core.ir.EvalVal>>,
+) -> Vec<(f64, f64)> {
+    let .Some(spec) = parse_tslot_spec(op, prog, tool) else { return [] }
+    let len = (spec.to.0 - spec.from.0).hypot(spec.to.1 - spec.from.1)
+    let raw_steps = (len / 5.0).ceil().to_u64()
+    let steps: u64 = if raw_steps < 2 {
+        2
+    } else if raw_steps > 64 {
+        64
+    } else {
+        raw_steps
+    }
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(steps + 1)
+    for i in 0..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        pts.push((
+            spec.from.0 + (spec.to.0 - spec.from.0) * t,
+            spec.from.1 + (spec.to.1 - spec.from.1) * t,
+        ))
+    }
+    pts
+}
+
+/// Compiles a `t_slot` operation into controller-neutral CNC moves.
+pub fn compile_tslot_op(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    tool: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    feed: f64,
+) {
+    let .Some(td) = resolve_tslot_tool_dims(tool) else { return }
+    let .Some(spec) = parse_tslot_spec(op, prog, .Some(tool.clone())) else { return }
+    let slot_len = (spec.to.0 - spec.from.0).hypot(spec.to.1 - spec.from.1)
+    if slot_len < 1e-4 {
+        return
+    }
+
+    let z_bottom = r3(spec.z_bottom)
+    let z_approach = r3((spec.z_top + clearance_z).max(clearance_z).max(0.5))
+    let descend_feed = q_field(op.fields, "plunge_feed", [.FeedPerMin]) ?? (feed * 1.5).max(120.0)
+
+    let raw_u = ((spec.to.0 - spec.from.0) / slot_len, (spec.to.1 - spec.from.1) / slot_len)
+    let stock_box = stock_xy_bounds_for_setup(prog, setup)
+
+    let half_extra = ((spec.slot_width - td.dia) * 0.5).max(0.0)
+    let max_lat_step = (spec.step_over ?? (td.dia * 0.25).max(1.0)).max(0.2)
+    let n_lat: u64 = if half_extra > 1e-3 {
+        (half_extra / max_lat_step).ceil().max(1.0).to_u64()
+    } else {
+        0
+    }
+
+    match spec.entry {
+        .OpenEdge => {
+            let from_app = resolve_open_edge_approach(spec.from, (-raw_u.0, -raw_u.1), td.dia, stock_box)
+            let to_app = resolve_open_edge_approach(spec.to, raw_u, td.dia, stock_box)
+
+            // Orient so `p_enter` is always an open-air approach end
+            let (p_enter, p_far, far_is_open, u) = match (from_app, to_app) {
+                (.Some(fa), .Some(ta)) => (fa, ta, true, raw_u),
+                (.Some(fa), .None) => (fa, spec.to, false, raw_u),
+                (.None, .Some(ta)) => (ta, spec.from, false, (-raw_u.0, -raw_u.1)),
+                (.None, .None) => {
+                    let ext = td.dia * 0.5 + 3.0
+                    (
+                        (spec.from.0 - raw_u.0 * ext, spec.from.1 - raw_u.1 * ext),
+                        spec.to,
+                        false,
+                        raw_u,
+                    )
+                }
+            }
+            // Left normal (+n): moving +u cuts +n wall in CLIMB (M03 CW)
+            // Right normal (-n): moving -u cuts -n wall in CLIMB (M03 CW)
+            let n_left = (-u.1, u.0)
+            let kind_lbl = if far_is_open { "THROUGH" } else { "BLIND" }
+            let comment_msg = "T-SLOT OPEN_EDGE W=${f2(spec.slot_width)}mm NECK=${f2(spec.neck_width)}mm Z=${f2(z_bottom)}mm (${kind_lbl})"
+
+            moves.push(clearnc_core.ir.Move {
+                kind: "comment",
+                meta: make_comment_meta(comment_msg),
+                ..base.clone()
+            })
+
+            // 1. Rapid in clear air to open-edge approach XY, then rapid Z to approach_z
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                x: .Some(r3(p_enter.0)),
+                y: .Some(r3(p_enter.1)),
+                ..base.clone()
+            })
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some(z_approach),
+                ..base.clone()
+            })
+
+            // 2. Feed down vertically in open air outside stock to z_bottom
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(z_bottom),
+                feed: .Some(r3(descend_feed)),
+                ..base.clone()
+            })
+
+            // 3. Centerline pass
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r3(p_far.0)),
+                y: .Some(r3(p_far.1)),
+                feed: .Some(r3(feed)),
+                ..base.clone()
+            })
+
+            if n_lat > 0 {
+                // Step out left/right in climb passes
+                for k in 1..=n_lat {
+                    let off = half_extra * k.to_f64() / n_lat.to_f64()
+                    // Right wall (-n) climb pass moving p_far -> p_enter
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(p_far.0 - n_left.0 * off)),
+                        y: .Some(r3(p_far.1 - n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(p_enter.0 - n_left.0 * off)),
+                        y: .Some(r3(p_enter.1 - n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    // Shift in open air at p_enter to left wall (+n)
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(p_enter.0 + n_left.0 * off)),
+                        y: .Some(r3(p_enter.1 + n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    // Left wall (+n) climb pass moving p_enter -> p_far
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(p_far.0 + n_left.0 * off)),
+                        y: .Some(r3(p_far.1 + n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    // Return to centerline at p_far
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(p_far.0)),
+                        y: .Some(r3(p_far.1)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                }
+            }
+            if !far_is_open {
+                // Must return along centerline to open-air p_enter before retracting
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(r3(p_enter.0)),
+                    y: .Some(r3(p_enter.1)),
+                    feed: .Some(r3(feed)),
+                    ..base.clone()
+                })
+            }
+
+            // 4. Pure vertical retract in open air
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some(r3(retract_z)),
+                ..base.clone()
+            })
+        }
+        .PreBore { at, dia: _ } => {
+            let entry_pt = at ?? spec.from
+            let n_left = (-raw_u.1, raw_u.0)
+            let comment_msg = "T-SLOT PRE_BORE AT (${f2(entry_pt.0)},${f2(entry_pt.1)}) W=${f2(spec.slot_width)}mm NECK=${f2(spec.neck_width)}mm Z=${f2(z_bottom)}mm"
+
+            moves.push(clearnc_core.ir.Move {
+                kind: "comment",
+                meta: make_comment_meta(comment_msg),
+                ..base.clone()
+            })
+
+            // 1. Rapid over pre-bored entry hole at retract_z, drop rapid to approach_z
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                x: .Some(r3(entry_pt.0)),
+                y: .Some(r3(entry_pt.1)),
+                ..base.clone()
+            })
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some(z_approach),
+                ..base.clone()
+            })
+
+            // 2. Feed down cleanly into the pre-bored hole to z_bottom
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(z_bottom),
+                feed: .Some(r3(descend_feed)),
+                ..base.clone()
+            })
+
+            // 3. Sweep full centerline (entry -> from if distinct, then from -> to)
+            let d_from = (entry_pt.0 - spec.from.0).hypot(entry_pt.1 - spec.from.1)
+            if d_from > 1e-3 {
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(r3(spec.from.0)),
+                    y: .Some(r3(spec.from.1)),
+                    feed: .Some(r3(feed)),
+                    ..base.clone()
+                })
+            }
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(r3(spec.to.0)),
+                y: .Some(r3(spec.to.1)),
+                feed: .Some(r3(feed)),
+                ..base.clone()
+            })
+
+            // Optional climb widening passes when slot_width > tool.dia
+            if n_lat > 0 {
+                for k in 1..=n_lat {
+                    let off = half_extra * k.to_f64() / n_lat.to_f64()
+                    // Right wall (-n) climb pass: to -> from
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(spec.to.0 - n_left.0 * off)),
+                        y: .Some(r3(spec.to.1 - n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(spec.from.0 - n_left.0 * off)),
+                        y: .Some(r3(spec.from.1 - n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    // Left wall (+n) climb pass: from -> to
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(spec.from.0 + n_left.0 * off)),
+                        y: .Some(r3(spec.from.1 + n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(spec.to.0 + n_left.0 * off)),
+                        y: .Some(r3(spec.to.1 + n_left.1 * off)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                    // Return to centerline at to
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r3(spec.to.0)),
+                        y: .Some(r3(spec.to.1)),
+                        feed: .Some(r3(feed)),
+                        ..base.clone()
+                    })
+                }
+            }
+
+            // 4. Return along centerline to entry_pt before lifting out of the pre-bore
+            if (entry_pt.0 - spec.to.0).hypot(entry_pt.1 - spec.to.1) > 1e-3 {
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(r3(entry_pt.0)),
+                    y: .Some(r3(entry_pt.1)),
+                    feed: .Some(r3(feed)),
+                    ..base.clone()
+                })
+            }
+
+            // 5. Feed straight up out of the pre-bored hole to z_approach, then rapid to retract_z
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(z_approach),
+                feed: .Some(r3(descend_feed)),
+                ..base.clone()
+            })
+            moves.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some(r3(retract_z)),
+                ..base.clone()
+            })
+        }
+        .Missing | .Unsupported(_) => {}
+    }
+}

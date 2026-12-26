@@ -1,0 +1,671 @@
+/// Post-Lowering Mill3 Path Smoothing & Corner Rounding (`clearnc_core.path_smoothing`):
+/// 1. Chord-to-arc fitting (`fit_arcs_in_plan`): compresses dense coplanar XY linear chains
+///    (>= 4 segments within 0.005mm radial deviation, sweep 10..=180 deg, R 0.5..=5000mm)
+///    into exact `arc_cw`/`arc_ccw` moves passing Lean 4 micron radial consistency & keep-out guards.
+/// 2. Smooth corner feed deceleration (`smooth_corners_in_plan`) & tangent corner rolling
+///    (`roll_sharp_roughing_corners`) for sharp >= 45 deg linear-to-linear roughing corners.
+/// 3. Overlap-free finish transitions (`add_finish_overlap`) before tangential arc lead-out.
+namespace clearnc_core.path_smoothing
+
+pub const MIN_ARC_FIT_SEGMENTS: u64 = 4
+pub const MAX_ARC_FIT_RADIAL_DEV_MM: f64 = 0.005
+pub const MAX_ARC_FIT_SAGITTA_MM: f64 = 0.15
+pub const MAX_ARC_END_RAD_ERR_MM: f64 = 0.002
+pub const MIN_ARC_SWEEP_DEG: f64 = 10.0
+pub const MAX_ARC_SWEEP_DEG: f64 = 180.0
+pub const MIN_ARC_RADIUS_MM: f64 = 0.5
+pub const MAX_ARC_RADIUS_MM: f64 = 5000.0
+pub const MIN_SHARP_CORNER_DEG: f64 = 45.0
+pub const DEFAULT_FINISH_OVERLAP_MM: f64 = 0.75
+
+priv const MAX_SEG_STEP_DEG: f64 = 25.0
+priv const MIN_ARC_CHORD_MM: f64 = 0.05
+priv const LEAN4_ARC_TOL_UM: i64 = 50
+
+/// Summary of optimizations applied by `optimize_mill3_plan`.
+@derive(Copy, Default, Eq, Show)
+pub struct PathSmoothingSummary {
+    pub arcs_fitted: u64 = 0,
+    pub linear_moves_compressed: u64 = 0,
+    pub corners_modulated: u64 = 0,
+    pub corners_rolled: u64 = 0,
+    pub finish_overlaps_added: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv struct KeepOutBoxUm {
+    x_min: i64,
+    x_max: i64,
+    y_min: i64,
+    y_max: i64,
+    z_min: i64,
+    z_max: i64,
+}
+
+priv fn mm_to_um(mm: f64) -> i64 {
+    (mm * 1000.0).round().to_i64()
+}
+
+priv fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn box_arc_intersects(
+    b: KeepOutBoxUm,
+    x0: i64,
+    y0: i64,
+    z0: i64,
+    z1: i64,
+    i_off: i64,
+    j_off: i64,
+) -> bool {
+    if !(b.x_min <= b.x_max && b.y_min <= b.y_max && b.z_min <= b.z_max) {
+        return false
+    }
+    let z_lo = if z0 < z1 { z0 } else { z1 }
+    let z_hi = if z0 > z1 { z0 } else { z1 }
+    if z_hi < b.z_min || b.z_max < z_lo { return false }
+    let cx = (x0 + i_off).to_f64()
+    let cy = (y0 + j_off).to_f64()
+    let r_sq = i_off.to_f64() * i_off.to_f64() + j_off.to_f64() * j_off.to_f64()
+    let px = cx.clamp(b.x_min.to_f64(), b.x_max.to_f64())
+    let py = cy.clamp(b.y_min.to_f64(), b.y_max.to_f64())
+    let closest_sq = (px - cx) * (px - cx) + (py - cy) * (py - cy)
+    let dx0 = b.x_min.to_f64() - cx
+    let dx1 = b.x_max.to_f64() - cx
+    let dy0 = b.y_min.to_f64() - cy
+    let dy1 = b.y_max.to_f64() - cy
+    let far_sq = (dx0 * dx0).max(dx1 * dx1) + (dy0 * dy0).max(dy1 * dy1)
+    closest_sq <= r_sq && r_sq <= far_sq
+}
+
+/// Exact integer-micron arc radial consistency guard matching Lean 4 `arcConsistentIntB`.
+pub fn arc_consistent_int_b(
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    i_off: i64,
+    j_off: i64,
+    tol: i64,
+) -> bool {
+    let i_f = i_off.to_f64()
+    let j_f = j_off.to_f64()
+    let r_start_sq = i_f * i_f + j_f * j_f
+    if r_start_sq <= 0.0 { return false }
+    let dx_end = (x1 - (x0 + i_off)).to_f64()
+    let dy_end = (y1 - (y0 + j_off)).to_f64()
+    let r_end_sq = dx_end * dx_end + dy_end * dy_end
+    let diff = (r_start_sq - r_end_sq).abs()
+    let min_sq = r_start_sq.min(r_end_sq)
+    let tol_sq = tol.to_f64() * tol.to_f64()
+    diff <= tol_sq || (diff - tol_sq) * (diff - tol_sq) <= 4.0 * tol_sq * min_sq
+}
+
+priv fn degenerate_arc_int(x0: i64, y0: i64, x1: i64, y1: i64, i_off: i64, j_off: i64) -> bool {
+    let dx = (x1 - x0).to_f64()
+    let dy = (y1 - y0).to_f64()
+    let chord_sq = dx * dx + dy * dy
+    let r_sq = i_off.to_f64() * i_off.to_f64() + j_off.to_f64() * j_off.to_f64()
+    chord_sq > 0.0 && chord_sq <= 400.0 && r_sq >= 10000.0
+}
+
+priv fn verify_arc_safety(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    z: f64,
+    i_off: f64,
+    j_off: f64,
+    keep_outs: [KeepOutBoxUm],
+) -> bool {
+    let r_start = i_off.hypot(j_off)
+    let r_end = (x1 - (x0 + i_off)).hypot(y1 - (y0 + j_off))
+    if !r_start.is_finite() || !r_end.is_finite() || r_start < 1e-3 { return false }
+    if (r_start - r_end).abs() >= MAX_ARC_END_RAD_ERR_MM { return false }
+    let x0_u = mm_to_um(x0)
+    let y0_u = mm_to_um(y0)
+    let x1_u = mm_to_um(x1)
+    let y1_u = mm_to_um(y1)
+    let z_u = mm_to_um(z)
+    let i_u = mm_to_um(i_off)
+    let j_u = mm_to_um(j_off)
+    let rs_r3 = (i_u.to_f64() / 1000.0).hypot(j_u.to_f64() / 1000.0)
+    let re_r3 = ((x1_u - (x0_u + i_u)).to_f64() / 1000.0).hypot((y1_u - (y0_u + j_u)).to_f64() / 1000.0)
+    if (rs_r3 - re_r3).abs() >= MAX_ARC_END_RAD_ERR_MM { return false }
+    if !arc_consistent_int_b(x0_u, y0_u, x1_u, y1_u, i_u, j_u, LEAN4_ARC_TOL_UM) { return false }
+    if degenerate_arc_int(x0_u, y0_u, x1_u, y1_u, i_u, j_u) { return false }
+    for ko in keep_outs {
+        if box_arc_intersects(ko, x0_u, y0_u, z_u, z_u, i_u, j_u) { return false }
+    }
+    true
+}
+
+priv fn extract_setup_keep_outs(setup: clearnc_core.ir.ExpandedSetup) -> Vec<KeepOutBoxUm> {
+    let out: Vec<KeepOutBoxUm> = []
+    if setup.workholding.get_view("keep_out") is .Some(kov) {
+        if kov is .List(items) {
+            for it in items {
+                if it is .Call { name, args: _, kwargs } {
+                    if name != "clamp" { continue }
+                    let c_opt: Option<(f64, f64)> = if kwargs.get_view("center") is .Some(v) { v.as_xy() } else { .None }
+                    let s_opt: Option<(f64, f64)> = if kwargs.get_view("size") is .Some(v) { v.as_xy() } else { .None }
+                    let z_top = if kwargs.get_view("z_top") is .Some(v) { v.as_f64() ?? 16.0 } else { 16.0 }
+                    if c_opt is .Some((cx, cy)) {
+                        if s_opt is .Some((sx, sy)) {
+                            out.push(KeepOutBoxUm {
+                                x_min: mm_to_um(cx - sx.abs() * 0.5),
+                                x_max: mm_to_um(cx + sx.abs() * 0.5),
+                                y_min: mm_to_um(cy - sy.abs() * 0.5),
+                                y_max: mm_to_um(cy + sy.abs() * 0.5),
+                                z_min: 0,
+                                z_max: mm_to_um(z_top),
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Computes the circumcircle `(cx, cy, r)` of three non-collinear 2D points.
+priv fn circumcircle_3pt(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    cx: f64,
+    cy: f64,
+) -> Option<(f64, f64, f64)> {
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
+    if d.abs() < 1e-8 { return .None }
+    let a2 = ax * ax + ay * ay
+    let b2 = bx * bx + by * by
+    let c2 = cx * cx + cy * cy
+    let ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
+    let uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
+    let r = (ax - ux).hypot(ay - uy)
+    if !r.is_finite() || r < MIN_ARC_RADIUS_MM || r > MAX_ARC_RADIUS_MM { return .None }
+    .Some((ux, uy, r))
+}
+
+@derive(Copy, Eq, Show)
+priv struct FittedArc {
+    cx: f64,
+    cy: f64,
+    r: f64,
+    ccw: bool,
+}
+
+/// Attempts to fit an exact circular arc to polyline `pts` (`len >= MIN_ARC_FIT_SEGMENTS + 1`),
+/// enforcing radial tolerance, sagitta guard, monotonic winding, and exact bisector center.
+priv fn try_fit_arc(pts: [(f64, f64)]) -> Option<FittedArc> {
+    let n = pts.len()
+    if n < MIN_ARC_FIT_SEGMENTS + 1 { return .None }
+    let p0 = pts[0]
+    let pm = pts[n / 2]
+    let p1 = pts[n - 1]
+    if (p1.0 - p0.0).hypot(p1.1 - p0.1) < MIN_ARC_CHORD_MM { return .None }
+
+    let .Some((raw_cx, raw_cy, raw_r)) = circumcircle_3pt(p0.0, p0.1, pm.0, pm.1, p1.0, p1.1) else {
+        return .None
+    }
+
+    // Refine center onto exact perpendicular bisector of p0..p1 so |r_start - r_end| == 0.
+    let mx = 0.5 * (p0.0 + p1.0)
+    let my = 0.5 * (p0.1 + p1.1)
+    let cdx = p1.0 - p0.0
+    let cdy = p1.1 - p0.1
+    let clen = cdx.hypot(cdy)
+    if clen < MIN_ARC_CHORD_MM { return .None }
+    let bnx = -cdy / clen
+    let bny = cdx / clen
+    let proj = (raw_cx - mx) * bnx + (raw_cy - my) * bny
+    let cx = mx + proj * bnx
+    let cy = my + proj * bny
+    let r = (p0.0 - cx).hypot(p0.1 - cy)
+    if r < MIN_ARC_RADIUS_MM || r > MAX_ARC_RADIUS_MM { return .None }
+
+    // Check every vertex deviation and monotonic angular progression.
+    let cross_mid = (pm.0 - p0.0) * (p1.1 - pm.1) - (pm.1 - p0.1) * (p1.0 - pm.0)
+    if cross_mid.abs() < 1e-8 { return .None }
+    let ccw = cross_mid > 0.0
+
+    let total_sweep: f64 = 0.0
+    let prev_ang = (p0.1 - cy).atan2(p0.0 - cx)
+    for k in 1..n {
+        let pk = pts[k]
+        let rk = (pk.0 - cx).hypot(pk.1 - cy)
+        if (rk - r).abs() > MAX_ARC_FIT_RADIAL_DEV_MM { return .None }
+        let ang = (pk.1 - cy).atan2(pk.0 - cx)
+        let d = if ccw {
+            (ang - prev_ang).rem_euclid(std.f64.TAU)
+        } else {
+            (prev_ang - ang).rem_euclid(std.f64.TAU)
+        }
+        let step_deg = d * 180.0 / std.f64.PI
+        if step_deg <= 1e-4 || step_deg > MAX_SEG_STEP_DEG { return .None }
+        // Chord-midpoint sagitta check.
+        let ch_len = (pk.0 - pts[k - 1].0).hypot(pk.1 - pts[k - 1].1)
+        let half = (ch_len * 0.5).min(r)
+        let sag = r - (r * r - half * half).max(0.0).sqrt()
+        if sag > MAX_ARC_FIT_SAGITTA_MM { return .None }
+        total_sweep += step_deg
+        prev_ang = ang
+    }
+    if total_sweep < MIN_ARC_SWEEP_DEG || total_sweep > MAX_ARC_SWEEP_DEG { return .None }
+
+    .Some(FittedArc { cx, cy, r, ccw })
+}
+
+/// Compresses coplanar XY faceted linear chains (`>= 4` consecutive segments approximating
+/// a circular arc) into exact `arc_cw`/`arc_ccw` moves.
+/// Returns `(arcs_fitted, linear_moves_compressed)`.
+pub fn fit_arcs_in_plan(
+    mut plan: clearnc_core.ir.MotionPlan,
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+) -> (u64, u64) {
+    let total_arcs: u64 = 0
+    let total_compressed: u64 = 0
+
+    for s_idx in 0..plan.setups.len() {
+        let keep_outs: Vec<KeepOutBoxUm> = if prog_opt is .Some(prog) {
+            if s_idx < prog.setups.len() {
+                extract_setup_keep_outs(prog.setups[s_idx])
+            } else {
+                []
+            }
+        } else {
+            []
+        }
+
+        let old_moves = plan.setups[s_idx].moves.clone()
+        let n = old_moves.len()
+        if n < MIN_ARC_FIT_SEGMENTS + 1 { continue }
+
+        let out: Vec<clearnc_core.ir.Move> = Vec.with_capacity(n)
+        let cur_x: f64 = 0.0
+        let cur_y: f64 = 0.0
+        let cur_z: f64 = 0.0
+        let i: u64 = 0
+
+        while i < n {
+            let mv = old_moves[i]
+            let is_planar_lin = mv.kind == "linear"
+                && mv.meta.crc.is_none()
+                && (mv.x.is_some() || mv.y.is_some())
+                && match mv.z {
+                    .Some(z) => (z - cur_z).abs() < 1e-4,
+                    .None => true,
+                }
+            if !is_planar_lin {
+                if mv.x is .Some(x) { cur_x = x }
+                if mv.y is .Some(y) { cur_y = y }
+                if mv.z is .Some(z) { cur_z = z }
+                out.push(mv.clone())
+                i += 1
+                continue
+            }
+
+            // Collect contiguous planar linear chain sharing Z, feed, and op_kind.
+            let chain_pts: Vec<(f64, f64)> = [(cur_x, cur_y)]
+            let chain_end = i
+            let base_feed = mv.feed
+            let base_op = mv.op_kind
+            let px = cur_x
+            let py = cur_y
+            while chain_end < n {
+                let cm = old_moves[chain_end]
+                if cm.kind != "linear" || cm.meta.crc.is_some() || cm.op_kind != base_op { break }
+                if cm.z is .Some(z) {
+                    if (z - cur_z).abs() >= 1e-4 { break }
+                }
+                let same_f = match (base_feed, cm.feed) {
+                    (.Some(f0), .Some(f1)) => (f0 - f1).abs() < 1.0,
+                    (.None, .None) => true,
+                    _ => false,
+                }
+                if !same_f { break }
+                let nx = cm.x ?? px
+                let ny = cm.y ?? py
+                if (nx - px).hypot(ny - py) < 1e-4 { break }
+                chain_pts.push((nx, ny))
+                px = nx
+                py = ny
+                chain_end += 1
+            }
+
+            let seg_count = chain_end - i
+            let fitted_opt: Option<(u64, FittedArc)> = .None
+            if seg_count >= MIN_ARC_FIT_SEGMENTS {
+                // Greedy longest-prefix fit (from seg_count down to MIN_ARC_FIT_SEGMENTS).
+                let try_k = seg_count
+                while try_k >= MIN_ARC_FIT_SEGMENTS {
+                    let sub_pts = chain_pts.view_of()[0..(try_k + 1)]
+                    if try_fit_arc(sub_pts) is .Some(fa) {
+                        let end_pt = sub_pts[try_k]
+                        let i_off = round3(fa.cx - cur_x)
+                        let j_off = round3(fa.cy - cur_y)
+                        if verify_arc_safety(
+                            cur_x,
+                            cur_y,
+                            end_pt.0,
+                            end_pt.1,
+                            cur_z,
+                            i_off,
+                            j_off,
+                            keep_outs.view_of(),
+                        ) {
+                            fitted_opt = .Some((try_k, fa))
+                            break
+                        }
+                    }
+                    try_k -= 1
+                }
+            }
+
+            if fitted_opt is .Some((k_segs, fa)) {
+                let end_mv = old_moves[i + k_segs - 1]
+                let ex = chain_pts[k_segs].0
+                let ey = chain_pts[k_segs].1
+                let i_off = round3(fa.cx - cur_x)
+                let j_off = round3(fa.cy - cur_y)
+                out.push(clearnc_core.ir.Move {
+                    kind: if fa.ccw { "arc_ccw" } else { "arc_cw" },
+                    x: .Some(round3(ex)),
+                    y: .Some(round3(ey)),
+                    z: .Some(round3(cur_z)),
+                    i: .Some(i_off),
+                    j: .Some(j_off),
+                    feed: base_feed,
+                    feed_mode: end_mv.feed_mode.clone(),
+                    setup_title: end_mv.setup_title.clone(),
+                    step_index: end_mv.step_index,
+                    step_title: end_mv.step_title.clone(),
+                    op_kind: end_mv.op_kind.clone(),
+                    source_line: end_mv.source_line,
+                    transform_label: end_mv.transform_label.clone(),
+                })
+                cur_x = ex
+                cur_y = ey
+                total_arcs += 1
+                total_compressed += k_segs
+                i += k_segs
+            } else {
+                if mv.x is .Some(x) { cur_x = x }
+                if mv.y is .Some(y) { cur_y = y }
+                if mv.z is .Some(z) { cur_z = z }
+                out.push(mv.clone())
+                i += 1
+            }
+        }
+        plan.setups[s_idx].moves = out
+    }
+
+    (total_arcs, total_compressed)
+}
+
+/// Applies smooth corner deceleration on sharp (`>= 45 deg`) linear-to-linear roughing corners
+/// (bounded between 0.65x and 1.0x programmed feed).
+pub fn smooth_corners_in_plan(mut plan: clearnc_core.ir.MotionPlan) -> u64 {
+    let modulated: u64 = 0
+    let cos_thresh = (MIN_SHARP_CORNER_DEG * std.f64.PI / 180.0).cos()
+
+    for s_idx in 0..plan.setups.len() {
+        let n = plan.setups[s_idx].moves.len()
+        if n < 3 { continue }
+        let cur_x: f64 = 0.0
+        let cur_y: f64 = 0.0
+        let cur_z: f64 = 0.0
+
+        for i in 0..(n - 1) {
+            let m1 = plan.setups[s_idx].moves[i]
+            let nx1 = m1.x ?? cur_x
+            let ny1 = m1.y ?? cur_y
+            let nz1 = m1.z ?? cur_z
+            if m1.kind == "linear" && (m1.op_kind == "pocket" || m1.op_kind == "rest_pocket") {
+                let m2 = plan.setups[s_idx].moves[i + 1]
+                if m2.kind == "linear" && m2.op_kind == m1.op_kind {
+                    let nx2 = m2.x ?? nx1
+                    let ny2 = m2.y ?? ny1
+                    let nz2 = m2.z ?? nz1
+                    if (nz1 - cur_z).abs() < 1e-4 && (nz2 - nz1).abs() < 1e-4 {
+                        let v1x = nx1 - cur_x
+                        let v1y = ny1 - cur_y
+                        let v2x = nx2 - nx1
+                        let v2y = ny2 - ny1
+                        let l1 = v1x.hypot(v1y)
+                        let l2 = v2x.hypot(v2y)
+                        if l1 > 0.5 && l2 > 0.5 {
+                            let dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+                            if dot < cos_thresh {
+                                if m2.feed is .Some(f2) {
+                                    if f2 > 100.0 {
+                                        let turn_rad = dot.clamp(-1.0, 1.0).acos()
+                                        let frac = ((turn_rad - std.f64.PI * 0.25) / (std.f64.PI * 0.75)).clamp(0.0, 1.0)
+                                        let scale = (1.0 - 0.30 * frac).clamp(0.65, 0.95)
+                                        let new_f = ((f2 * scale) * 10.0).round() / 10.0
+                                        if new_f < f2 - 1.0 {
+                                            plan.setups[s_idx].moves[i + 1].feed = .Some(new_f)
+                                            modulated += 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur_x = nx1
+            cur_y = ny1
+            cur_z = nz1
+        }
+    }
+    modulated
+}
+
+/// Tangent corner-rolling helper for sharp (`>= 45 deg`) roughing linear-to-linear transitions:
+/// inserts a small tangent fillet arc (`fillet_r_mm` clamped to `0.2..=0.5mm`) when both legs
+/// have sufficient length (`>= 2.5 * fillet_r_mm`).
+pub fn roll_sharp_roughing_corners(
+    mut plan: clearnc_core.ir.MotionPlan,
+    fillet_r_mm: f64,
+) -> u64 {
+    let r = fillet_r_mm.clamp(0.2, 0.5)
+    let rolled: u64 = 0
+    let cos_thresh = (MIN_SHARP_CORNER_DEG * std.f64.PI / 180.0).cos()
+
+    for s_idx in 0..plan.setups.len() {
+        let old = plan.setups[s_idx].moves.clone()
+        let n = old.len()
+        if n < 3 { continue }
+        let out: Vec<clearnc_core.ir.Move> = Vec.with_capacity(n + 8)
+        let cur_x: f64 = 0.0
+        let cur_y: f64 = 0.0
+        let cur_z: f64 = 0.0
+        let i: u64 = 0
+
+        while i < n {
+            let m1 = old[i]
+            let nx1 = m1.x ?? cur_x
+            let ny1 = m1.y ?? cur_y
+            let nz1 = m1.z ?? cur_z
+
+            let did_roll = false
+            if i + 1 < n && m1.kind == "linear" && m1.op_kind == "pocket" {
+                let m2 = old[i + 1]
+                if m2.kind == "linear" && m2.op_kind == "pocket" {
+                    let nx2 = m2.x ?? nx1
+                    let ny2 = m2.y ?? ny1
+                    let nz2 = m2.z ?? nz1
+                    if (nz1 - cur_z).abs() < 1e-4 && (nz2 - nz1).abs() < 1e-4 {
+                        let v1x = nx1 - cur_x
+                        let v1y = ny1 - cur_y
+                        let v2x = nx2 - nx1
+                        let v2y = ny2 - ny1
+                        let l1 = v1x.hypot(v1y)
+                        let l2 = v2x.hypot(v2y)
+                        if l1 >= 2.5 * r && l2 >= 2.5 * r {
+                            let u1x = v1x / l1
+                            let u1y = v1y / l1
+                            let u2x = v2x / l2
+                            let u2y = v2y / l2
+                            let dot = (u1x * u2x + u1y * u2y).clamp(-1.0, 1.0)
+                            let cross = u1x * u2y - u1y * u2x
+                            if dot < cos_thresh && cross.abs() > 0.1 {
+                                let turn = dot.acos()
+                                let trim = r * (turn * 0.5).tan()
+                                if trim > 0.05 && trim < l1 * 0.4 && trim < l2 * 0.4 {
+                                    let p_in_x = nx1 - u1x * trim
+                                    let p_in_y = ny1 - u1y * trim
+                                    let p_out_x = nx1 + u2x * trim
+                                    let p_out_y = ny1 + u2y * trim
+                                    let ccw = cross > 0.0
+                                    let n1x = if ccw { -u1y } else { u1y }
+                                    let n1y = if ccw { u1x } else { -u1x }
+                                    let acx = p_in_x + n1x * r
+                                    let acy = p_in_y + n1y * r
+                                    let i_off = round3(acx - p_in_x)
+                                    let j_off = round3(acy - p_in_y)
+                                    let empty_ko: Vec<KeepOutBoxUm> = []
+                                    if verify_arc_safety(p_in_x, p_in_y, p_out_x, p_out_y, nz1, i_off, j_off, empty_ko.view_of()) {
+                                        let m1_trim = clearnc_core.ir.Move {
+                                            x: .Some(round3(p_in_x)),
+                                            y: .Some(round3(p_in_y)),
+                                            ..m1.clone()
+                                        }
+                                        out.push(m1_trim)
+                                        out.push(clearnc_core.ir.Move {
+                                            kind: if ccw { "arc_ccw" } else { "arc_cw" },
+                                            x: .Some(round3(p_out_x)),
+                                            y: .Some(round3(p_out_y)),
+                                            z: .Some(round3(nz1)),
+                                            i: .Some(i_off),
+                                            j: .Some(j_off),
+                                            feed: m1.feed,
+                                            feed_mode: m1.feed_mode.clone(),
+                                            setup_title: m1.setup_title.clone(),
+                                            step_index: m1.step_index,
+                                            step_title: m1.step_title.clone(),
+                                            op_kind: m1.op_kind.clone(),
+                                            source_line: m1.source_line,
+                                            transform_label: m1.transform_label.clone(),
+                                        })
+                                        cur_x = p_out_x
+                                        cur_y = p_out_y
+                                        cur_z = nz1
+                                        rolled += 1
+                                        did_roll = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !did_roll {
+                out.push(m1.clone())
+                cur_x = nx1
+                cur_y = ny1
+                cur_z = nz1
+            }
+            i += 1
+        }
+        plan.setups[s_idx].moves = out
+    }
+    rolled
+}
+
+/// Inserts a smooth tangent overlap (`DEFAULT_FINISH_OVERLAP_MM`) before tangential arc
+/// lead-out on closed finish profile passes to eliminate entry/exit witness seams.
+pub fn add_finish_overlap(mut plan: clearnc_core.ir.MotionPlan) -> u64 {
+    let added: u64 = 0
+    for s_idx in 0..plan.setups.len() {
+        let old = plan.setups[s_idx].moves.clone()
+        let n = old.len()
+        if n < 3 { continue }
+        let out: Vec<clearnc_core.ir.Move> = Vec.with_capacity(n + 8)
+        let i: u64 = 0
+        while i < n {
+            let mv = old[i]
+            let is_lead_out = (mv.kind == "arc_cw" || mv.kind == "arc_ccw")
+                && (mv.meta.extra_bool.lookup("arc_lead_out") ?? false)
+            if is_lead_out && i >= 2 && (mv.op_kind == "profile_outside" || mv.op_kind == "profile_inside") {
+                let prev = old[i - 1]
+                let prev2 = old[i - 2]
+                if prev.kind == "linear" {
+                    if prev.x is .Some(ex) {
+                        if prev.y is .Some(ey) {
+                            if prev2.x is .Some(px) {
+                                if prev2.y is .Some(py) {
+                                    let dx = ex - px
+                                    let dy = ey - py
+                                    let l = dx.hypot(dy)
+                                    if l > 2.0 {
+                                        let ux = dx / l
+                                        let uy = dy / l
+                                        let ov = DEFAULT_FINISH_OVERLAP_MM
+                                        let ox = round3(ex + ux * ov)
+                                        let oy = round3(ey + uy * ov)
+                                        let ov_mv = clearnc_core.ir.Move {
+                                            kind: "linear",
+                                            x: .Some(ox),
+                                            y: .Some(oy),
+                                            z: prev.z,
+                                            feed: prev.feed,
+                                            feed_mode: prev.feed_mode.clone(),
+                                            setup_title: prev.setup_title.clone(),
+                                            step_index: prev.step_index,
+                                            step_title: prev.step_title.clone(),
+                                            op_kind: prev.op_kind.clone(),
+                                            source_line: prev.source_line,
+                                            transform_label: prev.transform_label.clone(),
+                                        }
+                                        out.push(ov_mv)
+                                        // Shift lead-out endpoint by the same overlap delta so I/J remain exact.
+                                        let shifted_out = clearnc_core.ir.Move {
+                                            x: match mv.x { .Some(x) => .Some(round3(x + ux * ov)), .None => .None },
+                                            y: match mv.y { .Some(y) => .Some(round3(y + uy * ov)), .None => .None },
+                                            ..mv.clone()
+                                        }
+                                        out.push(shifted_out)
+                                        added += 1
+                                        i += 1
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            out.push(mv.clone())
+            i += 1
+        }
+        plan.setups[s_idx].moves = out
+    }
+    added
+}
+
+/// Runs the full geometry-safe 3-axis path-smoothing optimization pipeline in place.
+pub fn optimize_mill3_plan(
+    mut plan: clearnc_core.ir.MotionPlan,
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+) -> PathSmoothingSummary {
+    if plan.flavor != "mill_3axis" {
+        return PathSmoothingSummary {}
+    }
+    let (arcs_fitted, linear_moves_compressed) = fit_arcs_in_plan(mut plan, prog_opt)
+    let finish_overlaps_added = add_finish_overlap(mut plan)
+    let corners_modulated = smooth_corners_in_plan(mut plan)
+    PathSmoothingSummary {
+        arcs_fitted,
+        linear_moves_compressed,
+        corners_modulated,
+        corners_rolled: 0,
+        finish_overlaps_added,
+    }
+}

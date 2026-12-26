@@ -1,0 +1,969 @@
+/// Unit and integration tests for `clearnc_core.post_mill5`.
+namespace clearnc_core.post_mill5
+
+priv const MANIFOLD_CNC: str = """
+clearnc v1
+
+program "Hydraulic_Manifold_5Axis" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "6061-T6" (95 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           trunnion_ac
+  a_limits:             -120deg..120deg
+  b_limits:             -30deg..30deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 130mm
+}
+
+stock {
+  form:            dovetail_block
+  size:            (90mm, 76mm, 62mm)
+  dovetail_height: 10mm
+  dovetail_angle:  45deg
+}
+
+tools {
+  tool em12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 45mm, shank_dia: 12mm, holder_dia: 38mm, holder_len: 45mm, gauge_len: 95mm, center_cutting: true }
+  tool em8    { type: flat_end_mill, dia: 8mm,  flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm,  holder_dia: 32mm, holder_len: 42mm, gauge_len: 88mm, center_cutting: true }
+  tool spot8  { type: spot_drill,    dia: 8mm,  flute_len: 16mm, reach: 34mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 40mm }
+  tool d6_8   { type: twist_drill,   dia: 6.8mm, flute_len: 35mm, reach: 48mm, max_depth: 40mm, shank_dia: 6.8mm, holder_dia: 32mm, holder_len: 42mm }
+  tool tap_m8 { type: rigid_tap,     spec: "M8x1.25", lead_threads: 2.5, flute_len: 24mm, reach: 38mm, max_depth: 26mm, holder_dia: 32mm, holder_len: 42mm }
+  tool ch6    { type: chamfer_mill,  dia: 6mm,  flute_len: 12mm, reach: 30mm, shank_dia: 6mm, holder_dia: 28mm, holder_len: 40mm }
+}
+
+contour top_cavity {
+  rect center: (0mm, 0mm), size: (54mm, 42mm), corner_rad: 8mm
+}
+
+contour hex_seat {
+  hex center: (0mm, 0mm), flat_to_flat: 24mm
+}
+
+contour front_port {
+  circle center: (0mm, 0mm), dia: 24mm
+}
+
+contour side_gallery {
+  slot center: (0mm, 0mm), length: 34mm, width: 12mm, angle: 0deg
+}
+
+contour angled_port {
+  circle center: (0mm, 0mm), dia: 20mm
+}
+
+points top_mount_holes {
+  (-34mm, -26mm), (34mm, -26mm), (34mm, 26mm), (-34mm, 26mm)
+}
+
+points front_flange_holes {
+  (-24mm, 0mm), (24mm, 0mm)
+}
+
+setup "Single Setup - 5-Sided Manifold" (axis: +Z) {
+  workholding {
+    type:       dovetail_vise
+    grip_z:     -52mm
+    vise_top_z: -52mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 130mm
+    cut_direction:        climb
+  }
+
+  step "Top Face (+Z): Valve Cavity, Hex Seat & M8 Mount Holes" {
+    pocket {
+      tool:      em12
+      boundary:  top_cavity
+      z_top:     0mm
+      z_bottom:  -8mm
+      step_down: 4mm
+      entry:     helix
+      speed:     9000 rpm
+      feed:      1400 mm/min
+      coolant:   flood
+    }
+    pocket {
+      tool:      em8
+      boundary:  hex_seat
+      z_top:     -8mm
+      z_bottom:  -14mm
+      step_down: 3mm
+      entry:     helix
+      speed:     10000 rpm
+      feed:      1100 mm/min
+      coolant:   flood
+    }
+    edge_break {
+      tool:    ch6
+      contour: top_cavity
+      side:    inside
+      z_face:  0mm
+      size:    0.8mm
+      speed:   10000 rpm
+      feed:    900 mm/min
+      coolant: flood
+    }
+    spot_drill { tool: spot8,  at: top_mount_holes, z_top: 0mm, depth: 2.5mm, speed: 5000 rpm, feed: 350 mm/min, coolant: flood }
+    drill      { tool: d6_8,   at: top_mount_holes, z_top: 0mm, depth: 16mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    tap        { tool: tap_m8, at: top_mount_holes, z_top: 0mm, depth: 11mm, speed: 700 rpm, coolant: flood }
+  }
+
+  step "Front Face (-Y, A=90): Main Supply Port & M8 Flange Bolts" {
+    work_plane "Front Port (-Y)" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -38mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  front_port
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 25mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+      spot_drill { tool: spot8,  at: front_flange_holes, z_top: 0mm,  depth: 2.5mm, speed: 5000 rpm, feed: 350 mm/min, coolant: flood }
+      drill      { tool: d6_8,   at: front_flange_holes, z_top: 0mm,  depth: 16mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+      tap        { tool: tap_m8, at: front_flange_holes, z_top: 0mm,  depth: 11mm, speed: 700 rpm, coolant: flood }
+    }
+  }
+
+  step "Right Face (+X, A=90, C=90): Fluid Gallery Slot & Cross-Port" {
+    work_plane "Right Face (+X)" (tilt_a: 90deg, rotate_c: 90deg, origin: (45mm, 0mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  side_gallery
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 24mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    }
+  }
+
+  step "Left Face (-X, A=90, C=-90): Return Gallery Slot & Cross-Port" {
+    work_plane "Left Face (-X)" (tilt_a: 90deg, rotate_c: -90deg, origin: (-45mm, 0mm, -24mm)) {
+      pocket {
+        tool:      em8
+        boundary:  side_gallery
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1100 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 24mm, peck: 5mm, speed: 4200 rpm, feed: 420 mm/min, coolant: flood }
+    }
+  }
+
+  step "Angled 35 Relief Port (A=-35, C=0): Tilted Bleed Seat" {
+    work_plane "Back 35deg Relief" (tilt_a: -35deg, rotate_c: 0deg, origin: (0mm, 38mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  angled_port
+        z_top:     0mm
+        z_bottom:  -10mm
+        step_down: 5mm
+        entry:     helix
+        speed:     10000 rpm
+        feed:      1050 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6_8, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4200 rpm, feed: 400 mm/min, coolant: flood }
+    }
+  }
+}
+"""
+
+priv const IMPELLER_CNC: str = """
+clearnc v1
+
+program "Impeller_Hub_Tube_5Axis" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "7075-T6" (150 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           trunnion_ac
+  a_limits:             -110deg..110deg
+  b_limits:             -30deg..30deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 135mm
+}
+
+stock {
+  form:   tube
+  od:     92mm
+  id:     46mm
+  length: 64mm
+  axis:   z
+}
+
+tools {
+  tool em8   { type: flat_end_mill, dia: 8mm, flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 90mm, center_cutting: true }
+  tool bm8   { type: ball_end_mill, dia: 8mm, flutes: 2, flute_len: 18mm, reach: 40mm, shank_dia: 8mm, holder_dia: 32mm, holder_len: 42mm, gauge_len: 92mm, center_cutting: true }
+  tool d6    { type: twist_drill,   dia: 6mm, flute_len: 32mm, reach: 44mm, max_depth: 34mm, shank_dia: 6mm, holder_dia: 30mm, holder_len: 40mm }
+}
+
+contour radial_window {
+  rect center: (0mm, 0mm), size: (22mm, 16mm), corner_rad: 4mm
+}
+
+setup "Op 1 - Tube Hub 3+2 & Simultaneous 5-Axis" (axis: +Z) {
+  workholding {
+    type:       five_axis_vise
+    grip_z:     -54mm
+    vise_top_z: -54mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            30mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 135mm
+    cut_direction:        climb
+  }
+
+  step "Radial Window 1 (A=90, C=0): Pocket & Through-Wall Port" {
+    work_plane "Radial C0" (tilt_a: 90deg, rotate_c: 0deg, origin: (0mm, -46mm, -26mm)) {
+      pocket {
+        tool:      em8
+        boundary:  radial_window
+        z_top:     0mm
+        z_bottom:  -7mm
+        step_down: 3.5mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      drill { tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 22mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+    }
+  }
+
+  step "Simultaneous 5-Axis Upper Shroud Blend (RTCP G43.4 + G93)" {
+    sampled_5axis {
+      tool:      bm8
+      rtcp:      true
+      feed_mode: inverse_time
+      speed:     12000 rpm
+      feed:      900 mm/min
+      coolant:   flood
+      moves: [
+        rapid(x: 0mm,     y: -52mm,   z: 18mm,  a: 35deg, c: 0deg),
+        line (x: 0mm,     y: -44mm,   z: -2mm,  a: 35deg, c: 0deg,   feed: 600 mm/min),
+        line (x: 22mm,    y: -38.1mm, z: -2.5mm,a: 35deg, c: 30deg,  feed: 900 mm/min),
+        line (x: 38.1mm,  y: -22mm,   z: -3mm,  a: 35deg, c: 60deg,  feed: 900 mm/min),
+        line (x: 44mm,    y: 0mm,     z: -3mm,  a: 35deg, c: 90deg,  feed: 900 mm/min),
+        line (x: 0mm,     y: 44mm,    z: -2mm,  a: 35deg, c: 180deg, feed: 900 mm/min),
+        line (x: -44mm,   y: 0mm,     z: -3mm,  a: 35deg, c: 270deg, feed: 900 mm/min),
+        line (x: 0mm,     y: -44mm,   z: -2mm,  a: 35deg, c: 360deg, feed: 900 mm/min)
+      ]
+    }
+  }
+}
+"""
+
+priv const AEROSPACE_CNC: str = """
+clearnc v1
+
+program "Aerospace_Rib_HeadTable_BC" {
+  flavor:   mill_5axis
+  units:    metric
+  material: "7075-T6" (150 HB)
+  author:   engineer
+}
+
+machine {
+  kinematics:           head_table_bc
+  a_limits:             -15deg..15deg
+  b_limits:             -110deg..110deg
+  c_limits:             -360deg..360deg
+  clearance_sphere_rad: 145mm
+}
+
+stock {
+  form: block
+  size: (116mm, 84mm, 54mm)
+}
+
+tools {
+  tool em12   { type: flat_end_mill, dia: 12mm, flutes: 3, flute_len: 26mm, reach: 44mm, shank_dia: 12mm, holder_dia: 38mm, holder_len: 46mm, gauge_len: 96mm, center_cutting: true }
+  tool em8    { type: flat_end_mill, dia: 8mm,  flutes: 3, flute_len: 20mm, reach: 38mm, shank_dia: 8mm,  holder_dia: 32mm, holder_len: 42mm, gauge_len: 90mm, center_cutting: true }
+  tool d5     { type: twist_drill,   dia: 5mm,  flute_len: 32mm, reach: 44mm, max_depth: 36mm, shank_dia: 5mm, holder_dia: 30mm, holder_len: 42mm }
+  tool tap_m6 { type: rigid_tap,     spec: "M6x1.0", lead_threads: 2.5, flute_len: 22mm, reach: 36mm, max_depth: 24mm, holder_dia: 30mm, holder_len: 42mm }
+}
+
+contour top_web_left {
+  rect from: (-46mm, -28mm), to: (-6mm, 28mm), corner_rad: 6mm
+}
+
+contour flange_pad {
+  rect center: (0mm, 0mm), size: (18mm, 48mm), corner_rad: 5mm
+}
+
+points flange_bolts {
+  (0mm, -15mm), (0mm, 15mm)
+}
+
+setup "Op 1 - Head-Table B/C Structural Rib" (axis: +Z) {
+  workholding {
+    type:         zero_point_chuck
+    grip_z:       -54mm
+    vise_top_z:   -54mm
+    riser_height: 44mm
+  }
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_center
+    y_zero:      stock_center
+    z_zero:      stock_top
+  }
+  safety {
+    retract_z:            32mm
+    clearance_z:          2mm
+    clearance_sphere_rad: 145mm
+    cut_direction:        climb
+  }
+
+  step "Top Web (+Z): Lightening Pocket" {
+    pocket {
+      tool:      em12
+      boundary:  top_web_left
+      z_top:     0mm
+      z_bottom:  -10mm
+      step_down: 5mm
+      entry:     helix
+      speed:     9500 rpm
+      feed:      1450 mm/min
+      coolant:   flood
+    }
+  }
+
+  step "Right Wing Flange (B=45, C=0): 45 Pad & M6 Mounts" {
+    work_plane "Right 45deg Flange" (tilt_b: 45deg, rotate_c: 0deg, origin: (58mm, 0mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  flange_pad
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+      drill { tool: d5,     at: flange_bolts, z_top: 0mm, depth: 18mm, peck: 5mm, speed: 4800 rpm, feed: 450 mm/min, coolant: flood }
+      tap   { tool: tap_m6, at: flange_bolts, z_top: 0mm, depth: 13mm, speed: 800 rpm, coolant: flood }
+    }
+  }
+
+  step "Left Wing Flange (B=45, C=180): Symmetric 45 Pad" {
+    work_plane "Left 45deg Flange" (tilt_b: 45deg, rotate_c: 180deg, origin: (-58mm, 0mm, 0mm)) {
+      pocket {
+        tool:      em8
+        boundary:  flange_pad
+        z_top:     0mm
+        z_bottom:  -8mm
+        step_down: 4mm
+        entry:     helix
+        speed:     10500 rpm
+        feed:      1150 mm/min
+        coolant:   flood
+      }
+    }
+  }
+}
+"""
+
+priv fn compile_src(src: str) -> clearnc_core.ir.MotionPlan {
+    let (prog_opt, report) = clearnc_core.expander.parse_and_expand(src)
+    assert report.ok()
+    let .Some(prog) = prog_opt else {
+        assert false
+        return clearnc_core.ir.MotionPlan {}
+    }
+    clearnc_core.compiler_mill5.compile_mill5(prog)
+}
+
+priv fn is_ascii_only(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) > 127 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_c_axis_word_outside_comments(nc: str) -> bool {
+    let lines = nc.lines()
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("(") || trimmed.starts_with(";") {
+            continue
+        }
+        // Strip inline (...) comment before checking tokens
+        let code_end: u64 = try { trimmed.find("(")? } catch { NotFound { .. } => trimmed.len() }
+        let code_slice: view str = trimmed[0..code_end]
+        let code_str = code_slice.to_owned()
+        let tokens = code_str.split(" ")
+        for tok in tokens {
+            if tok.len() >= 2 && tok.byte(0) == 'C' {
+                let c1 = tok.byte(1)
+                if (c1 >= '0' && c1 <= '9') || c1 == '-' || c1 == '+' || c1 == '.' {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+test "rotary solver preserves exact 3D geometry across trunnion_bc, trunnion_ab, asymmetric AC, and head_table_bc" {
+    let configs: Vec<Mill5MachineConfig> = [
+        Mill5MachineConfig.haas_umc750(),
+        Mill5MachineConfig.haas_umc750ss(),
+        Mill5MachineConfig.haas_umc500ss(),
+        Mill5MachineConfig.haas_vf_tr160_2(),
+        Mill5MachineConfig.makino_d200z(),
+        Mill5MachineConfig.matsuura_mx520(),
+        Mill5MachineConfig.head_table_bc(),
+    ]
+    let planes: Vec<(f64, f64, f64, [f64; 3])> = [
+        (90.0, 0.0, 0.0, [0.0, -38.0, -24.0]),
+        (90.0, 0.0, 90.0, [45.0, 0.0, -24.0]),
+        (90.0, 0.0, -90.0, [-45.0, 0.0, -24.0]),
+        (-35.0, 0.0, 0.0, [0.0, 38.0, 0.0]),
+        (0.0, 45.0, 180.0, [-58.0, 0.0, 0.0]),
+    ]
+
+    for cfg in configs {
+        let is_ab = cfg.archetype == "trunnion_ab"
+        for pl in planes {
+            let (a, b, c, orig) = pl
+            let (u_wp, v_wp, w_wp) = clearnc_core.compiler_mill5.work_plane_basis(a, b, c)
+            let solved = solve_rotary_for_config(cfg, a, b, c, .None)
+            let (u_m, v_m, w_m) = solved.basis
+
+            // Tool axis must match identically.
+            for k in 0u64..3u64 {
+                assert (w_m[k] - w_wp[k]).abs() < 1e-5
+            }
+
+            // Rotary limits must be respected.
+            match cfg.a_limits_deg {
+                .Some((lo, hi)) => assert solved.a_deg >= lo - 1e-4 && solved.a_deg <= hi + 1e-4,
+                .None => assert solved.a_deg.abs() < 1e-4,
+            }
+            if is_ab {
+                assert solved.b_deg.abs() < 1e-4
+                assert cfg.b_limits_deg is .Some((lo, hi))
+                    && solved.c_deg >= lo - 1e-4
+                    && solved.c_deg <= hi + 1e-4
+            } else {
+                match cfg.b_limits_deg {
+                    .Some((lo, hi)) => assert solved.b_deg >= lo - 1e-4 && solved.b_deg <= hi + 1e-4,
+                    .None => assert solved.b_deg.abs() < 1e-4,
+                }
+                if cfg.c_limits_deg is .Some((lo, hi)) {
+                    assert solved.c_deg >= lo - 1e-4 && solved.c_deg <= hi + 1e-4
+                }
+            }
+
+            // Exact 3D point equivalence (including Haas baked-origin DWO).
+            let lx: f64 = 17.5
+            let ly: f64 = -11.25
+            let lz: f64 = -7.0
+            let p_ref: [f64; 3] = [
+                orig[0] + lx * u_wp[0] + ly * v_wp[0] + lz * w_wp[0],
+                orig[1] + lx * u_wp[1] + ly * v_wp[1] + lz * w_wp[1],
+                orig[2] + lx * u_wp[2] + ly * v_wp[2] + lz * w_wp[2],
+            ]
+            let dx = orig[0] * u_m[0] + orig[1] * u_m[1] + orig[2] * u_m[2]
+            let dy = orig[0] * v_m[0] + orig[1] * v_m[1] + orig[2] * v_m[2]
+            let dz = orig[0] * w_m[0] + orig[1] * w_m[1] + orig[2] * w_m[2]
+            let mx = lx * solved.cos_t - ly * solved.sin_t + dx
+            let my = lx * solved.sin_t + ly * solved.cos_t + dy
+            let mz = lz + dz
+            let p_dwo: [f64; 3] = [
+                mx * u_m[0] + my * v_m[0] + mz * w_m[0],
+                mx * u_m[1] + my * v_m[1] + mz * w_m[1],
+                mx * u_m[2] + my * v_m[2] + mz * w_m[2],
+            ]
+            let ex = p_ref[0] - p_dwo[0]
+            let ey = p_ref[1] - p_dwo[1]
+            let ez = p_ref[2] - p_dwo[2]
+            assert (ex * ex + ey * ey + ez * ez).sqrt() < 1e-5
+        }
+    }
+}
+
+test "manifold_5sided posts cleanly for Fanuc, M80, and Mazak" {
+    let plan = compile_src(MANIFOLD_CNC)
+
+    // 1. Fanuc 5-axis
+    let (fanuc_map, fanuc_sm) = post_mill5(plan, "fanuc_5axis", .None, 5001)?
+    let fanuc_nc = fanuc_map.get("setup_1")?
+    assert is_ascii_only(fanuc_nc)
+    assert fanuc_nc.contains("G68.2 ")
+    assert fanuc_nc.contains("G53.1")
+    assert fanuc_nc.contains("G69")
+    assert fanuc_nc.contains("M11")
+    assert fanuc_nc.contains("M10")
+    assert fanuc_nc.contains("M29 S700")
+    assert fanuc_nc.contains("G99 G84 ")
+    assert fanuc_nc.contains("F875.")
+    assert !fanuc_sm.entries.is_empty()
+
+    // 2. Mitsubishi M80 5-axis (G52 reset, comma-R1 rigid tap, no leading %)
+    let (m80_map, _) = post_mill5(plan, "mitsubishi_m80_5axis", .None, 5001)?
+    let m80_nc = m80_map.get("setup_1")?
+    assert is_ascii_only(m80_nc)
+    assert !m80_nc.starts_with("%")
+    assert m80_nc.contains("G52 X0. Y0. Z0.")
+    assert m80_nc.contains("G68.2 ")
+    assert m80_nc.contains(",R1 S700 ,S700")
+
+    // 3. Mazak VARIAXIS i-600
+    let (mazak_map, _) = post_mill5(plan, "mazak_variaxis_i600", .None, 5001)?
+    let mazak_nc = mazak_map.get("setup_1")?
+    assert is_ascii_only(mazak_nc)
+    assert mazak_nc.contains("G68.2 ")
+    assert mazak_nc.contains("M29 S700")
+    assert mazak_nc.contains("PRE-STAGE NEXT CAT40 TOOL")
+}
+
+test "manifold_5sided posts cleanly for Haas UMC-750 and Haas VF TR160-2 (trunnion_ab zero-C)" {
+    let plan = compile_src(MANIFOLD_CNC)
+
+    // 4. Haas UMC-750 (trunnion_bc, G254/G255 DWO, NO G52, NO M29, M10-M13 brakes)
+    let (umc_map, _) = post_mill5(plan, "haas_umc750", .None, 5001)?
+    let umc_nc = umc_map.get("setup_1")?
+    assert is_ascii_only(umc_nc)
+    assert umc_nc.contains("O05001")
+    assert umc_nc.contains("G254 (ENABLE HAAS DWO)")
+    assert umc_nc.contains("G255 (CANCEL HAAS DWO)")
+    assert !umc_nc.contains("G52")
+    assert !umc_nc.contains("M29")
+    assert umc_nc.contains("M11 (UNCLAMP B-AXIS BRAKE)")
+    assert umc_nc.contains("M13 (UNCLAMP C-AXIS BRAKE)")
+    assert umc_nc.contains("M10 (CLAMP B-AXIS BRAKE)")
+    assert umc_nc.contains("M12 (CLAMP C-AXIS BRAKE)")
+    assert umc_nc.contains("G00 B0. C0.")
+    assert umc_nc.contains("G99 G84 ")
+    assert umc_nc.contains("F875.")
+
+    // 5. Haas VF + TR160-2 (trunnion_ab: A-tilt + B-platter, M10-M13, ZERO C-axis output!)
+    let (tr_map, _) = post_mill5(plan, "haas_vf_tr160_2", .None, 5001)?
+    let tr_nc = tr_map.get("setup_1")?
+    assert is_ascii_only(tr_nc)
+    assert tr_nc.contains("G254 (ENABLE HAAS DWO)")
+    assert tr_nc.contains("G255 (CANCEL HAAS DWO)")
+    assert tr_nc.contains("M11 (UNCLAMP A-AXIS BRAKE)")
+    assert tr_nc.contains("M13 (UNCLAMP B-AXIS BRAKE)")
+    assert tr_nc.contains("M10 (CLAMP A-AXIS BRAKE)")
+    assert tr_nc.contains("M12 (CLAMP B-AXIS BRAKE)")
+    assert tr_nc.contains("G00 A0. B0.")
+    assert tr_nc.contains("G00 G90 G54 A")
+    assert !has_c_axis_word_outside_comments(tr_nc)
+}
+
+test "manifold_5sided posts cleanly for Siemens 840D and Okuma OSP" {
+    let plan = compile_src(MANIFOLD_CNC)
+
+    // 6. Siemens 840D (CYCLE800, TRAFOOF, SUPA, native CYCLE81/83/84, zero ISO G80-G84/M29)
+    let (siem_map, _) = post_mill5(plan, "siemens_840d", .None, 5001)?
+    let siem_nc = siem_map.get("setup_1")?
+    assert is_ascii_only(siem_nc)
+    assert siem_nc.contains("CYCLE800(1,\"\",0,27,")
+    assert siem_nc.contains("CYCLE800()")
+    assert siem_nc.contains("TRAFOOF")
+    assert siem_nc.contains("SUPA G00 Z0.")
+    assert siem_nc.contains("CYCLE81(")
+    assert siem_nc.contains("CYCLE83(")
+    assert siem_nc.contains("CYCLE84(")
+    assert siem_nc.contains("700., 700.)")
+    assert !siem_nc.contains("G80")
+    assert !siem_nc.contains("G81")
+    assert !siem_nc.contains("G83")
+    assert !siem_nc.contains("G84")
+    assert !siem_nc.contains("M29")
+
+    // 7. Okuma OSP (CALL OO88, G15 H, G56 H, G170, G71, G284, M02)
+    let (ok_map, _) = post_mill5(plan, "okuma_mu5000v", .None, 5001)?
+    let ok_nc = ok_map.get("setup_1")?
+    assert is_ascii_only(ok_nc)
+    assert ok_nc.starts_with("$")
+    assert ok_nc.contains(".MIN%")
+    assert ok_nc.contains("G15 H1")
+    assert ok_nc.contains("G56 H")
+    assert ok_nc.contains("CALL OO88 PX=")
+    assert ok_nc.contains("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+    assert ok_nc.contains("G71 Z")
+    assert ok_nc.contains("G284 ")
+    assert ok_nc.contains("F875.")
+    assert ok_nc.contains("M53")
+    assert ok_nc.contains("M02")
+    assert !ok_nc.contains("M29")
+}
+
+test "impeller_hub simultaneous 5-axis RTCP + G93 posts across all dialects including TR160-2 zero C" {
+    let plan = compile_src(IMPELLER_CNC)
+
+    // Fanuc: G43.4 + G93 + G94 + G49
+    let (f_map, _) = post_mill5(plan, "fanuc_5axis", .None, 5101)?
+    let f_nc = f_map.get("setup_1")?
+    assert f_nc.contains("G43.4 H")
+    assert f_nc.contains("G93 (INVERSE-TIME FEED)")
+    assert f_nc.contains("G94 (RESTORE MM/MIN FEED)")
+    assert f_nc.contains("G49 (CANCEL 5-AXIS RTCP)")
+
+    // Haas UMC-750: G234 TCPC + G93 + dynamic G187 P3 (FINISH) + bare G187 cancel
+    let (h_map, _) = post_mill5(plan, "haas_umc750", .None, 5101)?
+    let h_nc = h_map.get("setup_1")?
+    assert h_nc.contains("G234 H")
+    assert h_nc.contains("G93 (INVERSE-TIME FEED)")
+    assert h_nc.contains("G187 P2 (HAAS SMOOTHING MEDIUM)")
+    assert h_nc.contains("G187 P3 (HAAS SMOOTHING FINISH)")
+    assert h_nc.contains("G187 (RESET HAAS SMOOTHING)")
+    assert h_nc.contains("G49 (CANCEL HAAS TCPC)")
+
+    // Haas VF + TR160-2 (trunnion_ab): G234 TCPC + ZERO C-axis words even under RTCP!
+    let (tr_map, _) = post_mill5(plan, "haas_vf_tr160_2", .None, 5101)?
+    let tr_nc = tr_map.get("setup_1")?
+    assert tr_nc.contains("G234 H")
+    assert tr_nc.contains("G93 (INVERSE-TIME FEED)")
+    assert tr_nc.contains("G187 P3 (HAAS SMOOTHING FINISH)")
+    assert !has_c_axis_word_outside_comments(tr_nc)
+
+    // Siemens 840D: TRAORI(1) + G93 + TRAFOOF
+    let (s_map, _) = post_mill5(plan, "siemens_840d", .None, 5101)?
+    let s_nc = s_map.get("setup_1")?
+    assert s_nc.contains("TRAORI(1)")
+    assert s_nc.contains("G93 (INVERSE-TIME FEED)")
+    assert s_nc.contains("TRAFOOF")
+
+    // Okuma OSP: G169 + G93 + G170
+    let (o_map, _) = post_mill5(plan, "okuma_mu5000v", .None, 5101)?
+    let o_nc = o_map.get("setup_1")?
+    assert o_nc.contains("G169 H")
+    assert o_nc.contains("G93 (INVERSE-TIME FEED)")
+    assert o_nc.contains("G170 (CANCEL OKUMA 5-AXIS TCP)")
+}
+
+test "aerospace_rib head_table_bc posts B/C kinematics and G68.2 Z-X-Z Euler K-90" {
+    let plan = compile_src(AEROSPACE_CNC)
+
+    let (ht_map, _) = post_mill5(plan, "head_table_bc", .None, 5201)?
+    let ht_nc = ht_map.get("setup_1")?
+    assert is_ascii_only(ht_nc)
+    assert ht_nc.contains("G68.2 ")
+    assert ht_nc.contains("K-90.")
+    assert ht_nc.contains("G00 B0. C0.")
+    assert ht_nc.contains("M29 S800")
+    assert ht_nc.contains("F800.")
+
+    let (umc_map, _) = post_mill5(plan, "haas_umc750", .None, 5201)?
+    let umc_nc = umc_map.get("setup_1")?
+    assert umc_nc.contains("G254 (ENABLE HAAS DWO)")
+    assert umc_nc.contains("B45.")
+    assert umc_nc.contains("F800.")
+}
+
+test "Haas NGC dynamic G187 P1/P2/P3 + bare G187 cancel and M83/M84 air blast + M07 mist + M88/M89 TSC" {
+    // Construct a 5-axis MotionPlan exercising all Haas smoothing modes and coolant protocols.
+    let m_rough = clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(10.0),
+        y: .Some(0.0),
+        z: .Some(-3.0),
+        feed: .Some(1800.0),
+        tool_name: .Some("em12"),
+        op_kind: "pocket",
+        step_index: 1,
+        step_title: "Adaptive Rough (Air Blast)",
+        source_line: 10,
+    }
+    m_rough.meta.extra_bool.insert("adaptive_rough", true)
+
+    let m_finish2d = clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(20.0),
+        y: .Some(0.0),
+        z: .Some(-3.0),
+        feed: .Some(1000.0),
+        tool_name: .Some("em12"),
+        op_kind: "surface_finish",
+        step_index: 2,
+        step_title: "2D Surface Finish (Mist)",
+        source_line: 20,
+    }
+
+    let m_rtcp_on = clearnc_core.ir.Move {
+        kind: "rtcp_on",
+        tool_name: .Some("bm8"),
+        op_kind: "sampled_5axis",
+        step_index: 3,
+        step_title: "5-Axis Blend (TSC)",
+        source_line: 30,
+    }
+    m_rtcp_on.meta.extra_bool.insert("rtcp", true)
+    m_rtcp_on.meta.extra_str.insert("feed_mode", "mm_min")
+
+    let m_5x = clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(15.0),
+        y: .Some(5.0),
+        z: .Some(-2.0),
+        a: .Some(20.0),
+        b: .Some(0.0),
+        c: .Some(30.0),
+        feed: .Some(900.0),
+        tool_name: .Some("bm8"),
+        op_kind: "sampled_5axis",
+        step_index: 3,
+        step_title: "5-Axis Blend (TSC)",
+        source_line: 31,
+    }
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "Haas_G187_Coolant_Check",
+        flavor: "mill_5axis",
+        material: "6061-T6",
+        tools_used: ["em12", "bm8"],
+        tools_declared: ["em12", "bm8"],
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Setup 1",
+                work_offset: "G54",
+                moves: [
+                    clearnc_core.ir.Move {
+                        kind: "tool_change",
+                        tool_name: .Some("em12"),
+                        step_index: 1,
+                        step_title: "Adaptive Rough (Air Blast)",
+                        op_kind: "pocket",
+                        source_line: 10,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "spindle",
+                        spindle_rpm: .Some(10000.0),
+                        spindle_dir: .Some("cw"),
+                        tool_name: .Some("em12"),
+                        step_index: 1,
+                        step_title: "Adaptive Rough (Air Blast)",
+                        op_kind: "pocket",
+                        source_line: 10,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "coolant",
+                        coolant: .Some("air"),
+                        tool_name: .Some("em12"),
+                        step_index: 1,
+                        step_title: "Adaptive Rough (Air Blast)",
+                        op_kind: "pocket",
+                        source_line: 10,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "rapid",
+                        x: .Some(0.0),
+                        y: .Some(0.0),
+                        z: .Some(25.0),
+                        tool_name: .Some("em12"),
+                        step_index: 1,
+                        step_title: "Adaptive Rough (Air Blast)",
+                        op_kind: "pocket",
+                        source_line: 10,
+                    },
+                    m_rough,
+                    clearnc_core.ir.Move {
+                        kind: "coolant",
+                        coolant: .Some("mist"),
+                        tool_name: .Some("em12"),
+                        step_index: 2,
+                        step_title: "2D Surface Finish (Mist)",
+                        op_kind: "surface_finish",
+                        source_line: 20,
+                    },
+                    m_finish2d,
+                    clearnc_core.ir.Move {
+                        kind: "tool_change",
+                        tool_name: .Some("bm8"),
+                        step_index: 3,
+                        step_title: "5-Axis Blend (TSC)",
+                        op_kind: "sampled_5axis",
+                        source_line: 30,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "spindle",
+                        spindle_rpm: .Some(12000.0),
+                        spindle_dir: .Some("cw"),
+                        tool_name: .Some("bm8"),
+                        step_index: 3,
+                        step_title: "5-Axis Blend (TSC)",
+                        op_kind: "sampled_5axis",
+                        source_line: 30,
+                    },
+                    clearnc_core.ir.Move {
+                        kind: "coolant",
+                        coolant: .Some("through_spindle"),
+                        tool_name: .Some("bm8"),
+                        step_index: 3,
+                        step_title: "5-Axis Blend (TSC)",
+                        op_kind: "sampled_5axis",
+                        source_line: 30,
+                    },
+                    m_rtcp_on,
+                    m_5x,
+                    clearnc_core.ir.Move {
+                        kind: "rtcp_off",
+                        tool_name: .Some("bm8"),
+                        step_index: 3,
+                        step_title: "5-Axis Blend (TSC)",
+                        op_kind: "sampled_5axis",
+                        source_line: 32,
+                    },
+                ],
+            },
+        ],
+    }
+
+    let (nc_map, sm) = post_mill5(plan, "haas_vf_tr160_2", .None, 5301)?
+    let nc = nc_map.get("setup_1")?
+
+    // Dynamic G187 P1 (rough) -> P2 (surface_finish) -> bare G187 cancel -> P3 (sampled_5axis) -> bare G187 cancel
+    assert nc.contains("G187 P1 (HAAS SMOOTHING ROUGH)")
+    assert nc.contains("G187 P2 (HAAS SMOOTHING MEDIUM)")
+    assert nc.contains("G187 P3 (HAAS SMOOTHING FINISH)")
+    assert nc.contains("G187 (RESET HAAS SMOOTHING)")
+
+    // Air blast M83/M84, mist M07, TSC M88/M89 with Haas spindle restart after M88
+    assert nc.contains("M83 (AIR BLAST ON)")
+    assert nc.contains("M84 (AIR BLAST OFF)")
+    assert nc.contains("M07 (MIST COOLANT ON)")
+    assert nc.contains("M88 (THROUGH-SPINDLE COOLANT ON)")
+    assert nc.contains("M89 (THROUGH-SPINDLE COOLANT OFF)")
+    let m88_idx = nc.find("M88 (THROUGH-SPINDLE COOLANT ON)")?
+    let s12000_idx = nc.find("S12000 M03")?
+    assert s12000_idx > m88_idx
+
+    // Zero C-axis output on TR160-2
+    assert !has_c_axis_word_outside_comments(nc)
+    assert sm.entries.len() == 3
+}
+
+test "safe_restart and prove_mode emit N100/N200 headers for Fanuc, M80, and Haas" {
+    let plan = compile_src(AEROSPACE_CNC)
+    let prove_opts = clearnc_core.ir.Mill5PostOptions {
+        prove_mode: true,
+        safe_restart: false,
+    }
+    let cases: Vec<(str, str, str)> = [
+        ("fanuc_5axis", "N100 G17 G21 G40 G49 G80 G90 G94", "G69"),
+        ("mitsubishi_m80_5axis", "N100 G17 G21 G40 G49 G80 G90 G94", "G69"),
+        ("haas_umc750", "N100 G17 G21 G40 G49 G80 G90 G94", "G255"),
+        ("haas_vf_tr160_2", "N100 G17 G21 G40 G49 G80 G90 G94", "G00 A0. B0."),
+    ]
+    for tc in cases {
+        let (ctrl, expect_n100, expect_cancel) = tc
+        let (nc_map, sm) = post_mill5_with_options(plan, ctrl, .None, 5001, prove_opts)?
+        let nc = nc_map.get("setup_1")?
+        assert nc.contains("FIRST-ARTICLE PROVING MODE")
+        assert nc.contains("SAFE RESTART N100")
+        assert nc.contains(expect_n100)
+        assert nc.contains(expect_cancel)
+        assert nc.contains("N200 ")
+        assert nc.contains("M01")
+        assert nc.contains("PROVE CHECK: Z-APPROACH TO")
+        assert sm.step_for_gcode_line(sm.entries[0].gcode_start_line).is_some()
+    }
+}
+
+test "safe_restart and prove_mode emit N100/N200 headers for Siemens 840D and Okuma OSP" {
+    let plan = compile_src(AEROSPACE_CNC)
+    let prove_opts = clearnc_core.ir.Mill5PostOptions {
+        prove_mode: true,
+        safe_restart: false,
+    }
+    let cases: Vec<(str, str, str)> = [
+        ("siemens_840d", "N100 G17 G40 G90 G71 G94", "TRAFOOF"),
+        ("okuma_mu5000v", "N100 G17 G40 G80 G90 G94", "G170"),
+    ]
+    for tc in cases {
+        let (ctrl, expect_n100, expect_cancel) = tc
+        let (nc_map, sm) = post_mill5_with_options(plan, ctrl, .None, 5001, prove_opts)?
+        let nc = nc_map.get("setup_1")?
+        assert nc.contains("FIRST-ARTICLE PROVING MODE")
+        assert nc.contains("SAFE RESTART N100")
+        assert nc.contains(expect_n100)
+        assert nc.contains(expect_cancel)
+        assert nc.contains("N200 ")
+        assert nc.contains("M01")
+        assert nc.contains("PROVE CHECK: Z-APPROACH TO")
+        assert sm.step_for_gcode_line(sm.entries[0].gcode_start_line).is_some()
+    }
+}
+
+priv fn assert_spindle_stopped_before_every_m06(nc: str) {
+    let running = false
+    for line in nc.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("(") || trimmed.starts_with(";") {
+            continue
+        }
+        let c_end: u64 = try { trimmed.find("(")? } catch { std.NotFound { .. } => trimmed.len() }
+        let s_end: u64 = try { trimmed.find(";")? } catch { std.NotFound { .. } => c_end }
+        let cut_end = if s_end < c_end { s_end } else { c_end }
+        let code: view str = trimmed[0..cut_end]
+        if code.contains("M06") {
+            assert !running
+        }
+        if code.contains("M05") {
+            running = false
+        } else if code.contains("M03") || code.contains("M04") {
+            running = true
+        }
+    }
+}
+
+test "all 5-axis dialects emit M05 before M06 whenever spindle is running" {
+    let plan = compile_src(AEROSPACE_CNC)
+    let ctrls: Vec<str> = [
+        "fanuc_5axis",
+        "mitsubishi_m80_5axis",
+        "haas_umc750",
+        "haas_vf_tr160_2",
+        "siemens_840d",
+        "okuma_mu5000v",
+    ]
+    for ctrl in ctrls {
+        let (nc_map, _) = post_mill5(plan, ctrl, .None, 5001)?
+        let nc = nc_map.get("setup_1")?
+        assert_spindle_stopped_before_every_m06(nc)
+    }
+}

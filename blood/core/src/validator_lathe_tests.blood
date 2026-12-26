@@ -1,0 +1,208 @@
+/// Unit tests for `clearnc_core.validator_lathe` (`CNC-L01..L30`).
+namespace clearnc_core.validator_lathe
+
+priv fn has_code(rep: clearnc_core.diagnostics.ValidationReport, code: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn validate_src(src: str) -> clearnc_core.diagnostics.ValidationReport {
+    let (exp_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(exp) = exp_opt else { return rep }
+    clearnc_core.validator.validate_expanded(exp, .None)
+}
+
+test "parse_lathe_thread_spec and parse_iso_insert_ic_mm parse standard formats" {
+    assert parse_lathe_thread_spec("M24x1.5") == .Some((24.0, 1.5))
+    assert parse_lathe_thread_spec("M20x1.5-6g") == .Some((20.0, 1.5))
+    assert parse_lathe_thread_spec("BAD") == .None
+
+    let cnmg = parse_iso_insert_ic_mm("CNMG120408")
+    assert cnmg == .Some((80.0, 12.7))
+    let vnmg = parse_iso_insert_ic_mm("VNMG160404")
+    assert vnmg == .Some((35.0, 9.525))
+    assert parse_iso_insert_ic_mm("XX") == .None
+}
+
+test "lathe safety guards reject CSS without max_spindle, bore without drill, CSS thread, and op after part_off" {
+    let src = """
+        clearnc v1
+        program "UnsafeLathe" { flavor: lathe, units: metric, material: "EN8", author: engineer }
+        stock { form: round_bar, dia: 40mm, stick_out: 60mm }
+        tools {
+          tool t1 { type: od_turn, insert: "CNMG120408" }
+          tool bb { type: id_bore, min_bore: 14mm, max_reach: 40mm }
+          tool th { type: od_thread, form: "ISO_60" }
+          tool co { type: part_off, width: 3mm, max_dia: 50mm }
+        }
+        profile id_p (side: id) { start dia 18mm, z 0mm; line dia 18mm, z -20mm }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -55mm }
+          safety { safe_index: (dia 150mm, z 40mm) }
+          step "NoMaxRpm" { face { tool: t1, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 180 m/min, feed: 0.2 mm/rev } }
+          step "BoreNoDrill" { bore_rough { tool: bb, profile: id_p, doc: 1mm, speed: 120 m/min, feed: 0.15 mm/rev } }
+          step "ThreadCSS" { thread { tool: th, side: od, spec: "M20x1.5", z_start: -1mm, z_end: -20mm, speed: 120 m/min } }
+          step "PartOff" { part_off { tool: co, at_z: -40mm, to_dia: dia 0mm, speed: 100 m/min, feed: 0.08 mm/rev } }
+          step "AfterPartOff" { face { tool: t1, from_z: 1mm, to_z: 0mm, doc: 1mm, speed: 150 m/min, feed: 0.2 mm/rev } }
+        }
+    """
+    let rep = validate_src(src)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-L01", "lathe_css_max_rpm")
+    assert has_rule(rep, "CNC-L04", "lathe_boring_bar_fit")
+    assert has_rule(rep, "CNC-L05", "lathe_thread_fixed_rpm")
+    assert has_rule(rep, "CNC-L06", "lathe_part_off_last")
+}
+
+test "lathe chuck collision, tailstock sequence, groove width, and boring reach checks fire accurately" {
+    let src = """
+        clearnc v1
+        program "LatheHazards" { flavor: lathe, units: metric, material: "4140", author: engineer }
+        stock { form: round_bar, dia: 40mm, stick_out: 100mm }
+        tools {
+          tool od1 { type: od_turn, insert: "CNMG120408" }
+          tool d16 { type: twist_drill, dia: 16mm, max_depth: 60mm }
+          tool bb  { type: id_bore, min_bore: 14mm, max_reach: 30mm }
+          tool grv { type: od_groove, width: 4mm, max_depth: 6mm }
+          tool co  { type: part_off, width: 3mm, max_dia: 30mm }
+        }
+        profile od_crash (side: od) { start dia 38mm, z 0mm; line dia 38mm, z -92mm }
+        profile id_deep  (side: id) { start dia 20mm, z 0mm; line dia 20mm, z -45mm }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 5mm, jaw_face_z: -90mm }
+          safety { safe_index: (dia 150mm, z 40mm), max_spindle: 2500 rpm, jaw_margin: 3mm }
+          step "TailstockNoCenter" { tailstock { action: engage } }
+          step "DrillIntoTailstock" { drill { tool: d16, depth: 45mm, speed: 800 rpm, feed: 0.15 mm/rev } }
+          step "BoreTooDeep" { bore_rough { tool: bb, profile: id_deep, doc: 1mm, speed: 120 m/min, feed: 0.15 mm/rev } }
+          step "TurnIntoChuck" { turn_rough { tool: od1, profile: od_crash, doc: 2mm, speed: 180 m/min, feed: 0.2 mm/rev } }
+          step "NarrowGroove" { groove { tool: grv, z_start: -20mm, width: 2mm, to_dia: dia 20mm, speed: 100 m/min, feed: 0.08 mm/rev } }
+          step "SmallPartOff" { part_off { tool: co, at_z: -80mm, to_dia: dia 0mm, speed: 100 m/min, feed: 0.08 mm/rev } }
+        }
+    """
+    let rep = validate_src(src)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-L13", "lathe_insufficient_chuck_grip")
+    assert has_rule(rep, "CNC-L11", "lathe_tailstock_requires_center_drill")
+    assert has_rule(rep, "CNC-L03", "lathe_tailstock_collision")
+    assert has_rule(rep, "CNC-L03", "lathe_chuck_collision")
+    assert has_rule(rep, "CNC-L04", "lathe_boring_bar_reach")
+    assert has_rule(rep, "CNC-L07", "lathe_groove_width")
+    assert has_rule(rep, "CNC-L06", "lathe_part_off_reach")
+    assert has_code(rep, "CNC-L07")
+}
+
+test "clean tailstock shaft and intent-only lathe programs validate with zero errors" {
+    let clean_tailstock = """
+        clearnc v1
+        program "CleanTailstockShaft" { flavor: lathe, units: metric, material: "4140", author: engineer }
+        stock { form: round_bar, dia: 40mm, stick_out: 150mm }
+        tools {
+          tool od1 { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm }
+          tool cd  { type: center_drill, dia: 3.15mm, max_depth: 12mm }
+          tool th  { type: od_thread, form: "ISO_60", pitch_range: 1.0mm..3.0mm }
+          tool co  { type: part_off, width: 3mm, max_dia: 50mm }
+        }
+        profile shaft (side: od) { start dia 20mm, z 0mm; line dia 36mm, z -120mm }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 28mm, jaw_face_z: -145mm }
+          safety { safe_index: (dia 160mm, z 60mm), max_spindle: 2800 rpm, jaw_margin: 3mm }
+          step "Face" { face { tool: od1, from_z: 1.5mm, to_z: 0mm, doc: 0.75mm, speed: 180 m/min, feed: 0.2 mm/rev } }
+          step "Center" { center_drill { tool: cd, depth: 5mm, speed: 1400 rpm, feed: 0.08 mm/rev } }
+          step "Engage" { tailstock { action: engage } }
+          step "Turn" { turn_rough { tool: od1, profile: shaft, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev } }
+          step "Thread" { thread { tool: th, side: od, spec: "M20x1.5", z_start: -2mm, z_end: -22mm, speed: 900 rpm } }
+          step "Retract" { tailstock { action: retract } }
+          step "Cutoff" { part_off { tool: co, at_z: -135mm, to_dia: dia 0mm, speed: 110 m/min, feed: 0.08 mm/rev } }
+        }
+    """
+    let rep = validate_src(clean_tailstock)
+    assert rep.ok()
+
+    // Intent-only lathe omitting speed/feed/doc should also pass static validation cleanly.
+    let intent_lathe = """
+        clearnc v1
+        program "IntentOnlyShaft" { flavor: lathe, units: metric, material: "6061-T6", author: engineer }
+        stock { form: round_bar, dia: 40mm, stick_out: 70mm }
+        tools {
+          tool od1 { type: od_turn, insert: "CNMG120408" }
+          tool co  { type: part_off, width: 3mm, max_dia: 50mm }
+        }
+        profile p (side: od) { start dia 20mm, z 0mm; line dia 36mm, z -50mm }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 22mm, jaw_face_z: -68mm }
+          safety { safe_index: (dia 140mm, z 40mm), max_spindle: 3000 rpm }
+          step "Turn" { turn_rough { tool: od1, profile: p } }
+          step "Cutoff" { part_off { tool: co, at_z: -55mm, to_dia: dia 0mm } }
+        }
+    """
+    let rep2 = validate_src(intent_lathe)
+    assert rep2.ok()
+}
+
+test "CNC-L07 computes OD groove radial depth from prior turned OD at groove Z, not raw bar OD" {
+    // 45mm raw bar turned down to 24mm (Z=0..-28) and 34mm (Z=-28..-70).
+    // Groove at Z=-21 down to dia 20.5mm is 1.75mm radial depth from turned 24mm OD (NOT 12.25mm from 45mm raw bar!).
+    let stepped_ok = """
+        clearnc v1
+        program "SteppedGrooveOk" { flavor: lathe, units: metric, material: "EN8", author: engineer }
+        stock { form: round_bar, dia: 45mm, stick_out: 90mm }
+        tools {
+          tool od_r { type: od_turn, insert: "CNMG120408" }
+          tool grv  { type: od_groove, width: 3mm, max_depth: 10mm }
+        }
+        profile shaft (side: od) {
+          start dia 24mm, z 0mm
+          line  dia 24mm, z -28mm
+          line  dia 34mm, z -28mm
+          line  dia 34mm, z -70mm
+        }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -85mm }
+          safety { safe_index: (dia 150mm, z 40mm), max_spindle: 2800 rpm }
+          step "TurnOD" { turn_rough { tool: od_r, profile: shaft, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev } }
+          step "ReliefGroove" { groove { tool: grv, z_start: -21mm, width: 3mm, to_dia: dia 20.5mm, speed: 110 m/min, feed: 0.08 mm/rev } }
+        }
+    """
+    let rep_ok = validate_src(stepped_ok)
+    assert rep_ok.ok()
+
+    // Now test genuine CNC-L07 failures relative to turned OD:
+    // 1) Groove at Z=-50 (local OD=34mm) down to dia 10mm -> radial depth 12mm > max_depth 10mm
+    // 2) Groove at Z=-21 (local OD=24mm) with to_dia 26mm >= local OD -> lathe_groove_invalid_diameter
+    let stepped_bad = """
+        clearnc v1
+        program "SteppedGrooveBad" { flavor: lathe, units: metric, material: "EN8", author: engineer }
+        stock { form: round_bar, dia: 45mm, stick_out: 90mm }
+        tools {
+          tool od_r { type: od_turn, insert: "CNMG120408" }
+          tool grv  { type: od_groove, width: 3mm, max_depth: 10mm }
+        }
+        profile shaft (side: od) {
+          start dia 24mm, z 0mm
+          line  dia 24mm, z -28mm
+          line  dia 34mm, z -28mm
+          line  dia 34mm, z -70mm
+        }
+        setup "Op1" {
+          workholding { chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -85mm }
+          safety { safe_index: (dia 150mm, z 40mm), max_spindle: 2800 rpm }
+          step "TurnOD" { turn_rough { tool: od_r, profile: shaft, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev } }
+          step "TooDeep" { groove { tool: grv, z_start: -50mm, width: 3mm, to_dia: dia 10mm, speed: 110 m/min, feed: 0.08 mm/rev } }
+          step "AboveLocalOD" { groove { tool: grv, z_start: -21mm, width: 3mm, to_dia: dia 26mm, speed: 110 m/min, feed: 0.08 mm/rev } }
+        }
+    """
+    let rep_bad = validate_src(stepped_bad)
+    assert !rep_bad.ok()
+    assert has_rule(rep_bad, "CNC-L07", "lathe_groove_depth")
+    assert has_rule(rep_bad, "CNC-L07", "lathe_groove_invalid_diameter")
+}
+

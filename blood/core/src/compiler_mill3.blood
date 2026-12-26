@@ -1,0 +1,3144 @@
+/// 3-Axis Milling CAM compiler: lowers validated/optimized `ExpandedProgram`
+/// into a controller-neutral `MotionPlan` (and sealed linear `UnverifiedPlan`).
+/// Integrates all Wave 4 advanced CAM sub-engines (`adaptive_mill`, `rest_stock2d`,
+/// `ipw25d`, `cycle_opt`, `setup_opt`, `path_smoothing`, `op2_stock_clip`, `hole_opt`,
+/// `profile_opt`) while preserving climb-milling direction across reflected transforms.
+namespace clearnc_core.compiler_mill3
+
+// ============================================================================
+// Public Types & Helpers
+// ============================================================================
+
+/// Parsed metric thread specification (`M<major_dia>x<pitch>`).
+@derive(Copy, Eq, Show)
+pub struct ThreadPitchSpec {
+    pub major_dia_mm: f64,
+    pub pitch_mm: f64,
+}
+
+/// Parses an ISO metric thread specification such as `"M6x1.0"`, `"M8x1.25"`,
+/// `"M10x1.5-6H"`, or `"M20x2.5-LH"` (case-insensitive).
+pub fn parse_tap_spec(raw: str) -> Option<ThreadPitchSpec> {
+    let trimmed = raw.trim()
+    if trimmed.len() < 4 { return .None }
+    let first = trimmed.byte(0)
+    if !(first == 'M' || first == 'm') { return .None }
+
+    let sep_idx: Option<u64> = .None
+    for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == 'x' || b == 'X' {
+            sep_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(xi) = sep_idx else { return .None }
+    if xi <= 1 || xi + 1 >= trimmed.len() { return .None }
+
+    let d_slice: view str = trimmed[1..xi]
+    let d_str = d_slice.trim()
+
+    let p_start = xi + 1
+    while p_start < trimmed.len() && trimmed.byte(p_start) == ' ' {
+        p_start += 1
+    }
+    let p_end = p_start
+    while p_end < trimmed.len() {
+        let b = trimmed.byte(p_end)
+        let is_digit = b >= '0' && b <= '9'
+        if is_digit || b == '.' {
+            p_end += 1
+        } else {
+            break
+        }
+    }
+    if p_end <= p_start { return .None }
+    let p_slice: view str = trimmed[p_start..p_end]
+
+    let major = try { std.num.parse_f64(d_str)? } catch { std.Malformed { .. } => -1.0 }
+    let pitch = try { std.num.parse_f64(p_slice)? } catch { std.Malformed { .. } => -1.0 }
+    if major > 0.0 && pitch > 0.0 {
+        .Some(ThreadPitchSpec { major_dia_mm: major, pitch_mm: pitch })
+    } else {
+        .None
+    }
+}
+
+priv fn flatten_at_eval_val(
+    val: clearnc_core.ir.EvalVal,
+    prog: clearnc_core.ir.ExpandedProgram,
+    mut out: Vec<(f64, f64)>,
+) {
+    match val {
+        .Ident(name) | .Str(name) => {
+            if prog.points.get_view(name) is .Some(pts) {
+                for i in 0..pts.len() {
+                    out.push(pts[i])
+                }
+            }
+        }
+        .Tuple(items) => {
+            if items.len() >= 2 {
+                if items[0].as_f64() is .Some(xv) {
+                    if items[1].as_f64() is .Some(yv) {
+                        out.push((xv, yv))
+                    }
+                }
+            }
+        }
+        .List(items) => {
+            for it in items {
+                flatten_at_eval_val(it, prog, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Resolves an operation's `at` hole/point locations and applies `op.transform`.
+pub fn resolve_op_points(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Vec<(f64, f64)> {
+    let raw: Vec<(f64, f64)> = []
+    if op.fields.get_view("at") is .Some(av) {
+        flatten_at_eval_val(av, prog, mut raw)
+    }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(raw.len())
+    for pt in raw {
+        out.push(op.transform.apply_xy(pt.0, pt.1))
+    }
+    out
+}
+
+// ============================================================================
+// Private EvalVal & Motion Emission Helpers
+// ============================================================================
+
+priv fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+priv fn q_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_f64()
+    }
+    .None
+}
+
+priv fn q_or(fields: Map<str, clearnc_core.ir.EvalVal>, key: str, fallback: f64) -> f64 {
+    q_opt(fields, key) ?? fallback
+}
+
+priv fn str_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_str()
+    }
+    .None
+}
+
+priv fn bool_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_bool()
+    }
+    .None
+}
+
+priv fn xy_opt(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<(f64, f64)> {
+    if fields.get_view(key) is .Some(v) {
+        return v.as_xy()
+    }
+    .None
+}
+
+priv fn extract_string_list(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if fields.get_view(key) is .Some(v) {
+        match v {
+            .List(items) => {
+                for it in items {
+                    if it.as_str() is .Some(s) {
+                        out.push(s)
+                    } else if it is .Call { name: _, args: _, kwargs } {
+                        if str_opt(kwargs, "name") is .Some(cn) {
+                            out.push(cn)
+                        }
+                    }
+                }
+            }
+            .Str(s) | .Ident(s) => out.push(s.clone()),
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn resolve_mill3_rpm(
+    op: clearnc_core.ir.ExpandedOp,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+) -> Option<f64> {
+    let .Some(sv) = op.fields.get_view("speed") else { return .None }
+    let .Some(sp) = sv.as_qty() else { return .None }
+    if sp.dimension == .SurfaceSpeed {
+        let dia_raw = match q_opt(tool_fields, "dia") {
+            .Some(d) => d,
+            .None => {
+                let spec_s = match str_opt(op.fields, "spec") {
+                    .Some(s) => s,
+                    .None => str_opt(tool_fields, "spec") ?? "",
+                }
+                match parse_tap_spec(spec_s) {
+                    .Some(ts) => ts.major_dia_mm,
+                    .None => 10.0,
+                }
+            }
+        }
+        let dia = dia_raw.max(0.5)
+        .Some(((1000.0 * sp.value) / (std.f64.PI * dia)).round())
+    } else {
+        .Some(sp.value)
+    }
+}
+
+priv fn resolve_mill_feed(
+    op: clearnc_core.ir.ExpandedOp,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+) -> f64 {
+    if op.fields.get_view("feed") is .Some(fv) {
+        if fv.as_qty() is .Some(q) {
+            if q.dimension == .FeedPerMin {
+                return q.value
+            }
+            if q.dimension == .FeedPerTooth {
+                let flutes = q_or(tool_fields, "flutes", 4.0)
+                let rpm = resolve_mill3_rpm(op, tool_fields) ?? 4000.0
+                return (q.value * flutes * rpm * 10.0).round() / 10.0
+            }
+            return q.value
+        }
+    }
+    600.0
+}
+
+priv fn stock_xyz(prog: clearnc_core.ir.ExpandedProgram) -> (f64, f64, f64) {
+    if prog.stock.get_view("size") is .Some(szv) {
+        if szv is .Tuple(items) {
+            if items.len() >= 3 {
+                let sx = items[0].as_f64() ?? 100.0
+                let sy = items[1].as_f64() ?? 100.0
+                let sz = items[2].as_f64() ?? 25.0
+                return (sx, sy, sz)
+            }
+        }
+    }
+    if str_opt(prog.stock, "contour") is .Some(cname) {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                if clearnc_core.geom2d.polygon_bounds(poly.view_of()) is .Some(b) {
+                    let sz = q_opt(prog.stock, "thickness") ?? q_or(prog.stock, "height", 25.0)
+                    return (b.width().max(1.0), b.height().max(1.0), sz)
+                }
+            }
+        }
+    }
+    let dia_opt: Option<f64> = match q_opt(prog.stock, "dia") {
+        .Some(d) => .Some(d),
+        .None => q_opt(prog.stock, "od"),
+    }
+    if dia_opt is .Some(d) {
+        if d > 0.0 {
+            let h = q_opt(prog.stock, "height") ?? q_or(prog.stock, "length", 50.0)
+            return (d, d, h)
+        }
+    }
+    (100.0, 100.0, 25.0)
+}
+
+priv fn base_move(
+    setup_title: str,
+    step_index: u64,
+    step_title: str,
+    op_kind: str,
+    source_line: u64,
+    transform_label: str,
+) -> clearnc_core.ir.Move {
+    clearnc_core.ir.Move {
+        setup_title: setup_title.clone(),
+        step_index,
+        step_title: step_title.clone(),
+        op_kind: op_kind.clone(),
+        source_line,
+        transform_label: transform_label.clone(),
+    }
+}
+
+priv fn push_rapid_z(mut moves: Vec<clearnc_core.ir.Move>, base: clearnc_core.ir.Move, z: f64) {
+    moves.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        z: .Some(round3(z)),
+        ..base.clone()
+    })
+}
+
+priv fn push_rapid_xy(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    x: f64,
+    y: f64,
+) {
+    moves.push(clearnc_core.ir.Move {
+        kind: "rapid",
+        x: .Some(round3(x)),
+        y: .Some(round3(y)),
+        ..base.clone()
+    })
+}
+
+priv fn push_linear_z(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    z: f64,
+    feed: f64,
+) {
+    moves.push(clearnc_core.ir.Move {
+        kind: "linear",
+        z: .Some(round3(z)),
+        feed: .Some(feed),
+        feed_mode: .Some("mm_min"),
+        ..base.clone()
+    })
+}
+
+priv fn push_linear_xyz(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    x: f64,
+    y: f64,
+    z: f64,
+    feed: f64,
+) {
+    moves.push(clearnc_core.ir.Move {
+        kind: "linear",
+        x: .Some(round3(x)),
+        y: .Some(round3(y)),
+        z: .Some(round3(z)),
+        feed: .Some(feed),
+        feed_mode: .Some("mm_min"),
+        ..base.clone()
+    })
+}
+
+priv fn push_arc_xyz(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    ccw: bool,
+    x: f64,
+    y: f64,
+    z: f64,
+    i_off: f64,
+    j_off: f64,
+    feed: f64,
+    meta: clearnc_core.ir.MoveMeta,
+) {
+    let kind = if ccw { "arc_ccw" } else { "arc_cw" }
+    moves.push(clearnc_core.ir.Move {
+        kind,
+        x: .Some(round3(x)),
+        y: .Some(round3(y)),
+        z: .Some(round3(z)),
+        i: .Some(round3(i_off)),
+        j: .Some(round3(j_off)),
+        feed: .Some(feed),
+        feed_mode: .Some("mm_min"),
+        meta: meta.clone(),
+        ..base.clone()
+    })
+}
+
+// ============================================================================
+// 2D Contour Path Lowering & Climb-Milling Mirror Preservation
+// ============================================================================
+
+/// Builds a closed **CCW** local contour path offset by `offset` mm (`>0` outward, `<0` inward).
+priv fn build_local_contour_path(
+    cont: clearnc_core.ir.EvaluatedContour,
+    offset: f64,
+    inside: bool,
+) -> Option<clearnc_core.profile_opt.ContourPath2D> {
+    for it in cont.items {
+        if it.kind == "rect" {
+            let (c, sz) = if xy_opt(it.fields, "from") is .Some(a) && xy_opt(it.fields, "to") is .Some(b) {
+                (((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5), ((b.0 - a.0).abs(), (b.1 - a.1).abs()))
+            } else {
+                (xy_opt(it.fields, "center") ?? (0.0, 0.0), xy_opt(it.fields, "size") ?? (40.0, 40.0))
+            }
+            let raw_hx = sz.0 * 0.5 + offset
+            let raw_hy = sz.1 * 0.5 + offset
+            if inside && (raw_hx <= 1e-4 || raw_hy <= 1e-4) {
+                return .None
+            }
+            let hx = raw_hx.max(0.02)
+            let hy = raw_hy.max(0.02)
+            let cr_raw = q_or(it.fields, "corner_rad", 0.0)
+            let cr = if cr_raw > 0.01 {
+                (cr_raw + offset).clamp(0.0, hx.min(hy))
+            } else {
+                0.0
+            }
+            if cr > 0.02 {
+                let sx = c.0 - hx + cr
+                let sy = c.1 - hy
+                let p1x = c.0 + hx - cr
+                let p1y = c.1 - hy
+                let p2x = c.0 + hx
+                let p2y = c.1 - hy + cr
+                let p3x = c.0 + hx
+                let p3y = c.1 + hy - cr
+                let p4x = c.0 + hx - cr
+                let p4y = c.1 + hy
+                let p5x = c.0 - hx + cr
+                let p5y = c.1 + hy
+                let p6x = c.0 - hx
+                let p6y = c.1 + hy - cr
+                let p7x = c.0 - hx
+                let p7y = c.1 - hy + cr
+                let segs: Vec<clearnc_core.profile_opt.PathSeg2D> = Vec.with_capacity(8)
+                if (p1x - sx).hypot(p1y - sy) > 1e-4 {
+                    segs.push(.Line { to_x: p1x, to_y: p1y })
+                }
+                segs.push(.Arc { to_x: p2x, to_y: p2y, cx: c.0 + hx - cr, cy: c.1 - hy + cr, ccw: true })
+                if (p3x - p2x).hypot(p3y - p2y) > 1e-4 {
+                    segs.push(.Line { to_x: p3x, to_y: p3y })
+                }
+                segs.push(.Arc { to_x: p4x, to_y: p4y, cx: c.0 + hx - cr, cy: c.1 + hy - cr, ccw: true })
+                if (p5x - p4x).hypot(p5y - p4y) > 1e-4 {
+                    segs.push(.Line { to_x: p5x, to_y: p5y })
+                }
+                segs.push(.Arc { to_x: p6x, to_y: p6y, cx: c.0 - hx + cr, cy: c.1 + hy - cr, ccw: true })
+                if (p7x - p6x).hypot(p7y - p6y) > 1e-4 {
+                    segs.push(.Line { to_x: p7x, to_y: p7y })
+                }
+                segs.push(.Arc { to_x: sx, to_y: sy, cx: c.0 - hx + cr, cy: c.1 - hy + cr, ccw: true })
+                return .Some(clearnc_core.profile_opt.ContourPath2D { start_x: sx, start_y: sy, segs })
+            } else {
+                let p0x = c.0 - hx
+                let p0y = c.1 - hy
+                let p1x = c.0 + hx
+                let p1y = c.1 - hy
+                let p2x = c.0 + hx
+                let p2y = c.1 + hy
+                let p3x = c.0 - hx
+                let p3y = c.1 + hy
+                return .Some(clearnc_core.profile_opt.ContourPath2D {
+                    start_x: p0x,
+                    start_y: p0y,
+                    segs: [
+                        .Line { to_x: p1x, to_y: p1y },
+                        .Line { to_x: p2x, to_y: p2y },
+                        .Line { to_x: p3x, to_y: p3y },
+                        .Line { to_x: p0x, to_y: p0y },
+                    ],
+                })
+            }
+        } else if it.kind == "circle" {
+            let c = xy_opt(it.fields, "center") ?? (0.0, 0.0)
+            let raw_rad = q_or(it.fields, "dia", 20.0) * 0.5 + offset
+            if inside && raw_rad <= 1e-4 {
+                return .None
+            }
+            let rad = raw_rad.max(0.02)
+            let px_pos = c.0 + rad
+            let px_neg = c.0 - rad
+            return .Some(clearnc_core.profile_opt.ContourPath2D {
+                start_x: px_pos,
+                start_y: c.1,
+                segs: [
+                    .Arc { to_x: px_neg, to_y: c.1, cx: c.0, cy: c.1, ccw: true },
+                    .Arc { to_x: px_pos, to_y: c.1, cx: c.0, cy: c.1, ccw: true },
+                ],
+            })
+        } else if it.kind == "slot" || (it.kind == "polygon" && q_opt(it.fields, "width").is_some() && xy_opt(it.fields, "from").is_some() && xy_opt(it.fields, "to").is_some()) {
+            let width = q_or(it.fields, "width", 10.0)
+            let raw_rad = width * 0.5 + offset
+            if inside && raw_rad <= 1e-4 {
+                return .None
+            }
+            let rad = raw_rad.max(0.02)
+            let (p1, p2) = if xy_opt(it.fields, "from") is .Some(a) {
+                let b = xy_opt(it.fields, "to") ?? a
+                (a, b)
+            } else {
+                let c = xy_opt(it.fields, "center") ?? (0.0, 0.0)
+                let len = (q_or(it.fields, "length", 30.0) - width).max(0.1)
+                let ang = q_or(it.fields, "angle", 0.0) * std.f64.PI / 180.0
+                let dx = 0.5 * len * ang.cos()
+                let dy = 0.5 * len * ang.sin()
+                ((c.0 - dx, c.1 - dy), (c.0 + dx, c.1 + dy))
+            }
+            let dx = p2.0 - p1.0
+            let dy = p2.1 - p1.1
+            let l = dx.hypot(dy)
+            if l < 1e-4 {
+                let px_pos = p1.0 + rad
+                let px_neg = p1.0 - rad
+                return .Some(clearnc_core.profile_opt.ContourPath2D {
+                    start_x: px_pos,
+                    start_y: p1.1,
+                    segs: [
+                        .Arc { to_x: px_neg, to_y: p1.1, cx: p1.0, cy: p1.1, ccw: true },
+                        .Arc { to_x: px_pos, to_y: p1.1, cx: p1.0, cy: p1.1, ccw: true },
+                    ],
+                })
+            }
+            let nx = dy / l
+            let ny = -dx / l
+            let a1x = p1.0 + rad * nx
+            let a1y = p1.1 + rad * ny
+            let a2x = p2.0 + rad * nx
+            let a2y = p2.1 + rad * ny
+            let b2x = p2.0 - rad * nx
+            let b2y = p2.1 - rad * ny
+            let b1x = p1.0 - rad * nx
+            let b1y = p1.1 - rad * ny
+            return .Some(clearnc_core.profile_opt.ContourPath2D {
+                start_x: a1x,
+                start_y: a1y,
+                segs: [
+                    .Line { to_x: a2x, to_y: a2y },
+                    .Arc { to_x: b2x, to_y: b2y, cx: p2.0, cy: p2.1, ccw: true },
+                    .Line { to_x: b1x, to_y: b1y },
+                    .Arc { to_x: a1x, to_y: a1y, cx: p1.0, cy: p1.1, ccw: true },
+                ],
+            })
+        }
+    }
+
+    let .Some(raw) = clearnc_core.geom2d.contour_to_polygon(cont) else { return .None }
+    let off_pts = clearnc_core.geom2d.offset_polygon(raw.view_of(), offset)
+    if off_pts.len() < 3 { return .None }
+    let segs: Vec<clearnc_core.profile_opt.PathSeg2D> = Vec.with_capacity(off_pts.len())
+    for i in 1..off_pts.len() {
+        segs.push(.Line { to_x: off_pts[i].x, to_y: off_pts[i].y })
+    }
+    segs.push(.Line { to_x: off_pts[0].x, to_y: off_pts[0].y })
+    .Some(clearnc_core.profile_opt.ContourPath2D { start_x: off_pts[0].x, start_y: off_pts[0].y, segs })
+}
+
+/// Transforms a local CCW contour path into world space via `tf` and preserves climb milling
+/// even under reflected transforms (`mirror_x` / `mirror_y`, `det < 0`).
+priv fn place_path(
+    local: clearnc_core.profile_opt.ContourPath2D,
+    tf: clearnc_core.ir.Transform2D,
+    inside: bool,
+    cut_dir: str,
+) -> clearnc_core.profile_opt.ContourPath2D {
+    let reflected = tf.is_reflected()
+    let s = tf.apply_xy(local.start_x, local.start_y)
+    let t_segs: Vec<clearnc_core.profile_opt.PathSeg2D> = Vec.with_capacity(local.segs.len())
+    for seg in local.segs {
+        match seg {
+            .Line { to_x, to_y } => {
+                let tp = tf.apply_xy(to_x, to_y)
+                t_segs.push(.Line { to_x: tp.0, to_y: tp.1 })
+            }
+            .Arc { to_x, to_y, cx, cy, ccw } => {
+                let tp = tf.apply_xy(to_x, to_y)
+                let cp = tf.apply_xy(cx, cy)
+                t_segs.push(.Arc {
+                    to_x: tp.0,
+                    to_y: tp.1,
+                    cx: cp.0,
+                    cy: cp.1,
+                    ccw: if reflected { !ccw } else { ccw },
+                })
+            }
+        }
+    }
+    let transformed = clearnc_core.profile_opt.ContourPath2D { start_x: s.0, start_y: s.1, segs: t_segs }
+    let is_ccw = !reflected
+    let want_ccw = if cut_dir == "conventional" { !inside } else { inside }
+    if is_ccw != want_ccw {
+        clearnc_core.profile_opt.path_reversed(transformed)
+    } else {
+        transformed
+    }
+}
+
+priv fn contour_placed_path(
+    cont: clearnc_core.ir.EvaluatedContour,
+    offset: f64,
+    tf: clearnc_core.ir.Transform2D,
+    inside: bool,
+    cut_dir: str,
+) -> Option<clearnc_core.profile_opt.ContourPath2D> {
+    let .Some(local) = build_local_contour_path(cont, offset, inside) else { return .None }
+    .Some(place_path(local, tf, inside, cut_dir))
+}
+
+priv fn emit_contour_path_moves(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    path: clearnc_core.profile_opt.ContourPath2D,
+    z_next: f64,
+    feed: f64,
+    base: clearnc_core.ir.Move,
+) {
+    let cur_x = path.start_x
+    let cur_y = path.start_y
+    for seg in path.segs {
+        match seg {
+            .Line { to_x, to_y } => {
+                if (to_x - cur_x).hypot(to_y - cur_y) > 1e-4 {
+                    push_linear_xyz(mut moves, base, to_x, to_y, z_next, feed)
+                    cur_x = to_x
+                    cur_y = to_y
+                }
+            }
+            .Arc { to_x, to_y, cx, cy, ccw } => {
+                push_arc_xyz(
+                    mut moves,
+                    base,
+                    ccw,
+                    to_x,
+                    to_y,
+                    z_next,
+                    cx - cur_x,
+                    cy - cur_y,
+                    feed,
+                    clearnc_core.ir.MoveMeta {},
+                )
+                cur_x = to_x
+                cur_y = to_y
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Entry Strategies (Helix, Ramp, Plunge) & Lead-In/Out Arcs
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum EntryStrategy {
+    Plunge,
+    Helix { req_r: f64, ramp_deg: f64 },
+    Ramp { angle_deg: f64 },
+}
+
+priv fn parse_entry_strategy(op: clearnc_core.ir.ExpandedOp, tdia: f64) -> EntryStrategy {
+    if op.fields.get_view("entry") is .Some(ev) {
+        match ev {
+            .Call { name, args: _, kwargs } => {
+                if name == "helix" {
+                    let req_r = q_or(kwargs, "dia", tdia * 0.8) * 0.5
+                    let ramp_deg = if q_opt(kwargs, "ramp") is .Some(rd) {
+                        rd.clamp(0.5, 45.0)
+                    } else if q_opt(kwargs, "pitch") is .Some(pitch_mm) {
+                        let circ = (std.f64.TAU * req_r.max(0.5)).max(1.0)
+                        ((pitch_mm / circ).atan() * 180.0 / std.f64.PI).clamp(0.5, 15.0)
+                    } else {
+                        3.0
+                    }
+                    return .Helix { req_r, ramp_deg }
+                }
+                if name == "ramp" {
+                    let angle_deg = q_or(kwargs, "angle", 3.0).clamp(0.5, 45.0)
+                    return .Ramp { angle_deg }
+                }
+            }
+            .Ident(s) | .Str(s) => {
+                if s == "helix" {
+                    return .Helix { req_r: tdia * 0.4, ramp_deg: 3.0 }
+                }
+                if s == "ramp" {
+                    return .Ramp { angle_deg: 3.0 }
+                }
+            }
+            _ => {}
+        }
+    }
+    .Plunge
+}
+
+priv fn parse_lead_arc_rad(
+    fields: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v is .Call { name, args, kwargs } {
+            if name == "arc" {
+                let r_opt: Option<f64> = match q_opt(kwargs, "rad") {
+                    .Some(r) => .Some(r),
+                    .None => match q_opt(kwargs, "r") {
+                        .Some(r) => .Some(r),
+                        .None => match q_opt(kwargs, "radius") {
+                            .Some(r) => .Some(r),
+                            .None => if args.len() > 0 { args[0].as_f64() } else { .None },
+                        },
+                    },
+                }
+                if r_opt is .Some(r) {
+                    if r > 0.05 { return .Some(r) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn emit_helix_entry(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    start_x: f64,
+    start_y: f64,
+    center_x: f64,
+    center_y: f64,
+    z_cur: f64,
+    z_top: f64,
+    z_next: f64,
+    clearance_z: f64,
+    retract_z: f64,
+    ramp_deg: f64,
+    plunge_feed: f64,
+) {
+    let hr = (start_x - center_x).hypot(start_y - center_y).max(0.2)
+    let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+    let z_ramp_start = (z_cur + 0.5).min(z_clear)
+    push_rapid_xy(mut moves, base, start_x, start_y)
+    push_rapid_z(mut moves, base, z_clear)
+    if z_clear - z_ramp_start > 0.05 {
+        push_rapid_z(mut moves, base, z_ramp_start)
+    }
+    let total_dz = (z_ramp_start - z_next).max(0.0)
+    let circ = std.f64.TAU * hr
+    let slope = (ramp_deg.clamp(0.5, 15.0) * std.f64.PI / 180.0).tan()
+    let max_pitch = (circ * slope).max(0.01)
+    let raw_turns = (total_dz / max_pitch).ceil().to_u64()
+    let turns = if raw_turns < 1 { 1 } else if raw_turns > 500 { 500 } else { raw_turns }
+    let step_z = total_dz / turns.to_f64()
+    let i_off = center_x - start_x
+    let j_off = center_y - start_y
+    for t in 1..=turns {
+        let z_t = if t == turns {
+            z_next
+        } else {
+            round3(z_ramp_start - step_z * t.to_f64())
+        }
+        push_arc_xyz(
+            mut moves,
+            base,
+            true,
+            start_x,
+            start_y,
+            z_t,
+            i_off,
+            j_off,
+            plunge_feed,
+            clearnc_core.ir.MoveMeta {},
+        )
+    }
+    push_arc_xyz(
+        mut moves,
+        base,
+        true,
+        start_x,
+        start_y,
+        z_next,
+        i_off,
+        j_off,
+        plunge_feed,
+        clearnc_core.ir.MoveMeta {},
+    )
+}
+
+priv fn emit_zigzag_ramp(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    z_cur: f64,
+    z_top: f64,
+    z_next: f64,
+    clearance_z: f64,
+    retract_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) {
+    let seg_len = (bx - ax).hypot(by - ay)
+    let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+    let z_ramp_top = z_cur + clearance_z.min(0.5)
+    let dz = (z_ramp_top - z_next).max(0.0)
+    push_rapid_xy(mut moves, base, ax, ay)
+    push_rapid_z(mut moves, base, z_clear)
+    if seg_len < 0.5 || dz <= 1e-6 {
+        push_linear_z(mut moves, base, z_next, plunge_feed)
+        return
+    }
+    if z_clear - z_ramp_top > 1e-4 {
+        push_linear_z(mut moves, base, z_ramp_top, plunge_feed)
+    }
+    let slope = (angle_deg.clamp(0.5, 45.0) * std.f64.PI / 180.0).tan()
+    let max_drop = (seg_len * slope).max(0.05)
+    let raw_legs = (dz / max_drop).ceil().to_u64()
+    let n_legs = if raw_legs < 1 { 1 } else if raw_legs > 200 { 200 } else { raw_legs }
+    for leg in 1..=n_legs {
+        let z_leg = if leg == n_legs {
+            z_next
+        } else {
+            round3(z_ramp_top - dz * leg.to_f64() / n_legs.to_f64())
+        }
+        if leg % 2 == 1 {
+            push_linear_xyz(mut moves, base, bx, by, z_leg, plunge_feed)
+        } else {
+            push_linear_xyz(mut moves, base, ax, ay, z_leg, plunge_feed)
+        }
+    }
+    if n_legs % 2 == 1 {
+        push_linear_xyz(mut moves, base, ax, ay, z_next, feed)
+    }
+}
+
+priv fn emit_path_ramp_entry(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    path: clearnc_core.profile_opt.ContourPath2D,
+    z_cur: f64,
+    z_top: f64,
+    z_next: f64,
+    clearance_z: f64,
+    retract_z: f64,
+    angle_deg: f64,
+    plunge_feed: f64,
+    feed: f64,
+) -> clearnc_core.profile_opt.ContourPath2D {
+    let closed = clearnc_core.profile_opt.is_closed_path(path)
+    let best_k: Option<u64> = .None
+    let best_len: f64 = 0.0
+    let best_ax: f64 = path.start_x
+    let best_ay: f64 = path.start_y
+    let best_bx: f64 = path.start_x
+    let best_by: f64 = path.start_y
+    let cur_x = path.start_x
+    let cur_y = path.start_y
+    for i in 0..path.segs.len() {
+        match path.segs[i] {
+            .Line { to_x, to_y } => {
+                let l = (to_x - cur_x).hypot(to_y - cur_y)
+                if l > best_len {
+                    best_len = l
+                    best_k = .Some(i)
+                    best_ax = cur_x
+                    best_ay = cur_y
+                    best_bx = to_x
+                    best_by = to_y
+                }
+                cur_x = to_x
+                cur_y = to_y
+            }
+            .Arc { to_x, to_y, cx: _, cy: _, ccw: _ } => {
+                cur_x = to_x
+                cur_y = to_y
+            }
+        }
+    }
+    let min_line = if closed { 2.0 } else { 0.5 }
+    if best_k is .Some(k) {
+        if best_len >= min_line {
+            if closed {
+                let segs: Vec<clearnc_core.profile_opt.PathSeg2D> = Vec.with_capacity(path.segs.len())
+                for i in k..path.segs.len() {
+                    segs.push(path.segs[i])
+                }
+                for i in 0..k {
+                    segs.push(path.segs[i])
+                }
+                emit_zigzag_ramp(
+                    mut moves,
+                    base,
+                    best_ax,
+                    best_ay,
+                    best_bx,
+                    best_by,
+                    z_cur,
+                    z_top,
+                    z_next,
+                    clearance_z,
+                    retract_z,
+                    angle_deg,
+                    plunge_feed,
+                    feed,
+                )
+                return clearnc_core.profile_opt.ContourPath2D { start_x: best_ax, start_y: best_ay, segs }
+            } else if k == 0 {
+                emit_zigzag_ramp(
+                    mut moves,
+                    base,
+                    best_ax,
+                    best_ay,
+                    best_bx,
+                    best_by,
+                    z_cur,
+                    z_top,
+                    z_next,
+                    clearance_z,
+                    retract_z,
+                    angle_deg,
+                    plunge_feed,
+                    feed,
+                )
+                return path.clone()
+            }
+        }
+    }
+    let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+    push_rapid_xy(mut moves, base, path.start_x, path.start_y)
+    push_rapid_z(mut moves, base, z_clear)
+    push_linear_z(mut moves, base, z_next, plunge_feed)
+    path.clone()
+}
+
+// ============================================================================
+// Z-Level Stepping Helpers
+// ============================================================================
+
+priv fn compute_z_levels(z_top: f64, z_bot: f64, step_down: f64) -> Vec<f64> {
+    let levels: Vec<f64> = []
+    if z_top <= z_bot + 1e-6 { return levels }
+    let sd = step_down.max(0.05)
+    let z_cur = z_top
+    while z_cur > z_bot + 1e-6 && levels.len() < 1000 {
+        let z_next = (z_cur - sd).max(z_bot)
+        levels.push(round3(z_next))
+        z_cur = z_next
+    }
+    levels
+}
+
+priv fn compute_face_mill_z_levels(z_top: f64, z_bot: f64, step_down: f64) -> Vec<f64> {
+    let total = z_top - z_bot
+    if total <= 1e-6 { return [] }
+    let sd = step_down.max(0.05)
+    let n_floor = ((total + 1e-6) / sd).floor().to_u64()
+    let rem = (total - n_floor.to_f64() * sd).max(0.0)
+    if n_floor >= 1 && rem > 1e-4 && rem <= sd * 0.18 {
+        let n_raw = ((total - 1e-6) / sd).ceil().to_u64()
+        let n = if n_raw < 1 { 1 } else { n_raw }
+        let eq = total / n.to_f64()
+        let out: Vec<f64> = Vec.with_capacity(n)
+        for k in 1..=n {
+            if k == n {
+                out.push(round3(z_bot))
+            } else {
+                out.push(round3(z_top - eq * k.to_f64()))
+            }
+        }
+        return out
+    }
+    compute_z_levels(z_top, z_bot, sd)
+}
+
+// ============================================================================
+// Face Mill Lowering (with Op2 Stock Clipping)
+// ============================================================================
+
+priv fn compute_face_mill_cross_positions(
+    cross_len: f64,
+    tdia: f64,
+    max_ae: f64,
+    along_y: bool,
+    cut_dir: str,
+) -> Vec<f64> {
+    let min_single_overhang = (tdia * 0.05).clamp(1.0, 3.0).min(tdia * 0.15)
+    if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
+        return [0.0]
+    }
+    let tr = tdia * 0.5
+    let edge_overhang = (tdia * 0.08).clamp(2.0, 5.0).min(tdia * 0.15).max(min_single_overhang)
+    let outer_c = (cross_len * 0.5 - tr + edge_overhang).max(0.0)
+    let span = 2.0 * outer_c
+    let eff_step = max_ae.clamp(1.0, (tdia * 0.92).max(1.0))
+    let n_gaps = (span / eff_step).ceil().to_u64()
+    let n_passes = n_gaps + 1
+    let step_descending = (!along_y && cut_dir != "conventional") || (along_y && cut_dir == "conventional")
+    let out: Vec<f64> = Vec.with_capacity(n_passes)
+    if n_passes <= 1 {
+        out.push(0.0)
+        return out
+    }
+    let pitch = span / (n_passes - 1).to_f64()
+    for k in 0..n_passes {
+        let pos = if step_descending {
+            outer_c - k.to_f64() * pitch
+        } else {
+            -outer_c + k.to_f64() * pitch
+        }
+        out.push(round3(pos))
+    }
+    out
+}
+
+priv fn compile_face_mill(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    sx: f64,
+    sy: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: str,
+    feed: f64,
+    op2_clip: Option<clearnc_core.op2_stock_clip.Mill3Op2StockClip>,
+    stage_cfg_opt: Option<clearnc_core.workholding_stages.StageConfig>,
+) -> (f64, f64) {
+    let tdia = q_or(tool_fields, "dia", 50.0).max(1.0)
+    let tr = tdia * 0.5
+    let raw_from_z = q_or(op.fields, "from_z", 1.0) + op.transform.dz
+    let to_z = q_or(op.fields, "to_z", 0.0) + op.transform.dz
+    let from_z = match op2_clip {
+        .Some(clip) => clip.clip_face_mill_from_z(raw_from_z, to_z),
+        .None => raw_from_z,
+    }
+    let step_down = q_or(op.fields, "step_down", 1.0).max(0.1)
+
+    let default_so_pct = if tool_fields.get_view("max_step_over") is .Some(mv) {
+        if mv.as_qty() is .Some(q) {
+            if q.dimension == .Percent {
+                q.value.clamp(10.0, 90.0).min(75.0)
+            } else {
+                ((q.value / tdia) * 100.0).clamp(10.0, 90.0).min(75.0)
+            }
+        } else {
+            75.0
+        }
+    } else {
+        75.0
+    }
+    let max_ae = if op.fields.get_view("step_over") is .Some(sv) {
+        if sv.as_qty() is .Some(q) {
+            if q.dimension == .Percent {
+                (tdia * q.value.clamp(10.0, 95.0) / 100.0).max(1.0)
+            } else {
+                q.value.clamp(1.0, tdia * 0.95)
+            }
+        } else {
+            (tdia * default_so_pct / 100.0).max(1.0)
+        }
+    } else {
+        (tdia * default_so_pct / 100.0).max(1.0)
+    }
+
+    let passes_x = compute_face_mill_cross_positions(sy, tdia, max_ae, false, cut_dir)
+    let along_y = false
+    let long_len = sx
+    let pass_cross = passes_x
+    if sy > sx + 1e-6 {
+        let passes_y = compute_face_mill_cross_positions(sx, tdia, max_ae, true, cut_dir)
+        if passes_y.len() < pass_cross.len() {
+            along_y = true
+            long_len = sy
+            pass_cross = passes_y
+        }
+    }
+
+    let end_overhang = tr + 2.5
+    let long_lo = -long_len * 0.5 - end_overhang
+    let long_hi = long_len * 0.5 + end_overhang
+    let z_levels = compute_face_mill_z_levels(from_z, to_z, step_down)
+    if z_levels.is_empty() || pass_cross.is_empty() { return (from_z, to_z) }
+
+    let plunge_feed = (feed * 4.0).round() / 10.0
+    let approach_z = (from_z + clearance_z).max(clearance_z).min(retract_z)
+    let pattern = str_opt(op.fields, "pattern") ?? "zigzag"
+    let is_one_way = pattern == "one_way"
+
+    // Multi-stage workholding clipping: emit ONLY the stage's clamp-clear segments!
+    if stage_cfg_opt is .Some(cfg) {
+        if op.fields.get_view("_ms_stage_index") is .Some(sv) {
+            if sv.as_f64() is .Some(sf) {
+                let s_idx = sf.round().to_u64()
+                let layout = clearnc_core.workholding_stages.compute_face_mill_pass_layout_in_bounds(
+                    op,
+                    tool_fields,
+                    sx,
+                    sy,
+                    cut_dir,
+                    .None,
+                )
+                let plan_tz = match op.fields.get_view("_ms_plan_to_z") {
+                    .Some(pv) => pv.as_f64() ?? to_z,
+                    .None => to_z,
+                }
+                let fplan = clearnc_core.workholding_stages.plan_face_mill_stages_in_bounds(
+                    cfg,
+                    sx,
+                    sy,
+                    tool_fields,
+                    plan_tz,
+                    layout.pass_ys.view_of(),
+                    layout.ae_each,
+                    layout.x_left,
+                    layout.x_right,
+                    layout.is_one_way,
+                    cut_dir,
+                    .None,
+                )
+                if s_idx < fplan.stage_passes.len() {
+                    let segs = fplan.stage_passes[s_idx]
+                    push_rapid_z(mut moves, base, retract_z)
+                    for lvl_idx in 0..z_levels.len() {
+                        let z_next = z_levels[lvl_idx]
+                        for si in 0..segs.len() {
+                            let seg = segs[si]
+                            if !seg.link_from_prev || si == 0 {
+                                if si > 0 || lvl_idx > 0 {
+                                    push_rapid_z(mut moves, base, retract_z)
+                                }
+                                if seg.entry_xy is .Some((ex, ey)) {
+                                    push_rapid_xy(mut moves, base, ex, ey)
+                                    push_rapid_z(mut moves, base, approach_z)
+                                    push_linear_z(mut moves, base, z_next, plunge_feed)
+                                    push_linear_xyz(mut moves, base, seg.x_start, seg.y, z_next, feed)
+                                } else {
+                                    push_rapid_xy(mut moves, base, seg.x_start, seg.y)
+                                    push_rapid_z(mut moves, base, approach_z)
+                                    push_linear_z(mut moves, base, z_next, plunge_feed)
+                                }
+                            } else {
+                                push_linear_xyz(mut moves, base, seg.x_start, seg.y, z_next, feed)
+                            }
+                            push_linear_xyz(mut moves, base, seg.x_end, seg.y, z_next, feed)
+                        }
+                    }
+                    push_rapid_z(mut moves, base, retract_z)
+                    return (from_z, to_z)
+                }
+            }
+        }
+    }
+
+    push_rapid_z(mut moves, base, retract_z)
+
+    if is_one_way {
+        for lvl_idx in 0..z_levels.len() {
+            let z_next = z_levels[lvl_idx]
+            for idx in 0..pass_cross.len() {
+                if lvl_idx > 0 || idx > 0 {
+                    push_rapid_z(mut moves, base, approach_z)
+                }
+                let cross = pass_cross[idx]
+                let sx_pos = if along_y { cross } else { long_lo }
+                let sy_pos = if along_y { long_lo } else { cross }
+                let ex_pos = if along_y { cross } else { long_hi }
+                let ey_pos = if along_y { long_hi } else { cross }
+                push_rapid_xy(mut moves, base, sx_pos, sy_pos)
+                if lvl_idx == 0 && idx == 0 {
+                    push_rapid_z(mut moves, base, approach_z)
+                }
+                push_linear_z(mut moves, base, z_next, plunge_feed)
+                push_linear_xyz(mut moves, base, ex_pos, ey_pos, z_next, feed)
+            }
+        }
+    } else {
+        let at_hi = false
+        let reverse_cross = false
+        let n_passes = pass_cross.len()
+        for lvl_idx in 0..z_levels.len() {
+            let z_next = z_levels[lvl_idx]
+            let first_cross = if reverse_cross { pass_cross[n_passes - 1] } else { pass_cross[0] }
+            if lvl_idx == 0 {
+                let start_long = if at_hi { long_hi } else { long_lo }
+                let sx_pos = if along_y { first_cross } else { start_long }
+                let sy_pos = if along_y { start_long } else { first_cross }
+                push_rapid_xy(mut moves, base, sx_pos, sy_pos)
+                push_rapid_z(mut moves, base, approach_z)
+            }
+            push_linear_z(mut moves, base, z_next, plunge_feed)
+            for idx in 0..n_passes {
+                let cross = if reverse_cross { pass_cross[n_passes - 1 - idx] } else { pass_cross[idx] }
+                if idx > 0 {
+                    let cur_long = if at_hi { long_hi } else { long_lo }
+                    let step_x = if along_y { cross } else { cur_long }
+                    let step_y = if along_y { cur_long } else { cross }
+                    push_linear_xyz(mut moves, base, step_x, step_y, z_next, feed)
+                }
+                at_hi = !at_hi
+                let target_long = if at_hi { long_hi } else { long_lo }
+                let cut_x = if along_y { cross } else { target_long }
+                let cut_y = if along_y { target_long } else { cross }
+                push_linear_xyz(mut moves, base, cut_x, cut_y, z_next, feed)
+            }
+            reverse_cross = !reverse_cross
+        }
+    }
+    push_rapid_z(mut moves, base, retract_z)
+    (from_z, to_z)
+}
+
+// ============================================================================
+// Island Avoidance & Concentric Pocket Helpers
+// ============================================================================
+
+@derive(Eq, Show)
+priv struct IslandZone {
+    poly: Vec<clearnc_core.geom2d.Vec2>,
+    is_circle: bool,
+    cx: f64,
+    cy: f64,
+    rad: f64,
+}
+
+priv fn build_island_zone(cont: clearnc_core.ir.EvaluatedContour, expand: f64) -> Option<IslandZone> {
+    for it in cont.items {
+        if it.kind == "circle" {
+            let c = xy_opt(it.fields, "center") ?? (0.0, 0.0)
+            let rad = (q_or(it.fields, "dia", 20.0) * 0.5 + expand).max(0.2)
+            let poly = clearnc_core.geom2d.circle_polygon(c.0, c.1, rad * 2.0, 32)
+            return .Some(IslandZone { poly, is_circle: true, cx: c.0, cy: c.1, rad })
+        }
+    }
+    let .Some(raw) = clearnc_core.geom2d.contour_to_polygon(cont) else { return .None }
+    let exp_poly = clearnc_core.geom2d.offset_polygon(raw.view_of(), expand)
+    if exp_poly.len() < 3 { return .None }
+    .Some(IslandZone { poly: exp_poly, is_circle: false, cx: 0.0, cy: 0.0, rad: 0.0 })
+}
+
+priv fn island_point_clearance(px: f64, py: f64, iz: IslandZone) -> f64 {
+    if iz.is_circle {
+        (px - iz.cx).hypot(py - iz.cy) - iz.rad
+    } else {
+        clearnc_core.geom2d.point_to_polygon_signed_dist(
+            clearnc_core.geom2d.Vec2.new(px, py),
+            iz.poly.view_of(),
+        )
+    }
+}
+
+priv fn segment_clear_of_islands(
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    islands: [IslandZone],
+) -> bool {
+    let pa = clearnc_core.geom2d.Vec2.new(ax, ay)
+    let pb = clearnc_core.geom2d.Vec2.new(bx, by)
+    for iz in islands {
+        if iz.is_circle {
+            let c = clearnc_core.geom2d.Vec2.new(iz.cx, iz.cy)
+            if clearnc_core.geom2d.point_to_segment_dist(c, pa, pb) < iz.rad - 1e-3 {
+                return false
+            }
+        } else {
+            for k in 0..=8u64 {
+                let t = k.to_f64() / 8.0
+                let qx = ax + (bx - ax) * t
+                let qy = ay + (by - ay) * t
+                if clearnc_core.geom2d.point_in_polygon(
+                    clearnc_core.geom2d.Vec2.new(qx, qy),
+                    iz.poly.view_of(),
+                ) {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn island_x_intervals_at_y(iz: IslandZone, y: f64) -> Vec<(f64, f64)> {
+    if iz.is_circle {
+        let dy = y - iz.cy
+        let d2 = iz.rad * iz.rad - dy * dy
+        if d2 <= 1e-6 { return [] }
+        let dx = d2.sqrt()
+        return [(iz.cx - dx, iz.cx + dx)]
+    }
+    clearnc_core.geom2d.polygon_x_intervals_at_y(iz.poly.view_of(), y)
+}
+
+priv fn subtract_interval(
+    intervals: Vec<(f64, f64)>,
+    cut_lo: f64,
+    cut_hi: f64,
+    min_len: f64,
+) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for seg in intervals {
+        let a = seg.0
+        let b = seg.1
+        if cut_hi <= a + 1e-6 || cut_lo >= b - 1e-6 {
+            out.push((a, b))
+        } else {
+            if cut_lo - a >= min_len { out.push((a, cut_lo)) }
+            if b - cut_hi >= min_len { out.push((cut_hi, b)) }
+        }
+    }
+    out
+}
+
+priv fn contour_local_inset_poly(
+    cont: clearnc_core.ir.EvaluatedContour,
+    inset: f64,
+) -> Option<Vec<clearnc_core.geom2d.Vec2>> {
+    let .Some(local_path) = build_local_contour_path(cont, -inset, true) else { return .None }
+    let poly = clearnc_core.profile_opt.path_outline(local_path)
+    if poly.len() < 3 { .None } else { .Some(poly) }
+}
+
+priv fn find_island_safe_entry(
+    wall_poly: [clearnc_core.geom2d.Vec2],
+    islands: [IslandZone],
+    req_helix_r: f64,
+) -> Option<(f64, f64, f64)> {
+    let .Some(b) = clearnc_core.geom2d.polygon_bounds(wall_poly) else { return .None }
+    let best_found = false
+    let best_x: f64 = 0.0
+    let best_y: f64 = 0.0
+    let best_clear: f64 = -1.0
+
+    for iy in 0..11u64 {
+        let y = b.y_min + (iy.to_f64() + 0.5) / 11.0 * b.height()
+        for ix in 0..15u64 {
+            let x = b.x_min + (ix.to_f64() + 0.5) / 15.0 * b.width()
+            let pt = clearnc_core.geom2d.Vec2.new(x, y)
+            let sd_wall = clearnc_core.geom2d.point_to_polygon_signed_dist(pt, wall_poly)
+            if sd_wall > 0.0 { continue }
+            let room = -sd_wall
+            for iz in islands {
+                let ic = island_point_clearance(x, y, iz)
+                if ic < room { room = ic }
+            }
+            if room > best_clear {
+                best_found = true
+                best_x = x
+                best_y = y
+                best_clear = room
+            }
+        }
+    }
+    if !best_found || best_clear < 0.0 { return .None }
+    let hr = if req_helix_r > 0.25 {
+        req_helix_r.min((best_clear * 0.85).max(0.0))
+    } else {
+        0.0
+    }
+    .Some((best_x, best_y, hr))
+}
+
+priv fn build_island_clipped_raster(
+    wall_poly: [clearnc_core.geom2d.Vec2],
+    step_over_mm: f64,
+    islands: [IslandZone],
+) -> Vec<(f64, f64, f64, f64)> {
+    let segs: Vec<(f64, f64, f64, f64)> = []
+    let .Some(b) = clearnc_core.geom2d.polygon_bounds(wall_poly) else { return segs }
+    let margin = (step_over_mm * 0.45).min(b.height() * 0.25)
+    let y_start = b.y_min + margin
+    let y_end = b.y_max - margin
+    if y_end < y_start - 1e-4 { return segs }
+    let y = y_start
+    let row_idx: u64 = 0
+    while y <= y_end + 1e-4 && row_idx < 400 {
+        let spans = clearnc_core.geom2d.polygon_x_intervals_at_y(wall_poly, y)
+        for iz in islands {
+            let cuts = island_x_intervals_at_y(iz, y)
+            for c in cuts {
+                spans = subtract_interval(spans, c.0, c.1, 0.2)
+            }
+        }
+        if row_idx % 2 == 1 {
+            let k = spans.len()
+            while k > 0 {
+                k -= 1
+                let sp = spans[k]
+                segs.push((sp.1, y, sp.0, y))
+            }
+        } else {
+            for sp in spans {
+                segs.push((sp.0, y, sp.1, y))
+            }
+        }
+        y += step_over_mm
+        row_idx += 1
+    }
+    segs
+}
+
+priv fn contour_max_half_span(cont: clearnc_core.ir.EvaluatedContour, base_inset: f64) -> f64 {
+    for it in cont.items {
+        if it.kind == "rect" {
+            let sz = if xy_opt(it.fields, "from") is .Some(a) && xy_opt(it.fields, "to") is .Some(b) {
+                ((b.0 - a.0).abs(), (b.1 - a.1).abs())
+            } else {
+                xy_opt(it.fields, "size") ?? (40.0, 40.0)
+            }
+            return (sz.0.min(sz.1) * 0.5 - base_inset).max(0.0)
+        } else if it.kind == "circle" {
+            let dia = q_or(it.fields, "dia", 20.0)
+            return (dia * 0.5 - base_inset).max(0.0)
+        } else if it.kind == "slot" || q_opt(it.fields, "width").is_some() {
+            let w = q_or(it.fields, "width", 10.0)
+            return (w * 0.5 - base_inset).max(0.0)
+        }
+    }
+    if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(raw) {
+        if clearnc_core.geom2d.polygon_min_span(raw.view_of()) is .Some(ms) {
+            return (ms * 0.5 - base_inset).max(0.0)
+        }
+    }
+    0.0
+}
+
+priv fn build_concentric_pocket_paths(
+    cont: clearnc_core.ir.EvaluatedContour,
+    base_inset: f64,
+    step_over: f64,
+    tf: clearnc_core.ir.Transform2D,
+    cut_dir: str,
+) -> Vec<clearnc_core.profile_opt.ContourPath2D> {
+    let max_half = contour_max_half_span(cont, base_inset)
+    let offsets: Vec<f64> = [base_inset]
+    let inner_margin = (step_over * 0.25).min(0.5)
+    let cur = base_inset + step_over
+    while cur < base_inset + max_half - inner_margin && offsets.len() < 80 {
+        offsets.push(cur)
+        cur += step_over
+    }
+    offsets.reverse()
+    let rings: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+    for ins in offsets {
+        if contour_placed_path(cont, -ins, tf, true, cut_dir) is .Some(p) {
+            rings.push(p)
+        }
+    }
+    rings
+}
+
+// ============================================================================
+// Pocket, Open-Pocket, Adaptive/HEM, Level Rough, Surface Finish & Rest Pocket
+// ============================================================================
+
+priv fn compile_pocket(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: str,
+    feed: f64,
+    op2_clip: Option<clearnc_core.op2_stock_clip.Mill3Op2StockClip>,
+) {
+    let bname_opt: Option<str> = match str_opt(op.fields, "boundary") {
+        .Some(n) => .Some(n),
+        .None => str_opt(op.fields, "contour"),
+    }
+    let .Some(bname) = bname_opt else { return }
+    let .Some(cont) = prog.contours.get_view(bname) else { return }
+
+    let tdia = q_or(tool_fields, "dia", 10.0).max(0.5)
+    let tr = tdia * 0.5
+    let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
+    let z_bottom = match q_opt(op.fields, "z_bottom") {
+        .Some(zb) => zb + op.transform.dz,
+        .None => z_top - q_or(op.fields, "depth", 10.0).abs(),
+    }
+    let step_down = q_or(op.fields, "step_down", 3.0).max(0.1)
+    let step_over_pct = q_or(op.fields, "step_over", 50.0).clamp(10.0, 90.0)
+    let step_over_mm = (tdia * step_over_pct / 100.0).max(0.1)
+    let leave_w = q_or(op.fields, "leave_wall", 0.0).max(0.0)
+    let leave_f = q_or(op.fields, "leave_floor", 0.0).max(0.0)
+    let target_bot = z_bottom + leave_f
+    let plunge_feed = (feed * 3.5).round() / 10.0
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
+    let keep = if clearnc_core.geom2d.contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w }
+
+    // Delegate to 2D constant-engagement HEM adaptive / open-pocket engine when applicable!
+    if op.kind == "open_pocket" || op.kind == "pocket" {
+        if clearnc_core.adaptive_mill.try_compile_adaptive_or_open_pocket(
+            mut moves,
+            base,
+            op,
+            prog,
+            cont,
+            tdia,
+            z_top,
+            z_bottom,
+            step_down,
+            leave_w,
+            leave_f,
+            feed,
+            retract_z,
+            clearance_z,
+        ) {
+            return
+        }
+    }
+
+    let entry_strategy = parse_entry_strategy(op, tdia)
+    let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
+        .Helix { req_r, ramp_deg } => (true, req_r, ramp_deg),
+        _ => (false, 0.0f64, 3.0f64),
+    }
+
+    let z_levels = compute_z_levels(z_top, target_bot, step_down)
+    if z_levels.is_empty() { return }
+
+    let island_names = extract_string_list(op.fields, "islands")
+    let island_zones: Vec<IslandZone> = []
+    let island_paths: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+    for iname in island_names {
+        if prog.contours.get_view(iname) is .Some(ic) {
+            let exp = if clearnc_core.geom2d.contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w }
+            if build_island_zone(ic, exp) is .Some(iz) {
+                island_zones.push(iz)
+            }
+            if contour_placed_path(ic, exp, op.transform, false, cut_dir) is .Some(ip) {
+                island_paths.push(ip)
+            }
+        }
+    }
+
+    if island_zones.is_empty() {
+        let rings = build_concentric_pocket_paths(cont, keep, step_over_mm, op.transform, cut_dir)
+        if rings.is_empty() { return }
+        let outer_outline = clearnc_core.profile_opt.path_outline(rings[rings.len() - 1])
+        let inner_start_x = rings[0].start_x
+        let inner_start_y = rings[0].start_y
+        let inner_c = clearnc_core.profile_opt.path_centroid(rings[0])
+        let inner_sd = -clearnc_core.geom2d.point_to_polygon_signed_dist(
+            clearnc_core.geom2d.Vec2.new(inner_c.0, inner_c.1),
+            outer_outline.view_of(),
+        )
+        let inner_hr = if use_helix && req_helix_r > 0.25 {
+            req_helix_r.min((inner_sd * 0.85).max(0.0))
+        } else {
+            0.0
+        }
+        let z_cur = z_top
+        for lvl_idx in 0..z_levels.len() {
+            let z_next = z_levels[lvl_idx]
+            // Op2 stock-clip air-cut check: skip Z-level if already cleared in Op 1!
+            if op2_clip is .Some(clip) {
+                if clip.is_polyline_cleared(outer_outline.view_of(), tr, z_next, z_cur) {
+                    z_cur = z_next
+                    continue
+                }
+            }
+            let hop_z = if lvl_idx == 0 { retract_z } else { safe_link_z }
+            push_rapid_z(mut moves, base, hop_z)
+
+            let cur_x = inner_start_x
+            let cur_y = inner_start_y
+            let entered = false
+
+            if inner_hr > 0.25 {
+                let hx = inner_c.0 + inner_hr
+                let hy = inner_c.1
+                emit_helix_entry(
+                    mut moves,
+                    base,
+                    hx,
+                    hy,
+                    inner_c.0,
+                    inner_c.1,
+                    z_cur,
+                    z_top,
+                    z_next,
+                    clearance_z,
+                    retract_z,
+                    helix_ramp_deg,
+                    plunge_feed,
+                )
+                cur_x = hx
+                cur_y = hy
+                entered = true
+            }
+
+            if !entered {
+                match entry_strategy {
+                    .Ramp { angle_deg } => {
+                        let ramped = emit_path_ramp_entry(
+                            mut moves,
+                            base,
+                            rings[0],
+                            z_cur,
+                            z_top,
+                            z_next,
+                            clearance_z,
+                            retract_z,
+                            angle_deg,
+                            plunge_feed,
+                            feed,
+                        )
+                        emit_contour_path_moves(mut moves, ramped, z_next, feed, base)
+                        let ep = clearnc_core.profile_opt.path_end(ramped)
+                        cur_x = ep.0
+                        cur_y = ep.1
+                    }
+                    _ => {
+                        let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+                        push_rapid_xy(mut moves, base, inner_start_x, inner_start_y)
+                        push_rapid_z(mut moves, base, z_clear)
+                        push_linear_z(mut moves, base, z_next, plunge_feed)
+                        emit_contour_path_moves(mut moves, rings[0], z_next, feed, base)
+                        let ep = clearnc_core.profile_opt.path_end(rings[0])
+                        cur_x = ep.0
+                        cur_y = ep.1
+                    }
+                }
+            } else {
+                if (inner_start_x - cur_x).hypot(inner_start_y - cur_y) > 1e-4 {
+                    push_linear_xyz(mut moves, base, inner_start_x, inner_start_y, z_next, feed)
+                }
+                emit_contour_path_moves(mut moves, rings[0], z_next, feed, base)
+                let ep = clearnc_core.profile_opt.path_end(rings[0])
+                cur_x = ep.0
+                cur_y = ep.1
+            }
+
+            for r_idx in 1..rings.len() {
+                let ring = clearnc_core.profile_opt.rotate_closed_path_nearest(rings[r_idx], cur_x, cur_y)
+                if (ring.start_x - cur_x).hypot(ring.start_y - cur_y) > 1e-4 {
+                    push_linear_xyz(mut moves, base, ring.start_x, ring.start_y, z_next, feed)
+                }
+                emit_contour_path_moves(mut moves, ring, z_next, feed, base)
+                let ep = clearnc_core.profile_opt.path_end(ring)
+                cur_x = ep.0
+                cur_y = ep.1
+            }
+
+            let end_z = if lvl_idx + 1 == z_levels.len() { retract_z } else { safe_link_z }
+            push_rapid_z(mut moves, base, end_z)
+            z_cur = z_next
+        }
+    } else {
+        let .Some(wall_poly) = contour_local_inset_poly(cont, keep) else { return }
+        let entry_local = find_island_safe_entry(wall_poly.view_of(), island_zones.view_of(), req_helix_r)
+        let raster_segs = build_island_clipped_raster(wall_poly.view_of(), step_over_mm, island_zones.view_of())
+        let wall_path_opt = contour_placed_path(cont, -keep, op.transform, true, cut_dir)
+
+        let z_cur = z_top
+        for lvl_idx in 0..z_levels.len() {
+            let z_next = z_levels[lvl_idx]
+            push_rapid_z(mut moves, base, retract_z)
+
+            let have_cur = false
+            let cur_lx: f64 = 0.0
+            let cur_ly: f64 = 0.0
+
+            let skip_pre_entry = (entry_strategy is .Ramp { .. }) && !raster_segs.is_empty()
+            if !skip_pre_entry {
+                if entry_local is .Some((ex, ey, hr)) {
+                    let wp = op.transform.apply_xy(ex, ey)
+                    if use_helix && hr > 0.25 {
+                        let hp = op.transform.apply_xy(ex + hr, ey)
+                        emit_helix_entry(
+                            mut moves,
+                            base,
+                            hp.0,
+                            hp.1,
+                            wp.0,
+                            wp.1,
+                            z_cur,
+                            z_top,
+                            z_next,
+                            clearance_z,
+                            retract_z,
+                            helix_ramp_deg,
+                            plunge_feed,
+                        )
+                        have_cur = true
+                        cur_lx = ex + hr
+                        cur_ly = ey
+                    } else {
+                        let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+                        push_rapid_xy(mut moves, base, wp.0, wp.1)
+                        push_rapid_z(mut moves, base, z_clear)
+                        push_linear_z(mut moves, base, z_next, plunge_feed)
+                        have_cur = true
+                        cur_lx = ex
+                        cur_ly = ey
+                    }
+                }
+            }
+
+            for seg in raster_segs {
+                let p0x = seg.0
+                let p0y = seg.1
+                let p1x = seg.2
+                let p1y = seg.3
+                let w0 = op.transform.apply_xy(p0x, p0y)
+                let w1 = op.transform.apply_xy(p1x, p1y)
+                let can_link = have_cur
+                    && (p0x - cur_lx).hypot(p0y - cur_ly) <= step_over_mm * 2.5
+                    && segment_clear_of_islands(cur_lx, cur_ly, p0x, p0y, island_zones.view_of())
+                if can_link {
+                    push_linear_xyz(mut moves, base, w0.0, w0.1, z_next, feed)
+                } else {
+                    if have_cur {
+                        push_rapid_z(mut moves, base, safe_link_z)
+                    }
+                    if entry_strategy is .Ramp { angle_deg } {
+                        emit_zigzag_ramp(
+                            mut moves,
+                            base,
+                            w0.0,
+                            w0.1,
+                            w1.0,
+                            w1.1,
+                            z_cur,
+                            z_top,
+                            z_next,
+                            clearance_z,
+                            retract_z,
+                            angle_deg,
+                            plunge_feed,
+                            feed,
+                        )
+                    } else {
+                        let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, safe_link_z)
+                        push_rapid_xy(mut moves, base, w0.0, w0.1)
+                        push_rapid_z(mut moves, base, z_clear)
+                        push_linear_z(mut moves, base, z_next, plunge_feed)
+                    }
+                }
+                push_linear_xyz(mut moves, base, w1.0, w1.1, z_next, feed)
+                have_cur = true
+                cur_lx = p1x
+                cur_ly = p1y
+            }
+
+            if wall_path_opt is .Some(wp) {
+                let wp_poly = clearnc_core.profile_opt.path_outline(wp)
+                let wn = wp_poly.len()
+                let wp_clear = wn >= 2
+                if wp_clear {
+                    for wi in 0..wn {
+                        let a = wp_poly[wi]
+                        let b = wp_poly[(wi + 1) % wn]
+                        if !segment_clear_of_islands(
+                            a.x - op.transform.tx,
+                            a.y - op.transform.ty,
+                            b.x - op.transform.tx,
+                            b.y - op.transform.ty,
+                            island_zones.view_of(),
+                        ) {
+                            wp_clear = false
+                            break
+                        }
+                    }
+                }
+                if wp_clear {
+                    let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, safe_link_z)
+                    push_rapid_z(mut moves, base, safe_link_z)
+                    push_rapid_xy(mut moves, base, wp.start_x, wp.start_y)
+                    push_rapid_z(mut moves, base, z_clear)
+                    push_linear_z(mut moves, base, z_next, plunge_feed)
+                    emit_contour_path_moves(mut moves, wp, z_next, feed, base)
+                }
+            }
+
+            for ipath in island_paths {
+                let ip_poly = clearnc_core.profile_opt.path_outline(ipath)
+                let ip_clear = for pt in ip_poly {
+                    let lx = pt.x - op.transform.tx
+                    let ly = pt.y - op.transform.ty
+                    if clearnc_core.geom2d.point_to_polygon_signed_dist(clearnc_core.geom2d.Vec2.new(lx, ly), wall_poly.view_of()) > 0.05 {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if !ip_clear { continue }
+                let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, safe_link_z)
+                push_rapid_z(mut moves, base, safe_link_z)
+                push_rapid_xy(mut moves, base, ipath.start_x, ipath.start_y)
+                push_rapid_z(mut moves, base, z_clear)
+                push_linear_z(mut moves, base, z_next, plunge_feed)
+                emit_contour_path_moves(mut moves, ipath, z_next, feed, base)
+            }
+
+            let end_z = if lvl_idx + 1 == z_levels.len() { retract_z } else { safe_link_z }
+            push_rapid_z(mut moves, base, end_z)
+            z_cur = z_next
+        }
+    }
+}
+
+priv fn resolve_from_tool_dia(
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+    bname: str,
+    cur_tdia: f64,
+) -> f64 {
+    if q_opt(op.fields, "prev_tool_dia") is .Some(d) {
+        if d > 0.0 { return d }
+    }
+    let ft_name: Option<str> = match str_opt(op.fields, "from_tool") {
+        .Some(n) => .Some(n),
+        .None => str_opt(op.fields, "prev_tool"),
+    }
+    if ft_name is .Some(n) {
+        if prog.tools.get_view(n) is .Some(tdef) {
+            if q_opt(tdef.fields, "dia") is .Some(d) {
+                if d > 0.0 { return d }
+            }
+        }
+    }
+    // Auto-infer from live RestStock2D prior roughing history when from_tool omitted!
+    let sig = clearnc_core.rest_stock2d.transform_signature(op.transform)
+    if rest_stock.infer_from_tool(bname, cur_tdia, sig) is .Some(pr) {
+        return pr.tool_dia
+    }
+    cur_tdia * 2.0
+}
+
+priv fn compile_rest_pocket(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: str,
+    feed: f64,
+) {
+    let bname_opt: Option<str> = match str_opt(op.fields, "boundary") {
+        .Some(n) => .Some(n),
+        .None => str_opt(op.fields, "contour"),
+    }
+    let .Some(bname) = bname_opt else { return }
+    let .Some(cont) = prog.contours.get_view(bname) else { return }
+
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tr = tdia * 0.5
+    let from_dia = resolve_from_tool_dia(op, prog, rest_stock, bname, tdia)
+    let from_rad = from_dia * 0.5
+    let rad_delta = (from_rad - tr).max(0.0)
+
+    let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
+    let z_bottom = match q_opt(op.fields, "z_bottom") {
+        .Some(zb) => zb + op.transform.dz,
+        .None => z_top - q_or(op.fields, "depth", 10.0).abs(),
+    }
+    let step_down = q_or(op.fields, "step_down", 3.0).max(0.1)
+    let step_over_pct = q_or(op.fields, "step_over", 40.0).clamp(10.0, 90.0)
+    let peel_step = (tdia * step_over_pct / 100.0 * 0.70).max(0.2)
+    let leave_w = q_or(op.fields, "leave_wall", 0.0).max(0.0)
+    let leave_f = q_or(op.fields, "leave_floor", 0.0).max(0.0)
+    let target_bot = z_bottom + leave_f
+    let plunge_feed = (feed * 3.5).round() / 10.0
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
+    let keep = if clearnc_core.geom2d.contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w }
+
+    let z_levels = compute_z_levels(z_top, target_bot, step_down)
+    if z_levels.is_empty() { return }
+
+    let rest_offsets: Vec<f64> = []
+    if rad_delta > 0.1 {
+        let cur = keep + rad_delta
+        while cur > keep + peel_step * 0.35 && rest_offsets.len() < 16 {
+            rest_offsets.push(cur)
+            cur -= peel_step
+        }
+    }
+    rest_offsets.push(keep)
+
+    let wall_rings: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+    for ins in rest_offsets {
+        if contour_placed_path(cont, -ins, op.transform, true, cut_dir) is .Some(p) {
+            wall_rings.push(p)
+        }
+    }
+
+    let island_names = extract_string_list(op.fields, "islands")
+    let island_rings: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+    for iname in island_names {
+        if prog.contours.get_view(iname) is .Some(ic) {
+            let exp = if clearnc_core.geom2d.contour_is_pre_offset(ic) { 0.0 } else { tr + leave_w }
+            if contour_placed_path(ic, exp, op.transform, false, cut_dir) is .Some(ip) {
+                island_rings.push(ip)
+            }
+        }
+    }
+
+    if wall_rings.is_empty() && island_rings.is_empty() { return }
+
+    let z_cur = z_top
+    for lvl_idx in 0..z_levels.len() {
+        let z_next = z_levels[lvl_idx]
+        let z_clear = clearnc_core.cycle_opt.live_z_cleared_approach(z_cur, clearance_z, retract_z)
+        let hop_z = if lvl_idx == 0 { retract_z } else { safe_link_z }
+        push_rapid_z(mut moves, base, hop_z)
+
+        let on_floor = false
+        for r_idx in 0..wall_rings.len() {
+            if !on_floor {
+                push_rapid_xy(mut moves, base, wall_rings[r_idx].start_x, wall_rings[r_idx].start_y)
+                push_rapid_z(mut moves, base, z_clear)
+                push_linear_z(mut moves, base, z_next, plunge_feed)
+                on_floor = true
+            } else {
+                push_linear_xyz(mut moves, base, wall_rings[r_idx].start_x, wall_rings[r_idx].start_y, z_next, feed)
+            }
+            emit_contour_path_moves(mut moves, wall_rings[r_idx], z_next, feed, base)
+        }
+
+        for ipath in island_rings {
+            push_rapid_z(mut moves, base, safe_link_z)
+            push_rapid_xy(mut moves, base, ipath.start_x, ipath.start_y)
+            push_rapid_z(mut moves, base, z_clear.min(safe_link_z))
+            push_linear_z(mut moves, base, z_next, plunge_feed)
+            emit_contour_path_moves(mut moves, ipath, z_next, feed, base)
+        }
+
+        let end_z = if lvl_idx + 1 == z_levels.len() { retract_z } else { safe_link_z }
+        push_rapid_z(mut moves, base, end_z)
+        z_cur = z_next
+    }
+}
+
+/// Lowers `surface_finish` parallel raster finishing passes over `boundary`/`contour` (or stock).
+priv fn compile_surface_finish(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    sx: f64,
+    sy: f64,
+    retract_z: f64,
+    clearance_z: f64,
+    feed: f64,
+) {
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tr = tdia * 0.5
+    let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
+    let z_fin = match q_opt(op.fields, "z_bottom") {
+        .Some(zb) => zb + op.transform.dz,
+        .None => q_or(op.fields, "z_surface", z_top) + op.transform.dz,
+    }
+    let step_over = if op.fields.get_view("step_over") is .Some(sv) {
+        if sv.as_qty() is .Some(q) {
+            if q.dimension == .Percent { (tdia * q.value.clamp(5.0, 60.0) / 100.0).max(0.15) } else { q.value.max(0.15) }
+        } else {
+            (tdia * 0.15).max(0.25)
+        }
+    } else {
+        (tdia * 0.15).max(0.25)
+    }
+
+    let x0 = -sx * 0.5 + tr
+    let x1 = sx * 0.5 - tr
+    let y0 = -sy * 0.5 + tr
+    let y1 = sy * 0.5 - tr
+    let cname_opt: Option<str> = match str_opt(op.fields, "boundary") {
+        .Some(n) => .Some(n),
+        .None => str_opt(op.fields, "contour"),
+    }
+    if cname_opt is .Some(cname) {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                if clearnc_core.geom2d.polygon_bounds(poly.view_of()) is .Some(b) {
+                    x0 = b.x_min + tr
+                    x1 = b.x_max - tr
+                    y0 = b.y_min + tr
+                    y1 = b.y_max - tr
+                }
+            }
+        }
+    }
+    if x1 <= x0 || y1 <= y0 { return }
+
+    let plunge_feed = (feed * 4.0).round() / 10.0
+    let approach_z = (z_top + clearance_z).min(retract_z)
+    push_rapid_z(mut moves, base, retract_z)
+    push_rapid_xy(mut moves, base, x0, y0)
+    push_rapid_z(mut moves, base, approach_z)
+    push_linear_z(mut moves, base, z_fin, plunge_feed)
+
+    let y = y0
+    let row: u64 = 0
+    while y <= y1 + 1e-4 && row < 400 {
+        let cur_y = y.min(y1)
+        if row > 0 {
+            let link_x = if row % 2 == 1 { x1 } else { x0 }
+            push_linear_xyz(mut moves, base, link_x, cur_y, z_fin, feed)
+        }
+        let target_x = if row % 2 == 0 { x1 } else { x0 }
+        push_linear_xyz(mut moves, base, target_x, cur_y, z_fin, feed)
+        if (cur_y - y1).abs() < 1e-4 { break }
+        y += step_over
+        row += 1
+    }
+    push_rapid_z(mut moves, base, retract_z)
+}
+
+// ============================================================================
+// Profile Outside / Inside, Slot, Edge Break, Chamfer, and Back Chamfer
+// ============================================================================
+
+priv fn emit_profile_pass_with_lead(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    raw_path: clearnc_core.profile_opt.ContourPath2D,
+    z_cur: f64,
+    z_top: f64,
+    z_next: f64,
+    clearance_z: f64,
+    retract_z: f64,
+    plunge_feed: f64,
+    feed: f64,
+    cut_dir: str,
+    inside: bool,
+    lead_in_arc_opt: Option<f64>,
+    lead_out_arc_opt: Option<f64>,
+    entry_strategy: EntryStrategy,
+) {
+    let closed = clearnc_core.profile_opt.is_closed_path(raw_path)
+    let path = if closed {
+        clearnc_core.profile_opt.rotate_to_longest_straight_midpoint(raw_path)
+    } else {
+        raw_path.clone()
+    }
+
+    if closed {
+        if lead_in_arc_opt is .Some(req_r) {
+            let eff_r = if inside {
+                let outline = clearnc_core.profile_opt.path_outline(path)
+                match clearnc_core.geom2d.polygon_min_span(outline.view_of()) {
+                    .Some(ms) => req_r.min((ms * 0.42).max(0.0)),
+                    .None => req_r,
+                }
+            } else {
+                req_r
+            }
+            if eff_r > 0.1 && !path.segs.is_empty() {
+                let t_start = clearnc_core.profile_opt.seg_unit_tangent_at_start(path.start_x, path.start_y, path.segs[0]) ?? (1.0, 0.0)
+                let last_fx = path.start_x
+                let last_fy = path.start_y
+                for i in 0..(path.segs.len() - 1) {
+                    let ep = clearnc_core.profile_opt.seg_end(path.segs[i])
+                    last_fx = ep.0
+                    last_fy = ep.1
+                }
+                let t_end = clearnc_core.profile_opt.seg_unit_tangent_at_end(last_fx, last_fy, path.segs[path.segs.len() - 1]) ?? t_start
+                let is_conventional = cut_dir == "conventional"
+                let n_in = if is_conventional { (t_start.1, -t_start.0) } else { (-t_start.1, t_start.0) }
+                let n_out = if is_conventional { (t_end.1, -t_end.0) } else { (-t_end.1, t_end.0) }
+                let arc_ccw = !is_conventional
+
+                let c_in_x = path.start_x + n_in.0 * eff_r
+                let c_in_y = path.start_y + n_in.1 * eff_r
+                let a_in_x = c_in_x - t_start.0 * eff_r
+                let a_in_y = c_in_y - t_start.1 * eff_r
+
+                let out_r = match lead_out_arc_opt {
+                    .Some(r_out) => if inside { r_out.min(eff_r) } else { r_out },
+                    .None => eff_r,
+                }
+                let ep = clearnc_core.profile_opt.path_end(path)
+                let c_out_x = ep.0 + n_out.0 * out_r
+                let c_out_y = ep.1 + n_out.1 * out_r
+                let a_out_x = c_out_x + t_end.0 * out_r
+                let a_out_y = c_out_y + t_end.1 * out_r
+
+                let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+                push_rapid_xy(mut moves, base, a_in_x, a_in_y)
+                push_rapid_z(mut moves, base, z_clear)
+                push_linear_z(mut moves, base, z_next, plunge_feed)
+
+                let meta_in = clearnc_core.ir.MoveMeta {}
+                meta_in.extra_bool.insert("arc_lead_in", true)
+                push_arc_xyz(
+                    mut moves,
+                    base,
+                    arc_ccw,
+                    path.start_x,
+                    path.start_y,
+                    z_next,
+                    c_in_x - a_in_x,
+                    c_in_y - a_in_y,
+                    feed,
+                    meta_in,
+                )
+
+                emit_contour_path_moves(mut moves, path, z_next, feed, base)
+
+                let meta_out = clearnc_core.ir.MoveMeta {}
+                meta_out.extra_bool.insert("arc_lead_out", true)
+                push_arc_xyz(
+                    mut moves,
+                    base,
+                    arc_ccw,
+                    a_out_x,
+                    a_out_y,
+                    z_next,
+                    c_out_x - ep.0,
+                    c_out_y - ep.1,
+                    feed,
+                    meta_out,
+                )
+                return
+            }
+        }
+    }
+
+    let cut_path = match entry_strategy {
+        .Ramp { angle_deg } | .Helix { req_r: _, ramp_deg: angle_deg } => emit_path_ramp_entry(
+            mut moves,
+            base,
+            path,
+            z_cur,
+            z_top,
+            z_next,
+            clearance_z,
+            retract_z,
+            angle_deg,
+            plunge_feed,
+            feed,
+        ),
+        .Plunge => {
+            let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+            push_rapid_xy(mut moves, base, path.start_x, path.start_y)
+            push_rapid_z(mut moves, base, z_clear)
+            push_linear_z(mut moves, base, z_next, plunge_feed)
+            path
+        }
+    }
+    emit_contour_path_moves(mut moves, cut_path, z_next, feed, base)
+}
+
+priv fn compile_profile_slot_or_chamfer(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: str,
+    feed: f64,
+    stage_cfg_opt: Option<clearnc_core.workholding_stages.StageConfig>,
+    stage_face_plans: [clearnc_core.workholding_stages.FaceMillStagePlan],
+    step_inside_polys: [Vec<clearnc_core.geom2d.Vec2>],
+) {
+    let tdia = q_or(tool_fields, "dia", 10.0).max(0.5)
+    let tr = tdia * 0.5
+    let plunge_feed = (feed * 4.0).round() / 10.0
+    let is_chamfer = op.kind == "edge_break" || op.kind == "chamfer"
+
+    let (z_top, z_bot, step_down, inside, offset) = if is_chamfer {
+        let zf = (q_opt(op.fields, "z_face") ?? q_or(op.fields, "z_top", 0.0)) + op.transform.dz
+        let sz = q_or(op.fields, "size", 0.5).max(0.05)
+        let tip_r = match q_opt(tool_fields, "tip_dia") {
+            .Some(td) => (td * 0.5).max(0.0),
+            .None => q_or(tool_fields, "tip_rad", 0.2).max(0.0),
+        }
+        let tip_off = q_or(op.fields, "tip_offset", 0.5).max(0.0)
+        let angle = q_or(tool_fields, "angle", 90.0).clamp(10.0, 170.0)
+        let half_tan = (angle * 0.5 * std.f64.PI / 180.0).tan()
+        let center_off = tip_r + tip_off * half_tan
+        let ins = match str_opt(op.fields, "side") {
+            .Some(s) => s == "inside",
+            .None => false,
+        }
+        let off = if ins { -center_off } else { center_off }
+        (zf, zf - (sz + tip_off), (sz + tip_off).max(0.1), ins, off)
+    } else {
+        let zt = q_or(op.fields, "z_top", 0.0) + op.transform.dz
+        let lf = if op.kind == "profile_inside" || op.kind == "profile_outside" {
+            q_or(op.fields, "leave_floor", 0.0).max(0.0)
+        } else {
+            0.0
+        }
+        let raw_zb = match q_opt(op.fields, "z_bottom") {
+            .Some(zb) => zb + op.transform.dz,
+            .None => zt - q_or(op.fields, "depth", 10.0).abs(),
+        }
+        let zb = if lf > 0.0 && raw_zb < zt { (raw_zb + lf).min(zt) } else { raw_zb }
+        let sd = q_or(op.fields, "step_down", 5.0).max(0.1)
+        let lw = q_or(op.fields, "leave_wall", 0.0).max(0.0)
+        let ins = op.kind == "profile_inside" || op.kind == "slot"
+        let off = if ins { -(tr + lw) } else { tr + lw }
+        (zt, zb, sd, ins, off)
+    }
+
+    let z_levels = compute_z_levels(z_top, z_bot, step_down)
+    if z_levels.is_empty() { return }
+    let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
+    let entry_strategy: EntryStrategy = if op.kind == "slot" {
+        parse_entry_strategy(op, tdia)
+    } else {
+        .Plunge
+    }
+    let lead_in_arc: Option<f64> = if op.kind == "profile_outside" || op.kind == "profile_inside" {
+        parse_lead_arc_rad(op.fields, "lead_in")
+    } else {
+        .None
+    }
+    let lead_out_arc: Option<f64> = if op.kind == "profile_outside" || op.kind == "profile_inside" {
+        match parse_lead_arc_rad(op.fields, "lead_out") {
+            .Some(r) => .Some(r),
+            .None => lead_in_arc,
+        }
+    } else {
+        .None
+    }
+
+    let paths: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+    if op.fields.get_view("path") is .Some(pv) {
+        if pv is .LinePath { start_x, start_y, end_x, end_y } {
+            let p1 = op.transform.apply_xy(start_x, start_y)
+            let p2 = op.transform.apply_xy(end_x, end_y)
+            let (a, b) = if op.transform.is_reflected() { (p2, p1) } else { (p1, p2) }
+            paths.push(clearnc_core.profile_opt.ContourPath2D {
+                start_x: a.0,
+                start_y: a.1,
+                segs: [.Line { to_x: b.0, to_y: b.1 }],
+            })
+        }
+    }
+
+    if paths.is_empty() {
+        let cname_opt: Option<str> = match str_opt(op.fields, "contour") {
+            .Some(n) => .Some(n),
+            .None => if op.kind == "slot" {
+                match str_opt(op.fields, "path") {
+                    .Some(n) => .Some(n),
+                    .None => str_opt(op.fields, "boundary"),
+                }
+            } else {
+                .None
+            },
+        }
+        if cname_opt is .Some(cname) {
+            if prog.contours.get_view(cname) is .Some(cont) {
+                let eff_off = if clearnc_core.geom2d.contour_is_pre_offset(cont) { 0.0 } else { offset }
+                if op.kind == "slot" {
+                    let handled_centerline = false
+                    for it in cont.items {
+                        if it.kind == "slot" || (it.kind == "polygon" && q_opt(it.fields, "width").is_some()) {
+                            let w = q_or(it.fields, "width", tdia)
+                            let r_half = w * 0.5
+                            let slot_inset = -eff_off
+                            if (r_half - slot_inset).abs() <= 1e-3 {
+                                let (p1, p2) = if xy_opt(it.fields, "from") is .Some(a) {
+                                    let b = xy_opt(it.fields, "to") ?? a
+                                    (a, b)
+                                } else {
+                                    let c = xy_opt(it.fields, "center") ?? (0.0, 0.0)
+                                    let len = (q_or(it.fields, "length", 30.0) - w).max(0.1)
+                                    let ang = q_or(it.fields, "angle", 0.0) * std.f64.PI / 180.0
+                                    let dx = 0.5 * len * ang.cos()
+                                    let dy = 0.5 * len * ang.sin()
+                                    ((c.0 - dx, c.1 - dy), (c.0 + dx, c.1 + dy))
+                                }
+                                let wa = op.transform.apply_xy(p1.0, p1.1)
+                                let wb = op.transform.apply_xy(p2.0, p2.1)
+                                let (a, b) = if op.transform.is_reflected() { (wb, wa) } else { (wa, wb) }
+                                paths.push(clearnc_core.profile_opt.ContourPath2D {
+                                    start_x: a.0,
+                                    start_y: a.1,
+                                    segs: [.Line { to_x: b.0, to_y: b.1 }],
+                                })
+                                handled_centerline = true
+                            }
+                        }
+                    }
+                    if !handled_centerline {
+                        if contour_placed_path(cont, eff_off, op.transform, true, cut_dir) is .Some(p) {
+                            paths.push(p)
+                        }
+                    }
+                } else {
+                    if contour_placed_path(cont, eff_off, op.transform, inside, cut_dir) is .Some(p) {
+                        paths.push(p)
+                    }
+                }
+            }
+        }
+    }
+
+    if paths.is_empty() { return }
+
+    // Multi-stage workholding contour splitting: emit ONLY the stage's clamp-clear segments!
+    let stage_split_active = false
+    if stage_cfg_opt is .Some(cfg) && (op.kind == "profile_outside" || op.kind == "profile_inside" || op.kind == "edge_break" || op.kind == "chamfer") {
+        if op.fields.get_view("_ms_stage_index") is .Some(sv) {
+            if sv.as_f64() is .Some(sf) {
+                let s_idx = sf.round().to_u64()
+                let min_s = match op.fields.get_view("_ms_min_stage") {
+                    .Some(mv) => (mv.as_f64() ?? 0.0).round().to_u64(),
+                    .None => 0u64,
+                }
+                let is_full = match str_opt(op.fields, "_ms_stage_mode") {
+                    .Some(sm) => sm == "full",
+                    .None => false,
+                }
+                let fps: Vec<(f64, clearnc_core.workholding_stages.FaceMillStagePlan)> = []
+                for fp in stage_face_plans {
+                    fps.push((0.0, fp.clone()))
+                }
+                let split_paths: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+                for p in paths {
+                    let wh_segs: Vec<clearnc_core.workholding_stages.PathSeg2D> = Vec.with_capacity(p.segs.len())
+                    for sg in p.segs {
+                        match sg {
+                            .Line { to_x, to_y } => wh_segs.push(.Line { to_x, to_y }),
+                            .Arc { to_x, to_y, cx, cy, ccw } => wh_segs.push(.Arc { to_x, to_y, cx, cy, ccw }),
+                        }
+                    }
+                    let wh_p = clearnc_core.workholding_stages.ContourPath2D {
+                        start_x: p.start_x,
+                        start_y: p.start_y,
+                        segs: move wh_segs,
+                    }
+                    let cplan = clearnc_core.workholding_stages.plan_contour_stages(
+                        cfg,
+                        wh_p,
+                        tool_fields,
+                        z_top,
+                        z_bot,
+                        min_s,
+                        is_full,
+                        fps.view_of(),
+                    )
+                    if s_idx < cplan.stage_paths.len() {
+                        for item in cplan.stage_paths[s_idx] {
+                            let wp = item.0
+                            let po_segs: Vec<clearnc_core.profile_opt.PathSeg2D> = Vec.with_capacity(wp.segs.len())
+                            for sg in wp.segs {
+                                match sg {
+                                    .Line { to_x, to_y } => po_segs.push(.Line { to_x, to_y }),
+                                    .Arc { to_x, to_y, cx, cy, ccw } => po_segs.push(.Arc { to_x, to_y, cx, cy, ccw }),
+                                }
+                            }
+                            split_paths.push(clearnc_core.profile_opt.ContourPath2D {
+                                start_x: wp.start_x,
+                                start_y: wp.start_y,
+                                segs: move po_segs,
+                            })
+                        }
+                    }
+                }
+                if split_paths.is_empty() { return }
+                paths = move split_paths
+                stage_split_active = true
+                lead_in_arc = .None
+                lead_out_arc = .None
+            }
+        }
+    }
+
+    // Clamp/suppress lead-in/out arcs on island `profile_outside` passes inside a tight pocket!
+    if op.kind == "profile_outside" && lead_in_arc is .Some(req_r) && !step_inside_polys.is_empty() {
+        let suppress = false
+        for p in paths {
+            let p_c = clearnc_core.profile_opt.path_centroid(p)
+            let pc_v = clearnc_core.geom2d.Vec2.new(p_c.0, p_c.1)
+            let p_out = clearnc_core.profile_opt.path_outline(p)
+            for poly in step_inside_polys {
+                // Only consider sibling pockets that strictly enclose this boss contour!
+                let all_inside = for v in p_out {
+                    if clearnc_core.geom2d.point_to_polygon_signed_dist(v, poly.view_of()) >= 0.0 {
+                        break false
+                    }
+                } else {
+                    !p_out.is_empty()
+                }
+                if all_inside {
+                    let tight = for v in p_out {
+                        if clearnc_core.geom2d.point_to_polygon_signed_dist(v, poly.view_of()) > -(tr + req_r + 0.25) {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if tight {
+                        suppress = true
+                        break
+                    }
+                }
+            }
+            if suppress { break }
+        }
+        if suppress {
+            lead_in_arc = .None
+            lead_out_arc = .None
+        }
+    }
+
+    // Continuous bidirectional zigzag slotting for multi-depth open slots!
+    if op.kind == "slot" && paths.len() == 1 && !clearnc_core.profile_opt.is_closed_path(paths[0]) {
+        let srm = clearnc_core.profile_opt.resolve_slot_ramp_mode(op, z_top, z_bot, step_down)
+        if srm.continuous {
+            clearnc_core.profile_opt.emit_continuous_zigzag_slot(
+                mut moves,
+                base,
+                paths[0],
+                z_top,
+                z_bot,
+                step_down,
+                srm.max_ramp_deg,
+                clearance_z,
+                retract_z,
+                plunge_feed,
+                feed,
+            )
+            return
+        }
+    }
+
+    let eff_link_z = if stage_split_active { retract_z } else { safe_link_z }
+    let z_cur = z_top
+    for lvl_idx in 0..z_levels.len() {
+        let z_next = z_levels[lvl_idx]
+        for p_idx in 0..paths.len() {
+            let hop_z = if lvl_idx == 0 && p_idx == 0 { retract_z } else { eff_link_z }
+            push_rapid_z(mut moves, base, hop_z)
+            emit_profile_pass_with_lead(
+                mut moves,
+                base,
+                paths[p_idx],
+                z_cur,
+                z_top,
+                z_next,
+                clearance_z,
+                retract_z,
+                plunge_feed,
+                feed,
+                cut_dir,
+                inside,
+                lead_in_arc,
+                lead_out_arc,
+                entry_strategy,
+            )
+        }
+        let end_z = if lvl_idx + 1 == z_levels.len() || stage_split_active { retract_z } else { eff_link_z }
+        push_rapid_z(mut moves, base, end_z)
+        z_cur = z_next
+    }
+}
+
+/// Lowers `back_chamfer` (undercut deburring on underside of a through-bore):
+/// enters vertically down bore centerline, feeds radially out to undercut bevel, sweeps
+/// full CCW climb circle, returns to center, then retracts cleanly through the bore!
+priv fn compile_back_chamfer(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    cut_dir: str,
+    feed: f64,
+) {
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tr = tdia * 0.5
+    let z_back = (q_opt(op.fields, "z_back") ?? q_or(op.fields, "z_face", -20.0)) + op.transform.dz
+    let sz = q_or(op.fields, "size", 0.5).max(0.05)
+    let tip_off = q_or(op.fields, "tip_offset", 0.4).max(0.0)
+    let z_cut = round3(z_back - sz - tip_off)
+    let plunge_feed = (feed * 4.0).round() / 10.0
+
+    let pts = resolve_op_points(op, prog)
+    let bore_dia = q_or(op.fields, "bore_dia", q_or(op.fields, "dia", tdia + 4.0))
+    let centers: Vec<(f64, f64, f64)> = []
+    if !pts.is_empty() {
+        for pt in pts {
+            centers.push((pt.0, pt.1, bore_dia))
+        }
+    } else if str_opt(op.fields, "contour") is .Some(cname) {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            for it in cont.items {
+                if it.kind == "circle" {
+                    let c = xy_opt(it.fields, "center") ?? (0.0, 0.0)
+                    let wc = op.transform.apply_xy(c.0, c.1)
+                    let d = q_or(it.fields, "dia", bore_dia)
+                    centers.push((wc.0, wc.1, d))
+                }
+            }
+        }
+    }
+    if centers.is_empty() { return }
+
+    let ccw = cut_dir != "conventional"
+    push_rapid_z(mut moves, base, retract_z)
+    for item in centers {
+        let cx = item.0
+        let cy = item.1
+        let cut_r = ((item.2 * 0.5) - tr + sz).max(0.2)
+        // 1. Rapid over bore center, feed safely down through bore to underside depth.
+        push_rapid_xy(mut moves, base, cx, cy)
+        push_rapid_z(mut moves, base, clearance_z)
+        push_linear_z(mut moves, base, z_cut, plunge_feed)
+        // 2. Feed radially out to back-chamfer engagement point.
+        let sx = cx + cut_r
+        push_linear_xyz(mut moves, base, sx, cy, z_cut, feed)
+        // 3. Full 360-degree undercut circle (two 180-degree arcs).
+        push_arc_xyz(mut moves, base, ccw, cx - cut_r, cy, z_cut, -cut_r, 0.0, feed, clearnc_core.ir.MoveMeta {})
+        push_arc_xyz(mut moves, base, ccw, sx, cy, z_cut, cut_r, 0.0, feed, clearnc_core.ir.MoveMeta {})
+        // 4. Return to bore center BEFORE retracting vertically!
+        push_linear_xyz(mut moves, base, cx, cy, z_cut, feed)
+        push_rapid_z(mut moves, base, retract_z)
+    }
+}
+
+// ============================================================================
+// Hole-Making Cycles (`spot_drill`, `drill`, `countersink`, `bore`, `ream`, `tap`)
+// ============================================================================
+
+priv fn compile_hole_cycle(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    step: clearnc_core.ir.ExpandedStep,
+    op_idx_in_step: u64,
+    rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    resolved_rpm: Option<f64>,
+    feed: f64,
+) {
+    let raw_pts = resolve_op_points(op, prog)
+    if raw_pts.is_empty() { return }
+
+    // TSP shortest-path hole ordering (honoring strict order flags).
+    let strict = clearnc_core.hole_opt.is_hole_order_strict(prog, setup, step, op)
+    let prior_xy = clearnc_core.hole_opt.last_tool_xy_since_change(moves.view_of())
+    let pts = clearnc_core.hole_opt.optimize_hole_order(raw_pts.view_of(), prior_xy, strict)
+
+    let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
+    let depth = q_or(op.fields, "depth", 10.0).abs()
+    let z_bot = round3(z_top - depth)
+    let hole_dia = q_or(tool_fields, "dia", 6.0)
+
+    // Live-Z stepped drilling over previously cleared pocket floor.
+    let live_z_top = if op.kind == "drill" {
+        clearnc_core.cycle_opt.cleared_drill_surface_z(rest_stock, pts.view_of(), hole_dia, z_top, z_bot) ?? z_top
+    } else {
+        z_top
+    }
+    let r_plane = clearnc_core.cycle_opt.live_z_drill_r_plane(live_z_top, clearance_z)
+    let live_depth = (live_z_top - z_bot).max(0.1)
+
+    let raw_peck = q_or(op.fields, "peck", 0.0)
+    let peck = if raw_peck > 1e-6 && raw_peck < live_depth - 1e-6 { raw_peck } else { 0.0 }
+    let dwell_s = q_or(op.fields, "dwell", 0.0)
+    let rpm = resolved_rpm ?? 800.0
+    let explicit_ret = str_opt(op.fields, "return_plane")
+
+    let (ckind, use_feed, pitch_opt) = if op.kind == "tap" {
+        let spec_s = match str_opt(op.fields, "spec") {
+            .Some(s) => s,
+            .None => str_opt(tool_fields, "spec") ?? "M6x1.0",
+        }
+        let pitch = match parse_tap_spec(spec_s) {
+            .Some(ts) => ts.pitch_mm,
+            .None => 1.0,
+        }
+        let tap_feed = round2(rpm * pitch)
+        ("cycle_tap", tap_feed, Option.Some(pitch))
+    } else if op.kind == "bore" {
+        ("cycle_bore", feed, Option<f64>.None)
+    } else if op.kind == "ream" {
+        ("cycle_ream", feed, Option<f64>.None)
+    } else if peck > 0.0 {
+        ("cycle_peck", feed, Option<f64>.None)
+    } else {
+        ("cycle_drill", feed, Option<f64>.None)
+    }
+
+    // Smart peck mode (`G73` chip_break vs `G83` full_retract).
+    let peck_mode_opt: Option<clearnc_core.cycle_opt.PeckMode> = if ckind == "cycle_peck" {
+        let exp_pm = clearnc_core.cycle_opt.parse_peck_mode_val(op.fields.get_view("peck_mode"))
+        .Some(clearnc_core.cycle_opt.resolve_peck_mode(exp_pm, prog.material, live_depth, hole_dia))
+    } else {
+        .None
+    }
+
+    // Clamp/boss-aware G99 vs G98 hop planning.
+    let hole_ctx = clearnc_core.hole_opt.HoleClearanceContext.for_setup_at(prog, setup, step.index, op_idx_in_step)
+    let hop_plans = clearnc_core.hole_opt.plan_hole_hops(
+        pts.view_of(),
+        ckind == "cycle_tap",
+        hole_ctx,
+        r_plane,
+        retract_z,
+        clearance_z,
+        hole_dia * 0.5,
+    )
+
+    push_rapid_z(mut moves, base, retract_z)
+    for h_idx in 0..pts.len() {
+        let pt = pts[h_idx]
+        let hop = hop_plans[h_idx]
+        let px = round3(pt.0)
+        let py = round3(pt.1)
+        push_rapid_xy(mut moves, base, px, py)
+
+        let ret_plane = match explicit_ret {
+            .Some(rp) => rp.clone(),
+            .None => hop.return_mode.as_gcode(),
+        }
+        let pm_str: Option<str> = match peck_mode_opt {
+            .Some(pm) => .Some(pm.as_str()),
+            .None => .None,
+        }
+        let cyc_code: Option<str> = match peck_mode_opt {
+            .Some(pm) => .Some(pm.iso_gcode()),
+            .None => .None,
+        }
+
+        let meta = clearnc_core.ir.MoveMeta {
+            r_plane_mm: .Some(r_plane),
+            z_bottom_mm: .Some(z_bot),
+            depth_mm: .Some(round3(live_depth)),
+            retract_z_mm: .Some(round3(retract_z)),
+            return_plane: .Some(ret_plane),
+            peck_mm: if peck > 0.0 { .Some(round3(peck)) } else { .None },
+            peck_mode: pm_str,
+            cycle_code: cyc_code,
+            pitch_mm: pitch_opt,
+            dwell_seconds: if dwell_s > 0.0 { .Some(dwell_s) } else { .None },
+            next_hop_obstructed: hop.next_hop_obstructed,
+        }
+        meta.extra_num.insert("rpm", rpm)
+
+        moves.push(clearnc_core.ir.Move {
+            kind: ckind.clone(),
+            x: .Some(px),
+            y: .Some(py),
+            z: .Some(z_bot),
+            feed: .Some(use_feed),
+            feed_mode: .Some("mm_min"),
+            spindle_rpm: .Some(rpm),
+            meta,
+            ..base.clone()
+        })
+        if hop.emit_retract_after {
+            push_rapid_z(mut moves, base, retract_z)
+        }
+    }
+    push_rapid_z(mut moves, base, retract_z)
+}
+
+// ============================================================================
+// Main Public Compiler Entry Points
+// ============================================================================
+
+/// Compiles a validated/optimized 3-axis milling `ExpandedProgram` into a
+/// controller-neutral `MotionPlan` with full Wave 4 sub-engine integration.
+pub fn compile_mill3(prog: clearnc_core.ir.ExpandedProgram) -> clearnc_core.ir.MotionPlan {
+    let (plan, _) = compile_mill3_with_smoothing(prog)
+    plan
+}
+
+/// Compiles a 3-axis milling program and returns both the optimized `MotionPlan`
+/// and the post-lowering `PathSmoothingSummary`.
+pub fn compile_mill3_with_smoothing(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> (clearnc_core.ir.MotionPlan, clearnc_core.path_smoothing.PathSmoothingSummary) {
+    let stock_dims = stock_xyz(prog)
+    let sx = stock_dims.0
+    let sy = stock_dims.1
+    let sz = stock_dims.2
+    let tools_used: Vec<str> = []
+    let setups_out: Vec<clearnc_core.ir.SetupMotion> = []
+    let prev_mill3_stock: Map<u64, clearnc_core.op2_stock_clip.Mill3SetupStockState> = Map.new()
+
+    for setup in prog.setups {
+        let retract_z = q_or(setup.safety, "retract_z", 25.0)
+        let clearance_z = q_or(setup.safety, "clearance_z", 2.0)
+        let cut_dir = str_opt(setup.safety, "cut_direction") ?? "climb"
+        let safety_optional_stop = bool_opt(setup.safety, "optional_stop") ?? false
+        let setup_wo = match str_opt(setup.datum, "work_offset") {
+            .Some(wo) => if wo.is_empty() { "G${53 + setup.index}" } else { wo },
+            .None => "G${53 + setup.index}",
+        }
+
+        let op2_clip = clearnc_core.op2_stock_clip.clip_mill3_op2_stock(prev_mill3_stock, setup, sz)
+        let stage_cfg_opt = clearnc_core.workholding_stages.extract_stage_config_for_setup(setup)
+        let stage_face_plans_only: Vec<clearnc_core.workholding_stages.FaceMillStagePlan> = []
+        if stage_cfg_opt is .Some(cfg) {
+            let fp_pairs = clearnc_core.workholding_stages.face_mill_plans_for_setup(prog, setup, cfg)
+            for pr in fp_pairs {
+                stage_face_plans_only.push(pr.1.clone())
+            }
+        }
+        let ipw = clearnc_core.ipw25d.LiveIpw25D.new(-sx * 0.5, sx * 0.5, -sy * 0.5, sy * 0.5, 0.0, sz)
+        let setup_eng_report = clearnc_core.setup_opt.EngagementModulationReport {}
+        let setup_eng_tool_dia: f64 = 10.0
+
+        let setup_face_from_max: Option<f64> = .None
+        let setup_face_to_min: Option<f64> = .None
+
+        let moves: Vec<clearnc_core.ir.Move> = []
+        let active_tool: Option<str> = .None
+        let at_z_home = true
+        let last_spindle_rpm: Option<f64> = .None
+        let last_coolant: Option<str> = .None
+
+        for step in setup.steps {
+            let step_inside_polys: Vec<Vec<clearnc_core.geom2d.Vec2>> = []
+            for sop in step.ops {
+                if sop.kind == "pocket" || sop.kind == "rest_pocket" || sop.kind == "profile_inside" {
+                    let sname_opt: Option<str> = match str_opt(sop.fields, "boundary") {
+                        .Some(n) => .Some(n),
+                        .None => str_opt(sop.fields, "contour"),
+                    }
+                    if sname_opt is .Some(sname) {
+                        if prog.contours.get_view(sname) is .Some(sc) {
+                            if clearnc_core.geom2d.contour_to_polygon(sc) is .Some(lpoly) {
+                                let wpoly: Vec<clearnc_core.geom2d.Vec2> = Vec.with_capacity(lpoly.len())
+                                for pt in lpoly {
+                                    let wp = sop.transform.apply_xy(pt.x, pt.y)
+                                    wpoly.push(clearnc_core.geom2d.Vec2.new(wp.0, wp.1))
+                                }
+                                if wpoly.len() >= 3 { step_inside_polys.push(move wpoly) }
+                            }
+                        }
+                    }
+                }
+            }
+            for op_idx in 0..step.ops.len() {
+                let op = step.ops[op_idx]
+                let base = base_move(
+                    setup.title,
+                    step.index,
+                    step.title,
+                    op.kind,
+                    op.span.line,
+                    op.transform.label,
+                )
+
+                // Handle pause-like ops (`clamp_swap`, `reclamp`, `locate_datum`, `datum_pickup`).
+                if op.kind == "clamp_swap" || op.kind == "reclamp" || op.kind == "locate_datum" || op.kind == "datum_pickup" {
+                    let reason = if op.kind == "clamp_swap" {
+                        str_opt(op.fields, "pause_reason") ?? "Reposition strap clamps"
+                    } else if op.kind == "reclamp" {
+                        str_opt(op.fields, "instruction") ?? "Re-seat workpiece and confirm clamped"
+                    } else {
+                        str_opt(op.fields, "manual_note") ?? "Locate work offset datum"
+                    }
+                    let rel_names = extract_string_list(op.fields, "release_clamps")
+                    let inst_names = extract_string_list(op.fields, "install_clamps")
+                    let checklist: Vec<str> = ["1. ${reason}"]
+                    if op.kind == "clamp_swap" {
+                        if !inst_names.is_empty() {
+                            let inst_joined = std.text.join(inst_names, ", ")
+                            let rel_joined = std.text.join(rel_names, ", ")
+                            checklist.push("2. INSTALL & TIGHTEN new clamps FIRST: ${inst_joined}")
+                            checklist.push("3. THEN REMOVE released clamps completely from toolpath zone: ${rel_joined}")
+                            checklist.push("4. Confirm workpiece did NOT move and new clamps are tight before Cycle Start")
+                        } else {
+                            checklist.push("2. Verify released clamps are completely removed from toolpath zone")
+                            checklist.push("3. Confirm remaining clamps are tight before pressing Cycle Start")
+                        }
+                    }
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "coolant",
+                                coolant: .Some("off"),
+                                ..base.clone()
+                            })
+                        }
+                        push_rapid_z(mut moves, base, retract_z)
+                        if last_spindle_rpm.is_some() {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "spindle",
+                                spindle_dir: .Some("stop"),
+                                ..base.clone()
+                            })
+                        }
+                    }
+                    last_spindle_rpm = .None
+                    last_coolant = .None
+                    at_z_home = true
+                    let pause_meta = clearnc_core.ir.MoveMeta {
+                        reason: .Some(reason),
+                        checkpoint: .Some(op.kind.clone()),
+                        action: .Some(op.kind.clone()),
+                        checklist,
+                        install_clamps: inst_names,
+                        remove_clamps: rel_names,
+                    }
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "pause",
+                        meta: pause_meta,
+                        ..base
+                    })
+                    continue
+                }
+
+                // Resolve tool definition & track modal tool/spindle/coolant state.
+                let tool_name = str_opt(op.fields, "tool") ?? ""
+                let empty_tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+                let tool_fields = if !tool_name.is_empty() {
+                    if prog.tools.get_view(tool_name) is .Some(td) {
+                        td.fields.clone()
+                    } else {
+                        empty_tool
+                    }
+                } else {
+                    empty_tool
+                }
+
+                if !tool_name.is_empty() && !tools_used.contains(tool_name) {
+                    tools_used.push(tool_name.clone())
+                }
+
+                let tool_changed = if !tool_name.is_empty() {
+                    match active_tool {
+                        .Some(prev) => prev != tool_name,
+                        .None => true,
+                    }
+                } else {
+                    false
+                }
+                if tool_changed {
+                    if active_tool.is_some() {
+                        if !at_z_home {
+                            if last_coolant.is_some() {
+                                moves.push(clearnc_core.ir.Move {
+                                    kind: "coolant",
+                                    coolant: .Some("off"),
+                                    ..base.clone()
+                                })
+                            }
+                            push_rapid_z(mut moves, base, retract_z)
+                            if last_spindle_rpm.is_some() {
+                                moves.push(clearnc_core.ir.Move {
+                                    kind: "spindle",
+                                    spindle_dir: .Some("stop"),
+                                    ..base.clone()
+                                })
+                            }
+                        } else if last_spindle_rpm.is_some() {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "spindle",
+                                spindle_dir: .Some("stop"),
+                                ..base.clone()
+                            })
+                        }
+                        if safety_optional_stop {
+                            let prev_paused = if moves.len() > 0 {
+                                let lk = moves[moves.len() - 1].kind
+                                lk == "pause" || lk == "optional_stop"
+                            } else {
+                                false
+                            }
+                            if !prev_paused {
+                                moves.push(clearnc_core.ir.Move {
+                                    kind: "optional_stop",
+                                    tool_name: active_tool.clone(),
+                                    meta: clearnc_core.ir.MoveMeta {
+                                        reason: .Some("OPTIONAL STOP BEFORE ${tool_name}"),
+                                    },
+                                    ..base.clone()
+                                })
+                            }
+                        }
+                    }
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "tool_change",
+                        tool_name: .Some(tool_name.clone()),
+                        ..base.clone()
+                    })
+                    active_tool = .Some(tool_name.clone())
+                    last_spindle_rpm = .None
+                    last_coolant = .None
+                }
+
+                let resolved_rpm = resolve_mill3_rpm(op, tool_fields)
+                if resolved_rpm is .Some(rpm) {
+                    let rpm_changed = match last_spindle_rpm {
+                        .Some(prev) => (prev - rpm).abs() > 0.5,
+                        .None => true,
+                    }
+                    if rpm_changed {
+                        moves.push(clearnc_core.ir.Move {
+                            kind: "spindle",
+                            spindle_rpm: .Some(rpm),
+                            spindle_dir: .Some("cw"),
+                            ..base.clone()
+                        })
+                        last_spindle_rpm = .Some(rpm)
+                    }
+                }
+
+                if str_opt(op.fields, "coolant") is .Some(c) {
+                    let cool_changed = match last_coolant {
+                        .Some(prev) => prev != c,
+                        .None => true,
+                    }
+                    if cool_changed {
+                        moves.push(clearnc_core.ir.Move {
+                            kind: "coolant",
+                            coolant: .Some(c.clone()),
+                            ..base.clone()
+                        })
+                        last_coolant = .Some(c)
+                    }
+                }
+
+                let feed = resolve_mill_feed(op, tool_fields)
+                let tdia = q_or(tool_fields, "dia", 10.0)
+                let op_moves_start = moves.len()
+                at_z_home = false
+
+                match op.kind {
+                    "face_mill" => {
+                        let (eff_fz, tz) = compile_face_mill(
+                            mut moves,
+                            base,
+                            op,
+                            tool_fields,
+                            sx,
+                            sy,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                            op2_clip,
+                            stage_cfg_opt,
+                        )
+                        if eff_fz > tz + 1e-6 {
+                            setup_face_from_max = match setup_face_from_max {
+                                .Some(p) => .Some(p.max(eff_fz)),
+                                .None => .Some(eff_fz),
+                            }
+                            setup_face_to_min = match setup_face_to_min {
+                                .Some(p) => .Some(p.min(tz)),
+                                .None => .Some(tz),
+                            }
+                        }
+                    }
+                    "pocket" | "open_pocket" | "level_rough" => {
+                        compile_pocket(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                            op2_clip,
+                        )
+                    }
+                    "rest_pocket" => {
+                        compile_rest_pocket(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            ipw.rest_stock,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                        )
+                    }
+                    "surface_finish" => {
+                        compile_surface_finish(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            tool_fields,
+                            sx,
+                            sy,
+                            retract_z,
+                            clearance_z,
+                            feed,
+                        )
+                    }
+                    "profile_outside" | "profile_inside" | "slot" | "edge_break" | "chamfer" => {
+                        compile_profile_slot_or_chamfer(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                            stage_cfg_opt,
+                            stage_face_plans_only.view_of(),
+                            step_inside_polys.view_of(),
+                        )
+                    }
+                    "back_chamfer" => {
+                        compile_back_chamfer(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
+                            cut_dir,
+                            feed,
+                        )
+                    }
+                    "spot_drill" | "drill" | "countersink" | "bore" | "ream" | "tap" => {
+                        compile_hole_cycle(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            setup,
+                            step,
+                            op_idx,
+                            ipw.rest_stock,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
+                            resolved_rpm,
+                            feed,
+                        )
+                    }
+                    _ => {}
+                }
+
+                // Live IPW carving, RestStock2D recording, and optional engagement-aware feed modulation!
+                if moves.len() > op_moves_start {
+                    let is_rough_mod = op.kind == "pocket" || op.kind == "open_pocket" || op.kind == "level_rough"
+                    if is_rough_mod && (bool_opt(op.fields, "engagement_modulation") ?? false) {
+                        let op_slice: Vec<clearnc_core.ir.Move> = Vec.with_capacity(moves.len() - op_moves_start)
+                        for mi in op_moves_start..moves.len() {
+                            op_slice.push(moves[mi].clone())
+                        }
+                        let so_pct = q_or(op.fields, "step_over", 45.0).clamp(10.0, 90.0)
+                        let nom_ae = (tdia * so_pct / 100.0).max(0.5)
+                        let rep = clearnc_core.setup_opt.modulate_engagement_feeds(
+                            mut op_slice,
+                            ipw,
+                            tdia,
+                            nom_ae,
+                            feed * 1.5,
+                            true,
+                        )
+                        setup_eng_report.accumulate(rep)
+                        setup_eng_tool_dia = tdia
+                        for mi in 0..op_slice.len() {
+                            moves[op_moves_start + mi] = op_slice[mi].clone()
+                        }
+                    }
+
+                    let op_view = moves.view_of()[op_moves_start..moves.len()]
+                    ipw.carve_moves(op_view, tdia * 0.5, 0.0, 0.0, retract_z)
+                    ipw.rest_stock.record_op_moves(op, tool_name, tdia, op_view, 0.0, 0.0, retract_z)
+                }
+            }
+        }
+
+        // Setup-end coolant off, retract, and spindle stop.
+        if !moves.is_empty() {
+            let last_step_idx = if setup.steps.len() > 0 {
+                setup.steps[setup.steps.len() - 1].index
+            } else {
+                0
+            }
+            let last_step_title = if setup.steps.len() > 0 {
+                setup.steps[setup.steps.len() - 1].title.clone()
+            } else {
+                ""
+            }
+            let tail = clearnc_core.ir.Move {
+                setup_title: setup.title.clone(),
+                step_index: last_step_idx,
+                step_title: last_step_title,
+                op_kind: "setup_end",
+                source_line: setup.span.line,
+            }
+            moves.push(clearnc_core.ir.Move {
+                kind: "coolant",
+                coolant: .Some("off"),
+                ..tail.clone()
+            })
+            push_rapid_z(mut moves, tail, retract_z)
+            moves.push(clearnc_core.ir.Move {
+                kind: "spindle",
+                spindle_dir: .Some("stop"),
+                ..tail
+            })
+        }
+
+        // Save machined stock state for downstream Op 2+ air-cut clipping.
+        let removed_top = match (setup_face_from_max, setup_face_to_min) {
+            (.Some(fz), .Some(tz)) => (fz - tz).max(0.0),
+            _ => 0.0,
+        }
+        let z_zero_s = str_opt(setup.datum, "z_zero") ?? (str_opt(setup.datum, "z0") ?? "")
+        prev_mill3_stock.insert(
+            setup.index,
+            clearnc_core.op2_stock_clip.Mill3SetupStockState {
+                setup_index: setup.index,
+                orientation: setup.orientation.clone(),
+                local_stock_z: sz,
+                z_zero_mode: z_zero_s,
+                removed_top_alw: removed_top,
+                faced_to_z: setup_face_to_min,
+                cleared_records: ipw.rest_stock.records,
+            },
+        )
+
+        let eng_opt: Option<clearnc_core.ir.EngagementModulationStats> = if setup_eng_report.cutting_moves_evaluated > 0 {
+            .Some(setup_eng_report.to_ir_stats(setup_eng_tool_dia))
+        } else {
+            .None
+        }
+
+        setups_out.push(clearnc_core.ir.SetupMotion {
+            index: setup.index,
+            title: setup.title.clone(),
+            orientation: setup.orientation.clone(),
+            work_offset: setup_wo,
+            engagement_opt: eng_opt,
+            moves,
+        })
+    }
+
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: prog.name.clone(),
+        flavor: prog.flavor.clone(),
+        material: prog.material.clone(),
+        tools_used,
+        tools_declared: prog.tools_declared.clone(),
+        tool_declared_slots: prog.tool_declared_slots.clone(),
+        setups: setups_out,
+    }
+    let summary = clearnc_core.path_smoothing.optimize_mill3_plan(mut plan, .Some(prog.clone()))
+    (plan, summary)
+}
+
+/// Compiles a 3-axis milling `ExpandedProgram` and wraps the resulting `MotionPlan`
+/// in the sealed linear `UnverifiedPlan` token so callers cannot emit unverified G-code.
+pub fn compile_mill3_unverified(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> clearnc_core.ir.UnverifiedPlan {
+    clearnc_core.ir.UnverifiedPlan.wrap(compile_mill3(prog))
+}

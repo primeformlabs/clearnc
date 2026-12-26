@@ -1,0 +1,172 @@
+/// Tests for unified mill-turn volumetric & axisymmetric/3+2 simulator (`clearnc_core.simulate_millturn`).
+namespace clearnc_core.simulate_millturn
+
+priv fn qty(v: f64) -> clearnc_core.ir.EvalVal {
+    clearnc_core.ir.EvalVal.Qty { value: clearnc_core.units.Quantity.mm(v) }
+}
+
+priv fn make_mt_prog(is_hex: bool) -> (clearnc_core.ir.ExpandedProgram, clearnc_core.ir.ExpandedSetup) {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "integrex_hub"
+    prog.flavor = "mill_turn"
+    if is_hex {
+        prog.stock.insert("form", .Str("hex_bar"))
+        prog.stock.insert("across_flats", qty(50.0))
+    } else {
+        prog.stock.insert("form", .Str("bar"))
+        prog.stock.insert("dia", qty(60.0))
+    }
+    prog.stock.insert("stick_out", qty(80.0))
+    prog.stock.insert("allowance_face", qty(1.0))
+    prog.machine.insert("kinematics", .Str("integrex_mill_turn_bc"))
+
+    let od_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    od_f.insert("type", .Str("od_turn"))
+    prog.tools.insert("od_cnmg", clearnc_core.ir.ToolDef { name: "od_cnmg", fields: od_f })
+
+    let bore_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    bore_f.insert("type", .Str("boring_bar"))
+    bore_f.insert("min_bore", qty(16.0))
+    bore_f.insert("max_reach", qty(45.0))
+    prog.tools.insert("bore_16", clearnc_core.ir.ToolDef { name: "bore_16", fields: bore_f })
+
+    let em_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    em_f.insert("type", .Str("flat_end_mill"))
+    em_f.insert("dia", qty(10.0))
+    em_f.insert("flute_len", qty(25.0))
+    em_f.insert("reach", qty(45.0))
+    em_f.insert("holder_dia", qty(32.0))
+    em_f.insert("center_cutting", .Bool(true))
+    prog.tools.insert("em10", clearnc_core.ir.ToolDef { name: "em10", fields: em_f })
+
+    let setup = clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Main + Live Mill",
+    }
+    setup.workholding.insert("jaw_face_z", qty(-75.0))
+    setup.workholding.insert("grip_len", qty(25.0))
+    setup.safety.insert("jaw_margin", qty(2.0))
+    (prog, setup)
+}
+
+test "revolve_profile_solid_with_hex produces valid stepped and hex volumes" {
+    let z_bins: Vec<f64> = []
+    let od_r: Vec<f64> = []
+    let id_r: Vec<f64> = []
+    let od_m: Vec<bool> = []
+    let id_m: Vec<bool> = []
+    for i in 0..40u64 {
+        let z = -20.0 + (i.to_f64() + 0.5) * 0.5
+        z_bins.push(z)
+        od_r.push(if z < -10.0 { 25.0 } else { 18.0 })
+        id_r.push(5.0)
+        od_m.push(z >= -10.0)
+        id_m.push(true)
+    }
+    let round_s = revolve_profile_solid(
+        z_bins.view_of(),
+        od_r.view_of(),
+        id_r.view_of(),
+        od_m.view_of(),
+        id_m.view_of(),
+        0.5,
+        32,
+    )
+    assert !round_s.is_hex
+    assert round_s.od_vertices.len() >= 4
+    assert round_s.volume_mm3 > 10000.0
+
+    let hex_s = revolve_profile_solid_with_hex(
+        z_bins.view_of(),
+        od_r.view_of(),
+        id_r.view_of(),
+        od_m.view_of(),
+        id_m.view_of(),
+        0.5,
+        36,
+        .Some(20.0),
+    )
+    assert hex_s.is_hex
+    assert hex_s.segs % 6 == 0
+    assert hex_s.volume_mm3 < round_s.volume_mm3
+}
+
+test "clean mill-turn OD turn plus B=90 live-mill flat carves unified voxel grid" {
+    let (prog, setup) = make_mt_prog(false)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Main + Live Mill",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("od_cnmg"), step_index: 1, step_title: "OD Turn" },
+            clearnc_core.ir.Move { kind: "mode_turn", step_index: 1, step_title: "OD Turn" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(65.0), z: .Some(2.0), step_index: 1, step_title: "OD Turn" },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(48.0), z: .Some(2.0), step_index: 1, step_title: "OD Turn", op_kind: "turn_rough" },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(48.0), z: .Some(-40.0), step_index: 1, step_title: "OD Turn", op_kind: "turn_rough" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(80.0), z: .Some(20.0), step_index: 1, step_title: "OD Turn" },
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("em10"), step_index: 2, step_title: "Radial Flat" },
+            clearnc_core.ir.Move { kind: "work_plane_on", work_plane: .Some("OD_Flat"), b: .Some(90.0), c: .Some(0.0), tx: .Some(1.0), ty: .Some(0.0), tz: .Some(0.0), step_index: 2, step_title: "Radial Flat" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(35.0), y: .Some(-25.0), z: .Some(-20.0), step_index: 2, step_title: "Radial Flat" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(-25.0), z: .Some(-20.0), step_index: 2, step_title: "Radial Flat", op_kind: "flat" },
+            clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(25.0), z: .Some(-20.0), step_index: 2, step_title: "Radial Flat", op_kind: "flat" },
+            clearnc_core.ir.Move { kind: "rapid", x: .Some(40.0), y: .Some(25.0), z: .Some(-20.0), step_index: 2, step_title: "Radial Flat" },
+        ],
+    }
+    let res = simulate_millturn_setup(prog, setup, sm, "standard")
+    assert res.collisions.is_empty()
+    assert res.data.final_solid_voxels < res.data.initial_solid_voxels
+    assert res.data.removed_volume_mm3 > 5000.0
+    assert res.data.work_planes.len() == 1
+    assert res.data.step_snapshots.len() == 2
+}
+
+test "mill-turn detects CNC-SIM01 rapid crash, CNC-SIM02 chuck hit, and CNC-SIM03 boring bar violation" {
+    let (prog, setup) = make_mt_prog(false)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Crash Test",
+        moves: [
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("od_cnmg"), step_index: 1, step_title: "Rapid Crash" },
+            clearnc_core.ir.Move { kind: "mode_turn", step_index: 1, step_title: "Rapid Crash" },
+            // Rapid directly into uncut OD=60 bar at dia=30, Z=-20 -> CNC-SIM01
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(30.0), z: .Some(-20.0), step_index: 1, step_title: "Rapid Crash", source_line: 10 },
+            // Move into main chuck jaw envelope (jaw_face_z = -75, margin = 2 -> safe Z = -73) -> CNC-SIM02
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(50.0), z: .Some(-76.0), step_index: 1, step_title: "Jaw Crash", source_line: 11 },
+            // Boring bar entering dia=12 (< min_bore=16) and depth=55 (> max_reach=45) -> CNC-SIM03
+            clearnc_core.ir.Move { kind: "tool_change", tool_name: .Some("bore_16"), step_index: 2, step_title: "Bore Crash" },
+            clearnc_core.ir.Move { kind: "rapid", dia: .Some(12.0), z: .Some(2.0), step_index: 2, step_title: "Bore Crash" },
+            clearnc_core.ir.Move { kind: "linear", dia: .Some(12.0), z: .Some(-55.0), step_index: 2, step_title: "Bore Crash", op_kind: "bore_rough", source_line: 20 },
+        ],
+    }
+    let res = simulate_millturn_setup(prog, setup, sm, "standard")
+    let has_01 = false
+    let has_02 = false
+    let has_03 = false
+    for c in res.collisions {
+        if c.code == "CNC-SIM01" { has_01 = true }
+        if c.code == "CNC-SIM02" { has_02 = true }
+        if c.code == "CNC-SIM03" { has_03 = true }
+    }
+    assert has_01
+    assert has_02
+    assert has_03
+}
+
+test "hex bar stock initializes mill_turn_hex_bar with across_flats metadata" {
+    let (prog, setup) = make_mt_prog(true)
+    let sm = clearnc_core.ir.SetupMotion {
+        index: 1,
+        title: "Hex Bar",
+        moves: [],
+    }
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "hex_hub",
+        flavor: "mill_turn",
+        setups: [sm],
+    }
+    prog.setups.push(setup)
+    let sim = simulate_millturn(prog, plan, "standard")
+    assert sim.ok
+    assert sim.setups.len() == 1
+    assert sim.setups[0].data.stock_form == "mill_turn_hex_bar"
+    assert sim.setups[0].data.stock_across_flats_mm == .Some(50.0)
+}

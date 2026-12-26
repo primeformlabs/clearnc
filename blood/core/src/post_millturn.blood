@@ -1,0 +1,2775 @@
+/// Multi-Tasking Mill-Turn Post-Processor + exact 1-based step-to-G-code `SourceMap`.
+///
+/// Supports:
+/// - **Mazak INTEGREX i-200ST / i-300S SmoothX (`MazakEia`)**: `M202`/`M200`, `G18 G99`/`G17 G94`,
+///   `M212`/`M210` C-axis brake, `G68.2` + `G53.1` + `G69` tilted working planes, `M203`/`M205` live
+///   spindle, `M511`/`M513`/`M306`/`M207`/`G28 W0.` automated sub-spindle handoff, `G74`/`G92`/`M29 G84`
+/// - **Okuma MULTUS U3000 (`OkumaOsp`)**: `$<NAME>S<idx>.MIN%`, `G140`/`G141` twin-spindle switching,
+///   6-digit `T<off><st><off>`, `M110`/`M109`, `M146`/`M147`, `CALL OO88` 3D coordinate conversion,
+///   `M13`/`M12`, `G71` threading, `M151`/`M248`/`M150`/`M84` handoff, `M02`
+/// - **Siemens SINUMERIK 840D sl / ONE (`Siemens840d`)**: `%_N_..._MPF`, `DIAMON`/`DIAMOF`,
+///   `SETMS(1)`/`SETMS(2)`, `CYCLE800`, `COUPON`/`COUPOF`, `CYCLE978`/`CYCLE998`/`CYCLE982`
+namespace clearnc_core.post_millturn
+
+// ============================================================================
+// Self-Contained Built-In Mill-Turn Machine Profiles
+// ============================================================================
+
+/// Built-in Mazak INTEGREX i-200ST (Matrix 2 EIA) multi-tasking mill-turn profile.
+pub fn profile_mazak_integrex_i200st() -> clearnc_core.machines.MachineProfile {
+    clearnc_core.machines.MachineProfile {
+        id: "mazak_integrex_i200st",
+        name: "Mazak INTEGREX i-200ST (Matrix 2)",
+        manufacturer: "Mazak",
+        model: "INTEGREX i-200ST",
+        controller_display: "Mazatrol Matrix 2 (EIA)",
+        flavor: "mill_turn",
+        default: true,
+        dialect: .MazakEia,
+        file_extension: ".nc",
+        certification: .SpecVerified,
+        certification_label: clearnc_core.machines.CertificationTier.SpecVerified.label(),
+        summary: "Multi-tasking mill-turn center with B-axis milling head (-30..210 deg), M202/M200 mode switching, G68.2 tilted planes, and M511/M306 sub-spindle handoff.",
+        kinematics: clearnc_core.machines.MachineKinematics {
+            archetype: "integrex_mill_turn_bc",
+            x_travel_mm: 615.0,
+            y_travel_mm: 260.0,
+            z_travel_mm: 1585.0,
+            b_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -30.0, max_deg: 210.0 }),
+            c_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -360.0, max_deg: 360.0 }),
+            max_spindle_rpm: 12000,
+            taper: "CAPTO C6",
+            has_sub_spindle: true,
+            clearance_sphere_rad_mm: .Some(150.0),
+        },
+        options: clearnc_core.machines.MachineOptions {
+            tsc_on_mcode: .Some("M51"),
+            tsc_off_mcode: .Some("M09"),
+            rigid_tap_style: .FanucM29,
+            rotary_unclamp_mcode: .Some("M212"),
+            rotary_clamp_mcode: .Some("M210"),
+            work_plane_code: .Some("G68.2"),
+            rtcp_code: .Some("G43.4"),
+            header_controller_label: .Some("MAZAK INTEGREX I-200ST MATRIX 2"),
+            safe_home_style: .G91G28Z0,
+            headstock_side: .Left,
+            turret_position: .RearSlant,
+            default_tool_mounting: .Inverted,
+        },
+        hooks: clearnc_core.machines.CustomMachineHooks {},
+    }
+}
+
+/// Built-in Mazak INTEGREX i-300S (SmoothX EIA) multi-tasking mill-turn profile.
+pub fn profile_mazak_integrex_i300s_smoothx() -> clearnc_core.machines.MachineProfile {
+    clearnc_core.machines.MachineProfile {
+        id: "mazak_integrex_i300s_smoothx",
+        name: "Mazak INTEGREX i-300S (SmoothX EIA)",
+        manufacturer: "Mazak",
+        model: "INTEGREX i-300S",
+        controller_display: "Mazatrol SmoothX (EIA)",
+        flavor: "mill_turn",
+        default: false,
+        dialect: .MazakEia,
+        file_extension: ".nc",
+        certification: .SpecVerified,
+        certification_label: clearnc_core.machines.CertificationTier.SpecVerified.label(),
+        summary: "Large-capacity 658mm swing multi-tasking mill-turn with SmoothX EIA, 12,000 RPM B-axis head (-30..210 deg), and synchronized second-spindle transfer.",
+        kinematics: clearnc_core.machines.MachineKinematics {
+            archetype: "integrex_mill_turn_bc",
+            x_travel_mm: 615.0,
+            y_travel_mm: 260.0,
+            z_travel_mm: 1585.0,
+            b_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -30.0, max_deg: 210.0 }),
+            c_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -360.0, max_deg: 360.0 }),
+            max_spindle_rpm: 12000,
+            taper: "CAPTO C6",
+            has_sub_spindle: true,
+            clearance_sphere_rad_mm: .Some(180.0),
+        },
+        options: clearnc_core.machines.MachineOptions {
+            tsc_on_mcode: .Some("M51"),
+            tsc_off_mcode: .Some("M09"),
+            rigid_tap_style: .FanucM29,
+            rotary_unclamp_mcode: .Some("M212"),
+            rotary_clamp_mcode: .Some("M210"),
+            work_plane_code: .Some("G68.2"),
+            rtcp_code: .Some("G43.4"),
+            header_controller_label: .Some("MAZAK INTEGREX I-300S SMOOTHX EIA"),
+            safe_home_style: .G91G28Z0,
+            headstock_side: .Left,
+            turret_position: .RearSlant,
+            default_tool_mounting: .Inverted,
+        },
+        hooks: clearnc_core.machines.CustomMachineHooks {},
+    }
+}
+
+/// Built-in Okuma MULTUS U3000 (OSP-P300SA / P500) multi-tasking mill-turn profile.
+pub fn profile_okuma_multus_u3000() -> clearnc_core.machines.MachineProfile {
+    clearnc_core.machines.MachineProfile {
+        id: "okuma_multus_u3000",
+        name: "Okuma MULTUS U3000 (OSP-P300SA/P500)",
+        manufacturer: "Okuma",
+        model: "MULTUS U3000",
+        controller_display: "Okuma OSP-P300SA / P500",
+        flavor: "mill_turn",
+        default: false,
+        dialect: .OkumaOsp,
+        file_extension: ".min",
+        certification: .ControllerVerified,
+        certification_label: clearnc_core.machines.CertificationTier.ControllerVerified.label(),
+        summary: "Multi-tasking mill-turn center with 12,000 RPM CAPTO C6 B-axis head, G140/G141 twin-spindle switching, 6-digit T-offsets, CALL OO88 3D planes, and G71 threading.",
+        kinematics: clearnc_core.machines.MachineKinematics {
+            archetype: "mill_turn_bc",
+            x_travel_mm: 645.0,
+            y_travel_mm: 250.0,
+            z_travel_mm: 1100.0,
+            b_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -30.0, max_deg: 210.0 }),
+            c_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -360.0, max_deg: 360.0 }),
+            max_spindle_rpm: 12000,
+            taper: "CAPTO C6",
+            has_sub_spindle: true,
+            clearance_sphere_rad_mm: .Some(180.0),
+            tool_capacity: .Some(40),
+            chuck_size_mm: .Some(254.0),
+            rapid_xyz_m_min: .Some(clearnc_core.machines.RapidRates { x: 50.0, y: 40.0, z: 50.0 }),
+        },
+        options: clearnc_core.machines.MachineOptions {
+            smoothing_on: .Some("G131"),
+            smoothing_off: .Some("G130"),
+            tsc_on_mcode: .Some("M51"),
+            tsc_off_mcode: .Some("M09"),
+            rigid_tap_style: .OkumaG284,
+            rotary_unclamp_mcode: .Some("M146"),
+            rotary_clamp_mcode: .Some("M147"),
+            work_plane_code: .Some("CALL OO88"),
+            rtcp_code: .Some("G169"),
+            header_controller_label: .Some("OKUMA MULTUS U3000 OSP-P300SA/P500"),
+            safe_home_style: .OkumaG30P1,
+            headstock_side: .Left,
+            turret_position: .RearSlant,
+            default_tool_mounting: .Inverted,
+        },
+        hooks: clearnc_core.machines.CustomMachineHooks {},
+    }
+}
+
+/// Built-in Siemens SINUMERIK 840D sl / ONE multi-tasking mill-turn profile.
+pub fn profile_siemens_millturn() -> clearnc_core.machines.MachineProfile {
+    clearnc_core.machines.MachineProfile {
+        id: "siemens_840d_millturn",
+        name: "Siemens SINUMERIK 840D Mill-Turn",
+        manufacturer: "Siemens",
+        model: "SINUMERIK 840D sl Mill-Turn",
+        controller_display: "Siemens SINUMERIK 840D sl",
+        flavor: "mill_turn",
+        default: false,
+        dialect: .Siemens840d,
+        file_extension: ".mpf",
+        certification: .SpecVerified,
+        certification_label: clearnc_core.machines.CertificationTier.SpecVerified.label(),
+        summary: "Siemens SINUMERIK 840D sl multi-tasking mill-turn with DIAMON/DIAMOF, SETMS(1)/SETMS(2), CYCLE800 swivel planes, and COUPON sub-spindle sync.",
+        kinematics: clearnc_core.machines.MachineKinematics {
+            archetype: "mill_turn_bc",
+            x_travel_mm: 650.0,
+            y_travel_mm: 260.0,
+            z_travel_mm: 1500.0,
+            b_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -30.0, max_deg: 210.0 }),
+            c_limits_deg: .Some(clearnc_core.machines.AxisLimits { min_deg: -360.0, max_deg: 360.0 }),
+            max_spindle_rpm: 12000,
+            taper: "CAPTO C6",
+            has_sub_spindle: true,
+            clearance_sphere_rad_mm: .Some(180.0),
+        },
+        options: clearnc_core.machines.MachineOptions {
+            tsc_on_mcode: .Some("M07"),
+            tsc_off_mcode: .Some("M09"),
+            rigid_tap_style: .SiemensCycle84,
+            work_plane_code: .Some("CYCLE800"),
+            header_controller_label: .Some("SIEMENS SINUMERIK 840D MILL-TURN"),
+            emit_siemens_native_cycles: true,
+            safe_home_style: .SiemensSupaZ0,
+            headstock_side: .Left,
+            turret_position: .RearSlant,
+            default_tool_mounting: .Inverted,
+        },
+        hooks: clearnc_core.machines.CustomMachineHooks {},
+    }
+}
+
+/// Returns all built-in mill-turn machine profiles.
+pub fn builtin_millturn_machines() -> Vec<clearnc_core.machines.MachineProfile> {
+    [
+        profile_mazak_integrex_i200st(),
+        profile_mazak_integrex_i300s_smoothx(),
+        profile_okuma_multus_u3000(),
+        profile_siemens_millturn(),
+    ]
+}
+
+/// Resolves a built-in mill-turn machine profile by controller ID (case-insensitive).
+pub fn resolve_millturn_machine(
+    controller: str,
+) -> clearnc_core.machines.MachineProfile fails { clearnc_core.machines.MachineError } {
+    let target = if controller.trim().is_empty() {
+        "mazak_integrex_i200st"
+    } else {
+        controller.trim()
+    }
+    let all = builtin_millturn_machines()
+    for m in all {
+        if m.id == target || std.text.eq_ignore_ascii_case(m.id, target) {
+            return m.clone()
+        }
+    }
+    fail clearnc_core.machines.MachineError {
+        message: "Unsupported mill_turn machine/controller '${controller}'. Supported: mazak_integrex_i200st, mazak_integrex_i300s_smoothx, okuma_multus_u3000, siemens_840d_millturn",
+    }
+}
+
+// ============================================================================
+// Formatting, Modal State & Shared Helpers
+// ============================================================================
+
+priv fn fmt_num(v: f64) -> str {
+    clearnc_core.post_mill3.fmt_num(v)
+}
+
+priv fn fmt_signed_3(v: f64) -> str {
+    let s = std.text.fmt_f64_fixed_ties_even(v, 3)
+    if v >= 0.0 && !s.starts_with("+") {
+        "+${s}"
+    } else {
+        s
+    }
+}
+
+priv fn pad2(n: u64) -> str {
+    clearnc_core.post_mill3.fmt_u64_pad2(n)
+}
+
+priv fn pad4(n: u64) -> str {
+    clearnc_core.post_mill3.fmt_u64_pad4(n)
+}
+
+priv fn comment(text: str) -> str {
+    let clean = clearnc_core.sanitize.sanitize_comment_body(text, .MazakEia)
+    if clean.is_empty() {
+        "CLEARNC"
+    } else {
+        clearnc_core.sanitize.truncate_comment_body(clean, 68)
+    }
+}
+
+priv fn ref_comment(text: str) -> str {
+    let clean = clearnc_core.sanitize.sanitize_comment_body(text, .MazakEia)
+    if clean.is_empty() {
+        "CLEARNC"
+    } else {
+        clearnc_core.sanitize.truncate_comment_body(clean, 70)
+    }
+}
+
+priv fn meta_str(mv: clearnc_core.ir.Move, key: str) -> Option<str> {
+    if mv.meta.extra_str.get_view(key) is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    .None
+}
+
+priv fn meta_str_or(mv: clearnc_core.ir.Move, key: str, default: str) -> str {
+    match meta_str(mv, key) {
+        .Some(s) => s,
+        .None => default.clone(),
+    }
+}
+
+priv fn meta_num(mv: clearnc_core.ir.Move, key: str) -> Option<f64> {
+    if mv.meta.extra_num.get_view(key) is .Some(v) {
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn meta_num_or(mv: clearnc_core.ir.Move, key: str, default: f64) -> f64 {
+    meta_num(mv, key) ?? default
+}
+
+priv fn meta_bool_or(mv: clearnc_core.ir.Move, key: str, default: bool) -> bool {
+    if mv.meta.extra_bool.get_view(key) is .Some(b) {
+        return b.to_owned()
+    }
+    default
+}
+
+priv fn parse_csv_f64(csv: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    if csv.trim().is_empty() { return out }
+    let parts = csv.split(",")
+    for p in parts {
+        let t = p.trim()
+        if t.is_empty() { continue }
+        let parsed = try { std.num.parse_f64(t)? } catch { std.Malformed { .. } => -999999.0 }
+        if parsed > -999998.0 {
+            out.push(parsed)
+        }
+    }
+    out
+}
+
+priv fn opt_f64_or(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a {
+        .Some(v) => .Some(v),
+        .None => b,
+    }
+}
+
+priv fn build_pocket_map(
+    plan: clearnc_core.ir.MotionPlan,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+) -> Map<str, u64> {
+    let slot_map = plan.resolve_tool_slot_map(tooling_map)
+    let out: Map<str, u64> = Map.new()
+    for tname in plan.tools_declared {
+        if slot_map.get_view(tname) is .Some(slot) {
+            out.insert(tname.clone(), slot.tool_number)
+        }
+    }
+    for tname in plan.tools_used {
+        if !out.contains(tname) {
+            if slot_map.get_view(tname) is .Some(slot) {
+                out.insert(tname.clone(), slot.tool_number)
+            }
+        }
+    }
+    out
+}
+
+priv fn pocket_of(pocket_map: Map<str, u64>, tname: str) -> u64 {
+    if pocket_map.get_view(tname) is .Some(pk) {
+        return pk.to_owned()
+    }
+    1
+}
+
+@derive(Copy, Eq, Default, Show)
+priv enum MtTurnFeedMode {
+    @std.Default(default)
+    PerRev,
+    PerMin,
+}
+
+@derive(Default, Eq, Show)
+priv struct MtModalState {
+    g_mode: Option<u8> = .None,
+    x: Option<str> = .None,
+    y: Option<str> = .None,
+    z: Option<str> = .None,
+    f: Option<str> = .None,
+    turn_feed_mode: MtTurnFeedMode = .PerRev,
+}
+
+priv fn modal_reset(mut m: MtModalState) {
+    m.g_mode = .None
+    m.x = .None
+    m.y = .None
+    m.z = .None
+    m.f = .None
+}
+
+priv fn modal_ensure_turn_feed_mode(
+    mut m: MtModalState,
+    mut lines: Vec<str>,
+    desired: Option<str>,
+    per_min_code: str,
+    per_rev_code: str,
+) {
+    let target = match desired {
+        .Some("mm_min") => MtTurnFeedMode.PerMin,
+        .Some("mm_rev") => MtTurnFeedMode.PerRev,
+        _ => return,
+    }
+    if m.turn_feed_mode != target {
+        lines.push(match target {
+            .PerMin => per_min_code.clone(),
+            .PerRev => per_rev_code.clone(),
+        })
+        m.turn_feed_mode = target
+        m.f = .None
+    }
+}
+
+priv fn modal_restore_turn_per_rev(
+    mut m: MtModalState,
+    mut lines: Vec<str>,
+    per_rev_code: str,
+) {
+    if m.turn_feed_mode != .PerRev {
+        lines.push(per_rev_code.clone())
+        m.turn_feed_mode = .PerRev
+        m.f = .None
+    }
+}
+
+priv fn fmt_prove_banner_line(is_siemens: bool) -> str {
+    let banner = "=== FIRST-ARTICLE PROVING MODE: M01 ACTIVE, CHECK DTG BEFORE Z APPROACH ==="
+    if is_siemens { "; ${banner}" } else { "(${banner})" }
+}
+
+priv fn fmt_prove_z_check_comment(is_siemens: bool, z_target_mm: f64) -> str {
+    let msg = "PROVE CHECK: Z-APPROACH TO Z${fmt_signed_3(z_target_mm)} - VERIFY DTG & RAPID OVERRIDE 25%"
+    if is_siemens { "; ${msg}" } else { "(${msg})" }
+}
+
+priv fn fmt_mt_comment(is_siemens: bool, body: str) -> str {
+    let clean = ref_comment(body)
+    if is_siemens { "; ${clean}" } else { "(${clean})" }
+}
+
+priv fn compute_setup_max_rpm(
+    setup: clearnc_core.ir.SetupMotion,
+    machine: clearnc_core.machines.MachineProfile,
+) -> i64 {
+    let raw_cap = machine.kinematics.max_spindle_rpm.to_i64()
+    let cap: i64 = if raw_cap > 1 { raw_cap } else { 1 }
+    let plan_max: i64 = 3000
+    for m in setup.moves {
+        if m.max_rpm is .Some(r) {
+            let ri = r.round().to_i64()
+            if ri > 0 {
+                plan_max = ri
+                break
+            }
+        }
+    }
+    std.num.clamp(plan_max, 1i64, cap)
+}
+
+priv fn next_step_has_tool_change_or_transfer(
+    moves: [clearnc_core.ir.Move],
+    idx: u64,
+) -> bool {
+    if idx >= moves.len() { return false }
+    let cur = moves[idx]
+    for j in (idx + 1)..moves.len() {
+        let m = moves[j]
+        if m.step_index != cur.step_index || m.step_title != cur.step_title {
+            break
+        }
+        if m.kind == "tool_change" || m.kind == "part_transfer" {
+            return true
+        }
+        if m.kind == "coolant" || m.kind == "rapid" {
+            continue
+        }
+        if m.kind == "spindle" && m.spindle_dir == .Some("stop") {
+            continue
+        }
+        break
+    }
+    false
+}
+
+priv fn emit_millturn_referencing_summary(
+    mut lines: Vec<str>,
+    setup: clearnc_core.ir.SetupMotion,
+    pocket_map: Map<str, u64>,
+    dialect: clearnc_core.machines.ControllerDialect,
+) {
+    if setup.datum_comments.is_empty() { return }
+    let is_siemens = dialect == .Siemens840d
+    let is_okuma = dialect == .OkumaOsp
+    let wrapped_hdr = clearnc_core.sanitize.wrap_comment_lines("MILL-TURN REFERENCING CONTRACT", dialect)
+    Vec.append_move(mut lines, move wrapped_hdr)
+    for dc in setup.datum_comments {
+        let w = clearnc_core.sanitize.wrap_comment_lines("REF: ${dc}", dialect)
+        Vec.append_move(mut lines, move w)
+    }
+    let seen: Vec<str> = []
+    for mv in setup.moves {
+        if mv.kind != "tool_change" { continue }
+        let .Some(tn) = mv.tool_name else { continue }
+        let already = for s in seen { if s == tn { break true } } else { false }
+        if already { continue }
+        seen.push(tn.clone())
+        let pk = pocket_of(pocket_map, tn)
+        let tcode = if is_siemens {
+            "T${pk} D1"
+        } else if is_okuma {
+            "T${pad2(pk)}${pad2(pk)}${pad2(pk)}"
+        } else {
+            "T${pad2(pk)}${pad2(pk)}"
+        }
+        let parts: Vec<str> = []
+        if meta_str(mv, "mounting") is .Some(m) {
+            parts.push("MOUNT=${std.text.ascii_upper_str(m)}")
+        }
+        if meta_num(mv, "gauge_len_mm") is .Some(gl) {
+            parts.push("GAUGE=${std.text.fmt_f64_fixed(gl, 1)}MM")
+        }
+        if meta_num(mv, "sub_spindle_offset") is .Some(so_f) {
+            let so = so_f.round().to_u64()
+            if is_siemens { parts.push("SUB_OFF=D${so}") } else { parts.push("SUB_OFF=${pad2(so)}") }
+        }
+        if meta_str(mv, "ref_edge_label") is .Some(re) {
+            let bw = meta_num_or(mv, "blade_width_mm", 3.0)
+            parts.push("REF_EDGE=${re} W=${std.text.fmt_f64_fixed(bw, 2)}MM")
+        }
+        if meta_str(mv, "depth_ref") is .Some(dr) {
+            parts.push("DEPTH_REF=${std.text.ascii_upper_str(dr)}")
+        }
+        if mv.meta.comp_mode is .Some(cm) {
+            if cm == "controller" {
+                if meta_str(mv, "tnrc") is .Some(tnrc) {
+                    let tip = meta_num_or(mv, "eff_tip_direction", 3.0).round().to_i64()
+                    let nr = meta_num_or(mv, "nose_rad_mm", 0.0)
+                    parts.push("COMP=CTRL ${tnrc} R=${std.text.fmt_f64_fixed(nr, 2)} T=${tip}")
+                } else {
+                    parts.push("COMP=CONTROLLER")
+                }
+            } else {
+                parts.push("COMP=${std.text.ascii_upper_str(cm)}")
+            }
+        }
+        if parts.is_empty() {
+            let tt = mv.meta.tool_type ?? "TOOL"
+            parts.push(std.text.ascii_upper_str(tt))
+        }
+        let joined = std.text.join(parts, " / ")
+        let w = clearnc_core.sanitize.wrap_comment_lines("REF ${tcode} ${std.text.ascii_upper_str(tn)}: ${joined}", dialect)
+        Vec.append_move(mut lines, move w)
+    }
+}
+
+priv fn emit_millturn_safe_restart_header(
+    mut lines: Vec<str>,
+    mut n_block: u32,
+    step_index: u64,
+    step_title: str,
+    transition_tag: Option<str>,
+    tool_label: Option<str>,
+    in_mill_mode: bool,
+    active_spindle: str,
+    work_offset: str,
+    max_rpm: i64,
+    machine: clearnc_core.machines.MachineProfile,
+) {
+    let n = n_block
+    n_block += 100
+    let is_siemens = machine.dialect == .Siemens840d
+    let is_okuma = machine.dialect == .OkumaOsp
+
+    let step_lbl_raw = if step_index > 0 {
+        "STEP ${step_index} ${comment(step_title)}"
+    } else if !step_title.trim().is_empty() {
+        comment(step_title)
+    } else {
+        "RESUME"
+    }
+    let step_lbl = if step_lbl_raw.len() > 44 {
+        let s: view str = step_lbl_raw[0..44]
+        s.trim()
+    } else {
+        step_lbl_raw
+    }
+    let desc = "SAFE RESTART N${n} - ${step_lbl}"
+    if transition_tag is .Some(tag) {
+        desc.push(" - ${tag}")
+    }
+    if tool_label is .Some(tl) {
+        desc.push(" - TOOL ${tl}")
+    }
+    lines.push(fmt_mt_comment(is_siemens, desc))
+
+    let c_unclamp: Option<str> = match machine.options.c_axis_unclamp_mcode {
+        .Some(m) => .Some(m.clone()),
+        .None => machine.options.rotary_unclamp_mcode.clone(),
+    }
+
+    if is_siemens {
+        if in_mill_mode {
+            lines.push("N${n} G17 G40 G80 G90 G94")
+            lines.push("CYCLE800()")
+            lines.push("M05")
+            lines.push("SPOS=0")
+            lines.push("DIAMOF")
+        } else {
+            lines.push("N${n} G18 G40 G80 G97 G95 G90")
+            lines.push("CYCLE800()")
+            lines.push("M05")
+            lines.push(if active_spindle == "sub" { "SETMS(2)" } else { "SETMS(1)" })
+            lines.push("DIAMON")
+        }
+        lines.push(work_offset.clone())
+        lines.push("LIMS=${max_rpm}")
+        lines.push("SUPA G00 Z0. D0")
+        lines.push("M01")
+    } else if is_okuma {
+        if in_mill_mode {
+            lines.push("N${n} G17 G40 G80 G90 G94")
+            lines.push("G53")
+            lines.push("M12")
+            if c_unclamp is .Some(m) { lines.push(m) }
+            lines.push("M05")
+            lines.push("M110")
+        } else {
+            lines.push("N${n} G18 G40 G80 G97 G95 G90")
+            lines.push("G53")
+            lines.push("M12")
+            if c_unclamp is .Some(m) { lines.push(m) }
+            lines.push("M109")
+            lines.push("M05")
+        }
+        lines.push("G30 P1")
+        lines.push(if active_spindle == "sub" { "G141" } else { "G140" })
+        lines.push(work_offset.clone())
+        lines.push("G50 S${max_rpm}")
+        lines.push("M01")
+    } else {
+        if in_mill_mode {
+            lines.push("N${n} G17 G21 G40 G49 G69 G80 G90 G94")
+            lines.push("M205")
+            if c_unclamp is .Some(m) { lines.push(m) }
+            lines.push(if active_spindle == "sub" { "M305" } else { "M05" })
+            lines.push("M200")
+        } else {
+            lines.push("N${n} G18 G21 G40 G69 G80 G97 G99 G90")
+            lines.push("M205")
+            if c_unclamp is .Some(m) { lines.push(m) }
+            lines.push("M202")
+            lines.push(if active_spindle == "sub" { "M305" } else { "M05" })
+        }
+        lines.push(work_offset.clone())
+        lines.push("G50 S${max_rpm}")
+        lines.push("G91 G28 X0. Z0.")
+        lines.push("G90")
+        lines.push("M01")
+    }
+}
+
+priv fn take_pending_restart_tag(
+    mut pending_mode: Option<str>,
+    mut pending_handoff: bool,
+) -> Option<str> {
+    let pm = pending_mode.clone()
+    pending_mode = .None
+    match (pm, pending_handoff) {
+        (.Some(m), true) => {
+            pending_handoff = false
+            .Some(m)
+        }
+        (.Some(m), false) => .Some(m),
+        (.None, true) => {
+            pending_handoff = false
+            .Some("SUB-SPINDLE HANDOFF")
+        }
+        (.None, false) => .None,
+    }
+}
+
+priv fn is_restart_deferred_kind(kind: str) -> bool {
+    kind == "tool_change"
+        || kind == "part_transfer"
+        || kind == "coolant"
+        || kind == "rapid"
+        || kind == "work_plane_off"
+        || kind == "pause"
+        || kind == "operator_stop"
+        || kind == "optional_stop"
+        || kind == "setup_end"
+        || kind == "mode_mill"
+        || kind == "mode_turn"
+}
+
+priv fn is_comp_code(s: str) -> bool {
+    s == "G41" || s == "G42" || s == "G40"
+}
+
+priv fn parse_opt_f64_str(s_opt: Option<str>) -> Option<f64> {
+    let .Some(s) = s_opt else { return .None }
+    try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn push_unique_tool(mut tools: Vec<str>, tn: str) {
+    for cur in tools {
+        if cur == tn { return }
+    }
+    tools.push(tn.clone())
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+/// Post-processes a mill-turn `MotionPlan` for the named `controller` with default options.
+pub fn post_millturn(
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) fails { clearnc_core.machines.MachineError } {
+    post_millturn_with_options(
+        plan,
+        controller,
+        tooling_map,
+        program_number,
+        clearnc_core.ir.MillTurnPostOptions {},
+    )?
+}
+
+/// Post-processes a mill-turn `MotionPlan` for the named `controller` with explicit
+/// `MillTurnPostOptions` (`prove_mode`, `safe_restart`).
+pub fn post_millturn_with_options(
+    plan: clearnc_core.ir.MotionPlan,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+    opts: clearnc_core.ir.MillTurnPostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) fails { clearnc_core.machines.MachineError } {
+    let machine = resolve_millturn_machine(controller)?
+    post_millturn_for_machine_with_options(plan, machine, controller, tooling_map, program_number, opts)
+}
+
+/// Post-processes a mill-turn `MotionPlan` for an explicit `MachineProfile` with default options.
+pub fn post_millturn_for_machine(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    post_millturn_for_machine_with_options(
+        plan,
+        machine,
+        controller,
+        tooling_map,
+        program_number,
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+}
+
+/// Post-processes a mill-turn `MotionPlan` for an explicit `MachineProfile` and `MillTurnPostOptions`
+/// across Mazak INTEGREX EIA, Okuma MULTUS OSP, and Siemens SINUMERIK 840D dialects.
+pub fn post_millturn_for_machine_with_options(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    controller: str,
+    tooling_map: Option<Map<str, clearnc_core.ir.ToolSlot>>,
+    program_number: u32,
+    opts: clearnc_core.ir.MillTurnPostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    let pocket_map = build_pocket_map(plan, tooling_map)
+    if machine.dialect == .OkumaOsp {
+        return post_millturn_okuma_osp(plan, machine, controller, pocket_map, program_number, opts)
+    }
+    if machine.dialect == .Siemens840d {
+        return post_millturn_siemens_840d(plan, machine, controller, pocket_map, opts)
+    }
+    post_millturn_mazak_eia(plan, machine, controller, pocket_map, program_number, opts)
+}
+
+// ============================================================================
+// Mazak INTEGREX i-200ST / i-300S SmoothX (MazakEia) Emitter
+// ============================================================================
+
+priv fn post_millturn_mazak_eia(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    controller: str,
+    pocket_map: Map<str, u64>,
+    program_number: u32,
+    opts: clearnc_core.ir.MillTurnPostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode
+    let machine_max_rpm = std.num.max(machine.kinematics.max_spindle_rpm.to_i64(), 1i64)
+    let out_files: Map<str, str> = Map.new()
+    let entries: Vec<clearnc_core.ir.TraceEntry> = []
+
+    for setup in plan.setups {
+        let lines: Vec<str> = []
+        let prog_no = program_number.to_u64() + setup.index - 1
+        let wo = if setup.work_offset.is_empty() { "G54" } else { setup.work_offset.clone() }
+
+        lines.push("%")
+        lines.push("O${pad4(prog_no)} (${comment(plan.program_name)} - ${comment(setup.title)})")
+        lines.push("(CLEARNC MILL-TURN | CONTROLLER: ${comment(machine.header_label())} | MATERIAL: ${comment(plan.material)})")
+        if opts.prove_mode {
+            lines.push(fmt_prove_banner_line(false))
+        }
+        for hook in machine.hooks.program_header_lines {
+            lines.push(hook.clone())
+        }
+        lines.push("G21 G40 G80 G90")
+        lines.push("G69 (CANCEL TILTED WORK PLANE)")
+        lines.push(wo.clone())
+        emit_millturn_referencing_summary(mut lines, setup, pocket_map, machine.dialect)
+
+        let in_mill_mode = false
+        let twp_active = false
+        let canned_active = false
+        let active_pocket: u64 = 1
+        let h_active = false
+        let active_spindle = "main"
+        let active_sub_wo = "G55"
+        let needs_retract_after_transfer = false
+        let modal = MtModalState {}
+        let next_restart_n: u32 = 100
+        let has_active_tool = false
+        let cur_max_rpm = compute_setup_max_rpm(setup, machine)
+        let pending_mode_restart: Option<str> = .None
+        let pending_handoff_restart = false
+        let just_restarted_for_transfer = false
+        let need_prove_z_check = false
+
+        let has_cur_step = false
+        let cur_si: u64 = 0
+        let cur_st = ""
+        let cur_src_ln: u64 = 0
+        let cur_start_ln: u64 = 0
+        let cur_tools: Vec<str> = []
+
+        for mv_idx in 0..setup.moves.len() {
+            let mv = setup.moves[mv_idx]
+            if mv.op_kind != "setup_end" {
+                let same = has_cur_step && cur_si == mv.step_index && cur_st == mv.step_title
+                if !same {
+                    if has_cur_step {
+                        entries.push(clearnc_core.ir.TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: cur_si,
+                            step_title: cur_st.clone(),
+                            source_line: cur_src_ln,
+                            gcode_start_line: cur_start_ln,
+                            gcode_end_line: lines.len(),
+                            tools: cur_tools.clone(),
+                        })
+                    }
+                    lines.push("(STEP ${mv.step_index}: ${comment(mv.step_title)})")
+                    has_cur_step = true
+                    cur_si = mv.step_index
+                    cur_st = mv.step_title.clone()
+                    cur_src_ln = mv.source_line
+                    cur_start_ln = lines.len()
+                    cur_tools = []
+                }
+            }
+            if has_cur_step {
+                if mv.tool_name is .Some(tn) {
+                    push_unique_tool(mut cur_tools, tn)
+                }
+            }
+
+            if canned_active
+                && mv.kind != "cycle_drill"
+                && mv.kind != "cycle_peck"
+                && mv.kind != "cycle_tap"
+            {
+                lines.push("G80")
+                canned_active = false
+                modal_reset(mut modal)
+            }
+
+            if meta_str(mv, "auto_params_summary") is .Some(auto_note) {
+                let trimmed = if auto_note.starts_with("AUTO: ") {
+                    let s: view str = auto_note[6..]
+                    s.to_owned()
+                } else {
+                    auto_note
+                }
+                lines.push("(AUTO: ${comment(trimmed.replace("%", "PCT"))})")
+            }
+
+            if mv.max_rpm is .Some(mx) {
+                cur_max_rpm = std.num.clamp(mx.round().to_i64(), 1i64, machine_max_rpm)
+            }
+            if mv.kind != "tool_change"
+                && mv.kind != "part_transfer"
+                && mv.kind != "coolant"
+                && mv.kind != "rapid"
+                && mv.kind != "spindle"
+            {
+                just_restarted_for_transfer = false
+            }
+
+            if emit_safe_restart
+                && (pending_mode_restart.is_some() || pending_handoff_restart)
+                && !is_restart_deferred_kind(mv.kind)
+            {
+                let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                let tag = take_pending_restart_tag(mut pending_mode_restart, mut pending_handoff_restart)
+                emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, tag, .None, in_mill_mode, active_spindle, cur_wo, cur_max_rpm, machine)
+                h_active = false
+                modal_reset(mut modal)
+                if opts.prove_mode { need_prove_z_check = true }
+            }
+
+            match mv.kind {
+                "mode_turn" => {
+                    let was_mill = in_mill_mode
+                    if twp_active {
+                        lines.push("G69 (CANCEL TILTED WORK PLANE)")
+                        twp_active = false
+                    }
+                    if h_active {
+                        lines.push("G49")
+                        h_active = false
+                    }
+                    if in_mill_mode {
+                        lines.push("M205 (STOP LIVE MILLING SPINDLE)")
+                        lines.push("M212 (UNCLAMP C-AXIS BRAKE)")
+                    }
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    lines.push("M202 (MAZAK TURNING MODE)")
+                    lines.push("G18 G99")
+                    in_mill_mode = false
+                    just_restarted_for_transfer = false
+                    modal.turn_feed_mode = .PerRev
+                    modal_reset(mut modal)
+                    if emit_safe_restart && (was_mill || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false
+                            if was_mill { "SUB-SPINDLE HANDOFF | MILL -> TURN" } else { "SUB-SPINDLE HANDOFF" }
+                        } else {
+                            "MILL -> TURN"
+                        }
+                        if next_step_has_tool_change_or_transfer(setup.moves.view_of(), mv_idx) {
+                            pending_mode_restart = .Some(tag)
+                        } else {
+                            let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), .None, false, active_spindle, cur_wo, cur_max_rpm, machine)
+                            if opts.prove_mode { need_prove_z_check = true }
+                        }
+                    }
+                }
+                "mode_mill" => {
+                    if !in_mill_mode {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                    }
+                    let was_mill = in_mill_mode
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    let stop_turn = if active_spindle == "sub" { "M305" } else { "M05" }
+                    lines.push("${stop_turn} (STOP TURNING SPINDLE)")
+                    lines.push("M200 (MAZAK MILLING MODE / C-AXIS ENABLE)")
+                    lines.push("G17 G94")
+                    in_mill_mode = true
+                    h_active = false
+                    just_restarted_for_transfer = false
+                    modal_reset(mut modal)
+                    if emit_safe_restart && (!was_mill || has_active_tool || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false
+                            "SUB-SPINDLE HANDOFF | TURN -> MILL"
+                        } else {
+                            "TURN -> MILL"
+                        }
+                        if next_step_has_tool_change_or_transfer(setup.moves.view_of(), mv_idx) {
+                            pending_mode_restart = .Some(tag)
+                        } else {
+                            let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), .None, true, active_spindle, cur_wo, cur_max_rpm, machine)
+                            if opts.prove_mode { need_prove_z_check = true }
+                        }
+                    }
+                }
+                "tool_change" => {
+                    if !in_mill_mode {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                    }
+                    if twp_active {
+                        lines.push("G69")
+                        twp_active = false
+                    }
+                    let tn = mv.tool_name ?? "TOOL"
+                    let pk = pocket_of(pocket_map, tn)
+                    active_pocket = pk
+                    let sub_off_opt = meta_num(mv, "active_offset")
+                    if emit_safe_restart {
+                        if in_mill_mode && h_active {
+                            lines.push("G49")
+                            h_active = false
+                        }
+                        let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                        let tool_lbl = if in_mill_mode {
+                            "T${pad2(pk)} ${comment(tn)}"
+                        } else if sub_off_opt is .Some(so_f) {
+                            "T${pad2(pk)}${pad2(so_f.round().to_u64())} ${comment(tn)}"
+                        } else {
+                            "T${pad2(pk)}${pad2(pk)} ${comment(tn)}"
+                        }
+                        let tag = take_pending_restart_tag(mut pending_mode_restart, mut pending_handoff_restart)
+                        emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, tag, .Some(tool_lbl), in_mill_mode, active_spindle, cur_wo, cur_max_rpm, machine)
+                        needs_retract_after_transfer = false
+                        just_restarted_for_transfer = true
+                    }
+                    has_active_tool = true
+                    if opts.prove_mode { need_prove_z_check = true }
+                    if in_mill_mode {
+                        if h_active {
+                            lines.push("G49")
+                            h_active = false
+                        }
+                        if !emit_safe_restart {
+                            lines.push("G91 G28 X0. Z0.")
+                            lines.push("G90")
+                        }
+                        lines.push("T${pad2(pk)} M06 (${comment(tn)})")
+                        lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() })
+                    } else if sub_off_opt is .Some(so_f) {
+                        if needs_retract_after_transfer {
+                            lines.push("G91 G28 X0. Z0.")
+                            lines.push("G90")
+                            needs_retract_after_transfer = false
+                        }
+                        let so_u = so_f.round().to_u64()
+                        lines.push("T${pad2(pk)}${pad2(so_u)} (${comment(tn)} SUB-SPINDLE OFFSET)")
+                        if meta_num(mv, "b_axis_flip_deg") is .Some(b_deg) {
+                            lines.push("G00 B${fmt_num(b_deg)} (B-AXIS SUB-SPINDLE FLIP)")
+                        }
+                    } else {
+                        if needs_retract_after_transfer {
+                            lines.push("G91 G28 X0. Z0.")
+                            lines.push("G90")
+                            needs_retract_after_transfer = false
+                        }
+                        lines.push("T${pad2(pk)}${pad2(pk)} (${comment(tn)})")
+                    }
+                    modal_reset(mut modal)
+                }
+                "spindle" => {
+                    if mv.spindle_dir == .Some("stop") {
+                        if in_mill_mode {
+                            lines.push("M205")
+                        } else {
+                            lines.push(if active_spindle == "sub" { "M305" } else { "M05" })
+                        }
+                    } else if in_mill_mode {
+                        let rpm = (mv.spindle_rpm ?? 6000.0).round().to_i64()
+                        lines.push("M203 S${rpm} (LIVE TOOL SPINDLE)")
+                    } else {
+                        let is_ccw = mv.spindle_dir == .Some("ccw")
+                        let m_run = match (active_spindle == "sub", is_ccw) {
+                            (true, true) => "M304",
+                            (true, false) => "M303",
+                            (false, true) => "M04",
+                            (false, false) => "M03",
+                        }
+                        if mv.surface_speed_m_min is .Some(vc) {
+                            if mv.max_rpm is .Some(mx) {
+                                lines.push("G50 S${mx.round().to_i64()}")
+                            }
+                            lines.push("G96 S${vc.round().to_i64()} ${m_run}")
+                        } else if mv.spindle_rpm is .Some(rpm) {
+                            lines.push("G97 S${rpm.round().to_i64()} ${m_run}")
+                        }
+                    }
+                }
+                "coolant" => {
+                    let c = mv.coolant ?? "flood"
+                    lines.push(match c {
+                        "off" => "M09",
+                        "through_spindle" | "tsc" => "M51 (THROUGH-SPINDLE COOLANT)",
+                        _ => "M08",
+                    })
+                }
+                "work_plane_on" => {
+                    if !in_mill_mode {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                        let stop_turn = if active_spindle == "sub" { "M305" } else { "M05" }
+                        lines.push("${stop_turn} (STOP TURNING SPINDLE)")
+                        lines.push("M200 (MAZAK MILLING MODE / C-AXIS ENABLE)")
+                        lines.push("G17 G94")
+                        in_mill_mode = true
+                        h_active = false
+                    }
+                    let wname = meta_str_or(mv, "name", "PLANE")
+                    let ox = meta_num_or(mv, "origin_x", 0.0)
+                    let oy = meta_num_or(mv, "origin_y", 0.0)
+                    let oz = meta_num_or(mv, "origin_z", 0.0)
+                    let b = meta_num_or(mv, "tilt_b_deg", 0.0)
+                    let c = meta_num_or(mv, "rotate_c_deg", 0.0)
+                    lines.push("G91 G28 X0. Z0.")
+                    lines.push("G90")
+                    lines.push("M212 (UNCLAMP C-AXIS BRAKE)")
+                    lines.push("(INTEGREX WORK PLANE: ${comment(wname)} B=${fmt_num(b)} C=${fmt_num(c)})")
+                    let (ei, ej, ek) = clearnc_core.compiler_millturn.g68_2_euler_zxz(0.0, b, c)
+                    lines.push("G68.2 X${fmt_num(ox)} Y${fmt_num(oy)} Z${fmt_num(oz)} I${fmt_num(ei)} J${fmt_num(ej)} K${fmt_num(ek)}")
+                    lines.push("G53.1 (ALIGN B-AXIS HEAD TO WORK PLANE)")
+                    lines.push("M210 (CLAMP C-AXIS BRAKE)")
+                    twp_active = true
+                    modal_reset(mut modal)
+                }
+                "work_plane_off" => {
+                    if twp_active {
+                        lines.push("G91 G28 X0. Z0.")
+                        lines.push("G90")
+                        lines.push("M212 (UNCLAMP C-AXIS BRAKE)")
+                        lines.push("G69 (CANCEL TILTED WORK PLANE)")
+                        lines.push("G00 B0. C0.")
+                        twp_active = false
+                        modal_reset(mut modal)
+                    }
+                }
+                "part_transfer" => {
+                    let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
+                    let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
+                    let at_z = meta_num_or(mv, "at_z_mm", -80.0)
+                    let start_dia = meta_num_or(mv, "start_dia_mm", 54.0)
+                    let feed = mv.feed ?? 0.08
+                    let max_r = (mv.max_rpm ?? 3000.0).round().to_i64()
+                    let vc = (mv.surface_speed_m_min ?? 110.0).round().to_i64()
+                    let cool = mv.coolant ?? "flood"
+                    let sub_wo = meta_str_or(mv, "sub_work_offset", "G55")
+                    let c_phase_explicit = meta_bool_or(mv, "c_phase_sync_explicit", false)
+                    let c_phase_on = meta_bool_or(mv, "c_phase_sync", false)
+                    let seat_mode = meta_str_or(mv, "seat_mode", "grip_len")
+
+                    if emit_safe_restart {
+                        if !just_restarted_for_transfer {
+                            let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                            let tag = pending_mode_restart ?? "SUB-SPINDLE HANDOFF"
+                            pending_mode_restart = .None
+                            let tl: Option<str> = match mv.tool_name {
+                                .Some(t) => .Some(comment(t)),
+                                .None => .None,
+                            }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), tl, false, active_spindle, cur_wo, cur_max_rpm, machine)
+                        } else if opts.prove_mode {
+                            lines.push("M01 (OPTIONAL STOP - SUB-SPINDLE HANDOFF)")
+                        }
+                    }
+                    just_restarted_for_transfer = false
+
+                    lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 TO OP 2)")
+                    lines.push("M307 (SUB-SPINDLE CHUCK OPEN)")
+                    lines.push("G97 S${sync_rpm} M03")
+                    if !c_phase_explicit {
+                        lines.push("M511 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)")
+                    } else if c_phase_on {
+                        lines.push("M511 (SYNCHRONIZE MAIN AND SUB-SPINDLE SPEED)")
+                        lines.push("M513 (LOCK C1-C2 PHASE SYNC)")
+                    } else {
+                        lines.push("M511 (SPEED SYNC ONLY - C-PHASE SYNC SKIPPED)")
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        let pre_w = (sub_grip - 2.0).max(0.0)
+                        lines.push("G00 W${fmt_num(-pre_w)} (PRE-POSITION FOR SHOULDER SEAT)")
+                        lines.push("G31 W${fmt_num(-sub_grip)} F200. (TORQUE-SKIP SHOULDER SEAT ADVANCE)")
+                    } else {
+                        lines.push("G00 W${fmt_num(-sub_grip)} (SUB-SPINDLE APPROACH TO GRIP)")
+                    }
+                    lines.push("M306 (SUB-SPINDLE CHUCK CLAMP)")
+                    lines.push("G50 S${max_r}")
+                    lines.push("G96 S${vc} M03")
+                    lines.push(if cool == "through_spindle" { "M51" } else { "M08" })
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, at_z))
+                        need_prove_z_check = false
+                    }
+                    lines.push("G00 X${fmt_num(start_dia)} Z${fmt_num(at_z)}")
+                    modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G98", "G99")
+                    lines.push("G01 X0. F${fmt_num(feed)} (SYNCHRONIZED PART-OFF)")
+                    modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                    lines.push("G00 X${fmt_num(start_dia)}")
+                    lines.push("M09")
+                    lines.push("M510 (CANCEL SPINDLE SYNC)")
+                    lines.push("M207 (MAIN CHUCK UNCLAMP)")
+                    lines.push("G28 W0. (RETRACT SUB-SPINDLE TO HOME)")
+                    lines.push("${sub_wo} (SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET)")
+                    active_spindle = "sub"
+                    active_sub_wo = sub_wo
+                    needs_retract_after_transfer = true
+                    pending_handoff_restart = true
+                    modal_reset(mut modal)
+                }
+                "pause" | "operator_stop" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G99") }
+                    let reason = mv.meta.reason ?? "OPERATOR ACTION"
+                    lines.push("M00 (${ref_comment(reason)})")
+                    modal_reset(mut modal)
+                }
+                "optional_stop" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G99") }
+                    let reason = mv.meta.reason ?? "OPERATOR CHECK"
+                    lines.push("M01 (${ref_comment(reason)})")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_z" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G99") }
+                    let ez = opt_f64_or(meta_num(mv, "expected_z_mm"), mv.z) ?? 0.0
+                    let tol = meta_num_or(mv, "tol_mm", 0.5)
+                    let loc_wo = meta_str_or(mv, "work_offset", wo)
+                    let wo_num = mv.meta.work_offset_num ?? 54
+                    lines.push("G65 P9832 (PROBE ON)")
+                    lines.push("G65 P9811 Z${fmt_num(ez)} H${fmt_num(tol)} S${wo_num} (PROBE Z SURFACE -> ${loc_wo})")
+                    lines.push("G65 P9833 (PROBE OFF)")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_c" => {
+                    let az = opt_f64_or(meta_num(mv, "at_z_mm"), mv.z) ?? -20.0
+                    let ec = opt_f64_or(meta_num(mv, "expected_c_deg"), mv.c) ?? 0.0
+                    let tol = meta_num_or(mv, "tol_deg", 1.0)
+                    let feat = meta_str_or(mv, "feature", "flat")
+                    let loc_wo = meta_str_or(mv, "work_offset", wo)
+                    let wo_num = mv.meta.work_offset_num ?? 54
+                    lines.push("G65 P9832 (PROBE ON)")
+                    lines.push("G65 P9822 Z${fmt_num(az)} C${fmt_num(ec)} H${fmt_num(tol)} S${wo_num} (PROBE C-AXIS ${ref_comment(feat)} -> ${loc_wo})")
+                    lines.push("G65 P9833 (PROBE OFF)")
+                    modal_reset(mut modal)
+                }
+                "check_tool" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G99") }
+                    let tn = meta_str(mv, "tool_name") ?? (mv.tool_name.clone() ?? "TOOL")
+                    let mode = mv.meta.mode ?? "breakage"
+                    let tol = meta_num_or(mv, "tol_mm", 0.1)
+                    let st = pocket_of(pocket_map, tn)
+                    lines.push("G65 P9858 T${st} H${fmt_num(tol)} (${ref_comment("TOOL SETTER CHECK: ${tn} MODE=${mode} TOL=${std.text.fmt_f64_fixed(tol, 3)}MM")})")
+                    modal_reset(mut modal)
+                }
+                "rapid" => {
+                    needs_retract_after_transfer = false
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        if !h_active {
+                            if pz is .Some(z) {
+                                let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                                let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                                let fz = fmt_num(z)
+                                let w: Vec<str> = ["G00"]
+                                if fx is .Some(s) { w.push("X${s}") }
+                                if fy is .Some(s) { w.push("Y${s}") }
+                                if w.len() > 1 {
+                                    lines.push(std.text.join(w, " "))
+                                    lines.push("G43 H${pad2(active_pocket)} Z${fz}")
+                                } else {
+                                    lines.push("G00 G43 H${pad2(active_pocket)} Z${fz}")
+                                }
+                                modal.g_mode = .Some(0)
+                                if fx is .Some(s) { modal.x = .Some(s) }
+                                if fy is .Some(s) { modal.y = .Some(s) }
+                                modal.z = .Some(fz)
+                                h_active = true
+                                continue
+                            }
+                        }
+                        let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if pz is .Some(z_val) {
+                                    if parse_opt_f64_str(modal.z.clone()) is .Some(pz_prev) && z_val < pz_prev - 1e-4 {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val))
+                                        need_prove_z_check = false
+                                    }
+                                }
+                            }
+                            let w: Vec<str> = []
+                            if modal.g_mode != .Some(0) {
+                                w.push("G00")
+                                modal.g_mode = .Some(0)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fy is .Some(s) { modal.y = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    } else {
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check && has_active_tool {
+                                if mv.z is .Some(z_val) {
+                                    lines.push(fmt_prove_z_check_comment(false, z_val))
+                                    need_prove_z_check = false
+                                }
+                            }
+                            let w: Vec<str> = []
+                            if modal.g_mode != .Some(0) {
+                                w.push("G00")
+                                modal.g_mode = .Some(0)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    }
+                }
+                "linear" => {
+                    just_restarted_for_transfer = false
+                    if in_mill_mode {
+                        let crc: Option<str> = match mv.meta.crc {
+                            .Some(c) if is_comp_code(c) => .Some(c.clone()),
+                            _ => .None,
+                        }
+                        let pz_val = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        let px_val = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py_val = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let fx: Option<str> = match px_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if crc.is_some() || !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if pz_val is .Some(z_val) {
+                                    let emit_chk = match parse_opt_f64_str(modal.z.clone()) {
+                                        .Some(pz_prev) => z_val < pz_prev - 1e-4,
+                                        .None => true,
+                                    }
+                                    if emit_chk {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val))
+                                        need_prove_z_check = false
+                                    }
+                                }
+                            }
+                            let w: Vec<str> = []
+                            if crc is .Some(code) {
+                                w.push(code.clone())
+                                if code == "G41" || code == "G42" {
+                                    w.push("D${pad2(active_pocket)}")
+                                }
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            } else if modal.g_mode != .Some(1) {
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if mv.feed is .Some(f) {
+                                let fs = fmt_num(f)
+                                if modal.f != .Some(fs.clone()) {
+                                    w.push("F${fs}")
+                                    modal.f = .Some(fs)
+                                }
+                            }
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fy is .Some(s) { modal.y = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    } else {
+                        modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G98", "G99")
+                        let tnrc: Option<str> = match meta_str(mv, "tnrc") {
+                            .Some(c) if is_comp_code(c) => .Some(c),
+                            _ => .None,
+                        }
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if tnrc.is_some() || !axis_words.is_empty() {
+                            let w: Vec<str> = []
+                            if tnrc is .Some(code) {
+                                w.push(code)
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            } else if modal.g_mode != .Some(1) {
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if mv.feed is .Some(f) {
+                                let fs = fmt_num(f)
+                                if modal.f != .Some(fs.clone()) {
+                                    w.push("F${fs}")
+                                    modal.f = .Some(fs)
+                                }
+                            }
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    }
+                }
+                "arc_cw" | "arc_ccw" => {
+                    if !in_mill_mode {
+                        modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G98", "G99")
+                    }
+                    let code_num: u8 = if mv.kind == "arc_cw" { 2 } else { 3 }
+                    let g = if code_num == 2 { "G02" } else { "G03" }
+                    let w: Vec<str> = [g]
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        let ii = opt_f64_or(meta_num(mv, "local_i"), mv.i)
+                        let jj = opt_f64_or(meta_num(mv, "local_j"), mv.j)
+                        let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let xc = match fx { .Some(s) => modal.x != .Some(s.clone()), .None => false }
+                        let yc = match fy { .Some(s) => modal.y != .Some(s.clone()), .None => false }
+                        let zc = match fz { .Some(s) => modal.z != .Some(s.clone()), .None => false }
+                        let force_xy = !xc && !yc && !zc
+                        if fx is .Some(s) { if xc || force_xy { w.push("X${s}") }; modal.x = .Some(s) }
+                        if fy is .Some(s) { if yc || force_xy { w.push("Y${s}") }; modal.y = .Some(s) }
+                        if fz is .Some(s) { if zc { w.push("Z${s}") }; modal.z = .Some(s) }
+                        if ii is .Some(i) { w.push("I${fmt_num(i)}") }
+                        if jj is .Some(j) { w.push("J${fmt_num(j)}") }
+                    } else {
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let xc = match fx { .Some(s) => modal.x != .Some(s.clone()), .None => false }
+                        let zc = match fz { .Some(s) => modal.z != .Some(s.clone()), .None => false }
+                        let force_xz = !xc && !zc
+                        if fx is .Some(s) { if xc || force_xz { w.push("X${s}") }; modal.x = .Some(s) }
+                        if fz is .Some(s) { if zc || force_xz { w.push("Z${s}") }; modal.z = .Some(s) }
+                        if mv.r is .Some(r) { w.push("R${fmt_num(r)}") }
+                    }
+                    if mv.feed is .Some(f) {
+                        let fs = fmt_num(f)
+                        if modal.f != .Some(fs.clone()) {
+                            w.push("F${fs}")
+                            modal.f = .Some(fs)
+                        }
+                    }
+                    modal.g_mode = .Some(code_num)
+                    lines.push(std.text.join(w, " "))
+                }
+                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    just_restarted_for_transfer = false
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x) ?? 0.0
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y) ?? 0.0
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z) ?? -10.0
+                        let r_pl = mv.meta.r_plane_mm ?? 2.0
+                        if !h_active {
+                            lines.push("G00 X${fmt_num(px)} Y${fmt_num(py)}")
+                            lines.push("G43 H${pad2(active_pocket)} Z${fmt_num(r_pl + 10.0)}")
+                            h_active = true
+                        }
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, r_pl))
+                            need_prove_z_check = false
+                        }
+                        let feed = mv.feed ?? 300.0
+                        if mv.kind == "cycle_drill" {
+                            lines.push("G99 G81 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} F${fmt_num(feed)}")
+                        } else if mv.kind == "cycle_peck" {
+                            let q = mv.meta.peck_mm ?? 3.0
+                            lines.push("G99 G83 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} Q${fmt_num(q)} F${fmt_num(feed)}")
+                        } else {
+                            let rpm = (mv.spindle_rpm ?? 600.0).round().to_i64()
+                            lines.push("M29 S${rpm}")
+                            lines.push("G99 G84 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} F${fmt_num(feed)}")
+                        }
+                        canned_active = true
+                        modal_reset(mut modal)
+                    } else {
+                        let z_target = mv.z ?? -15.0
+                        let peck = mv.meta.peck_mm ?? 0.0
+                        let retract = mv.meta.retract_z_mm ?? 2.0
+                        let fword = match mv.feed { .Some(f) => " F${fmt_num(f)}", .None => "" }
+                        if opts.prove_mode && need_prove_z_check {
+                            lines.push(fmt_prove_z_check_comment(false, z_target))
+                            need_prove_z_check = false
+                        }
+                        if mv.kind == "cycle_tap" {
+                            modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                            if mv.spindle_rpm is .Some(rpm) && rpm > 0.0 {
+                                lines.push("M29 S${rpm.round().to_i64()}")
+                            }
+                            lines.push("G84 Z${fmt_num(z_target)}${fword}")
+                            lines.push("G80")
+                        } else if peck > 0.0 {
+                            modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G98", "G99")
+                            lines.push("G74 R1.")
+                            lines.push("G74 Z${fmt_num(z_target)} Q${(peck * 1000.0).round().to_i64()}${fword}")
+                        } else {
+                            modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G98", "G99")
+                            lines.push("G01 Z${fmt_num(z_target)}${fword}")
+                            lines.push("G00 Z${fmt_num(retract)}")
+                        }
+                        modal_reset(mut modal)
+                    }
+                }
+                "cycle_thread" => {
+                    just_restarted_for_transfer = false
+                    modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+                    let major = meta_num_or(mv, "major_dia_mm", 24.0)
+                    let minor = meta_num_or(mv, "minor_dia_mm", major - 1.84)
+                    let side = meta_str_or(mv, "side", "od")
+                    let pitch = mv.meta.pitch_mm ?? 1.5
+                    let z_start = meta_num_or(mv, "z_start_mm", 2.0)
+                    let z_end = meta_num_or(mv, "z_end_mm", -20.0)
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, z_start))
+                        need_prove_z_check = false
+                    }
+                    let depths = parse_csv_f64(meta_str_or(mv, "pass_depths_csv", ""))
+                    let z_starts = parse_csv_f64(meta_str_or(mv, "pass_z_starts_csv", ""))
+                    let cur_tz = z_start
+                    for idx in 0..depths.len() {
+                        let dv = depths[idx]
+                        if idx < z_starts.len() {
+                            let zp = z_starts[idx]
+                            if (zp - cur_tz).abs() > 1e-4 {
+                                lines.push("G00 Z${fmt_num(zp)}")
+                                cur_tz = zp
+                            }
+                        }
+                        let pass_dia = if side == "id" { minor + 2.0 * dv } else { major - 2.0 * dv }
+                        lines.push("G92 X${fmt_num(pass_dia)} Z${fmt_num(z_end)} F${fmt_num(pitch)}")
+                    }
+                    modal_reset(mut modal)
+                }
+                _ => {}
+            }
+        }
+
+        if canned_active { lines.push("G80") }
+        if twp_active { lines.push("G69 (CANCEL TILTED WORK PLANE)") }
+        if h_active { lines.push("G49") }
+
+        if has_cur_step {
+            entries.push(clearnc_core.ir.TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: cur_si,
+                step_title: cur_st,
+                source_line: cur_src_ln,
+                gcode_start_line: cur_start_ln,
+                gcode_end_line: lines.len(),
+                tools: cur_tools,
+            })
+        }
+
+        if !in_mill_mode {
+            modal_restore_turn_per_rev(mut modal, mut lines, "G99")
+        }
+        lines.push("M09")
+        lines.push("M05")
+        lines.push("M205")
+        lines.push("M305")
+        if in_mill_mode {
+            lines.push("M212 (UNCLAMP C-AXIS BRAKE)")
+            lines.push("M202 (MAZAK TURNING MODE)")
+        }
+        lines.push("G91 G28 X0. Z0.")
+        lines.push("G90")
+        lines.push("M30")
+        lines.push("%")
+
+        clearnc_core.sanitize.sanitize_lines_in_place(mut lines, .MazakEia)
+        let body = std.text.join(lines, "\n")
+        out_files.insert("setup_${setup.index}", "${body}\n")
+    }
+
+    (
+        out_files,
+        clearnc_core.ir.SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.clone(),
+            entries,
+        },
+    )
+}
+
+// ============================================================================
+// Okuma MULTUS U3000 (OkumaOsp) Emitter
+// ============================================================================
+
+priv fn okuma_prog_filename(name: str, setup_idx: u64) -> str {
+    let up = std.text.ascii_upper_str(name)
+    let buf = std.bytes.Bytes.with_capacity(16)
+    for i in 0..up.len() {
+        let b = up.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+            if buf.len() >= 12 { break }
+        }
+    }
+    let stem = if buf.is_empty() { "CLEARNC" } else { buf.to_str() ?? "CLEARNC" }
+    let dollar = "$"
+    "${dollar}${stem}S${setup_idx}.MIN%"
+}
+
+priv fn okuma_wcs_h(wo: str) -> u32 {
+    let up = std.text.ascii_upper_str(wo.trim())
+    if up.starts_with("G15") {
+        let toks = up.split(" ")
+        for t in toks {
+            if t.starts_with("H") && t.len() > 1 {
+                let ns: view str = t[1..]
+                let n = try { std.num.parse_u64(ns)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+                if n > 0 { return n.to_u32() }
+            }
+        }
+    }
+    match up {
+        "G54" => 1,
+        "G55" => 2,
+        "G56" => 3,
+        "G57" => 4,
+        "G58" => 5,
+        "G59" => 6,
+        _ => 1,
+    }
+}
+
+priv fn post_millturn_okuma_osp(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    controller: str,
+    pocket_map: Map<str, u64>,
+    program_number: u32,
+    opts: clearnc_core.ir.MillTurnPostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode
+    let machine_max_rpm = std.num.max(machine.kinematics.max_spindle_rpm.to_i64(), 1i64)
+    let out_files: Map<str, str> = Map.new()
+    let entries: Vec<clearnc_core.ir.TraceEntry> = []
+
+    for setup in plan.setups {
+        let lines: Vec<str> = []
+        let prog_no = program_number.to_u64() + setup.index - 1
+        let wo_h = okuma_wcs_h(setup.work_offset)
+
+        lines.push(okuma_prog_filename(plan.program_name, setup.index))
+        lines.push("O${pad4(prog_no)} (${comment(plan.program_name)} - ${comment(setup.title)})")
+        lines.push("(CLEARNC MILL-TURN | CONTROLLER: ${comment(machine.header_label())} | MATERIAL: ${comment(plan.material)})")
+        if opts.prove_mode {
+            lines.push(fmt_prove_banner_line(false))
+        }
+        for hook in machine.hooks.program_header_lines {
+            lines.push(hook.clone())
+        }
+        lines.push("G140 (MAIN SPINDLE MODE)")
+        lines.push("G18 G40 G80 G90 G95")
+        lines.push("G15 H${wo_h} (OKUMA WORK COORDINATE SYSTEM ${wo_h})")
+        lines.push("G130 (ENSURE SUPER-NURBS OFF)")
+        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+        emit_millturn_referencing_summary(mut lines, setup, pocket_map, machine.dialect)
+
+        let in_mill_mode = false
+        let twp_active = false
+        let c_axis_engaged = false
+        let c_axis_clamped = false
+        let canned_active = false
+        let active_pocket: u64 = 1
+        let h_active = false
+        let g71_ret_plane: Option<f64> = .None
+        let active_spindle = "main"
+        let active_spindle_g: i32 = 140
+        let active_sub_h: u32 = 2
+        let modal = MtModalState {}
+        let next_restart_n: u32 = 100
+        let has_active_tool = false
+        let cur_max_rpm = compute_setup_max_rpm(setup, machine)
+        let pending_mode_restart: Option<str> = .None
+        let pending_handoff_restart = false
+        let just_restarted_for_transfer = false
+        let need_prove_z_check = false
+
+        let has_cur_step = false
+        let cur_si: u64 = 0
+        let cur_st = ""
+        let cur_src_ln: u64 = 0
+        let cur_start_ln: u64 = 0
+        let cur_tools: Vec<str> = []
+
+        for mv_idx in 0..setup.moves.len() {
+            let mv = setup.moves[mv_idx]
+            if mv.op_kind != "setup_end" {
+                let same = has_cur_step && cur_si == mv.step_index && cur_st == mv.step_title
+                if !same {
+                    if has_cur_step {
+                        entries.push(clearnc_core.ir.TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: cur_si,
+                            step_title: cur_st.clone(),
+                            source_line: cur_src_ln,
+                            gcode_start_line: cur_start_ln,
+                            gcode_end_line: lines.len(),
+                            tools: cur_tools.clone(),
+                        })
+                    }
+                    lines.push("(STEP ${mv.step_index}: ${comment(mv.step_title)})")
+                    has_cur_step = true
+                    cur_si = mv.step_index
+                    cur_st = mv.step_title.clone()
+                    cur_src_ln = mv.source_line
+                    cur_start_ln = lines.len()
+                    cur_tools = []
+                }
+            }
+            if has_cur_step {
+                if mv.tool_name is .Some(tn) {
+                    push_unique_tool(mut cur_tools, tn)
+                }
+            }
+
+            if canned_active
+                && mv.kind != "cycle_drill"
+                && mv.kind != "cycle_peck"
+                && mv.kind != "cycle_tap"
+            {
+                lines.push("G80")
+                canned_active = false
+                modal_reset(mut modal)
+            }
+
+            if mv.max_rpm is .Some(mx) {
+                cur_max_rpm = std.num.clamp(mx.round().to_i64(), 1i64, machine_max_rpm)
+            }
+            if mv.kind != "tool_change"
+                && mv.kind != "part_transfer"
+                && mv.kind != "coolant"
+                && mv.kind != "rapid"
+                && mv.kind != "spindle"
+            {
+                just_restarted_for_transfer = false
+            }
+
+            if emit_safe_restart
+                && (pending_mode_restart.is_some() || pending_handoff_restart)
+                && !is_restart_deferred_kind(mv.kind)
+            {
+                let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                let cur_wo = "G15 H${h_wcs}"
+                let tag = take_pending_restart_tag(mut pending_mode_restart, mut pending_handoff_restart)
+                emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, tag, .None, in_mill_mode, active_spindle, cur_wo, cur_max_rpm, machine)
+                h_active = false
+                c_axis_clamped = false
+                c_axis_engaged = in_mill_mode
+                g71_ret_plane = .None
+                modal_reset(mut modal)
+                if opts.prove_mode { need_prove_z_check = true }
+            }
+
+            match mv.kind {
+                "mode_turn" => {
+                    let was_mill = in_mill_mode
+                    if twp_active {
+                        lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+                        twp_active = false
+                    }
+                    if h_active {
+                        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                        h_active = false
+                    }
+                    if in_mill_mode {
+                        lines.push("M12 (STOP LIVE MILLING SPINDLE)")
+                        if c_axis_clamped {
+                            lines.push("M146 (UNCLAMP C-AXIS BRAKE)")
+                            c_axis_clamped = false
+                        }
+                        if c_axis_engaged {
+                            lines.push("M109 (CANCEL C-AXIS MILLING MODE)")
+                            c_axis_engaged = false
+                        }
+                    }
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    let desired_g: i32 = if active_spindle == "sub" { 141 } else { 140 }
+                    if active_spindle_g != desired_g {
+                        lines.push("G40")
+                        lines.push("G30 P1 (SAFE RETRACT BEFORE SPINDLE SWITCH)")
+                        lines.push(if desired_g == 141 { "G141 (SUB-SPINDLE MODE)" } else { "G140 (MAIN SPINDLE MODE)" })
+                        active_spindle_g = desired_g
+                    }
+                    lines.push("G18 G95 (OKUMA TURNING MODE)")
+                    in_mill_mode = false
+                    g71_ret_plane = .None
+                    modal.turn_feed_mode = .PerRev
+                    modal_reset(mut modal)
+                    if emit_safe_restart && (was_mill || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false
+                            if was_mill { "SUB-SPINDLE HANDOFF | MILL -> TURN" } else { "SUB-SPINDLE HANDOFF" }
+                        } else {
+                            "MILL -> TURN"
+                        }
+                        if next_step_has_tool_change_or_transfer(setup.moves.view_of(), mv_idx) {
+                            pending_mode_restart = .Some(tag)
+                        } else {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), .None, false, active_spindle, "G15 H${h_wcs}", cur_max_rpm, machine)
+                            if opts.prove_mode { need_prove_z_check = true }
+                        }
+                    }
+                }
+                "mode_mill" => {
+                    if !in_mill_mode {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                    }
+                    let was_mill = in_mill_mode
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    lines.push("M05 (STOP TURNING SPINDLE)")
+                    lines.push("M110 (ENGAGE C-AXIS MILLING MODE)")
+                    c_axis_engaged = true
+                    lines.push("G17 G94 (OKUMA MILLING MODE)")
+                    in_mill_mode = true
+                    h_active = false
+                    g71_ret_plane = .None
+                    modal_reset(mut modal)
+                    if emit_safe_restart && (!was_mill || has_active_tool || pending_handoff_restart) {
+                        let tag = if pending_handoff_restart {
+                            pending_handoff_restart = false
+                            "SUB-SPINDLE HANDOFF | TURN -> MILL"
+                        } else {
+                            "TURN -> MILL"
+                        }
+                        if next_step_has_tool_change_or_transfer(setup.moves.view_of(), mv_idx) {
+                            pending_mode_restart = .Some(tag)
+                        } else {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), .None, true, active_spindle, "G15 H${h_wcs}", cur_max_rpm, machine)
+                            c_axis_clamped = false
+                            if opts.prove_mode { need_prove_z_check = true }
+                        }
+                    }
+                }
+                "tool_change" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    if twp_active {
+                        lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+                        twp_active = false
+                    }
+                    if h_active {
+                        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                        h_active = false
+                    }
+                    for hook in machine.hooks.tool_change_prefix_lines {
+                        lines.push(hook.clone())
+                    }
+                    let tn = mv.tool_name ?? "TOOL"
+                    let pk = pocket_of(pocket_map, tn)
+                    active_pocket = pk
+                    let sub_off_opt = meta_num(mv, "active_offset")
+                    if emit_safe_restart {
+                        let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                        let tool_lbl = if in_mill_mode {
+                            "T${pad2(pk)} ${comment(tn)}"
+                        } else if sub_off_opt is .Some(so_f) {
+                            let su = so_f.round().to_u64()
+                            "T${pad2(su)}${pad2(pk)}${pad2(su)} ${comment(tn)}"
+                        } else {
+                            "T${pad2(pk)}${pad2(pk)}${pad2(pk)} ${comment(tn)}"
+                        }
+                        let tag = take_pending_restart_tag(mut pending_mode_restart, mut pending_handoff_restart)
+                        emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, tag, .Some(tool_lbl), in_mill_mode, active_spindle, "G15 H${h_wcs}", cur_max_rpm, machine)
+                        c_axis_clamped = false
+                        c_axis_engaged = in_mill_mode
+                        just_restarted_for_transfer = true
+                    }
+                    has_active_tool = true
+                    if opts.prove_mode { need_prove_z_check = true }
+                    if in_mill_mode {
+                        if !emit_safe_restart {
+                            lines.push("G30 P1 (SAFE TOOL CHANGE HOME)")
+                        }
+                        lines.push("T${pad2(pk)} M06 (${comment(tn)})")
+                        let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                        lines.push("G15 H${h_wcs}")
+                    } else if sub_off_opt is .Some(so_f) {
+                        let su = so_f.round().to_u64()
+                        lines.push("T${pad2(su)}${pad2(pk)}${pad2(su)} (${comment(tn)} SUB-SPINDLE OFFSET)")
+                        if meta_num(mv, "b_axis_flip_deg") is .Some(b_deg) {
+                            lines.push("G00 B${fmt_num(b_deg)} (B-AXIS SUB-SPINDLE FLIP)")
+                        }
+                    } else {
+                        lines.push("T${pad2(pk)}${pad2(pk)}${pad2(pk)} (${comment(tn)})")
+                    }
+                    g71_ret_plane = .None
+                    modal_reset(mut modal)
+                }
+                "spindle" => {
+                    if mv.spindle_dir == .Some("stop") {
+                        lines.push(if in_mill_mode { "M12" } else { "M05" })
+                    } else if in_mill_mode {
+                        let rpm = (mv.spindle_rpm ?? 6000.0).round().to_i64()
+                        lines.push("M13 S${rpm} (LIVE TOOL SPINDLE)")
+                    } else {
+                        let m_run = if mv.spindle_dir == .Some("ccw") { "M04" } else { "M03" }
+                        if mv.surface_speed_m_min is .Some(vc) {
+                            if mv.max_rpm is .Some(mx) {
+                                lines.push("G50 S${mx.round().to_i64()}")
+                            }
+                            lines.push("G96 S${vc.round().to_i64()} ${m_run}")
+                        } else if mv.spindle_rpm is .Some(rpm) {
+                            lines.push("G97 S${rpm.round().to_i64()} ${m_run}")
+                        }
+                    }
+                }
+                "coolant" => {
+                    let c = mv.coolant ?? "flood"
+                    lines.push(match c {
+                        "off" => "M09",
+                        "through_spindle" | "tsc" => match machine.options.tsc_on_mcode {
+                            .Some(m) => "${m} (THROUGH-SPINDLE COOLANT)",
+                            .None => "M08",
+                        },
+                        _ => "M08",
+                    })
+                }
+                "work_plane_on" => {
+                    if !in_mill_mode {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                        lines.push("M05 (STOP TURNING SPINDLE)")
+                        lines.push("M110 (OKUMA C-AXIS JOINT ON)")
+                        lines.push("G17 G94")
+                        in_mill_mode = true
+                        h_active = false
+                    }
+                    let wname = meta_str_or(mv, "name", "PLANE")
+                    let ox = meta_num_or(mv, "origin_x", 0.0)
+                    let oy = meta_num_or(mv, "origin_y", 0.0)
+                    let oz = meta_num_or(mv, "origin_z", 0.0)
+                    let b = meta_num_or(mv, "tilt_b_deg", 0.0)
+                    let c = meta_num_or(mv, "rotate_c_deg", 0.0)
+                    let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                    if h_active {
+                        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                        h_active = false
+                    }
+                    lines.push("G30 P1")
+                    lines.push("M146 (UNCLAMP C-AXIS BRAKE)")
+                    lines.push("(OKUMA MULTUS WORK PLANE: ${comment(wname)} B=${fmt_num(b)} C=${fmt_num(c)})")
+                    lines.push("G00 B${fmt_num(b)} C${fmt_num(c)} (INDEX B-AXIS HEAD AND C-AXIS)")
+                    lines.push("M147 (CLAMP C-AXIS BRAKE)")
+                    c_axis_clamped = true
+                    lines.push("CALL OO88 PX=${fmt_num(ox)} PY=${fmt_num(oy)} PZ=${fmt_num(oz)} PH=${h_wcs} PA=0. PB=${fmt_num(b)} PC=${fmt_num(c)}")
+                    twp_active = true
+                    g71_ret_plane = .None
+                    modal_reset(mut modal)
+                }
+                "work_plane_off" => {
+                    if twp_active {
+                        if h_active {
+                            lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                            h_active = false
+                        }
+                        lines.push("G30 P1")
+                        lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+                        lines.push("M146 (UNCLAMP C-AXIS BRAKE)")
+                        c_axis_clamped = false
+                        lines.push("G00 B0. C0.")
+                        twp_active = false
+                        g71_ret_plane = .None
+                        modal_reset(mut modal)
+                    }
+                }
+                "part_transfer" => {
+                    let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
+                    let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
+                    let at_z = meta_num_or(mv, "at_z_mm", -80.0)
+                    let start_dia = meta_num_or(mv, "start_dia_mm", 54.0)
+                    let feed = mv.feed ?? 0.08
+                    let max_r = (mv.max_rpm ?? 3000.0).round().to_i64()
+                    let vc = (mv.surface_speed_m_min ?? 110.0).round().to_i64()
+                    let cool = mv.coolant ?? "flood"
+                    let sub_wo = meta_str_or(mv, "sub_work_offset", "G55")
+                    let sub_h = okuma_wcs_h(sub_wo)
+                    let c_phase_explicit = meta_bool_or(mv, "c_phase_sync_explicit", false)
+                    let c_phase_on = meta_bool_or(mv, "c_phase_sync", false)
+                    let seat_mode = meta_str_or(mv, "seat_mode", "grip_len")
+
+                    if emit_safe_restart {
+                        if !just_restarted_for_transfer {
+                            let h_wcs = if active_spindle == "sub" { active_sub_h } else { wo_h }
+                            let tag = pending_mode_restart ?? "SUB-SPINDLE HANDOFF"
+                            pending_mode_restart = .None
+                            let tl: Option<str> = match mv.tool_name {
+                                .Some(t) => .Some(comment(t)),
+                                .None => .None,
+                            }
+                            emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, .Some(tag), tl, false, active_spindle, "G15 H${h_wcs}", cur_max_rpm, machine)
+                        } else if opts.prove_mode {
+                            lines.push("M01 (OPTIONAL STOP - SUB-SPINDLE HANDOFF)")
+                        }
+                    }
+                    just_restarted_for_transfer = false
+
+                    lines.push("(AUTOMATED SUB-SPINDLE HANDOFF: OP 1 G140 -> OP 2 G141)")
+                    lines.push("M249 (SUB-SPINDLE CHUCK OPEN)")
+                    lines.push("G97 S${sync_rpm} M03")
+                    if !c_phase_explicit {
+                        lines.push("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE PHASE/SPEED)")
+                    } else if c_phase_on {
+                        lines.push("M151 (SYNCHRONIZE MAIN AND SUB-SPINDLE SPEED)")
+                        lines.push("M189 (LOCK C1-C2 PHASE SYNC)")
+                    } else {
+                        lines.push("M151 (SPEED SYNC ONLY - C-PHASE SYNC SKIPPED)")
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        lines.push("G22 W${fmt_num(-sub_grip)} D5. L1. F200. (TORQUE-LIMIT SHOULDER SEAT ADVANCE)")
+                    } else {
+                        lines.push("G00 W${fmt_num(-sub_grip)} (SUB-SPINDLE APPROACH TO GRIP)")
+                    }
+                    lines.push("M248 (SUB-SPINDLE CHUCK CLAMP)")
+                    lines.push("G50 S${max_r}")
+                    lines.push("G96 S${vc} M03")
+                    lines.push(if cool == "through_spindle" || cool == "tsc" {
+                        machine.options.tsc_on_mcode.clone() ?? "M08"
+                    } else {
+                        "M08"
+                    })
+                    if opts.prove_mode && need_prove_z_check {
+                        lines.push(fmt_prove_z_check_comment(false, at_z))
+                        need_prove_z_check = false
+                    }
+                    lines.push("G00 X${fmt_num(start_dia)} Z${fmt_num(at_z)}")
+                    modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95")
+                    lines.push("G01 X0. F${fmt_num(feed)} (SYNCHRONIZED PART-OFF)")
+                    modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                    lines.push("G00 X${fmt_num(start_dia)}")
+                    lines.push("M09")
+                    lines.push("M150 (CANCEL SPINDLE SYNC)")
+                    lines.push("M84 (MAIN CHUCK UNCLAMP)")
+                    lines.push("G30 P1 (SAFE RETRACT BEFORE G141 SPINDLE SWITCH)")
+                    lines.push("G40")
+                    lines.push("G141 (SWITCH TO SUB-SPINDLE OP 2 MODE)")
+                    lines.push("G15 H${sub_h} (SUB-SPINDLE WORK COORDINATE SYSTEM ${sub_h})")
+                    active_spindle = "sub"
+                    active_spindle_g = 141
+                    active_sub_h = sub_h
+                    pending_handoff_restart = true
+                    modal_reset(mut modal)
+                }
+                "pause" | "operator_stop" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    lines.push("M00 (${ref_comment(mv.meta.reason ?? "OPERATOR ACTION")})")
+                    modal_reset(mut modal)
+                }
+                "optional_stop" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    lines.push("M01 (${ref_comment(mv.meta.reason ?? "OPERATOR CHECK")})")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_z" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    let ez = opt_f64_or(meta_num(mv, "expected_z_mm"), mv.z) ?? 0.0
+                    let tol = meta_num_or(mv, "tol_mm", 0.5)
+                    let h_idx = okuma_wcs_h(meta_str_or(mv, "work_offset", setup.work_offset))
+                    lines.push("(PROBE Z SURFACE EXPECTED Z=${fmt_num(ez)} TOL=${fmt_num(tol)}MM -> G15 H${h_idx})")
+                    lines.push("CALL OO10 PMOD=1 PZ=${fmt_num(ez)} PTOL=${fmt_num(tol)}")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_c" => {
+                    let az = opt_f64_or(meta_num(mv, "at_z_mm"), mv.z) ?? -20.0
+                    let ec = opt_f64_or(meta_num(mv, "expected_c_deg"), mv.c) ?? 0.0
+                    let tol = meta_num_or(mv, "tol_deg", 1.0)
+                    let feat = meta_str_or(mv, "feature", "flat")
+                    let h_idx = okuma_wcs_h(meta_str_or(mv, "work_offset", setup.work_offset))
+                    lines.push("(PROBE C-AXIS ${ref_comment(feat)} AT Z=${fmt_num(az)} EXPECTED C=${fmt_num(ec)} -> G15 H${h_idx})")
+                    lines.push("CALL OO18 PMOD=1 PZ=${fmt_num(az)} PC=${fmt_num(ec)} PTOL=${fmt_num(tol)}")
+                    modal_reset(mut modal)
+                }
+                "check_tool" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    let tn = meta_str(mv, "tool_name") ?? (mv.tool_name.clone() ?? "TOOL")
+                    let mode = mv.meta.mode ?? "breakage"
+                    let tol = meta_num_or(mv, "tol_mm", 0.1)
+                    let st = pocket_of(pocket_map, tn)
+                    lines.push("(${ref_comment("TOOL SETTER CHECK: ${tn} MODE=${mode} TOL=${std.text.fmt_f64_fixed(tol, 3)}MM")})")
+                    lines.push("CALL OO30 PT=${st} PMOD=1 PTOL=${fmt_num(tol)}")
+                    modal_reset(mut modal)
+                }
+                "rapid" => {
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        if !h_active {
+                            if pz is .Some(z) {
+                                let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                                let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                                let fz = fmt_num(z)
+                                let w: Vec<str> = ["G00"]
+                                if fx is .Some(s) { w.push("X${s}") }
+                                if fy is .Some(s) { w.push("Y${s}") }
+                                if w.len() > 1 {
+                                    lines.push(std.text.join(w, " "))
+                                    lines.push("G56 H${pad2(active_pocket)} Z${fz}")
+                                } else {
+                                    lines.push("G00 G56 H${pad2(active_pocket)} Z${fz}")
+                                }
+                                modal.g_mode = .Some(0)
+                                if fx is .Some(s) { modal.x = .Some(s) }
+                                if fy is .Some(s) { modal.y = .Some(s) }
+                                modal.z = .Some(fz)
+                                h_active = true
+                                continue
+                            }
+                        }
+                        let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check {
+                                if pz is .Some(z_val) {
+                                    if parse_opt_f64_str(modal.z.clone()) is .Some(pz_prev) && z_val < pz_prev - 1e-4 {
+                                        lines.push(fmt_prove_z_check_comment(false, z_val))
+                                        need_prove_z_check = false
+                                    }
+                                }
+                            }
+                            let w: Vec<str> = []
+                            if modal.g_mode != .Some(0) { w.push("G00"); modal.g_mode = .Some(0) }
+                            Vec.append_move(mut w, move axis_words)
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fy is .Some(s) { modal.y = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    } else {
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if !axis_words.is_empty() {
+                            if opts.prove_mode && need_prove_z_check && has_active_tool {
+                                if mv.z is .Some(z_val) {
+                                    lines.push(fmt_prove_z_check_comment(false, z_val))
+                                    need_prove_z_check = false
+                                }
+                            }
+                            let w: Vec<str> = []
+                            if modal.g_mode != .Some(0) { w.push("G00"); modal.g_mode = .Some(0) }
+                            Vec.append_move(mut w, move axis_words)
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    }
+                }
+                "linear" => {
+                    if in_mill_mode {
+                        let crc: Option<str> = match mv.meta.crc {
+                            .Some(c) if is_comp_code(c) => .Some(c.clone()),
+                            _ => .None,
+                        }
+                        let pz_val = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        let px_val = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py_val = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let fx: Option<str> = match px_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if crc.is_some() || !axis_words.is_empty() {
+                            let w: Vec<str> = []
+                            if crc is .Some(code) {
+                                w.push(code.clone())
+                                if code == "G41" || code == "G42" { w.push("D${pad2(active_pocket)}") }
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            } else if modal.g_mode != .Some(1) {
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if mv.feed is .Some(f) {
+                                let fs = fmt_num(f)
+                                if modal.f != .Some(fs.clone()) { w.push("F${fs}"); modal.f = .Some(fs) }
+                            }
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fy is .Some(s) { modal.y = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    } else {
+                        modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95")
+                        let tnrc: Option<str> = match meta_str(mv, "tnrc") {
+                            .Some(c) if is_comp_code(c) => .Some(c),
+                            _ => .None,
+                        }
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let axis_words: Vec<str> = []
+                        if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
+                        if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if tnrc.is_some() || !axis_words.is_empty() {
+                            let w: Vec<str> = []
+                            if tnrc is .Some(code) {
+                                w.push(code)
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            } else if modal.g_mode != .Some(1) {
+                                w.push("G01")
+                                modal.g_mode = .Some(1)
+                            }
+                            Vec.append_move(mut w, move axis_words)
+                            if mv.feed is .Some(f) {
+                                let fs = fmt_num(f)
+                                if modal.f != .Some(fs.clone()) { w.push("F${fs}"); modal.f = .Some(fs) }
+                            }
+                            if fx is .Some(s) { modal.x = .Some(s) }
+                            if fz is .Some(s) { modal.z = .Some(s) }
+                            lines.push(std.text.join(w, " "))
+                        }
+                    }
+                }
+                "arc_cw" | "arc_ccw" => {
+                    if !in_mill_mode {
+                        modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95")
+                    }
+                    let code_num: u8 = if mv.kind == "arc_cw" { 2 } else { 3 }
+                    let g = if code_num == 2 { "G02" } else { "G03" }
+                    let w: Vec<str> = [g]
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
+                        let ii = opt_f64_or(meta_num(mv, "local_i"), mv.i)
+                        let jj = opt_f64_or(meta_num(mv, "local_j"), mv.j)
+                        let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let xc = match fx { .Some(s) => modal.x != .Some(s.clone()), .None => false }
+                        let yc = match fy { .Some(s) => modal.y != .Some(s.clone()), .None => false }
+                        let zc = match fz { .Some(s) => modal.z != .Some(s.clone()), .None => false }
+                        let force_xy = !xc && !yc && !zc
+                        if fx is .Some(s) { if xc || force_xy { w.push("X${s}") }; modal.x = .Some(s) }
+                        if fy is .Some(s) { if yc || force_xy { w.push("Y${s}") }; modal.y = .Some(s) }
+                        if fz is .Some(s) { if zc { w.push("Z${s}") }; modal.z = .Some(s) }
+                        if ii is .Some(i) { w.push("I${fmt_num(i)}") }
+                        if jj is .Some(j) { w.push("J${fmt_num(j)}") }
+                    } else {
+                        let fx: Option<str> = match mv.dia { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fz: Option<str> = match mv.z { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let xc = match fx { .Some(s) => modal.x != .Some(s.clone()), .None => false }
+                        let zc = match fz { .Some(s) => modal.z != .Some(s.clone()), .None => false }
+                        let force_xz = !xc && !zc
+                        if fx is .Some(s) { if xc || force_xz { w.push("X${s}") }; modal.x = .Some(s) }
+                        if fz is .Some(s) { if zc || force_xz { w.push("Z${s}") }; modal.z = .Some(s) }
+                        if mv.r is .Some(r) { w.push("R${fmt_num(r)}") }
+                    }
+                    if mv.feed is .Some(f) {
+                        let fs = fmt_num(f)
+                        if modal.f != .Some(fs.clone()) { w.push("F${fs}"); modal.f = .Some(fs) }
+                    }
+                    modal.g_mode = .Some(code_num)
+                    lines.push(std.text.join(w, " "))
+                }
+                "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x) ?? 0.0
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y) ?? 0.0
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z) ?? -10.0
+                        let r_pl = mv.meta.r_plane_mm ?? 2.0
+                        let ret_z = r_pl + 10.0
+                        if !h_active {
+                            lines.push("G00 X${fmt_num(px)} Y${fmt_num(py)}")
+                            lines.push("G56 H${pad2(active_pocket)} Z${fmt_num(ret_z)}")
+                            h_active = true
+                        }
+                        let need_g71 = match g71_ret_plane {
+                            .Some(z) => (z - ret_z).abs() > 1e-4,
+                            .None => true,
+                        }
+                        if need_g71 {
+                            lines.push("G71 Z${fmt_num(ret_z)} (OKUMA RETURN PLANE)")
+                            g71_ret_plane = .Some(ret_z)
+                        }
+                        let feed = mv.feed ?? 300.0
+                        if mv.kind == "cycle_drill" {
+                            lines.push("G81 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} F${fmt_num(feed)} M53")
+                        } else if mv.kind == "cycle_peck" {
+                            let q = mv.meta.peck_mm ?? 3.0
+                            lines.push("G83 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} Q${fmt_num(q)} F${fmt_num(feed)} M53")
+                        } else {
+                            lines.push("G284 X${fmt_num(px)} Y${fmt_num(py)} Z${fmt_num(pz)} R${fmt_num(r_pl)} F${fmt_num(feed)} M53")
+                        }
+                        canned_active = true
+                        modal_reset(mut modal)
+                    } else {
+                        let z_target = mv.z ?? -15.0
+                        let peck = mv.meta.peck_mm ?? 0.0
+                        let retract = mv.meta.retract_z_mm ?? 2.0
+                        let fword = match mv.feed { .Some(f) => " F${fmt_num(f)}", .None => "" }
+                        if mv.kind == "cycle_tap" {
+                            modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                            lines.push("G284 Z${fmt_num(z_target)}${fword}")
+                            lines.push("G80")
+                        } else if peck > 0.0 {
+                            modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95")
+                            lines.push("G74 X0. Z${fmt_num(z_target)} D${fmt_num(peck)} L${fmt_num(peck)}${fword}")
+                        } else {
+                            modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95")
+                            lines.push("G01 Z${fmt_num(z_target)}${fword}")
+                            lines.push("G00 Z${fmt_num(retract)}")
+                        }
+                        modal_reset(mut modal)
+                    }
+                }
+                "cycle_thread" => {
+                    modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                    let major = meta_num_or(mv, "major_dia_mm", 24.0)
+                    let pitch = mv.meta.pitch_mm ?? 1.5
+                    let z_end = meta_num_or(mv, "z_end_mm", -20.0)
+                    let infeed_angle = std.num.clamp(meta_num_or(mv, "infeed_angle_deg", 60.0).round().to_i64(), 0i64, 80i64)
+                    let infeed_mode = meta_str_or(mv, "infeed", "flank_29deg")
+                    let infeed_m = if infeed_mode == "radial" && infeed_angle == 0 {
+                        "M31"
+                    } else if infeed_mode == "alternating" {
+                        "M33"
+                    } else {
+                        "M32"
+                    }
+                    let depths = parse_csv_f64(meta_str_or(mv, "pass_depths_csv", ""))
+                    let tdepth_rad = if depths.is_empty() { 0.6134 * pitch } else { depths[depths.len() - 1] }
+                    let final_dia = major - 2.0 * tdepth_rad
+                    let h_dia = (major - final_dia).max(0.1)
+                    let d_first_rad = if depths.is_empty() { 0.25 } else { depths[0] }
+                    let d_first_dia = (2.0 * d_first_rad).min(h_dia).max(0.05)
+                    let u_fin_dia = (0.1f64).min(h_dia * 0.25)
+                    lines.push("G71 X${fmt_num(final_dia)} Z${fmt_num(z_end)} B${infeed_angle}. D${fmt_num(d_first_dia)} U${fmt_num(u_fin_dia)} H${fmt_num(h_dia)} F${fmt_num(pitch)} ${infeed_m} M73")
+                    modal_reset(mut modal)
+                }
+                _ => {}
+            }
+        }
+
+        if canned_active { lines.push("G80") }
+        if twp_active { lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)") }
+        if h_active { lines.push("G53 (CANCEL TOOL LENGTH OFFSET)") }
+
+        if has_cur_step {
+            entries.push(clearnc_core.ir.TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: cur_si,
+                step_title: cur_st,
+                source_line: cur_src_ln,
+                gcode_start_line: cur_start_ln,
+                gcode_end_line: lines.len(),
+                tools: cur_tools,
+            })
+        }
+
+        if !in_mill_mode {
+            modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+        }
+        lines.push("G130 (SUPER-NURBS OFF)")
+        lines.push("M09")
+        lines.push("M05")
+        lines.push("M12")
+        if c_axis_clamped { lines.push("M146") }
+        if c_axis_engaged { lines.push("M109") }
+        lines.push("G40")
+        lines.push("G30 P1")
+        if active_spindle_g != 140 {
+            lines.push("G140 (RESTORE MAIN SPINDLE MODE)")
+        }
+        for hook in machine.hooks.program_footer_lines {
+            lines.push(hook.clone())
+        }
+        lines.push("M02")
+        lines.push("%")
+
+        clearnc_core.sanitize.sanitize_lines_in_place(mut lines, .OkumaOsp)
+        let body = std.text.join(lines, "\n")
+        out_files.insert("setup_${setup.index}", "${body}\n")
+    }
+
+    (
+        out_files,
+        clearnc_core.ir.SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.clone(),
+            entries,
+        },
+    )
+}
+
+// ============================================================================
+// Siemens SINUMERIK 840D sl / ONE (Siemens840d) Emitter
+// ============================================================================
+
+priv fn siemens_mt_prog_ident(name: str) -> str {
+    let up = std.text.ascii_upper_str(name)
+    let buf = std.bytes.Bytes.with_capacity(28)
+    let prev_us = false
+    for i in 0..up.len() {
+        let b = up.byte(i)
+        if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            buf.push_byte(b)
+            prev_us = false
+        } else if !prev_us && !buf.is_empty() {
+            buf.push_byte('_')
+            prev_us = true
+        }
+        if buf.len() >= 24 { break }
+    }
+    while buf.len() > 0 {
+        let bv = buf.view_of()
+        if bv[bv.len() - 1] == '_' { buf.truncate(bv.len() - 1) } else { break }
+    }
+    if buf.is_empty() { "CLEARNC_MT" } else { buf.to_str() ?? "CLEARNC_MT" }
+}
+
+priv fn post_millturn_siemens_840d(
+    plan: clearnc_core.ir.MotionPlan,
+    machine: clearnc_core.machines.MachineProfile,
+    controller: str,
+    pocket_map: Map<str, u64>,
+    opts: clearnc_core.ir.MillTurnPostOptions,
+) -> (Map<str, str>, clearnc_core.ir.SourceMap) {
+    let emit_safe_restart = opts.safe_restart || opts.prove_mode
+    let machine_max_rpm = std.num.max(machine.kinematics.max_spindle_rpm.to_i64(), 1i64)
+    let out_files: Map<str, str> = Map.new()
+    let entries: Vec<clearnc_core.ir.TraceEntry> = []
+    let ident = siemens_mt_prog_ident(plan.program_name)
+
+    for setup in plan.setups {
+        let lines: Vec<str> = []
+        let wo = if setup.work_offset.is_empty() { "G54" } else { setup.work_offset.clone() }
+
+        lines.push("%_N_${ident}_S${setup.index}_MPF")
+        lines.push("; CLEARNC MILL-TURN | CONTROLLER: ${comment(machine.header_label())} | MATERIAL: ${comment(plan.material)}")
+        if opts.prove_mode { lines.push(fmt_prove_banner_line(true)) }
+        lines.push("G21 G40 G80 G90")
+        lines.push("DIAMON")
+        lines.push("CYCLE800() ; CANCEL SWIVEL WORK PLANE")
+        lines.push(wo.clone())
+        emit_millturn_referencing_summary(mut lines, setup, pocket_map, machine.dialect)
+
+        let in_mill_mode = false
+        let twp_active = false
+        let active_spindle = "main"
+        let active_sub_wo = "G55"
+        let active_rpm: i64 = 500
+        let modal = MtModalState {}
+        let next_restart_n: u32 = 100
+        let cur_max_rpm = compute_setup_max_rpm(setup, machine)
+        let pending_mode_restart: Option<str> = .None
+        let pending_handoff_restart = false
+
+        let has_cur_step = false
+        let cur_si: u64 = 0
+        let cur_st = ""
+        let cur_src_ln: u64 = 0
+        let cur_start_ln: u64 = 0
+        let cur_tools: Vec<str> = []
+
+        for mv_idx in 0..setup.moves.len() {
+            let mv = setup.moves[mv_idx]
+            if mv.op_kind != "setup_end" {
+                let same = has_cur_step && cur_si == mv.step_index && cur_st == mv.step_title
+                if !same {
+                    if has_cur_step {
+                        entries.push(clearnc_core.ir.TraceEntry {
+                            setup_index: setup.index,
+                            setup_title: setup.title.clone(),
+                            step_index: cur_si,
+                            step_title: cur_st.clone(),
+                            source_line: cur_src_ln,
+                            gcode_start_line: cur_start_ln,
+                            gcode_end_line: lines.len(),
+                            tools: cur_tools.clone(),
+                        })
+                    }
+                    lines.push("; STEP ${mv.step_index}: ${comment(mv.step_title)}")
+                    has_cur_step = true
+                    cur_si = mv.step_index
+                    cur_st = mv.step_title.clone()
+                    cur_src_ln = mv.source_line
+                    cur_start_ln = lines.len()
+                    cur_tools = []
+                }
+            }
+            if has_cur_step {
+                if mv.tool_name is .Some(tn) { push_unique_tool(mut cur_tools, tn) }
+            }
+            if mv.max_rpm is .Some(mx) {
+                cur_max_rpm = std.num.clamp(mx.round().to_i64(), 1i64, machine_max_rpm)
+            }
+
+            match mv.kind {
+                "mode_turn" => {
+                    if twp_active { lines.push("CYCLE800()"); twp_active = false }
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    lines.push(if active_spindle == "sub" { "SETMS(2) ; SUB-SPINDLE TURNING MODE" } else { "SETMS(1) ; MAIN SPINDLE TURNING MODE" })
+                    lines.push("DIAMON")
+                    lines.push("G18 G95")
+                    in_mill_mode = false
+                    modal.turn_feed_mode = .PerRev
+                    modal_reset(mut modal)
+                }
+                "mode_mill" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    active_spindle = meta_str_or(mv, "spindle", active_spindle)
+                    lines.push("M05")
+                    lines.push("SPOS=0 ; ENGAGE C-AXIS MILLING MODE")
+                    lines.push("DIAMOF")
+                    lines.push("G17 G94")
+                    in_mill_mode = true
+                    modal_reset(mut modal)
+                }
+                "tool_change" => {
+                    if !in_mill_mode { modal_restore_turn_per_rev(mut modal, mut lines, "G95") }
+                    if twp_active { lines.push("CYCLE800()"); twp_active = false }
+                    let tn = mv.tool_name ?? "TOOL"
+                    let pk = pocket_of(pocket_map, tn)
+                    let d_edge = meta_num_or(mv, "active_offset", 1.0).round().to_u64()
+                    if emit_safe_restart {
+                        let cur_wo = if active_spindle == "sub" { active_sub_wo } else { wo }
+                        let tag = take_pending_restart_tag(mut pending_mode_restart, mut pending_handoff_restart)
+                        emit_millturn_safe_restart_header(mut lines, mut next_restart_n, mv.step_index, mv.step_title, tag, .Some("T${pk} D${d_edge} ${comment(tn)}"), in_mill_mode, active_spindle, cur_wo, cur_max_rpm, machine)
+                    }
+                    lines.push("T${pk} M06 ; ${comment(tn)}")
+                    lines.push("D${d_edge}")
+                    if meta_num(mv, "b_axis_flip_deg") is .Some(b_deg) {
+                        lines.push("G00 B${fmt_num(b_deg)} ; B-AXIS SUB-SPINDLE FLIP")
+                    }
+                    if in_mill_mode {
+                        lines.push(if active_spindle == "sub" { active_sub_wo.clone() } else { wo.clone() })
+                    }
+                    modal_reset(mut modal)
+                }
+                "spindle" => {
+                    if mv.spindle_dir == .Some("stop") {
+                        lines.push("M05")
+                    } else if in_mill_mode {
+                        let rpm = (mv.spindle_rpm ?? 6000.0).round().to_i64()
+                        active_rpm = std.num.max(rpm, 1i64)
+                        lines.push("S3=${rpm} M3=3 ; LIVE TOOL SPINDLE")
+                    } else {
+                        let m_run = if mv.spindle_dir == .Some("ccw") { "M04" } else { "M03" }
+                        if mv.surface_speed_m_min is .Some(vc) {
+                            if mv.max_rpm is .Some(mx) { lines.push("LIMS=${mx.round().to_i64()}") }
+                            lines.push("G96 S${vc.round().to_i64()} ${m_run}")
+                        } else if mv.spindle_rpm is .Some(rpm) {
+                            active_rpm = std.num.max(rpm.round().to_i64(), 1i64)
+                            lines.push("G97 S${rpm.round().to_i64()} ${m_run}")
+                        }
+                    }
+                }
+                "coolant" => {
+                    let c = mv.coolant ?? "flood"
+                    lines.push(match c {
+                        "off" => "M09",
+                        "through_spindle" | "tsc" => "M07 ; THROUGH-SPINDLE COOLANT",
+                        _ => "M08",
+                    })
+                }
+                "work_plane_on" => {
+                    let wname = meta_str_or(mv, "name", "PLANE")
+                    let ox = meta_num_or(mv, "origin_x", 0.0)
+                    let oy = meta_num_or(mv, "origin_y", 0.0)
+                    let oz = meta_num_or(mv, "origin_z", 0.0)
+                    let b = meta_num_or(mv, "tilt_b_deg", 0.0)
+                    let c = meta_num_or(mv, "rotate_c_deg", 0.0)
+                    lines.push("; SWIVEL WORK PLANE: ${comment(wname)} B=${fmt_num(b)} C=${fmt_num(c)}")
+                    lines.push("CYCLE800(1,\"\",0,57,${fmt_num(ox)},${fmt_num(oy)},${fmt_num(oz)},${fmt_num(c)},${fmt_num(b)},0,0,0,0,1)")
+                    twp_active = true
+                    modal_reset(mut modal)
+                }
+                "work_plane_off" => {
+                    if twp_active {
+                        lines.push("CYCLE800()")
+                        twp_active = false
+                        modal_reset(mut modal)
+                    }
+                }
+                "part_transfer" => {
+                    let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
+                    let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
+                    let at_z = meta_num_or(mv, "at_z_mm", -80.0)
+                    let start_dia = meta_num_or(mv, "start_dia_mm", 54.0)
+                    let feed = mv.feed ?? 0.08
+                    let max_r = (mv.max_rpm ?? 3000.0).round().to_i64()
+                    let vc = (mv.surface_speed_m_min ?? 110.0).round().to_i64()
+                    let sub_wo = meta_str_or(mv, "sub_work_offset", "G55")
+                    let c_phase_on = meta_bool_or(mv, "c_phase_sync", false)
+                    let seat_mode = meta_str_or(mv, "seat_mode", "grip_len")
+
+                    lines.push("; AUTOMATED SUB-SPINDLE HANDOFF: OP 1 -> OP 2")
+                    lines.push("G97 S1=${sync_rpm} M1=3")
+                    if c_phase_on {
+                        lines.push("COUPDEF(S2,S1,1,1,\"FINE\",\"DV\") ; C1-C2 PHASE SYNC")
+                        lines.push("COUPON(S2,S1,0) ; LOCK C1-C2 PHASE SYNC")
+                    } else {
+                        lines.push("COUPON(S2,S1) ; SPEED SYNC ONLY - C-PHASE SYNC SKIPPED")
+                    }
+                    if seat_mode == "shoulder_seat" {
+                        lines.push("FXS[Z2]=1 FXST[Z2]=25 ; TORQUE-LIMIT SHOULDER SEAT")
+                        lines.push("G01 W=${fmt_num(-sub_grip)} F200. ; SHOULDER SEAT ADVANCE")
+                        lines.push("FXS[Z2]=0")
+                    } else {
+                        lines.push("G00 W=${fmt_num(-sub_grip)} ; SUB-SPINDLE APPROACH TO GRIP")
+                    }
+                    lines.push("LIMS=${max_r}")
+                    lines.push("G96 S${vc} M03")
+                    lines.push("M08")
+                    lines.push("G00 X${fmt_num(start_dia)} Z${fmt_num(at_z)}")
+                    lines.push("G01 X0. F${fmt_num(feed)} ; SYNCHRONIZED PART-OFF")
+                    lines.push("G00 X${fmt_num(start_dia)}")
+                    lines.push("M09")
+                    lines.push("COUPOF(S2,S1) ; CANCEL SPINDLE SYNC")
+                    lines.push("SETMS(2)")
+                    lines.push("${sub_wo} ; SWITCH TO SUB-SPINDLE OP 2 WORK OFFSET")
+                    active_spindle = "sub"
+                    active_sub_wo = sub_wo
+                    pending_handoff_restart = true
+                    modal_reset(mut modal)
+                }
+                "pause" | "operator_stop" => {
+                    lines.push("M00 ; ${ref_comment(mv.meta.reason ?? "OPERATOR ACTION")}")
+                    modal_reset(mut modal)
+                }
+                "optional_stop" => {
+                    lines.push("M01 ; ${ref_comment(mv.meta.reason ?? "OPERATOR CHECK")}")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_z" => {
+                    let ez = opt_f64_or(meta_num(mv, "expected_z_mm"), mv.z) ?? 0.0
+                    let tol = meta_num_or(mv, "tol_mm", 0.5)
+                    let loc_wo = meta_str_or(mv, "work_offset", wo)
+                    lines.push("; PROBE Z SURFACE EXPECTED Z=${fmt_num(ez)} TOL=${fmt_num(tol)}MM -> ${loc_wo}")
+                    lines.push("CYCLE978(100,10000,,1,${fmt_num(ez)},10,10,3,2,1,\"\",,0,1.01,1.01,-1.01,0.34,1,0,,1,1)")
+                    modal_reset(mut modal)
+                }
+                "probe_datum_c" => {
+                    let az = opt_f64_or(meta_num(mv, "at_z_mm"), mv.z) ?? -20.0
+                    let ec = opt_f64_or(meta_num(mv, "expected_c_deg"), mv.c) ?? 0.0
+                    let feat = meta_str_or(mv, "feature", "flat")
+                    let loc_wo = meta_str_or(mv, "work_offset", wo)
+                    lines.push("; PROBE C-AXIS ${ref_comment(feat)} AT Z=${fmt_num(az)} EXPECTED C=${fmt_num(ec)} -> ${loc_wo}")
+                    lines.push("CYCLE998(100,10000,,1,${fmt_num(ec)},10,10,3,2,1,\"\",,0,1.01,1.01,-1.01,0.34,1,0,,1,1)")
+                    modal_reset(mut modal)
+                }
+                "check_tool" => {
+                    let tn = meta_str(mv, "tool_name") ?? (mv.tool_name.clone() ?? "TOOL")
+                    let mode = mv.meta.mode ?? "breakage"
+                    let tol = meta_num_or(mv, "tol_mm", 0.1)
+                    let st = pocket_of(pocket_map, tn)
+                    lines.push("; ${ref_comment("TOOL SETTER CHECK: ${tn} MODE=${mode} TOL=${std.text.fmt_f64_fixed(tol, 3)}MM")}")
+                    lines.push("CYCLE982(100,10000,${st},1,${fmt_num(tol)},0,0,0)")
+                    modal_reset(mut modal)
+                }
+                "rapid" => {
+                    let w: Vec<str> = ["G00"]
+                    if in_mill_mode {
+                        if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                    } else {
+                        if mv.dia is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
+                    }
+                    if w.len() > 1 { lines.push(std.text.join(w, " ")) }
+                }
+                "linear" => {
+                    if !in_mill_mode { modal_ensure_turn_feed_mode(mut modal, mut lines, mv.feed_mode.clone(), "G94", "G95") }
+                    let w: Vec<str> = []
+                    let comp: Option<str> = if in_mill_mode { mv.meta.crc.clone() } else { meta_str(mv, "tnrc") }
+                    if comp is .Some(c) && is_comp_code(c) { w.push(c) }
+                    w.push("G01")
+                    if in_mill_mode {
+                        if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                    } else {
+                        if mv.dia is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
+                    }
+                    if mv.feed is .Some(f) { w.push("F${fmt_num(f)}") }
+                    if w.len() > 1 { lines.push(std.text.join(w, " ")) }
+                }
+                "arc_cw" | "arc_ccw" => {
+                    let g = if mv.kind == "arc_cw" { "G02" } else { "G03" }
+                    let w: Vec<str> = [g]
+                    if in_mill_mode {
+                        if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_i"), mv.i) is .Some(v) { w.push("I${fmt_num(v)}") }
+                        if opt_f64_or(meta_num(mv, "local_j"), mv.j) is .Some(v) { w.push("J${fmt_num(v)}") }
+                    } else {
+                        if mv.dia is .Some(v) { w.push("X${fmt_num(v)}") }
+                        if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
+                        if mv.r is .Some(v) { w.push("CR=${fmt_num(v)}") }
+                    }
+                    if mv.feed is .Some(f) { w.push("F${fmt_num(f)}") }
+                    lines.push(std.text.join(w, " "))
+                }
+                "cycle_drill" | "cycle_peck" => {
+                    let z_target = mv.z ?? -15.0
+                    let fword = match mv.feed { .Some(f) => " F${fmt_num(f)}", .None => "" }
+                    lines.push("G01 Z${fmt_num(z_target)}${fword}")
+                }
+                "cycle_tap" => {
+                    if in_mill_mode {
+                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x) ?? 0.0
+                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y) ?? 0.0
+                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z) ?? -10.0
+                        let r_pl = mv.meta.r_plane_mm ?? 2.0
+                        let rpm = match mv.spindle_rpm { .Some(r) => r.round().to_i64(), .None => active_rpm }
+                        let pitch = mv.meta.pitch_mm ?? ((mv.feed ?? rpm.to_f64()) / std.num.max(rpm, 1i64).to_f64())
+                        lines.push("G00 X${fmt_num(px)} Y${fmt_num(py)}")
+                        lines.push("CYCLE84(${fmt_num(r_pl)}, 0., ${fmt_num(r_pl.max(2.0))}, ${fmt_num(pz)}, , 0., 3, , ${fmt_num(pitch)}, 0., ${rpm}., ${rpm}.)")
+                    } else {
+                        modal_restore_turn_per_rev(mut modal, mut lines, "G95")
+                        let depth = mv.meta.depth_mm ?? 10.0
+                        let z_start = meta_num_or(mv, "z_start_mm", 0.0)
+                        let z_bot = opt_f64_or(mv.meta.z_bottom_mm, mv.z) ?? -depth
+                        let ret = mv.meta.retract_z_mm ?? (z_start + 2.0)
+                        let pitch = opt_f64_or(mv.meta.pitch_mm, mv.feed) ?? 1.25
+                        let raw_rpm = match mv.spindle_rpm { .Some(r) => r.round().to_i64(), .None => active_rpm }
+                        let rpm = std.num.max(raw_rpm, 1i64)
+                        lines.push("MCALL CYCLE84(${fmt_num(ret.max(z_start + 5.0))}, ${fmt_num(z_start)}, ${fmt_num((ret - z_start).abs().max(2.0))}, ${fmt_num(z_bot)}, , 0., 3, , ${fmt_num(pitch)}, 0., ${rpm}., ${rpm}.)")
+                        lines.push("G00 X0.")
+                        lines.push("MCALL")
+                    }
+                    modal_reset(mut modal)
+                }
+                _ => {}
+            }
+        }
+
+        if twp_active { lines.push("CYCLE800()") }
+        if has_cur_step {
+            entries.push(clearnc_core.ir.TraceEntry {
+                setup_index: setup.index,
+                setup_title: setup.title.clone(),
+                step_index: cur_si,
+                step_title: cur_st,
+                source_line: cur_src_ln,
+                gcode_start_line: cur_start_ln,
+                gcode_end_line: lines.len(),
+                tools: cur_tools,
+            })
+        }
+        lines.push("M09")
+        lines.push("M05")
+        lines.push("M30")
+
+        clearnc_core.sanitize.sanitize_lines_in_place(mut lines, .Siemens840d)
+        let body = std.text.join(lines, "\n")
+        out_files.insert("setup_${setup.index}", "${body}\n")
+    }
+
+    (
+        out_files,
+        clearnc_core.ir.SourceMap {
+            program_name: plan.program_name.clone(),
+            controller: controller.clone(),
+            entries,
+        },
+    )
+}

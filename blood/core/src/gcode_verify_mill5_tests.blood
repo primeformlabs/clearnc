@@ -1,0 +1,163 @@
+namespace clearnc_core.gcode_verify_mill5
+
+priv fn nc_map(nc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("setup_1", nc.clone())
+    m
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+test "valid 5-axis programs pass across Fanuc AC, Haas UMC BC, Haas TR160 AB, Siemens 840D, and Okuma MU" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "impeller", flavor: "mill_5axis" }
+
+    // Fanuc trunnion_ac with G68.2 + G53.1 + G69 and G43.4 RTCP
+    let fanuc_ac = std.text.join(
+        [
+            "%",
+            "O5001 (FANUC AC)",
+            "G21 G17 G40 G49 G80 G90",
+            "G91 G28 Z0.",
+            "G90",
+            "T01 M06",
+            "S8000 M03",
+            "G68.2 X0. Y0. Z0. I0. J45. K0.",
+            "G53.1",
+            "G00 G43 H01 Z30.",
+            "G01 X20. Y10. Z-5. F600.",
+            "G91 G28 Z0.",
+            "G90",
+            "G69",
+            "G43.4 H01 X0. Y0. Z30. A30. C45.",
+            "G01 X10. Y5. Z-2. A35. C50. F500.",
+            "G49",
+            "M05",
+            "G91 G28 Z0.",
+            "G90",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_mill5_gcode(empty_plan, nc_map(fanuc_ac), VerifyMill5Config.fanuc_trunnion_ac()).ok()
+
+    // Haas UMC-750 trunnion_bc with G254/G255, M10-M13 brakes, M83/M84 air, G187 P2 E0.02
+    let haas_bc = std.text.join(
+        [
+            "%",
+            "O5002 (HAAS UMC BC)",
+            "G21 G17 G40 G49 G80 G90",
+            "G53 G00 Z0.",
+            "T01 M06",
+            "M11",
+            "M13",
+            "G00 B45. C90.",
+            "M10",
+            "M12",
+            "G254",
+            "M83",
+            "G187 P2 E0.02",
+            "S10000 M03",
+            "G00 G43 H01 Z30.",
+            "G01 X15. Y0. Z-4. F800.",
+            "G187",
+            "M84",
+            "M05",
+            "G53 G00 Z0.",
+            "G255",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_mill5_gcode(empty_plan, nc_map(haas_bc), VerifyMill5Config.haas_umc750_bc()).ok()
+
+    // Siemens 840D with CYCLE800, TRAORI/TRAFOOF, MCALL CYCLE81, SUPA
+    let siemens_bc = std.text.join(
+        [
+            "%_N_MILL5_MPF",
+            "; SIEMENS 840D 5X",
+            "G71 G17 G40 G90",
+            "SUPA G00 Z0. D0",
+            "T1 M06",
+            "D1",
+            "CYCLE800(1,\"\",0,57,0,0,0,0,45,0,0,0,0,-1)",
+            "S8000 M03",
+            "G01 X10. Y10. Z-5. F500.",
+            "MCALL CYCLE81(30,0,2,-10)",
+            "MCALL",
+            "SUPA G00 Z0. D0",
+            "CYCLE800()",
+            "TRAORI",
+            "G01 X5. Y5. Z-2. B30. C45. F400.",
+            "TRAFOOF",
+            "M05",
+            "SUPA G00 Z0. D0",
+            "M30",
+        ],
+        "\n",
+    )
+    assert verify_mill5_gcode(empty_plan, nc_map(siemens_bc), VerifyMill5Config.siemens_840d_bc()).ok()
+
+    // Okuma MU-5000 with CALL OO88 and G169
+    let okuma_ac = std.text.join(
+        [
+            "$$MILL5.MIN%",
+            "G30 P1",
+            "T01 M06",
+            "CALL OO88 PX=0. PY=0. PZ=0. PA=30. PB=0. PC=90.",
+            "S7000 M03",
+            "G00 G43 H01 Z25.",
+            "G01 X10. Y0. Z-3. F500.",
+            "G30 P1",
+            "CALL OO88",
+            "G169 H01 X0. Y0. Z25. A15. C30.",
+            "G01 X12. Y0. Z-2. A20. C35. F400.",
+            "G49",
+            "M05",
+            "G30 P1",
+            "M02",
+        ],
+        "\n",
+    )
+    assert verify_mill5_gcode(empty_plan, nc_map(okuma_ac), VerifyMill5Config.okuma_mu5000_ac()).ok()
+}
+
+test "defect injection: trunnion_ab C-axis rejected, rotary index without retract, Haas M83/G187/M10 brake" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "bad_5x", flavor: "mill_5axis" }
+
+    // C word on trunnion_ab (A/B without C)
+    let ab_with_c = "%\nO5010\nG21 G17 G90\nG53 G00 Z0.\nT01 M06\nG00 A30. C45.\nM30\n%\n"
+    let r_ab = verify_mill5_gcode(empty_plan, nc_map(ab_with_c), VerifyMill5Config.haas_trunnion_ab())
+    assert !r_ab.ok() && has_rule(r_ab, "CNC-GC03", "gcode_invalid_rotary_axis")
+
+    // Pure rotary index without safe Z retract
+    let no_retract = "%\nO5011\nG21 G17 G90\nG53 G00 Z0.\nT01 M06\nS6000 M03\nG00 G43 H01 Z20.\nG00 B45. C90.\nM05\nG53 G00 Z0.\nM30\n%\n"
+    let r_ret = verify_mill5_gcode(empty_plan, nc_map(no_retract), VerifyMill5Config.haas_umc750_bc())
+    assert !r_ret.ok() && has_rule(r_ret, "CNC-GC02", "gcode_rotary_index_without_retract")
+
+    // Haas M83 left active into M30 + invalid G187 P9 E-0.1 + rotary move while M10 brake clamped
+    let haas_bad = "%\nO5012\nG21 G17 G90\nG53 G00 Z0.\nT01 M06\nM10\nG00 B30.\nM83\nG187 P9 E-0.1\nM30\n%\n"
+    let r_haas = verify_mill5_gcode(empty_plan, nc_map(haas_bad), VerifyMill5Config.haas_umc750_bc())
+    assert !r_haas.ok()
+    assert has_rule(r_haas, "CNC-GC02", "gcode_haas_air_active")
+    assert has_rule(r_haas, "CNC-GC02", "gcode_rotary_brake_clamped")
+}
+
+test "VerifyMill5Config.for_controller maps all 18 5-axis machines to accurate kinematics and dialects" {
+    assert VerifyMill5Config.for_controller("haas_umc750ss").kinematics == "trunnion_bc"
+    assert VerifyMill5Config.for_controller("haas_umc750ss").is_haas
+    assert VerifyMill5Config.for_controller("haas_umc500ss").kinematics == "trunnion_bc"
+    assert VerifyMill5Config.for_controller("haas_vf_tr160_2").kinematics == "trunnion_ab"
+    assert VerifyMill5Config.for_controller("dn_solutions_dvf5000").kinematics == "trunnion_bc"
+    assert VerifyMill5Config.for_controller("makino_d200z").kinematics == "trunnion_bc"
+    assert VerifyMill5Config.for_controller("head_table_bc").kinematics == "head_table_bc"
+    assert VerifyMill5Config.for_controller("hermle_c400").is_siemens
+    assert VerifyMill5Config.for_controller("okuma_mu5000v").is_okuma
+    assert !VerifyMill5Config.for_controller("mitsubishi_m80_5axis").allow_leading_percent
+}

@@ -1,0 +1,338 @@
+/// Studio exact playback session (`ExactSimSession`), operation face color palette,
+/// and deterministic binary frame codec (`CNCF` v1) for ClearNC Studio / WASM streaming.
+namespace clearnc_core.exact_session
+
+/// RGB color triplet in `[0.0, 1.0]`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct RgbColor {
+    pub r: f64 = 0.72,
+    pub g: f64 = 0.75,
+    pub b: f64 = 0.79,
+}
+
+/// Maps a face operation tag (`0=stock, 1=flat cut, 2=drill, 3=chamfer, 4=turned, 5=5-axis`) to RGB.
+pub fn tag_color_rgb(tag: u8) -> RgbColor {
+    match tag {
+        0u8 => RgbColor { r: 0.72, g: 0.75, b: 0.79 },
+        1u8 => RgbColor { r: 0.28, g: 0.62, b: 0.90 },
+        2u8 => RgbColor { r: 0.92, g: 0.54, b: 0.22 },
+        3u8 => RgbColor { r: 0.88, g: 0.76, b: 0.24 },
+        4u8 => RgbColor { r: 0.34, g: 0.78, b: 0.54 },
+        5u8 => RgbColor { r: 0.74, g: 0.44, b: 0.88 },
+        _ => RgbColor { r: 0.60, g: 0.60, b: 0.65 },
+    }
+}
+
+/// JSON summary of extracted CAD features for a playback frame.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ExactFrameFeaturesJson {
+    pub step_index: u64 = 0,
+    pub move_index: u64 = 0,
+    pub triangle_count: u64 = 0,
+    pub vertex_count: u64 = 0,
+    pub crease_segment_count: u64 = 0,
+    pub volume_mm3: f64 = 0.0,
+    pub removed_volume_mm3: f64 = 0.0,
+    pub is_watertight: bool = false,
+}
+
+/// Decoded exact simulation frame (positions, normals, indices, face tags, creases, and metadata).
+@derive(Default, Eq, Show, std.Json)
+pub struct DecodedExactFrame {
+    pub version: u32 = 1u32,
+    pub move_index: u64 = 0,
+    pub positions_mm: Vec<f64> = [],
+    pub normals: Vec<f64> = [],
+    pub indices: Vec<u64> = [],
+    pub face_tags: Vec<u8> = [],
+    pub features: ExactFrameFeaturesJson = ExactFrameFeaturesJson {},
+}
+
+/// Binary frame decoding error.
+@derive(Eq, Show)
+pub struct FrameDecodeError {
+    pub message: str,
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for shift in 0..8u64 {
+        out.push(((v >> (shift * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn push_i64_le(mut out: Vec<u8>, v: i64) {
+    push_u64_le(mut out, v.to_u64())
+}
+
+priv fn read_u32_le(buf: [u8], pos: u64) -> u32 fails { FrameDecodeError } {
+    if pos + 4 > buf.len() { fail FrameDecodeError { message: "Unexpected EOF reading u32" } }
+    let b0 = buf[pos].to_u32()
+    let b1 = buf[pos + 1].to_u32() << 8u32
+    let b2 = buf[pos + 2].to_u32() << 16u32
+    let b3 = buf[pos + 3].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+priv fn read_u64_le(buf: [u8], pos: u64) -> u64 fails { FrameDecodeError } {
+    if pos + 8 > buf.len() { fail FrameDecodeError { message: "Unexpected EOF reading u64" } }
+    let v: u64 = 0
+    for shift in 0..8u64 {
+        v = v | (buf[pos + shift].to_u64() << (shift * 8u64))
+    }
+    v
+}
+
+/// Encodes a `DecodedExactFrame` into deterministic `CNCF` v1 binary wire format
+/// (positions/normals quantized to exact 1 um / 1e-6 integers for platform-independent transport).
+pub fn encode_exact_frame_binary(frame: DecodedExactFrame) -> Vec<u8> {
+    let v_count = frame.positions_mm.len() / 3
+    let t_count = frame.indices.len() / 3
+    let out: Vec<u8> = Vec.with_capacity(64 + v_count * 48 + t_count * 13)
+    // Magic "CNCF"
+    out.push('C'); out.push('N'); out.push('C'); out.push('F')
+    push_u32_le(mut out, frame.version)
+    push_u64_le(mut out, frame.move_index)
+    push_u32_le(mut out, v_count.to_u32())
+    push_u32_le(mut out, t_count.to_u32())
+    push_i64_le(mut out, (frame.features.volume_mm3 * 1000.0).round().to_i64())
+    push_i64_le(mut out, (frame.features.removed_volume_mm3 * 1000.0).round().to_i64())
+    out.push(if frame.features.is_watertight { 1u8 } else { 0u8 })
+
+    for p in frame.positions_mm {
+        push_i64_le(mut out, (p * 1000.0).round().to_i64())
+    }
+    for n in frame.normals {
+        push_i64_le(mut out, (n * 1_000_000.0).round().to_i64())
+    }
+    for idx in frame.indices {
+        push_u32_le(mut out, idx.to_u32())
+    }
+    for tag in frame.face_tags {
+        out.push(tag)
+    }
+    out
+}
+
+/// Parses a `CNCF` v1 binary frame buffer back into a `DecodedExactFrame`.
+pub fn parse_exact_frame_binary(buf: [u8]) -> DecodedExactFrame fails { FrameDecodeError } {
+    if buf.len() < 41 {
+        fail FrameDecodeError { message: "Binary frame too short (< 41 bytes)" }
+    }
+    if !(buf[0] == 'C' && buf[1] == 'N' && buf[2] == 'C' && buf[3] == 'F') {
+        fail FrameDecodeError { message: "Invalid CNCF binary frame magic header" }
+    }
+    let version = read_u32_le(buf, 4)?
+    if version != 1u32 {
+        fail FrameDecodeError { message: "Unsupported CNCF frame version ${version}" }
+    }
+    let move_index = read_u64_le(buf, 8)?
+    let v_count = read_u32_le(buf, 16)?.to_u64()
+    let t_count = read_u32_le(buf, 20)?.to_u64()
+    let vol_m = read_u64_le(buf, 24)?.to_i64().to_f64() / 1000.0
+    let rem_m = read_u64_le(buf, 32)?.to_i64().to_f64() / 1000.0
+    let watertight = buf[40] != 0u8
+
+    let pos: u64 = 41
+    let positions_mm: Vec<f64> = Vec.with_capacity(v_count * 3)
+    for _ in 0..(v_count * 3) {
+        let q = read_u64_le(buf, pos)?.to_i64()
+        positions_mm.push(q.to_f64() / 1000.0)
+        pos += 8
+    }
+    let normals: Vec<f64> = Vec.with_capacity(v_count * 3)
+    for _ in 0..(v_count * 3) {
+        let q = read_u64_le(buf, pos)?.to_i64()
+        normals.push(q.to_f64() / 1_000_000.0)
+        pos += 8
+    }
+    let indices: Vec<u64> = Vec.with_capacity(t_count * 3)
+    for _ in 0..(t_count * 3) {
+        indices.push(read_u32_le(buf, pos)?.to_u64())
+        pos += 4
+    }
+    let face_tags: Vec<u8> = Vec.with_capacity(t_count)
+    if pos + t_count > buf.len() {
+        fail FrameDecodeError { message: "Unexpected EOF reading face_tags" }
+    }
+    for _ in 0..t_count {
+        face_tags.push(buf[pos])
+        pos += 1
+    }
+
+    DecodedExactFrame {
+        version,
+        move_index,
+        positions_mm,
+        normals,
+        indices,
+        face_tags,
+        features: ExactFrameFeaturesJson {
+            move_index,
+            triangle_count: t_count,
+            vertex_count: v_count,
+            volume_mm3: vol_m,
+            removed_volume_mm3: rem_m,
+            is_watertight: watertight,
+        },
+    }
+}
+
+/// Options controlling Studio exact playback simulation.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ExactSessionOptions {
+    pub default_tool_rad_mm: f64 = 5.0,
+    pub stock_z_top_mm: f64 = 0.0,
+    pub compute_integrity: bool = true,
+}
+
+/// Stateful Studio exact playback session stepping through a `MotionPlan` on an `ExactZStack`.
+@derive(Eq, Show)
+pub struct ExactSimSession {
+    pub stack: clearnc_core.exact_zstack.ExactZStack,
+    pub initial_volume_mm3: f64,
+    pub moves: Vec<clearnc_core.ir.Move> = [],
+    pub cursor: u64 = 0,
+    pub cur_x: f64 = 0.0,
+    pub cur_y: f64 = 0.0,
+    pub cur_z: f64 = 50.0,
+    pub cur_tool_rad_mm: f64 = 5.0,
+    pub opts: ExactSessionOptions = ExactSessionOptions {},
+}
+
+/// Initializes an `ExactSimSession` from a rectangular stock block and a compiled `MotionPlan`.
+pub fn ExactSimSession.from_block_and_plan(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    z_bot: f64,
+    z_top: f64,
+    plan: clearnc_core.ir.MotionPlan,
+    opts: ExactSessionOptions,
+) -> ExactSimSession {
+    let stack = clearnc_core.exact_zstack.ExactZStack.from_block(x_min, x_max, y_min, y_max, z_bot, z_top)
+    let init_vol = stack.total_volume_mm3()
+    let flat_moves: Vec<clearnc_core.ir.Move> = []
+    if !plan.setups.is_empty() {
+        for mv in plan.setups[0].moves {
+            flat_moves.push(mv.clone())
+        }
+    }
+    ExactSimSession {
+        stack: move stack,
+        initial_volume_mm3: init_vol,
+        moves: move flat_moves,
+        cursor: 0,
+        cur_x: 0.0,
+        cur_y: 0.0,
+        cur_z: z_top + 30.0,
+        cur_tool_rad_mm: opts.default_tool_rad_mm,
+        opts,
+    }
+}
+
+/// Advances the playback session by one move (returns `false` when already at the end).
+pub fn ExactSimSession.step_next(mut sess: ExactSimSession) -> bool {
+    if sess.cursor >= sess.moves.len() { return false }
+    let mv = sess.moves[sess.cursor]
+    sess.cursor += 1
+    let nx = mv.x ?? sess.cur_x
+    let ny = mv.y ?? sess.cur_y
+    let nz = mv.z ?? sess.cur_z
+
+    match mv.kind {
+        "linear" | "arc_cw" | "arc_ccw" => {
+            if nz < sess.opts.stock_z_top_mm + 1e-4 {
+                let z_bot = nz.min(sess.cur_z)
+                sess.stack.apply_flat_cut(clearnc_core.exact_zstack.FlatCutMove {
+                    kind: if mv.kind == "arc_cw" { .ArcCw } else if mv.kind == "arc_ccw" { .ArcCcw } else { .Linear },
+                    x0_mm: sess.cur_x,
+                    y0_mm: sess.cur_y,
+                    x1_mm: nx,
+                    y1_mm: ny,
+                    z_bot_mm: z_bot,
+                    z_top_mm: sess.opts.stock_z_top_mm + 5.0,
+                    tool_rad_mm: sess.cur_tool_rad_mm,
+                    tag: 1u8,
+                })
+            }
+        }
+        "cycle_drill" | "cycle_peck" | "cycle_tap" => {
+            let z_bot = mv.meta.z_bottom_mm ?? nz
+            sess.stack.apply_drill_hole(
+                nx,
+                ny,
+                sess.cur_tool_rad_mm * 2.0,
+                sess.opts.stock_z_top_mm,
+                z_bot,
+                118.0,
+            )
+        }
+        _ => {}
+    }
+
+    sess.cur_x = nx
+    sess.cur_y = ny
+    sess.cur_z = nz
+    true
+}
+
+/// Advances the session up to `target_move_index`.
+pub fn ExactSimSession.step_to(mut sess: ExactSimSession, target_move_index: u64) {
+    while sess.cursor < target_move_index && sess.step_next() {}
+}
+
+/// Runs all remaining moves in the session.
+pub fn ExactSimSession.run_to_end(mut sess: ExactSimSession) {
+    while sess.step_next() {}
+}
+
+pub fn ExactSimSession.current_volume_mm3(sess: ExactSimSession) -> f64 {
+    sess.stack.total_volume_mm3()
+}
+
+pub fn ExactSimSession.removed_volume_mm3(sess: ExactSimSession) -> f64 {
+    (sess.initial_volume_mm3 - sess.stack.total_volume_mm3()).max(0.0)
+}
+
+/// Captures the current playback state as a `DecodedExactFrame`.
+pub fn ExactSimSession.current_frame(sess: ExactSimSession) -> DecodedExactFrame {
+    let mesh = sess.stack.to_mesh()
+    let vol = sess.current_volume_mm3()
+    let rem = sess.removed_volume_mm3()
+    let watertight = if sess.opts.compute_integrity {
+        clearnc_core.exact_zstack.check_mesh_integrity(mesh).is_watertight
+    } else {
+        false
+    }
+    let t_count = mesh.indices.len() / 3
+    let v_count = mesh.positions.len() / 3
+    DecodedExactFrame {
+        version: 1u32,
+        move_index: sess.cursor,
+        positions_mm: move mesh.positions,
+        normals: move mesh.normals,
+        indices: move mesh.indices,
+        face_tags: move mesh.face_tags,
+        features: ExactFrameFeaturesJson {
+            move_index: sess.cursor,
+            triangle_count: t_count,
+            vertex_count: v_count,
+            volume_mm3: vol,
+            removed_volume_mm3: rem,
+            is_watertight: watertight,
+        },
+    }
+}
+
+/// Captures and encodes the current frame into `CNCF` v1 binary format.
+pub fn ExactSimSession.current_frame_binary(sess: ExactSimSession) -> Vec<u8> {
+    encode_exact_frame_binary(sess.current_frame())
+}

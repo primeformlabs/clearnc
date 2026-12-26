@@ -1,0 +1,832 @@
+/// ClearNC 4-Layer Composable Machine Architecture Registry (Layers 2, 3 & 4).
+///
+/// Uses Blood's compile-time `service MachineRegistry` + default `layer BuiltinMachines`
+/// (and composable `layer CustomMachines`) instead of Rust's global `RwLock`.
+namespace clearnc_core.machines
+
+/// Known Layer 1 kinematic archetype identifiers enforced by `validate_machine_profile`.
+pub const KNOWN_ARCHETYPES: [str; 10] = [
+    "vmc_3axis",
+    "trunnion_ac",
+    "trunnion_bc",
+    "trunnion_ab",
+    "head_table_bc",
+    "lathe_2axis",
+    "integrex_mill_turn_bc",
+    "hmc_4axis_b",
+    "mill_turn_bc",
+    "trunnion_ac_turn",
+]
+
+/// Layer 2: First-class controller dialect families paired with independent post-G-code verifiers.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ControllerDialect {
+    MitsubishiM80,
+    FanucIso,
+    MazakEia,
+    Siemens840d,
+    SyntecTurn,
+    HaasNgc,
+    SyntecMill,
+    BrotherSpeedio,
+    OkumaOsp,
+}
+
+pub fn ControllerDialect.as_str(d: ControllerDialect) -> str {
+    match d {
+        .MitsubishiM80 => "mitsubishi_m80",
+        .FanucIso => "fanuc_iso",
+        .MazakEia => "mazak_eia",
+        .Siemens840d => "siemens_840d",
+        .SyntecTurn => "syntec_turn",
+        .HaasNgc => "haas_ngc",
+        .SyntecMill => "syntec_mill",
+        .BrotherSpeedio => "brother_speedio",
+        .OkumaOsp => "okuma_osp",
+    }
+}
+
+/// Whether this controller dialect expects leading/trailing `%` tape framing by default.
+///
+/// Mitsubishi M80/M80V memory `.NC` programs treat `%` as End-Of-Record (EOR), so a leading `%`
+/// raises `P36`. Siemens SINUMERIK and Okuma OSP use their own native headers.
+pub fn ControllerDialect.default_include_tape_percent(d: ControllerDialect) -> bool {
+    !(d is .MitsubishiM80 | .Siemens840d | .OkumaOsp)
+}
+
+/// Resolve whether `%` tape framing should be emitted given an optional explicit override.
+pub fn ControllerDialect.resolve_include_tape_percent(
+    d: ControllerDialect,
+    override_opt: Option<bool>,
+) -> bool {
+    match override_opt {
+        .Some(v) => v,
+        .None => d.default_include_tape_percent(),
+    }
+}
+
+pub fn ControllerDialect.display_name(d: ControllerDialect) -> str {
+    match d {
+        .MitsubishiM80 => "Mitsubishi M80 ISO",
+        .FanucIso => "FANUC ISO",
+        .MazakEia => "Mazak EIA/ISO",
+        .Siemens840d => "Siemens SINUMERIK",
+        .SyntecTurn => "Syntec ISO Turning",
+        .HaasNgc => "Haas NGC",
+        .SyntecMill => "Syntec 21MA ISO",
+        .BrotherSpeedio => "Brother CNC-D00",
+        .OkumaOsp => "Okuma OSP-P300/P500",
+    }
+}
+
+/// Native controller NC file extension for export and post-processor artifacts.
+pub fn ControllerDialect.file_extension(d: ControllerDialect) -> str {
+    match d {
+        .Siemens840d => ".mpf",
+        .OkumaOsp => ".min",
+        _ => ".nc",
+    }
+}
+
+/// Layer 4: Transparent machine trust & verification tier.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CertificationTier {
+    @std.Default(default)
+    SpecVerified,
+    ControllerVerified,
+    ShopFloorProven,
+}
+
+pub fn CertificationTier.label(t: CertificationTier) -> str {
+    match t {
+        .SpecVerified => "Spec-Verified",
+        .ControllerVerified => "Controller-Verified",
+        .ShopFloorProven => "Shop-Floor Proven",
+    }
+}
+
+/// Controller-native rigid tapping protocol (Layer 2 dialect invariant).
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RigidTapStyle {
+    /// Mitsubishi M80: `G99 G84 ... ,R1 S.. ,S..`
+    MitsubishiCommaR1,
+    /// Fanuc / Mazak EIA / Syntec 21MA: standalone `M29 S..` followed by `G99 G84 ...`
+    FanucM29,
+    /// Haas NGC: native synchronous `G99 G84 ...` (no preceding `M29` required)
+    HaasDirectG84,
+    /// Siemens SINUMERIK: native `MCALL CYCLE84(...)` + `MCALL`
+    SiemensCycle84,
+    /// Brother Speedio: native `G99 G77 ... I<pitch> [Q<peck>]` with `S > 0` + `G80`
+    BrotherG77,
+    /// Okuma OSP: `G71 Z<ret>` + `G284 ... F<feed> M53` + `G80`
+    OkumaG284,
+}
+
+/// Controller-native safe Z / machine-home retract style.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum SafeHomeStyle {
+    /// Standard ISO / Fanuc / Mitsubishi / Mazak: `G91 G28 Z0.` / `G90`
+    @std.Default(default)
+    G91G28Z0,
+    /// Haas NGC: `G53 G00 Z0.`
+    HaasG53Z0,
+    /// Siemens SINUMERIK: `SUPA G00 Z0. D0`
+    SiemensSupaZ0,
+    /// Okuma OSP: `G30 P1`
+    OkumaG30P1,
+    /// Heidenhain TNC: `L Z+0 R0 FMAX M91`
+    HeidenhainM91,
+}
+
+/// Tailstock actuation capability for lathe & mill-turn machine profiles.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TailstockMode {
+    @std.Default(default)
+    None,
+    ManualOperator,
+    ProgrammableHydraulic,
+    ProgrammableServo,
+}
+
+pub fn TailstockMode.as_str(m: TailstockMode) -> str {
+    match m {
+        .None => "none",
+        .ManualOperator => "manual_operator",
+        .ProgrammableHydraulic => "programmable_hydraulic",
+        .ProgrammableServo => "programmable_servo",
+    }
+}
+
+pub fn TailstockMode.is_programmable(m: TailstockMode) -> bool {
+    m is .ProgrammableHydraulic | .ProgrammableServo
+}
+
+/// Which side the main headstock/chuck sits on.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum HeadstockSide {
+    @std.Default(default)
+    Left,
+    Right,
+}
+
+pub fn HeadstockSide.as_str(h: HeadstockSide) -> str {
+    match h {
+        .Left => "left",
+        .Right => "right",
+    }
+}
+
+pub fn HeadstockSide.opposite(h: HeadstockSide) -> HeadstockSide {
+    match h {
+        .Left => .Right,
+        .Right => .Left,
+    }
+}
+
+/// Turret / toolpost position relative to the spindle centerline.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum TurretPosition {
+    @std.Default(default)
+    RearSlant,
+    FrontFlat,
+}
+
+pub fn TurretPosition.as_str(p: TurretPosition) -> str {
+    match p {
+        .RearSlant => "rear_slant",
+        .FrontFlat => "front_flat",
+    }
+}
+
+/// Turning toolholder insert rake-face mounting orientation.
+@derive(Copy, Eq, Hash, Default, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ToolMounting {
+    @std.Default(default)
+    Inverted,
+    Upright,
+}
+
+pub fn ToolMounting.as_str(m: ToolMounting) -> str {
+    match m {
+        .Inverted => "inverted",
+        .Upright => "upright",
+    }
+}
+
+/// Rotary axis travel limits in degrees (`min_deg < max_deg`).
+@derive(Copy, Eq, Show, std.Json)
+pub struct AxisLimits {
+    pub min_deg: f64,
+    pub max_deg: f64,
+}
+
+/// Rapid traverse rates in m/min along X, Y, Z.
+@derive(Copy, Eq, Show, std.Json)
+pub struct RapidRates {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+/// Physical kinematics & machine work-envelope metadata (Layer 3).
+@derive(Eq, Show, std.Json)
+pub struct MachineKinematics {
+    pub archetype: str = "vmc_3axis",
+    pub x_travel_mm: f64 = 0.0,
+    pub y_travel_mm: f64 = 0.0,
+    pub z_travel_mm: f64 = 0.0,
+    @std.Json(omit_empty: true)
+    pub a_limits_deg: Option<AxisLimits> = .None,
+    @std.Json(omit_empty: true)
+    pub b_limits_deg: Option<AxisLimits> = .None,
+    @std.Json(omit_empty: true)
+    pub c_limits_deg: Option<AxisLimits> = .None,
+    pub max_spindle_rpm: u32 = 0,
+    pub taper: str = "",
+    pub has_sub_spindle: bool = false,
+    @std.Json(omit_empty: true)
+    pub clearance_sphere_rad_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_capacity: Option<u16> = .None,
+    @std.Json(omit_empty: true)
+    pub chuck_size_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub rapid_xyz_m_min: Option<RapidRates> = .None,
+}
+
+/// Declarative controller option flags and M/G-code mappings (Layer 3).
+@derive(Eq, Show, std.Json)
+pub struct MachineOptions {
+    pub emit_g52_reset: bool = false,
+    pub prestage_next_tool: bool = false,
+    pub has_double_arm_atc: bool = false,
+    @std.Json(omit_empty: true)
+    pub smoothing_on: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub smoothing_off: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tsc_on_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tsc_off_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub air_on_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub air_off_mcode: Option<str> = .None,
+    pub rigid_tap_style: RigidTapStyle = .FanucM29,
+    @std.Json(omit_empty: true)
+    pub rotary_unclamp_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub rotary_clamp_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub c_axis_unclamp_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub c_axis_clamp_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub work_plane_code: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub rtcp_code: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub header_controller_label: Option<str> = .None,
+    pub emit_siemens_native_cycles: bool = false,
+    pub remap_rotary_to_limits: bool = false,
+    pub safe_home_style: SafeHomeStyle = .G91G28Z0,
+    pub use_concurrent_atc: bool = false,
+    pub tailstock_mode: TailstockMode = .None,
+    @std.Json(omit_empty: true)
+    pub tailstock_engage_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tailstock_retract_mcode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tailstock_dwell_sec: Option<f64> = .None,
+    pub headstock_side: HeadstockSide = .Left,
+    pub turret_position: TurretPosition = .RearSlant,
+    pub default_tool_mounting: ToolMounting = .Inverted,
+    @std.Json(omit_empty: true)
+    pub spindle_power_kw: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub base_rpm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub max_torque_nm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub high_speed_mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub rigid_tap_mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tsc_bar: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub probe_macro_dialect: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub bar_feeder_mcode: Option<str> = .None,
+}
+
+/// Constrained, verifier-checked custom shop hook slots (Layer 3).
+@derive(Default, Eq, Show, std.Json)
+pub struct CustomMachineHooks {
+    @std.Json(omit_empty: true)
+    pub program_header_lines: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub program_footer_lines: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub tool_change_prefix_lines: Vec<str> = [],
+}
+
+/// Layer 3: Declarative Machine Definition Profile.
+@derive(Eq, Show, std.Json)
+pub struct MachineProfile {
+    pub id: str,
+    pub name: str = "",
+    pub manufacturer: str,
+    pub model: str,
+    pub controller_display: str = "",
+    pub flavor: str,
+    pub default: bool = false,
+    pub dialect: ControllerDialect,
+    pub file_extension: str = ".nc",
+    pub certification: CertificationTier = .SpecVerified,
+    pub certification_label: str = "",
+    pub summary: str = "",
+    pub kinematics: MachineKinematics,
+    pub options: MachineOptions = MachineOptions {},
+    pub hooks: CustomMachineHooks = CustomMachineHooks {},
+}
+
+pub fn MachineProfile.header_label(p: MachineProfile) -> str {
+    match p.options.header_controller_label {
+        .Some(lbl) => lbl.clone(),
+        .None => std.text.ascii_upper_str(p.id),
+    }
+}
+
+pub fn MachineProfile.resolved_file_extension(p: MachineProfile) -> str {
+    if p.file_extension.is_empty() {
+        p.dialect.file_extension()
+    } else {
+        p.file_extension.clone()
+    }
+}
+
+pub fn MachineProfile.has_double_arm_atc(p: MachineProfile) -> bool {
+    p.options.has_double_arm_atc || p.options.prestage_next_tool
+}
+
+/// Rated spindle power (kW) for cutting-load and spindle-power verification.
+pub fn MachineProfile.rated_spindle_power_kw(p: MachineProfile) -> f64 {
+    if p.options.spindle_power_kw is .Some(kw) {
+        return kw.max(0.5)
+    }
+    if p.id.contains("brother") || p.id.contains("speedio") || p.id.contains("jyoti_dx") {
+        return 7.5
+    }
+    if p.id.contains("nlx2500")
+        || p.id.contains("puma2600")
+        || p.id.contains("lb3000")
+        || p.id.contains("integrex")
+        || p.id.contains("multus")
+    {
+        return 22.0
+    }
+    if p.id.contains("haas_st") || p.id.contains("lynx") {
+        return 15.0
+    }
+    match p.flavor {
+        "lathe" => 11.0,
+        "mill_turn" => 22.0,
+        "mill_5axis" => 18.5,
+        _ => 15.0,
+    }
+}
+
+/// Spindle base speed (RPM) separating constant-torque from constant-power zones.
+pub fn MachineProfile.spindle_base_rpm(p: MachineProfile) -> f64 {
+    if p.options.base_rpm is .Some(rpm) {
+        if rpm.is_finite() && rpm > 50.0 {
+            return rpm
+        }
+    }
+    if p.options.max_torque_nm is .Some(tq) {
+        if tq.is_finite() && tq > 1.0 {
+            return (9549.3 * p.rated_spindle_power_kw() / tq).clamp(150.0, 8000.0)
+        }
+    }
+    let taper_up = std.text.ascii_upper_str(p.kinematics.taper)
+    match p.flavor {
+        "lathe" => 500.0,
+        "mill_turn" => 600.0,
+        _ => {
+            if taper_up.contains("BT30")
+                || taper_up.contains("CAT30")
+                || p.kinematics.max_spindle_rpm >= 20000
+            {
+                3000.0
+            } else if taper_up.contains("50") {
+                1200.0
+            } else if p.kinematics.max_spindle_rpm <= 8000 {
+                1500.0
+            } else {
+                1800.0
+            }
+        }
+    }
+}
+
+/// Rated peak/30-min spindle torque (N*m) in the constant-torque zone.
+pub fn MachineProfile.rated_max_torque_nm(p: MachineProfile) -> f64 {
+    if p.options.max_torque_nm is .Some(tq) {
+        if tq.is_finite() && tq > 0.5 {
+            return tq
+        }
+    }
+    9549.3 * p.rated_spindle_power_kw() / p.spindle_base_rpm().max(100.0)
+}
+
+/// Available spindle `(power_kw, torque_nm)` at a programmed `rpm`.
+pub fn MachineProfile.available_spindle_envelope(p: MachineProfile, rpm: f64) -> (f64, f64) {
+    let max_kw = p.rated_spindle_power_kw()
+    let base_rpm = p.spindle_base_rpm()
+    let max_tq = p.rated_max_torque_nm()
+    let r = rpm.max(1.0)
+    if r <= base_rpm {
+        let avail_kw = (max_tq * r / 9549.3).min(max_kw)
+        (avail_kw, max_tq)
+    } else {
+        let avail_tq = 9549.3 * max_kw / r
+        (max_kw, avail_tq)
+    }
+}
+
+/// Error returned when machine lookup, parsing, or validation fails.
+@derive(Eq, Show, std.Json)
+pub struct MachineError {
+    pub message: str,
+}
+
+/// Validation failure holding all invariant violations found on a `MachineProfile`.
+@derive(Eq, Show, std.Json)
+pub struct MachineValidationError {
+    pub errors: Vec<str>,
+}
+
+priv fn is_known_archetype(arch: str) -> bool {
+    for a in KNOWN_ARCHETYPES {
+        if a == arch {
+            return true
+        }
+    }
+    false
+}
+
+/// Collects all structural and safety invariant errors on a `MachineProfile`.
+pub fn validate_machine_profile_errors(p: MachineProfile) -> Vec<str> {
+    let errs: Vec<str> = []
+    if p.id.trim().is_empty() {
+        errs.push("machine.id must not be empty")
+    }
+    if p.manufacturer.trim().is_empty() || p.model.trim().is_empty() {
+        errs.push("machine '${p.id}' must declare manufacturer and model")
+    }
+    let valid_flavor = p.flavor == "mill_3axis"
+        || p.flavor == "mill_5axis"
+        || p.flavor == "lathe"
+        || p.flavor == "mill_turn"
+    if !valid_flavor {
+        errs.push("machine '${p.id}' has unsupported flavor '${p.flavor}'")
+    }
+    if !is_known_archetype(p.kinematics.archetype) {
+        errs.push("machine '${p.id}' has unsupported kinematic archetype '${p.kinematics.archetype}'")
+    }
+    if !p.file_extension.starts_with(".") || p.file_extension.len() < 2 {
+        errs.push("machine '${p.id}' file_extension '${p.file_extension}' must start with '.' (e.g. '.nc', '.mpf')")
+    }
+    if p.kinematics.max_spindle_rpm == 0 {
+        errs.push("machine '${p.id}' max_spindle_rpm must be > 0")
+    }
+    if p.kinematics.x_travel_mm <= 0.0 || p.kinematics.z_travel_mm <= 0.0 {
+        errs.push("machine '${p.id}' must have positive X and Z travel limits")
+    }
+    if p.options.smoothing_on.is_some() != p.options.smoothing_off.is_some() {
+        errs.push("machine '${p.id}' must pair smoothing_on and smoothing_off together for safe cancellation")
+    }
+    if p.options.tsc_on_mcode.is_some() != p.options.tsc_off_mcode.is_some() {
+        errs.push("machine '${p.id}' must pair tsc_on_mcode and tsc_off_mcode together for safe cancellation")
+    }
+    if p.options.air_on_mcode.is_some() != p.options.air_off_mcode.is_some() {
+        errs.push("machine '${p.id}' must pair air_on_mcode and air_off_mcode together for safe cancellation")
+    }
+    if p.options.rotary_unclamp_mcode.is_some() != p.options.rotary_clamp_mcode.is_some() {
+        errs.push("machine '${p.id}' must pair rotary_unclamp_mcode and rotary_clamp_mcode together")
+    }
+    if p.options.c_axis_unclamp_mcode.is_some() != p.options.c_axis_clamp_mcode.is_some() {
+        errs.push("machine '${p.id}' must pair c_axis_unclamp_mcode and c_axis_clamp_mcode together")
+    }
+    if p.options.tailstock_engage_mcode.is_some() != p.options.tailstock_retract_mcode.is_some() {
+        errs.push("machine '${p.id}' must pair tailstock_engage_mcode and tailstock_retract_mcode together")
+    }
+    if p.options.tailstock_mode.is_programmable() {
+        match (p.options.tailstock_engage_mcode, p.options.tailstock_retract_mcode) {
+            (.Some(eng), .Some(ret)) if !eng.trim().is_empty() && !ret.trim().is_empty() => {
+                if std.text.eq_ignore_ascii_case(eng, ret) {
+                    errs.push("machine '${p.id}' tailstock_engage_mcode and tailstock_retract_mcode must be distinct (both '${eng}')")
+                }
+            }
+            _ => {
+                errs.push("machine '${p.id}' declares programmable tailstock_mode '${p.options.tailstock_mode.as_str()}' without both tailstock_engage_mcode and tailstock_retract_mcode")
+            }
+        }
+    }
+    if p.options.tailstock_dwell_sec is .Some(dw) {
+        if dw < 0.0 || dw > 30.0 {
+            errs.push("machine '${p.id}' tailstock_dwell_sec (${dw}) must be within 0..30s")
+        }
+    }
+    if p.options.base_rpm is .Some(brpm) {
+        if !brpm.is_finite() || brpm <= 0.0 {
+            errs.push("machine '${p.id}' base_rpm (${brpm}) must be strictly positive")
+        }
+    }
+    if p.options.max_torque_nm is .Some(tq) {
+        if !tq.is_finite() || tq <= 0.0 {
+            errs.push("machine '${p.id}' max_torque_nm (${tq}) must be strictly positive")
+        }
+    }
+    if p.options.tsc_bar is .Some(bar) {
+        if !bar.is_finite() || bar <= 0.0 || bar > 1000.0 {
+            errs.push("machine '${p.id}' tsc_bar (${bar}) must be within (0, 1000] bar")
+        }
+    }
+    if p.dialect == .HaasNgc && p.flavor == "lathe" && p.options.smoothing_on.is_some() {
+        errs.push("machine '${p.id}' is a Haas NGC lathe and must not set smoothing_on (G187 is mill-only)")
+    }
+    if p.dialect == .OkumaOsp && p.flavor == "lathe" {
+        if p.options.tsc_on_mcode is .Some(m) {
+            if std.text.eq_ignore_ascii_case(m, "M51") {
+                errs.push("machine '${p.id}' is an Okuma OSP-L lathe and must not set tsc_on_mcode to M51 (air blower/aux on OSP-L, not TSC)")
+            }
+        }
+    }
+    if p.kinematics.archetype == "hmc_4axis_b"
+        && !(p.flavor == "mill_3axis" || p.flavor == "mill_5axis")
+    {
+        errs.push("machine '${p.id}' with archetype 'hmc_4axis_b' must belong to flavor 'mill_3axis' or 'mill_5axis'")
+    }
+    if p.flavor == "mill_5axis" {
+        match p.kinematics.archetype {
+            "trunnion_ac" | "trunnion_ac_turn" => {
+                if p.kinematics.a_limits_deg.is_none() || p.kinematics.c_limits_deg.is_none() {
+                    errs.push("machine '${p.id}' (${p.kinematics.archetype}) must declare both a_limits_deg and c_limits_deg")
+                }
+            }
+            "trunnion_bc" | "head_table_bc" => {
+                if p.kinematics.b_limits_deg.is_none() || p.kinematics.c_limits_deg.is_none() {
+                    errs.push("machine '${p.id}' (${p.kinematics.archetype}) must declare both b_limits_deg and c_limits_deg")
+                }
+            }
+            "trunnion_ab" => {
+                if p.kinematics.a_limits_deg.is_none() || p.kinematics.b_limits_deg.is_none() {
+                    errs.push("machine '${p.id}' (${p.kinematics.archetype}) must declare both a_limits_deg and b_limits_deg")
+                }
+            }
+            _ => {
+                let axis_count: u64 = 0
+                if p.kinematics.a_limits_deg.is_some() { axis_count += 1 }
+                if p.kinematics.b_limits_deg.is_some() { axis_count += 1 }
+                if p.kinematics.c_limits_deg.is_some() { axis_count += 1 }
+                if axis_count < 2 {
+                    errs.push("machine '${p.id}' (mill_5axis) must declare at least two rotary axis limits")
+                }
+            }
+        }
+        let has_pos_sphere = match p.kinematics.clearance_sphere_rad_mm {
+            .Some(r) => r > 0.0,
+            .None => false,
+        }
+        if !has_pos_sphere {
+            errs.push("machine '${p.id}' (mill_5axis) must declare a positive clearance_sphere_rad_mm")
+        }
+    }
+    if p.kinematics.a_limits_deg is .Some(lim) {
+        if lim.min_deg >= lim.max_deg {
+            errs.push("machine '${p.id}' rotary A_limits_deg must satisfy min < max (got [${lim.min_deg}, ${lim.max_deg}])")
+        }
+    }
+    if p.kinematics.b_limits_deg is .Some(lim) {
+        if lim.min_deg >= lim.max_deg {
+            errs.push("machine '${p.id}' rotary B_limits_deg must satisfy min < max (got [${lim.min_deg}, ${lim.max_deg}])")
+        }
+    }
+    if p.kinematics.c_limits_deg is .Some(lim) {
+        if lim.min_deg >= lim.max_deg {
+            errs.push("machine '${p.id}' rotary C_limits_deg must satisfy min < max (got [${lim.min_deg}, ${lim.max_deg}])")
+        }
+    }
+    errs
+}
+
+/// Layer 4 onboarding validator: enforces structural and safety invariants on a `MachineProfile`.
+pub fn validate_machine_profile(p: MachineProfile) -> () fails { MachineValidationError } {
+    let errs = validate_machine_profile_errors(p)
+    if !errs.is_empty() {
+        fail MachineValidationError { errors: errs }
+    }
+}
+
+/// Returns the complete 59-machine built-in catalog aggregated across all 4 machining flavors
+/// (26 `mill_3axis` + 18 `mill_5axis` + 12 `lathe` + 3 `mill_turn` = 59).
+pub fn builtin_machines() -> Vec<MachineProfile> {
+    let all = Vec.with_capacity<MachineProfile>(64)
+    all.append_move(mill3_machines())
+    all.append_move(mill5_machines())
+    all.append_move(lathe_machines())
+    all.append_move(millturn_machines())
+    all
+}
+
+/// Returns the default machine ID for a machining flavor.
+pub fn default_machine_id(flavor: str) -> str {
+    match flavor {
+        "lathe" => "syntec_22ta",
+        "mill_3axis" => "mitsubishi_m80",
+        "mill_5axis" => "fanuc_5axis",
+        "mill_turn" => "mazak_integrex_i200st",
+        _ => "mitsubishi_m80",
+    }
+}
+
+priv fn find_machine_in(list: [MachineProfile], id: str) -> Option<MachineProfile> {
+    for m in list {
+        if m.id == id || std.text.eq_ignore_ascii_case(m.id, id) {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn filter_flavor_in(list: [MachineProfile], flavor: str) -> Vec<MachineProfile> {
+    let out: Vec<MachineProfile> = []
+    for m in list {
+        if m.flavor == flavor {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn resolve_flavor_from(
+    all: [MachineProfile],
+    id: str,
+    flavor: str,
+) -> MachineProfile fails { MachineError } {
+    if find_machine_in(all, id) is .Some(m) {
+        if m.flavor == flavor {
+            return m
+        }
+        fail MachineError {
+            message: "Machine '${m.id}' belongs to flavor '${m.flavor}', not '${flavor}'.",
+        }
+    }
+    let valid_ids: Vec<str> = []
+    for m in all {
+        if m.flavor == flavor {
+            valid_ids.push(m.id.clone())
+        }
+    }
+    let valid_str = std.text.join(valid_ids, ", ")
+    fail MachineError {
+        message: "Unsupported ${flavor} machine/controller '${id}'. Supported: ${valid_str}",
+    }
+}
+
+/// Normalizes optional derived metadata fields on a loaded `MachineProfile`.
+pub fn normalize_machine_profile(mut p: MachineProfile) {
+    if p.name.trim().is_empty() && !p.model.trim().is_empty() {
+        let combined = "${p.manufacturer.trim()} ${p.model.trim()}"
+        p.name = combined.trim()
+    }
+    if p.controller_display.trim().is_empty() {
+        p.controller_display = p.dialect.display_name()
+    }
+    if p.file_extension.trim().is_empty() {
+        p.file_extension = p.dialect.file_extension()
+    }
+    if p.certification_label.trim().is_empty() {
+        p.certification_label = p.certification.label()
+    }
+}
+
+/// Parse, normalize, and validate a custom shop `MachineProfile` from JSON.
+pub fn load_machine_from_json(json_str: str) -> MachineProfile fails { MachineError } {
+    let profile = try {
+        std.json.decode<MachineProfile>(json_str)?
+    } catch {
+        std.json.Bad { .. } => fail MachineError {
+            message: "Failed to parse custom machine profile JSON",
+        }
+    }
+    normalize_machine_profile(mut profile)
+    let errs = validate_machine_profile_errors(profile)
+    if !errs.is_empty() {
+        let joined = std.text.join(errs, "; ")
+        fail MachineError { message: joined }
+    }
+    profile
+}
+
+// ============================================================================
+// Blood Compile-Time Machine Registry Service & Composable Layers
+// ============================================================================
+
+/// Compile-time machine catalog service replacing Rust's process-global `RwLock`.
+pub service MachineRegistry default BuiltinMachines {
+    fn all_machines() -> Vec<MachineProfile>;
+    fn resolve(id: str) -> Option<MachineProfile>;
+    fn resolve_for_flavor(id: str, flavor: str) -> MachineProfile fails { MachineError };
+    fn machines_for_flavor(flavor: str) -> Vec<MachineProfile>;
+}
+
+/// Default stateless registry layer exposing ClearNC's built-in machine profiles.
+pub layer BuiltinMachines: MachineRegistry {
+    fn all_machines() -> Vec<MachineProfile> {
+        builtin_machines()
+    }
+
+    fn resolve(id: str) -> Option<MachineProfile> {
+        let all = builtin_machines()
+        find_machine_in(all.view_of(), id)
+    }
+
+    fn resolve_for_flavor(id: str, flavor: str) -> MachineProfile fails { MachineError } {
+        let all = builtin_machines()
+        resolve_flavor_from(all.view_of(), id, flavor)?
+    }
+
+    fn machines_for_flavor(flavor: str) -> Vec<MachineProfile> {
+        let all = builtin_machines()
+        filter_flavor_in(all.view_of(), flavor)
+    }
+}
+
+/// Composable wrapping layer that overlays validated custom shop machines above any outer
+/// `MachineRegistry` (no global mutable state or locks).
+pub layer CustomMachines(move extra: Vec<MachineProfile>): MachineRegistry needs { MachineRegistry } {
+    fn all_machines() -> Vec<MachineProfile> {
+        let out = MachineRegistry.all_machines()
+        for cm in extra {
+            let replaced = for i in 0..out.len() {
+                if out[i].id == cm.id || std.text.eq_ignore_ascii_case(out[i].id, cm.id) {
+                    out[i] = cm.clone()
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                out.push(cm.clone())
+            }
+        }
+        out
+    }
+
+    fn resolve(id: str) -> Option<MachineProfile> {
+        if find_machine_in(extra.view_of(), id) is .Some(m) {
+            return .Some(m)
+        }
+        MachineRegistry.resolve(id)
+    }
+
+    fn resolve_for_flavor(id: str, flavor: str) -> MachineProfile fails { MachineError } {
+        let all = MachineRegistry.all_machines()
+        for cm in extra {
+            all.push(cm.clone())
+        }
+        resolve_flavor_from(all.view_of(), id, flavor)?
+    }
+
+    fn machines_for_flavor(flavor: str) -> Vec<MachineProfile> {
+        let out = MachineRegistry.machines_for_flavor(flavor)
+        for cm in extra {
+            if cm.flavor == flavor {
+                out.push(cm.clone())
+            }
+        }
+        out
+    }
+}
+
+/// Direct lookup convenience over built-in machines (no service required).
+pub fn resolve_builtin_machine(id: str) -> Option<MachineProfile> {
+    let all = builtin_machines()
+    find_machine_in(all.view_of(), id)
+}
+
+/// Direct flavor-restricted lookup over built-in machines (no service required).
+pub fn resolve_builtin_for_flavor(id: str, flavor: str) -> MachineProfile fails { MachineError } {
+    let all = builtin_machines()
+    resolve_flavor_from(all.view_of(), id, flavor)?
+}

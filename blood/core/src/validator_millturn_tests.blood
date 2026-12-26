@@ -1,0 +1,99 @@
+/// Unit tests for `clearnc_core.validator_millturn` (`CNC-MT01..MT16`).
+namespace clearnc_core.validator_millturn
+
+priv fn has_code(rep: clearnc_core.diagnostics.ValidationReport, code: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code { return true }
+    }
+    false
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+priv fn validate_src(src: str) -> clearnc_core.diagnostics.ValidationReport {
+    let (exp_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(exp) = exp_opt else { return rep }
+    clearnc_core.validator.validate_expanded(exp, .None)
+}
+
+test "mill-turn safety guards catch CNC-MT01..CNC-MT05 violations" {
+    let bad_src = """
+        clearnc v1
+        program "BadMillTurn" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+        machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+        stock { form: round_bar, dia: 50mm, stick_out: 90mm }
+        tools {
+          tool od1 { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm }
+          tool em8 { type: flat_end_mill, dia: 8mm, flutes: 4, flute_len: 20mm, reach: 30mm, center_cutting: true }
+          tool th1 { type: od_thread, form: "ISO_60" }
+          tool co1 { type: part_off, width: 3mm, max_dia: 60mm }
+        }
+        profile p_bad (side: od) { start dia 0mm, z 0mm; line dia 40mm, z -90mm }
+        contour f1 { rect center: (0mm, 0mm), size: (12mm, 12mm) }
+        setup "S1" {
+          workholding { main_chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -85mm, sub_spindle: false }
+          safety { safe_index: (dia 150mm, z 50mm), clearance_rad: 2mm, clearance_z: 2mm }
+          step "BadCSSAndChuck" {
+            turn_rough { tool: od1, profile: p_bad, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev }
+            thread { tool: th1, side: od, spec: "M24x1.5", z_start: -1mm, z_end: -20mm, speed: 120 m/min }
+          }
+          step "BadToolAndB" {
+            work_plane "OverB" (tilt_b: 225deg, rotate_c: 0deg, origin: (20mm, 0mm, -30mm)) {
+              pocket { tool: od1, boundary: f1, z_top: 0mm, z_bottom: -2mm, step_down: 2mm, speed: 3000 rpm, feed: 500 mm/min }
+            }
+          }
+          step "BadTransfer" {
+            part_transfer { sub_grip_len: 0mm, sync_rpm: 800 rpm, part_off_tool: co1, at_z: -70mm, speed: 100 m/min, feed: 0.08 mm/rev }
+          }
+        }
+    """
+    let rep = validate_src(bad_src)
+    assert !rep.ok()
+    assert has_rule(rep, "CNC-MT01", "millturn_rotary_limit_exceeded")
+    assert has_rule(rep, "CNC-MT02", "millturn_css_max_rpm")
+    assert has_rule(rep, "CNC-MT02", "millturn_thread_requires_rpm")
+    assert has_rule(rep, "CNC-MT03", "millturn_chuck_collision")
+    assert has_rule(rep, "CNC-MT04", "millturn_tool_mode_mismatch")
+    assert has_rule(rep, "CNC-MT05", "millturn_transfer_requires_sub_spindle")
+    assert has_rule(rep, "CNC-MT05", "millturn_transfer_invalid_grip")
+    assert has_code(rep, "CNC-MT05")
+}
+
+test "clean INTEGREX i-200ST mill-turn program with part_transfer validates cleanly" {
+    let good_src = """
+        clearnc v1
+        program "GoodIntegrex" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+        machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+        stock { form: round_bar, dia: 50mm, stick_out: 105mm }
+        tools {
+          tool od1 { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm }
+          tool em10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 22mm, reach: 38mm, center_cutting: true }
+          tool th1 { type: od_thread, form: "ISO_60" }
+          tool co1 { type: part_off, width: 3mm, max_dia: 60mm }
+        }
+        profile hub_od (side: od) { start dia 0mm, z 0mm; line dia 46mm, z -82mm }
+        contour flat { rect center: (0mm, 0mm), size: (14mm, 38mm) }
+        setup "Op1+Op2" {
+          workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm, sub_spindle: true, sub_jaw_face_z: 120mm }
+          datum { work_offset: "G54" }
+          safety { safe_index: (dia 150mm, z 50mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+          step "Turn" { turn_rough { tool: od1, profile: hub_od, doc: 2mm, speed: 180 m/min, feed: 0.25 mm/rev } }
+          step "Thread" { thread { tool: th1, side: od, spec: "M24x1.5", z_start: -1mm, z_end: -20mm, speed: 800 rpm } }
+          step "MillFlat" {
+            work_plane "B90_C0" (tilt_b: 90deg, rotate_c: 0deg, origin: (23mm, 0mm, -40mm)) {
+              pocket { tool: em10, boundary: flat, z_top: 0mm, z_bottom: -4mm, step_down: 2mm, speed: 4500 rpm, feed: 600 mm/min }
+            }
+          }
+          step "Transfer" {
+            part_transfer { sub_grip_len: 20mm, sync_rpm: 800 rpm, part_off_tool: co1, at_z: -84mm, speed: 110 m/min, feed: 0.08 mm/rev }
+          }
+        }
+    """
+    let rep = validate_src(good_src)
+    assert rep.ok()
+}

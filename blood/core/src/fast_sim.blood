@@ -1,0 +1,301 @@
+/// Fast motion, travel-bounds, swept-segment clamp collision, and geometric fast-path equivalence
+/// checker for ClearNC G-code replay (`clearnc_core.fast_sim`).
+namespace clearnc_core.fast_sim
+
+pub const FAST_SIM_TOL_MM: f64 = 0.05
+
+/// Machine travel envelope in millimeters.
+@derive(Copy, Eq, Show, std.Json)
+pub struct FastSimBounds {
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+pub fn FastSimBounds.default_vmc() -> FastSimBounds {
+    FastSimBounds {
+        min_x: -500.0,
+        max_x: 500.0,
+        min_y: -300.0,
+        max_y: 300.0,
+        min_z: -300.0,
+        max_z: 300.0,
+    }
+}
+
+pub fn FastSimBounds.contains(b: FastSimBounds, x: f64, y: f64, z: f64) -> bool {
+    x >= b.min_x - 1e-4
+        && x <= b.max_x + 1e-4
+        && y >= b.min_y - 1e-4
+        && y <= b.max_y + 1e-4
+        && z >= b.min_z - 1e-4
+        && z <= b.max_z + 1e-4
+}
+
+/// Axis-aligned keep-out box representing a fixture clamp, vise jaw, or chuck envelope.
+@derive(Eq, Show, std.Json)
+pub struct FastSimBox {
+    pub name: str,
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+/// Aggregate motion, bounding-box, and collision metrics produced by `check_moves_fast_sim`.
+@derive(Default, Eq, Show, std.Json)
+pub struct FastSimSummary {
+    pub rapid_segments: u64 = 0,
+    pub cutting_segments: u64 = 0,
+    pub total_rapid_mm: f64 = 0.0,
+    pub total_cut_mm: f64 = 0.0,
+    pub min_x: f64 = 0.0,
+    pub max_x: f64 = 0.0,
+    pub min_y: f64 = 0.0,
+    pub max_y: f64 = 0.0,
+    pub min_z: f64 = 0.0,
+    pub max_z: f64 = 0.0,
+    pub travel_violations: u64 = 0,
+    pub clamp_collisions: u64 = 0,
+}
+
+/// Fast-sim output bundle.
+@derive(Eq, Show)
+pub struct FastSimResult {
+    pub ok: bool,
+    pub summary: FastSimSummary,
+    pub report: clearnc_core.diagnostics.ValidationReport,
+}
+
+priv fn is_motion_move(kind: str) -> bool {
+    match kind {
+        "rapid" | "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" => true,
+        _ => false,
+    }
+}
+
+priv fn is_cutting_move(kind: str) -> bool {
+    match kind {
+        "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" => true,
+        _ => false,
+    }
+}
+
+/// 3D slab test checking whether line segment `p0 -> p1` intersects axis-aligned box `box_ko`.
+pub fn segment_hits_box(
+    x0: f64,
+    y0: f64,
+    z0: f64,
+    x1: f64,
+    y1: f64,
+    z1: f64,
+    box_ko: FastSimBox,
+) -> bool {
+    let t_min: f64 = 0.0
+    let t_max: f64 = 1.0
+
+    let dx = x1 - x0
+    if dx.abs() < 1e-9 {
+        if x0 < box_ko.min_x || x0 > box_ko.max_x { return false }
+    } else {
+        let inv = 1.0 / dx
+        let t1 = (box_ko.min_x - x0) * inv
+        let t2 = (box_ko.max_x - x0) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return false }
+    }
+
+    let dy = y1 - y0
+    if dy.abs() < 1e-9 {
+        if y0 < box_ko.min_y || y0 > box_ko.max_y { return false }
+    } else {
+        let inv = 1.0 / dy
+        let t1 = (box_ko.min_y - y0) * inv
+        let t2 = (box_ko.max_y - y0) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return false }
+    }
+
+    let dz = z1 - z0
+    if dz.abs() < 1e-9 {
+        if z0 < box_ko.min_z || z0 > box_ko.max_z { return false }
+    } else {
+        let inv = 1.0 / dz
+        let t1 = (box_ko.min_z - z0) * inv
+        let t2 = (box_ko.max_z - z0) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 > t2 { t1 } else { t2 }
+        if lo > t_min { t_min = lo }
+        if hi < t_max { t_max = hi }
+        if t_min > t_max { return false }
+    }
+
+    true
+}
+
+/// Replays a slice of `Move` records through a fast 3D bounding-box, travel-limit, and
+/// swept-segment keep-out collision checker.
+pub fn check_moves_fast_sim(
+    moves: [clearnc_core.ir.Move],
+    bounds: Option<FastSimBounds>,
+    keep_outs: [FastSimBox],
+    program_key: str,
+) -> FastSimResult {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summary = FastSimSummary {}
+
+    let has_pt = false
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let cz: f64 = 25.0
+
+    for mv in moves {
+        if !is_motion_move(mv.kind) { continue }
+        let nx = match mv.dia {
+            .Some(d) => d * 0.5,
+            .None => mv.x ?? cx,
+        }
+        let ny = mv.y ?? cy
+        let nz = mv.z ?? cz
+        let dx = nx - cx
+        let dy = ny - cy
+        let dz = nz - cz
+        let seg_len = if mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+            clearnc_core.ir.estimate_arc_length_mm(mv, cx, cy, cz, nx, ny, nz)
+        } else {
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        }
+
+        if !has_pt {
+            summary.min_x = nx
+            summary.max_x = nx
+            summary.min_y = ny
+            summary.max_y = ny
+            summary.min_z = nz
+            summary.max_z = nz
+            has_pt = true
+        } else {
+            if nx < summary.min_x { summary.min_x = nx }
+            if nx > summary.max_x { summary.max_x = nx }
+            if ny < summary.min_y { summary.min_y = ny }
+            if ny > summary.max_y { summary.max_y = ny }
+            if nz < summary.min_z { summary.min_z = nz }
+            if nz > summary.max_z { summary.max_z = nz }
+        }
+
+        if is_cutting_move(mv.kind) {
+            summary.cutting_segments += 1
+            summary.total_cut_mm += seg_len
+        } else {
+            summary.rapid_segments += 1
+            summary.total_rapid_mm += seg_len
+        }
+
+        let ln = mv.gcode_line ?? mv.source_line
+        let span: Option<clearnc_core.diagnostics.SourceSpan> = if ln > 0 {
+            .Some(clearnc_core.diagnostics.SourceSpan.new(ln, 1))
+        } else {
+            .None
+        }
+
+        if bounds is .Some(b) {
+            if !b.contains(nx, ny, nz) {
+                summary.travel_violations += 1
+                report.add_error(
+                    "CNC-GC05",
+                    "gcode_travel_exceeded",
+                    "[${program_key} L${ln}] Motion target (${std.text.fmt_f64_fixed(nx, 3)}, ${std.text.fmt_f64_fixed(ny, 3)}, ${std.text.fmt_f64_fixed(nz, 3)}) exceeds machine travel bounds.",
+                    span,
+                    .Some(program_key.clone()),
+                    .None,
+                    .Some("Keep all replayed motion coordinates within machine travel limits."),
+                )
+            }
+        }
+
+        for ko in keep_outs {
+            if segment_hits_box(cx, cy, cz, nx, ny, nz, ko) {
+                summary.clamp_collisions += 1
+                report.add_error(
+                    "CNC-GC05",
+                    "gcode_clamp_collision",
+                    "[${program_key} L${ln}] Tool motion (${mv.kind}) intersects fixture keep-out '${ko.name}'.",
+                    span,
+                    .Some(program_key.clone()),
+                    .None,
+                    .Some("Raise retract_z or adjust toolpath to clear fixture keep-out '${ko.name}'."),
+                )
+            }
+        }
+
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+
+    let ok = report.ok()
+    FastSimResult { ok, summary, report: move report }
+}
+
+/// Checks strict 1:1 geometric segment equivalence between planned and replayed `Move` slices
+/// within `tol_mm`, returning `(matched, max_deviation_mm)`.
+pub fn moves_geometrically_equivalent(
+    plan_moves: [clearnc_core.ir.Move],
+    replayed_moves: [clearnc_core.ir.Move],
+    tol_mm: f64,
+) -> (bool, f64) {
+    let p_segs: Vec<clearnc_core.ir.Move> = []
+    for mv in plan_moves {
+        if is_motion_move(mv.kind) && !mv.meta.already_done {
+            p_segs.push(mv.clone())
+        }
+    }
+    let r_segs: Vec<clearnc_core.ir.Move> = []
+    for mv in replayed_moves {
+        if is_motion_move(mv.kind) && !mv.meta.already_done {
+            r_segs.push(mv.clone())
+        }
+    }
+    if p_segs.len() != r_segs.len() {
+        return (false, 999.0)
+    }
+
+    let max_dev: f64 = 0.0
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let pz: f64 = 25.0
+    let rx: f64 = 0.0
+    let ry: f64 = 0.0
+    let rz: f64 = 25.0
+
+    for i in 0..p_segs.len() {
+        let pm = p_segs[i]
+        let rm = r_segs[i]
+        if pm.kind != rm.kind {
+            return (false, 999.0)
+        }
+        px = match pm.dia { .Some(d) => d * 0.5, .None => pm.x ?? px }
+        py = pm.y ?? py
+        pz = pm.z ?? pz
+        rx = match rm.dia { .Some(d) => d * 0.5, .None => rm.x ?? rx }
+        ry = rm.y ?? ry
+        rz = rm.z ?? rz
+        let d = ((px - rx) * (px - rx) + (py - ry) * (py - ry) + (pz - rz) * (pz - rz)).sqrt()
+        if d > max_dev { max_dev = d }
+        if d > tol_mm {
+            return (false, max_dev)
+        }
+    }
+    (true, max_dev)
+}

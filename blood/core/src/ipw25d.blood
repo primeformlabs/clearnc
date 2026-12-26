@@ -1,0 +1,430 @@
+/// Unified Live 2.5D In-Process Workpiece (`LiveIpw25D`) for 3-Axis Milling.
+/// Combines a compact fixed-point heightfield (`i16` @ 0.01 mm, `<= 65,536` cells)
+/// with the exact analytical `RestStock2D` swept-circle ledger for fast O(1)/O(bbox)
+/// stock-top queries, open-air checks, and local radial engagement (`ae`) estimation.
+namespace clearnc_core.ipw25d
+
+/// Heightfield quantization quantum (0.01 mm per `i16` LSB; covers +/- 327.67 mm).
+pub const IPW_HEIGHT_SCALE_MM: f64 = 0.01
+priv const INV_HEIGHT_SCALE: f64 = 100.0
+
+/// Maximum cell budget for the compact 2.5D heightfield (64 Ki cells = 128 KiB).
+pub const IPW_MAX_CELLS: u64 = 65_536
+/// Target default cell pitch in mm.
+pub const IPW_DEFAULT_PITCH_MM: f64 = 1.25
+priv const MAX_AXIS_CELLS: u64 = 512
+
+priv fn z_to_i16(z: f64) -> i16 {
+    (z * INV_HEIGHT_SCALE).round().clamp(-32768.0, 32767.0).to_i16()
+}
+
+priv fn i16_to_z(h: i16) -> f64 {
+    h.to_f64() * IPW_HEIGHT_SCALE_MM
+}
+
+/// Compact 2.5D In-Process Workpiece heightfield + analytical `RestStock2D` ledger.
+@derive(Eq, Show)
+pub struct LiveIpw25D {
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub nx: u64,
+    pub ny: u64,
+    pub dx: f64,
+    pub dy: f64,
+    pub initial_z: f64,
+    pub min_z_bottom: f64,
+    pub heights: Vec<i16>,
+    pub rest_stock: clearnc_core.rest_stock2d.RestStock2D,
+}
+
+/// Constructs a `LiveIpw25D` initialized across `[x_min, x_max] x [y_min, y_max]`
+/// at default pitch (`IPW_DEFAULT_PITCH_MM`), strictly capped at `<= 65,536` cells.
+pub fn LiveIpw25D.new(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    initial_z: f64,
+    stock_thickness: f64,
+) -> LiveIpw25D {
+    LiveIpw25D.with_pitch(x_min, x_max, y_min, y_max, initial_z, stock_thickness, IPW_DEFAULT_PITCH_MM)
+}
+
+/// Constructs a `LiveIpw25D` with an explicit target pitch (mm), capped at `IPW_MAX_CELLS`.
+pub fn LiveIpw25D.with_pitch(
+    x_min: f64,
+    x_max: f64,
+    y_min: f64,
+    y_max: f64,
+    initial_z: f64,
+    stock_thickness: f64,
+    target_pitch_mm: f64,
+) -> LiveIpw25D {
+    let lo_x = if x_max > x_min + 1e-3 { x_min } else { x_min - 0.5 }
+    let hi_x = if x_max > x_min + 1e-3 { x_max } else { x_min + 0.5 }
+    let lo_y = if y_max > y_min + 1e-3 { y_min } else { y_min - 0.5 }
+    let hi_y = if y_max > y_min + 1e-3 { y_max } else { y_min + 0.5 }
+    let sx = (hi_x - lo_x).max(1.0)
+    let sy = (hi_y - lo_y).max(1.0)
+
+    let base_pitch = target_pitch_mm.clamp(0.25, 5.0)
+    let min_pitch = (sx * sy / IPW_MAX_CELLS.to_f64()).sqrt()
+    let pitch = base_pitch
+        .max(min_pitch)
+        .max(sx / MAX_AXIS_CELLS.to_f64())
+        .max(sy / MAX_AXIS_CELLS.to_f64())
+        .max(1e-3)
+
+    let nx_raw = (sx / pitch).ceil().to_u64()
+    let ny_raw = (sy / pitch).ceil().to_u64()
+    let nx = if nx_raw < 4 { 4 } else if nx_raw > MAX_AXIS_CELLS { MAX_AXIS_CELLS } else { nx_raw }
+    let ny = if ny_raw < 4 { 4 } else if ny_raw > MAX_AXIS_CELLS { MAX_AXIS_CELLS } else { ny_raw }
+    while nx * ny > IPW_MAX_CELLS {
+        if nx >= ny && nx > 4 {
+            nx -= 1
+        } else if ny > 4 {
+            ny -= 1
+        } else {
+            break
+        }
+    }
+
+    let dx = sx / nx.to_f64()
+    let dy = sy / ny.to_f64()
+    let init_z = if initial_z.is_finite() { initial_z } else { 0.0 }
+    let thick = stock_thickness.abs().max(1.0)
+    let min_z_bottom = init_z - thick
+    let init_q = z_to_i16(init_z)
+    let total = nx * ny
+    let heights: Vec<i16> = Vec.with_capacity(total)
+    for _ in 0..total {
+        heights.push(init_q)
+    }
+    LiveIpw25D {
+        x_min: lo_x,
+        x_max: hi_x,
+        y_min: lo_y,
+        y_max: hi_y,
+        nx,
+        ny,
+        dx,
+        dy,
+        initial_z: init_z,
+        min_z_bottom,
+        heights,
+        rest_stock: clearnc_core.rest_stock2d.RestStock2D.new(),
+    }
+}
+
+/// Lightweight clone copying ONLY the heightfield grid (empty analytical ledger).
+pub fn LiveIpw25D.clone_heightfield(ipw: LiveIpw25D) -> LiveIpw25D {
+    LiveIpw25D {
+        x_min: ipw.x_min,
+        x_max: ipw.x_max,
+        y_min: ipw.y_min,
+        y_max: ipw.y_max,
+        nx: ipw.nx,
+        ny: ipw.ny,
+        dx: ipw.dx,
+        dy: ipw.dy,
+        initial_z: ipw.initial_z,
+        min_z_bottom: ipw.min_z_bottom,
+        heights: ipw.heights.clone(),
+        rest_stock: clearnc_core.rest_stock2d.RestStock2D.new(),
+    }
+}
+
+pub fn LiveIpw25D.dims(ipw: LiveIpw25D) -> (u64, u64) {
+    (ipw.nx, ipw.ny)
+}
+
+pub fn LiveIpw25D.cell_count(ipw: LiveIpw25D) -> u64 {
+    ipw.heights.len()
+}
+
+pub fn LiveIpw25D.carved_cell_count(ipw: LiveIpw25D) -> u64 {
+    let thresh = z_to_i16(ipw.initial_z - 0.02)
+    let count: u64 = 0
+    for h in ipw.heights {
+        if h < thresh { count += 1 }
+    }
+    count
+}
+
+priv fn clamp_index(val: f64, lo: f64, step: f64, n: u64) -> u64 {
+    let idx = ((val - lo) / step).floor().to_i64()
+    if idx <= 0 {
+        0
+    } else if idx.to_u64() >= n {
+        n - 1
+    } else {
+        idx.to_u64()
+    }
+}
+
+/// Queries the current stock surface Z (mm) at `(x, y)` (returns `min_z_bottom` outside stock).
+pub fn LiveIpw25D.height_at(ipw: LiveIpw25D, x: f64, y: f64) -> f64 {
+    if x < ipw.x_min || x > ipw.x_max || y < ipw.y_min || y > ipw.y_max {
+        return ipw.min_z_bottom
+    }
+    let ix = clamp_index(x, ipw.x_min, ipw.dx, ipw.nx)
+    let iy = clamp_index(y, ipw.y_min, ipw.dy, ipw.ny)
+    i16_to_z(ipw.heights[iy * ipw.nx + ix])
+}
+
+/// Carves a vertical flat-bottomed cylinder `(cx, cy, tool_rad)` down to `z_floor`.
+pub fn LiveIpw25D.carve_circle(
+    mut ipw: LiveIpw25D,
+    cx: f64,
+    cy: f64,
+    tool_rad: f64,
+    z_floor: f64,
+) {
+    if tool_rad <= 1e-4 || !z_floor.is_finite() { return }
+    if cx + tool_rad < ipw.x_min || cx - tool_rad > ipw.x_max { return }
+    if cy + tool_rad < ipw.y_min || cy - tool_rad > ipw.y_max { return }
+    let ix0 = clamp_index(cx - tool_rad, ipw.x_min, ipw.dx, ipw.nx)
+    let ix1 = clamp_index(cx + tool_rad, ipw.x_min, ipw.dx, ipw.nx)
+    let iy0 = clamp_index(cy - tool_rad, ipw.y_min, ipw.dy, ipw.ny)
+    let iy1 = clamp_index(cy + tool_rad, ipw.y_min, ipw.dy, ipw.ny)
+    let r2 = tool_rad * tool_rad
+    let zq = z_to_i16(z_floor.max(ipw.min_z_bottom))
+    for iy in iy0..=iy1 {
+        let py = ipw.y_min + (iy.to_f64() + 0.5) * ipw.dy
+        let dy = py - cy
+        let dy2 = dy * dy
+        let row = iy * ipw.nx
+        for ix in ix0..=ix1 {
+            let idx = row + ix
+            if zq >= ipw.heights[idx] { continue }
+            let px = ipw.x_min + (ix.to_f64() + 0.5) * ipw.dx
+            let dx = px - cx
+            if dx * dx + dy2 <= r2 {
+                ipw.heights[idx] = zq
+            }
+        }
+    }
+}
+
+/// Carves a linear swept capsule `(ax, ay) -> (bx, by)` of radius `tool_rad` down to `z_floor`.
+pub fn LiveIpw25D.carve_segment(
+    mut ipw: LiveIpw25D,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    tool_rad: f64,
+    z_floor: f64,
+) {
+    if tool_rad <= 1e-4 || !z_floor.is_finite() { return }
+    let seg_dx = bx - ax
+    let seg_dy = by - ay
+    let l2 = seg_dx * seg_dx + seg_dy * seg_dy
+    if l2 <= 1e-8 {
+        ipw.carve_circle(bx, by, tool_rad, z_floor)
+        return
+    }
+    let lo_x = ax.min(bx) - tool_rad
+    let hi_x = ax.max(bx) + tool_rad
+    let lo_y = ay.min(by) - tool_rad
+    let hi_y = ay.max(by) + tool_rad
+    if hi_x < ipw.x_min || lo_x > ipw.x_max || hi_y < ipw.y_min || lo_y > ipw.y_max { return }
+
+    let ix0 = clamp_index(lo_x, ipw.x_min, ipw.dx, ipw.nx)
+    let ix1 = clamp_index(hi_x, ipw.x_min, ipw.dx, ipw.nx)
+    let iy0 = clamp_index(lo_y, ipw.y_min, ipw.dy, ipw.ny)
+    let iy1 = clamp_index(hi_y, ipw.y_min, ipw.dy, ipw.ny)
+    let r2 = tool_rad * tool_rad
+    let inv_l2 = 1.0 / l2
+    let zq = z_to_i16(z_floor.max(ipw.min_z_bottom))
+    for iy in iy0..=iy1 {
+        let py = ipw.y_min + (iy.to_f64() + 0.5) * ipw.dy
+        let row = iy * ipw.nx
+        for ix in ix0..=ix1 {
+            let idx = row + ix
+            if zq >= ipw.heights[idx] { continue }
+            let px = ipw.x_min + (ix.to_f64() + 0.5) * ipw.dx
+            let t = (((px - ax) * seg_dx + (py - ay) * seg_dy) * inv_l2).clamp(0.0, 1.0)
+            let ex = px - (ax + t * seg_dx)
+            let ey = py - (ay + t * seg_dy)
+            if ex * ex + ey * ey <= r2 {
+                ipw.heights[idx] = zq
+            }
+        }
+    }
+}
+
+/// Carves a circular XY arc swept by `tool_rad` down to `z_floor`.
+pub fn LiveIpw25D.carve_arc(
+    mut ipw: LiveIpw25D,
+    fx: f64,
+    fy: f64,
+    tx: f64,
+    ty: f64,
+    cx: f64,
+    cy: f64,
+    cw: bool,
+    tool_rad: f64,
+    z_floor: f64,
+) {
+    let (r_arc, a0, sw) = clearnc_core.rest_stock2d.arc_angles(fx, fy, cx, cy, tx, ty, !cw)
+    if r_arc <= 1e-4 {
+        ipw.carve_segment(fx, fy, tx, ty, tool_rad, z_floor)
+        return
+    }
+    let raw_n = (r_arc * sw.abs() / (tool_rad * 0.6).max(1.0)).ceil().to_u64()
+    let n = if raw_n < 2 { 2 } else if raw_n > 32 { 32 } else { raw_n }
+    let px = fx
+    let py = fy
+    for k in 1..=n {
+        let (nx, ny) = if k == n {
+            (tx, ty)
+        } else {
+            let a = a0 + sw * (k.to_f64() / n.to_f64())
+            (cx + r_arc * a.cos(), cy + r_arc * a.sin())
+        }
+        ipw.carve_segment(px, py, nx, ny, tool_rad, z_floor)
+        px = nx
+        py = ny
+    }
+}
+
+/// Estimates peak radial engagement `ae` (mm, in `[0, 2*tool_rad]`) along a linear move
+/// `(ax, ay) -> (bx, by)` at cutting depth `z` against the live heightfield.
+pub fn LiveIpw25D.estimate_radial_engagement(
+    ipw: LiveIpw25D,
+    ax: f64,
+    ay: f64,
+    bx: f64,
+    by: f64,
+    z: f64,
+    tool_rad: f64,
+) -> f64 {
+    if tool_rad <= 1e-4 || !z.is_finite() { return 0.0 }
+    let dx_s = bx - ax
+    let dy_s = by - ay
+    let len = dx_s.hypot(dy_s)
+    if len <= 1e-5 { return 0.0 }
+    let ux = dx_s / len
+    let uy = dy_s / len
+    let nx = -uy
+    let ny = ux
+
+    let n_stations: u64 = if len < 2.0 { 1 } else if len < 10.0 { 3 } else { 5 }
+    let n_slices: u64 = 17
+    let z_thresh = z + 0.02
+    let tool_dia = 2.0 * tool_rad
+    let r_sample = tool_rad * 0.96
+    let max_ae: f64 = 0.0
+
+    for st in 0..n_stations {
+        let t = if n_stations == 1 {
+            0.5
+        } else {
+            0.15 + 0.75 * (st.to_f64() / (n_stations - 1).to_f64())
+        }
+        let px = ax + dx_s * t
+        let py = ay + dy_s * t
+        let engaged: u64 = 0
+        for k in 0..n_slices {
+            let frac = ((k.to_f64() + 0.5) / n_slices.to_f64()) * 2.0 - 1.0
+            let s = frac * r_sample
+            let fwd = (r_sample * r_sample - s * s).max(0.0).sqrt()
+            let qx = px + ux * fwd + nx * s
+            let qy = py + uy * fwd + ny * s
+            if ipw.height_at(qx, qy) > z_thresh {
+                engaged += 1
+            }
+        }
+        let ae = tool_dia * (engaged.to_f64() / n_slices.to_f64())
+        if ae > max_ae { max_ae = ae }
+    }
+    max_ae
+}
+
+/// Carves a sequence of emitted cutting moves into the live heightfield.
+pub fn LiveIpw25D.carve_moves(
+    mut ipw: LiveIpw25D,
+    moves: [clearnc_core.ir.Move],
+    tool_rad: f64,
+    init_x: f64,
+    init_y: f64,
+    init_z: f64,
+) {
+    if tool_rad <= 1e-4 { return }
+    let cur_x = init_x
+    let cur_y = init_y
+    let cur_z = init_z
+    for mv in moves {
+        let nx = mv.x ?? cur_x
+        let ny = mv.y ?? cur_y
+        let nz = mv.z ?? cur_z
+        match mv.kind {
+            "linear" => {
+                let z_cut = cur_z.min(nz)
+                if z_cut <= ipw.initial_z + 0.05 {
+                    if (nx - cur_x).hypot(ny - cur_y) >= 1e-4 {
+                        ipw.carve_segment(cur_x, cur_y, nx, ny, tool_rad, cur_z.max(nz))
+                    } else {
+                        ipw.carve_circle(nx, ny, tool_rad, nz)
+                    }
+                }
+            }
+            "arc_cw" | "arc_ccw" => {
+                let z_cut = cur_z.min(nz)
+                if z_cut <= ipw.initial_z + 0.05 {
+                    let acx = cur_x + (mv.i ?? 0.0)
+                    let acy = cur_y + (mv.j ?? 0.0)
+                    ipw.carve_arc(
+                        cur_x,
+                        cur_y,
+                        nx,
+                        ny,
+                        acx,
+                        acy,
+                        mv.kind == "arc_cw",
+                        tool_rad,
+                        cur_z.max(nz),
+                    )
+                }
+            }
+            "cycle_drill" | "cycle_peck" | "cycle_bore" | "cycle_ream" | "cycle_tap" => {
+                if mv.z is .Some(zb) {
+                    ipw.carve_circle(nx, ny, tool_rad, zb)
+                }
+            }
+            _ => {}
+        }
+        cur_x = nx
+        cur_y = ny
+        cur_z = nz
+    }
+}
+
+/// Returns `true` if any heightfield cell in `[x0, x1] x [y0, y1]` sits above `z_level + 0.02`.
+pub fn LiveIpw25D.has_stock_in_box(
+    ipw: LiveIpw25D,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z_level: f64,
+) -> bool {
+    if x1 < ipw.x_min || x0 > ipw.x_max || y1 < ipw.y_min || y0 > ipw.y_max { return false }
+    let ix0 = clamp_index(x0, ipw.x_min, ipw.dx, ipw.nx)
+    let ix1 = clamp_index(x1, ipw.x_min, ipw.dx, ipw.nx)
+    let iy0 = clamp_index(y0, ipw.y_min, ipw.dy, ipw.ny)
+    let iy1 = clamp_index(y1, ipw.y_min, ipw.dy, ipw.ny)
+    let thresh = z_to_i16(z_level + 0.02)
+    for iy in iy0..=iy1 {
+        let row = iy * ipw.nx
+        for ix in ix0..=ix1 {
+            if ipw.heights[row + ix] > thresh {
+                return true
+            }
+        }
+    }
+    false
+}

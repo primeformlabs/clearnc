@@ -1,0 +1,321 @@
+/// Unit tests for ClearNC Multi-Tool Rough/Rest/Finish Planner (pure geom2d).
+namespace clearnc_core.multi_tool_planner
+
+priv fn mk_tool(
+    name: str,
+    ttype: str,
+    dia: f64,
+    flutes: f64,
+    flute_len: f64,
+    reach: f64,
+) -> clearnc_core.ir.ToolDef {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("type", .Ident(ttype.clone()))
+    f.insert("dia", .Qty(clearnc_core.units.Quantity.mm(dia)))
+    f.insert("flutes", .Qty(clearnc_core.units.Quantity.count(flutes)))
+    if flute_len > 0.0 { f.insert("flute_len", .Qty(clearnc_core.units.Quantity.mm(flute_len))) }
+    if reach > 0.0 { f.insert("reach", .Qty(clearnc_core.units.Quantity.mm(reach))) }
+    f.insert("center_cutting", .Bool(!is_compatible_face_cutter_type(ttype)))
+    clearnc_core.ir.ToolDef { name: name.clone(), fields: move f }
+}
+
+priv fn mk_rect_contour(name: str, w: f64, h: f64, cr: f64) -> clearnc_core.ir.EvaluatedContour {
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("center", .Tuple([
+        .Qty(clearnc_core.units.Quantity.mm(0.0)),
+        .Qty(clearnc_core.units.Quantity.mm(0.0)),
+    ]))
+    f.insert("size", .Tuple([
+        .Qty(clearnc_core.units.Quantity.mm(w)),
+        .Qty(clearnc_core.units.Quantity.mm(h)),
+    ]))
+    if cr > 0.0 {
+        f.insert("corner_rad", .Qty(clearnc_core.units.Quantity.mm(cr)))
+    }
+    clearnc_core.ir.EvaluatedContour {
+        name: name.clone(),
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields: move f }],
+    }
+}
+
+test "pure geom2d reachable area matches exact Minkowski erosion-dilation for sharp rectangle" {
+    let rect = clearnc_core.geom2d.rect_polygon(0.0, 0.0, 60.0, 40.0, 0.0)
+    // 60x40 = 2400 mm^2; R=10 leaves 4 * (1 - pi/4) * 100 = 85.84 mm^2 -> 2314.16 mm^2
+    let reach10 = estimate_reachable_area_mm2(rect.view_of(), 10.0, 0.0)
+    assert (reach10 - 2314.159).abs() < 1.0
+
+    // Smaller cutter R=3 reaches more corner area than R=10
+    let reach3 = estimate_reachable_area_mm2(rect.view_of(), 3.0, 0.0)
+    assert reach3 > reach10 && reach3 <= 2400.0 + 1e-3
+
+    // Oversized cutter R=25 (D=50 > 40mm span) cannot fit -> 0.0
+    let reach25 = estimate_reachable_area_mm2(rect.view_of(), 25.0, 0.0)
+    assert reach25 == 0.0
+
+    // Corner cusp for R=10 -> R=3 is (sqrt(2)-1) * 7 = 2.90mm
+    let cusp = corner_cusp_thickness_mm(10.0, 3.0)
+    assert (cusp - 2.8995).abs() < 0.02
+}
+
+test "pocket with explicit tools list dispatches rough, rest, and finish wall sub-ops" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("em_16", mk_tool("em_16", "flat_end_mill", 16.0, 3.0, 32.0, 40.0))
+    prog.tools.insert("em_6", mk_tool("em_6", "flat_end_mill", 6.0, 3.0, 18.0, 25.0))
+    prog.tools_declared = ["em_16", "em_6"]
+    prog.contours.insert("cav", mk_rect_contour("cav", 80.0, 60.0, 3.5))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tools", .List([.Ident("em_16"), .Ident("em_6")]))
+    opf.insert("boundary", .Ident("cav"))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(12.0)))
+    opf.insert("leave_wall", .Qty(clearnc_core.units.Quantity.mm(0.25)))
+    opf.insert("finish", .Bool(true))
+    opf.insert("optimize", .Ident("fastest"))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "pocket",
+        fields: move opf,
+        setup_title: "Op1",
+        step_title: "Cavity",
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(40, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Cavity", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert summaries[0].policy == "fastest"
+    assert summaries[0].dispatched.len() == 3
+    assert summaries[0].dispatched[0].role == "hem_rough"
+    assert summaries[0].dispatched[0].tool == "em_16"
+    assert summaries[0].dispatched[1].role == "rest_rough"
+    assert summaries[0].dispatched[1].tool == "em_6"
+    assert summaries[0].dispatched[2].role == "finish_wall"
+
+    // Expanded ops: pocket(em_16) -> rest_pocket(em_6, from_tool: em_16) -> profile_inside(em_6)
+    let out_ops = prog.setups[0].steps[0].ops
+    assert out_ops.len() == 3
+    assert out_ops[0].kind == "pocket"
+    assert out_ops[1].kind == "rest_pocket"
+    assert out_ops[1].fields.get_view("from_tool") is .Some(ft) && (ft.as_str() ?? "") == "em_16"
+    assert out_ops[2].kind == "profile_inside"
+}
+
+test "tools: auto skips short-reach and oversized tools with clear reasons" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "SUS304"
+    prog.tools.insert("em_32_huge", mk_tool("em_32_huge", "flat_end_mill", 32.0, 4.0, 40.0, 50.0))
+    prog.tools.insert("em_10_short", mk_tool("em_10_short", "flat_end_mill", 10.0, 4.0, 8.0, 10.0))
+    prog.tools.insert("em_8_ok", mk_tool("em_8_ok", "flat_end_mill", 8.0, 4.0, 20.0, 28.0))
+    prog.tools_declared = ["em_32_huge", "em_10_short", "em_8_ok"]
+    prog.contours.insert("narrow_cav", mk_rect_contour("narrow_cav", 50.0, 24.0, 4.5))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tools", .Ident("auto"))
+    opf.insert("boundary", .Ident("narrow_cav"))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(18.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "pocket",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(50, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Auto", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert summaries[0].dispatched.len() == 1
+    assert summaries[0].dispatched[0].tool == "em_8_ok"
+    assert summaries[0].skipped.len() == 2
+}
+
+test "open level_rough dispatches Plan A face mill bulk clearing plus endmill rest" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("face_50", mk_tool("face_50", "face_mill", 50.0, 5.0, 12.0, 40.0))
+    prog.tools.insert("em_10", mk_tool("em_10", "flat_end_mill", 10.0, 3.0, 24.0, 32.0))
+    prog.tools_declared = ["face_50", "em_10"]
+    prog.contours.insert("plateau", mk_rect_contour("plateau", 160.0, 120.0, 6.0))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tools", .List([.Ident("face_50"), .Ident("em_10")]))
+    opf.insert("boundary", .Ident("plateau"))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(15.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "level_rough",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(60, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Plateau", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert summaries[0].dispatched.len() == 2
+    assert summaries[0].dispatched[0].role == "bulk_face"
+    assert summaries[0].dispatched[0].tool == "face_50"
+    assert summaries[0].dispatched[1].role == "rest_rough"
+    assert summaries[0].dispatched[1].tool == "em_10"
+}
+
+test "bore with tools pool dispatches spot_drill, guarded pilot_drill, and helical bore" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "1018"
+    prog.tools.insert("spot_10", mk_tool("spot_10", "spot_drill", 10.0, 2.0, 10.0, 30.0))
+    prog.tools.insert("drill_14", mk_tool("drill_14", "twist_drill", 14.0, 2.0, 50.0, 60.0))
+    prog.tools.insert("em_10", mk_tool("em_10", "flat_end_mill", 10.0, 4.0, 30.0, 35.0))
+    prog.tools_declared = ["spot_10", "drill_14", "em_10"]
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tools", .List([.Ident("spot_10"), .Ident("drill_14"), .Ident("em_10")]))
+    opf.insert("dia", .Qty(clearnc_core.units.Quantity.dia(24.0)))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(22.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "bore",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(70, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Bore", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert prog.setups[0].steps[0].ops.len() == 3
+    assert prog.setups[0].steps[0].ops[0].kind == "spot_drill"
+    assert prog.setups[0].steps[0].ops[1].kind == "drill"
+    assert prog.setups[0].steps[0].ops[2].kind == "bore"
+    // Blind flat-bottom guard keeps pilot drill depth strictly < 22.0 - tip_cone
+    let p_dep = match prog.setups[0].steps[0].ops[1].fields.get_view("depth") {
+        .Some(v) => v.as_f64() ?? 99.0,
+        .None => 99.0,
+    }
+    assert p_dep < 18.0 && p_dep > 10.0
+}
+
+test "narrow closed slot with entry: auto inserts open-air pilot drill before slot" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "4140"
+    prog.tools.insert("em_8", mk_tool("em_8", "flat_end_mill", 8.0, 4.0, 20.0, 25.0))
+    prog.tools.insert("drill_75", mk_tool("drill_75", "twist_drill", 7.5, 2.0, 35.0, 45.0))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tool", .Ident("em_8"))
+    opf.insert("width", .Qty(clearnc_core.units.Quantity.mm(10.0)))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(12.0)))
+    opf.insert("entry", .Ident("auto"))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "slot",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(80, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Slot", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert prog.setups[0].steps[0].ops.len() == 2
+    assert prog.setups[0].steps[0].ops[0].kind == "drill"
+    assert prog.setups[0].steps[0].ops[1].kind == "slot"
+}
+
+test "invalid multi-tool specs emit structured CNC-MT01..03 diagnostics" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061"
+    prog.tools.insert("probe1", mk_tool("probe1", "touch_probe", 6.0, 1.0, 10.0, 50.0))
+    prog.contours.insert("c1", mk_rect_contour("c1", 40.0, 40.0, 3.0))
+
+    let f_bad: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_bad.insert("tools", .List([.Ident("probe1")]))
+    f_bad.insert("boundary", .Ident("c1"))
+    f_bad.insert("depth", .Qty(clearnc_core.units.Quantity.mm(5.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "pocket",
+        fields: move f_bad,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(90, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Bad", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let _ = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert !report.ok()
+    assert report.diagnostics[0].code == "CNC-MT02"
+    assert prog.setups[0].steps[0].ops[0].fields.contains("_mt_invalid")
+}
+
+test "profile_outside multi-tool dispatches rough and finish endmills" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "6061-T6"
+    prog.tools.insert("em_16", mk_tool("em_16", "flat_end_mill", 16.0, 3.0, 32.0, 40.0))
+    prog.tools.insert("em_8", mk_tool("em_8", "flat_end_mill", 8.0, 3.0, 22.0, 30.0))
+    prog.tools_declared = ["em_16", "em_8"]
+    prog.contours.insert("boss", mk_rect_contour("boss", 50.0, 35.0, 4.0))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tools", .List([.Ident("em_16"), .Ident("em_8")]))
+    opf.insert("contour", .Ident("boss"))
+    opf.insert("depth", .Qty(clearnc_core.units.Quantity.mm(10.0)))
+    opf.insert("finish", .Bool(true))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "profile_outside",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(100, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Boss", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let summaries = plan_multi_tool_ops(mut prog, .None, mut report)
+    assert report.ok()
+    assert summaries.len() == 1
+    assert summaries[0].dispatched.len() == 2
+    assert summaries[0].dispatched[0].role == "hem_rough"
+    assert summaries[0].dispatched[0].tool == "em_16"
+    assert summaries[0].dispatched[1].role == "finish_wall"
+    assert summaries[0].dispatched[1].tool == "em_8"
+}

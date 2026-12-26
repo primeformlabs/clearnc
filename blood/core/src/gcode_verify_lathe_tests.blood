@@ -1,0 +1,151 @@
+namespace clearnc_core.gcode_verify_lathe
+
+priv fn nc_map(nc: str) -> Map<str, str> {
+    let m: Map<str, str> = Map.new()
+    m.insert("setup_1", nc.clone())
+    m
+}
+
+priv fn has_rule(rep: clearnc_core.diagnostics.ValidationReport, code: str, rule: str) -> bool {
+    for d in rep.diagnostics {
+        if d.code == code && d.rule == rule { return true }
+    }
+    false
+}
+
+test "decode_lathe_tool_word decodes 6-digit Okuma, 4-digit Fanuc, and 2-digit Siemens" {
+    assert decode_lathe_tool_word(10203) == (2, 3)
+    assert decode_lathe_tool_word(404) == (4, 4)
+    assert decode_lathe_tool_word(7) == (7, 7)
+}
+
+test "valid Fanuc, Siemens 828D, and Okuma OSP lathe programs pass cleanly" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "shaft", flavor: "lathe" }
+
+    let fanuc_nc = std.text.join(
+        [
+            "%",
+            "O1001 (SHAFT TURN)",
+            "G21 G18 G40 G99",
+            "G28 U0. W0.",
+            "T0101",
+            "G50 S3000",
+            "G96 S220 M03",
+            "G00 X52. Z2.",
+            "G01 Z-40. F0.2",
+            "G02 X48. Z-42. R2.",
+            "G00 X160. Z100.",
+            "M05",
+            "G28 U0. W0.",
+            "T0303",
+            "G97 S800 M03",
+            "G00 X22. Z4.",
+            "G76 P010060 Q100 R0.05",
+            "G76 X18.2 Z-20. P900 Q250 F1.5",
+            "M05",
+            "G28 U0. W0.",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_lathe_gcode(empty_plan, nc_map(fanuc_nc), VerifyLatheConfig.fanuc_lathe()).ok()
+
+    let siemens_nc = std.text.join(
+        [
+            "%_N_SHAFT_MPF",
+            "; SIEMENS 828D LATHE",
+            "G71 G18 G40 G95 DIAMON",
+            "SUPA G00 X200. Z200. D0",
+            "T1 D1",
+            "LIMS=3000",
+            "G96 S200 M03",
+            "G00 X50. Z2.",
+            "G01 Z-30. F0.2",
+            "G02 X46. Z-32. CR=2.",
+            "M05",
+            "SUPA G00 X200. Z200. D0",
+            "M30",
+        ],
+        "\n",
+    )
+    assert verify_lathe_gcode(empty_plan, nc_map(siemens_nc), VerifyLatheConfig.siemens_828d_lathe()).ok()
+
+    let okuma_nc = std.text.join(
+        [
+            "$$SHAFT.MIN%",
+            "G50 S3500",
+            "G00 X200. Z150.",
+            "T010101",
+            "G97 S900 M03",
+            "G00 X22. Z4.",
+            "G71 X18.2 Z-20. B60. D0.3 H1.8 F1.5",
+            "M05",
+            "G00 X200. Z150.",
+            "M02",
+        ],
+        "\n",
+    )
+    assert verify_lathe_gcode(empty_plan, nc_map(okuma_nc), VerifyLatheConfig.okuma_lb3000()).ok()
+}
+
+test "defect injection: G96 without G50/LIMS, threading under G96, and motion deviation > 0.05mm" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "bad_lathe", flavor: "lathe" }
+
+    // Missing G50 before G96
+    let no_clamp = "O1001\nG21 G18 G40 G99\nT0101\nG96 S200 M03\nG01 X40. Z-10. F0.2\nM05\nG28 U0. W0.\nM30\n"
+    let rep_clamp = verify_lathe_gcode(empty_plan, nc_map(no_clamp), VerifyLatheConfig.haas_st10())
+    assert !rep_clamp.ok() && has_rule(rep_clamp, "CNC-GC02", "gcode_css_missing_clamp")
+
+    // Threading G76 under active G96 CSS (crash bug!)
+    let thread_css = "O1001\nG21 G18 G40 G99\nT0101\nG50 S3000\nG96 S180 M03\nG76 P010060 Q100 R0.05\nG76 X18.2 Z-20. P900 Q250 F1.5\nM05\nG28 U0. W0.\nM30\n"
+    let rep_th = verify_lathe_gcode(empty_plan, nc_map(thread_css), VerifyLatheConfig.fanuc_lathe())
+    assert !rep_th.ok() && has_rule(rep_th, "CNC-GC02", "gcode_threading_under_css")
+
+    // Motion mismatch > 0.05mm against MotionPlan
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "eq_lathe",
+        flavor: "lathe",
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: 1,
+                title: "Turn Op1",
+                moves: [
+                    clearnc_core.ir.Move { kind: "linear", dia: .Some(40.0), z: .Some(-25.0), feed: .Some(0.2) },
+                ],
+            },
+        ],
+    }
+    let bad_eq_nc = "O1001\nG21 G18 G40 G99\nT0101\nG97 S1200 M03\nG00 X40. Z2.\nG01 X40. Z-25.2 F0.2\nM05\nG28 U0. W0.\nM30\n"
+    let rep_eq = verify_lathe_gcode(plan, nc_map(bad_eq_nc), VerifyLatheConfig.syntec_lathe())
+    assert !rep_eq.ok() && has_rule(rep_eq, "CNC-GC04", "gcode_motion_mismatch")
+}
+
+test "safe_index G00 X160. Z50. retract is accepted before turret index and M30" {
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "hb401", flavor: "lathe" }
+    let nc = std.text.join(
+        [
+            "%",
+            "O1001 (HB401 SAFE INDEX)",
+            "G21 G18 G40 G99",
+            "G00 X160. Z50.",
+            "T0101",
+            "G50 S3000",
+            "G96 S200 M03",
+            "G00 X50. Z2.",
+            "G01 Z-25. F0.2",
+            "G00 X160. Z50.",
+            "M05",
+            "T0202",
+            "G97 S800 M03",
+            "G00 X20. Z2.",
+            "G01 Z-15. F0.1",
+            "G00 X160. Z50.",
+            "M05",
+            "M30",
+            "%",
+        ],
+        "\n",
+    )
+    assert verify_lathe_gcode(empty_plan, nc_map(nc), VerifyLatheConfig.fanuc_lathe()).ok()
+}

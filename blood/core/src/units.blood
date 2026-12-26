@@ -1,0 +1,271 @@
+/// Strict physical unit, dimension, and refined CNC scalar types for ClearNC v1.
+namespace clearnc_core.units
+
+/// Strictly positive linear dimension in millimeters (> 0).
+pub type PosMm = f64 where self > 0.0
+
+/// Non-negative linear dimension in millimeters (>= 0).
+pub type NonNegMm = f64 where self >= 0.0
+
+/// Strictly positive spindle speed in RPM (> 0).
+pub type Rpm = f64 where self > 0.0
+
+/// Strictly positive feedrate (> 0).
+pub type FeedRate = f64 where self > 0.0
+
+/// Percentage bounded to `[0.0, 100.0]`.
+pub type Percent = f64 where self >= 0.0 && self <= 100.0
+
+/// Controller tool magazine / turret number bounded to `1..=99`.
+pub type ToolNum = u64 where self >= 1 && self <= 99
+
+/// Physical unit dimension of a ClearNC quantity.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Dimension {
+    Length,
+    Diameter,
+    Radius,
+    Angle,
+    SurfaceSpeed,
+    SpindleSpeed,
+    FeedPerRev,
+    FeedPerMin,
+    FeedPerTooth,
+    Percent,
+    Count,
+}
+
+/// Error raised on invalid unit arithmetic, conversion, or math-function call.
+@derive(Eq, Show, std.Json)
+pub struct UnitError {
+    pub message: str,
+}
+
+/// A scalar `f64` paired with its physical `Dimension`.
+@derive(Copy, Eq, std.Json)
+pub struct Quantity {
+    pub value: f64,
+    pub dimension: Dimension,
+}
+
+impl std.Show for Quantity {
+    fn show(x: Self, mut s: str) {
+        s.push(x.format())
+    }
+}
+
+pub fn Quantity.new(value: f64, dimension: Dimension) -> Quantity {
+    Quantity { value, dimension }
+}
+
+pub fn Quantity.mm(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Length }
+}
+
+pub fn Quantity.dia(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Diameter }
+}
+
+pub fn Quantity.rad(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Radius }
+}
+
+pub fn Quantity.deg(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Angle }
+}
+
+pub fn Quantity.surface_speed(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .SurfaceSpeed }
+}
+
+pub fn Quantity.rpm(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .SpindleSpeed }
+}
+
+pub fn Quantity.mm_rev(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .FeedPerRev }
+}
+
+pub fn Quantity.mm_min(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .FeedPerMin }
+}
+
+pub fn Quantity.mm_tooth(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .FeedPerTooth }
+}
+
+pub fn Quantity.percent(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Percent }
+}
+
+pub fn Quantity.count(v: f64) -> Quantity {
+    Quantity { value: v, dimension: .Count }
+}
+
+pub fn Quantity.format(q: Quantity) -> str {
+    let v = q.value
+    match q.dimension {
+        .Length => "${v}mm",
+        .Diameter => "dia ${v}mm",
+        .Radius => "rad ${v}mm",
+        .Angle => "${v}deg",
+        .SurfaceSpeed => "${v} m/min",
+        .SpindleSpeed => "${v} rpm",
+        .FeedPerRev => "${v} mm/rev",
+        .FeedPerMin => "${v} mm/min",
+        .FeedPerTooth => "${v} mm/tooth",
+        .Percent => "${v}%",
+        .Count => "${v}",
+    }
+}
+
+pub fn Quantity.as_int(q: Quantity) -> i64 fails { UnitError } {
+    if q.dimension != .Count {
+        fail UnitError { message: "Expected integer count, got ${q.format()}" }
+    }
+    if (q.value - q.value.round()).abs() > 1e-9 {
+        fail UnitError { message: "Expected whole integer count, got ${q.value}" }
+    }
+    q.value.round().to_i64()
+}
+
+pub fn Quantity.to_radians(q: Quantity) -> f64 fails { UnitError } {
+    if q.dimension != .Angle {
+        fail UnitError { message: "Expected angle in deg, got ${q.format()}" }
+    }
+    q.value * std.f64.PI / 180.0
+}
+
+pub fn Quantity.to_radius_mm(q: Quantity) -> f64 fails { UnitError } {
+    match q.dimension {
+        .Diameter => q.value / 2.0,
+        .Radius | .Length => q.value,
+        _ => fail UnitError { message: "Expected diameter, radius, or length, got ${q.format()}" },
+    }
+}
+
+pub fn Quantity.to_diameter_mm(q: Quantity) -> f64 fails { UnitError } {
+    match q.dimension {
+        .Diameter => q.value,
+        .Radius | .Length => q.value * 2.0,
+        _ => fail UnitError { message: "Expected diameter, radius, or length, got ${q.format()}" },
+    }
+}
+
+pub fn Quantity.neg(q: Quantity) -> Quantity {
+    Quantity { value: -q.value, dimension: q.dimension }
+}
+
+pub fn Quantity.add(a: Quantity, b: Quantity) -> Quantity fails { UnitError } {
+    if a.dimension == b.dimension {
+        return Quantity { value: a.value + b.value, dimension: a.dimension }
+    }
+    if a.dimension == .Diameter && b.dimension == .Length {
+        return Quantity { value: a.value + b.value, dimension: .Diameter }
+    }
+    if a.dimension == .Radius && b.dimension == .Length {
+        return Quantity { value: a.value + b.value, dimension: .Radius }
+    }
+    fail UnitError { message: "Cannot add ${a.format()} and ${b.format()}" }
+}
+
+pub fn Quantity.sub(a: Quantity, b: Quantity) -> Quantity fails { UnitError } {
+    if a.dimension == b.dimension {
+        return Quantity { value: a.value - b.value, dimension: a.dimension }
+    }
+    if a.dimension == .Diameter && b.dimension == .Length {
+        return Quantity { value: a.value - b.value, dimension: .Diameter }
+    }
+    if a.dimension == .Radius && b.dimension == .Length {
+        return Quantity { value: a.value - b.value, dimension: .Radius }
+    }
+    fail UnitError { message: "Cannot subtract ${b.format()} from ${a.format()}" }
+}
+
+pub fn Quantity.mul(a: Quantity, b: Quantity) -> Quantity fails { UnitError } {
+    if a.dimension == .Count {
+        return Quantity { value: a.value * b.value, dimension: b.dimension }
+    }
+    if b.dimension == .Count {
+        return Quantity { value: a.value * b.value, dimension: a.dimension }
+    }
+    fail UnitError {
+        message: "Cannot multiply ${a.format()} by ${b.format()}; one operand must be a scalar count",
+    }
+}
+
+pub fn Quantity.div(a: Quantity, b: Quantity) -> Quantity fails { UnitError } {
+    if b.value.abs() < 1e-12 {
+        fail UnitError { message: "Division by zero in ClearNC expression" }
+    }
+    if b.dimension == .Count {
+        return Quantity { value: a.value / b.value, dimension: a.dimension }
+    }
+    if a.dimension == b.dimension {
+        return Quantity { value: a.value / b.value, dimension: .Count }
+    }
+    fail UnitError { message: "Cannot divide ${a.format()} by ${b.format()}" }
+}
+
+/// Evaluates pure ClearNC expression math functions using bit-identical `std.f64` math.
+pub fn apply_math_func(name: str, args: [Quantity]) -> Quantity fails { UnitError } {
+    match name {
+        "sin" | "cos" | "tan" => {
+            if args.len() != 1 || args[0].dimension != .Angle {
+                fail UnitError { message: "${name}() expects 1 angle argument in deg" }
+            }
+            let r = args[0].value * std.f64.PI / 180.0
+            let v = match name {
+                "sin" => r.sin(),
+                "cos" => r.cos(),
+                _ => r.tan(),
+            }
+            Quantity.count(v)
+        }
+        "abs" => {
+            if args.len() != 1 {
+                fail UnitError { message: "abs() expects 1 argument" }
+            }
+            Quantity.new(args[0].value.abs(), args[0].dimension)
+        }
+        "sqrt" => {
+            if args.len() != 1 || args[0].dimension != .Count {
+                fail UnitError { message: "sqrt() expects 1 scalar argument" }
+            }
+            if args[0].value < 0.0 {
+                fail UnitError { message: "sqrt() of negative number" }
+            }
+            Quantity.count(args[0].value.sqrt())
+        }
+        "min" | "max" => {
+            if args.len() < 2 {
+                fail UnitError { message: "${name}() expects at least 2 arguments" }
+            }
+            let dim = args[0].dimension
+            for i in 1..args.len() {
+                if args[i].dimension != dim {
+                    fail UnitError { message: "${name}() arguments must share the same unit dimension" }
+                }
+            }
+            let acc = args[0].value
+            for i in 1..args.len() {
+                acc = if name == "min" { acc.min(args[i].value) } else { acc.max(args[i].value) }
+            }
+            Quantity.new(acc, dim)
+        }
+        "dia_to_rad" => {
+            if args.len() != 1 || args[0].dimension != .Diameter {
+                fail UnitError { message: "dia_to_rad() expects 1 diameter argument" }
+            }
+            Quantity.rad(args[0].value / 2.0)
+        }
+        "rad_to_dia" => {
+            if args.len() != 1 || !(args[0].dimension is .Radius | .Length) {
+                fail UnitError { message: "rad_to_dia() expects 1 radius or length argument" }
+            }
+            Quantity.dia(args[0].value * 2.0)
+        }
+        _ => fail UnitError { message: "Unknown pure math function '${name}'" },
+    }
+}

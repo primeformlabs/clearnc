@@ -1,0 +1,103 @@
+/// Unit tests for 2D HEM adaptive clearing, RCT feed, and open-pocket outside-in entry
+/// (`clearnc_core.adaptive_mill`).
+namespace clearnc_core.adaptive_mill
+
+priv fn qty_mm(v: f64) -> clearnc_core.ir.EvalVal {
+    .Qty(clearnc_core.units.Quantity.mm(v))
+}
+
+priv fn xy_val(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([qty_mm(x), qty_mm(y)])
+}
+
+test "compute_rct_factor computes bounded radial chip thinning multiplier" {
+    // At ae >= 50% D, no chip thinning boost (1.0).
+    assert (compute_rct_factor(6.0, 12.0) - 1.0).abs() < 1e-6
+    assert (compute_rct_factor(10.0, 12.0) - 1.0).abs() < 1e-6
+    // At 15% D (1.8mm on Ø12), RCT boost is ~1.40x (> 1.25x, <= 1.60x).
+    let r15 = compute_rct_factor(1.8, 12.0)
+    assert r15 > 1.25 && r15 <= MAX_RCT_FACTOR
+    // Very light 2% D caps safely at MAX_RCT_FACTOR (1.6).
+    assert (compute_rct_factor(0.24, 12.0) - MAX_RCT_FACTOR).abs() < 1e-6
+}
+
+test "max_engagement_to_ae_mm converts Percent and Angle dimensions" {
+    let pct_v = clearnc_core.ir.EvalVal.Qty(clearnc_core.units.Quantity.percent(15.0))
+    let .Some(ae_p) = max_engagement_to_ae_mm(.Some(pct_v), 10.0) else { assert false; return }
+    assert (ae_p - 1.5).abs() < 1e-6
+
+    // 90 deg engagement angle => ae = 0.5 * D * (1 - cos(90)) = 0.5 * D = 5.0mm.
+    let deg_v = clearnc_core.ir.EvalVal.Qty(clearnc_core.units.Quantity.deg(90.0))
+    let .Some(ae_a) = max_engagement_to_ae_mm(.Some(deg_v), 10.0) else { assert false; return }
+    assert (ae_a - 5.0).abs() < 1e-4
+}
+
+test "open pocket detects open stock faces and enters from open air with RCT feed and micro_lift" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.stock.insert("form", .Ident("block"))
+    prog.stock.insert("size", .Tuple([qty_mm(146.0), qty_mm(106.0), qty_mm(26.0)]))
+
+    // Upper-right waste pocket (from l_bracket_complex_mill3.cnc): touches +X and +Y stock faces!
+    let cf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    cf.insert("center", xy_val(47.0, 34.0))
+    cf.insert("size", xy_val(72.0, 54.0))
+    let cont = clearnc_core.ir.EvaluatedContour {
+        name: "upper_right_waste",
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields: cf }],
+    }
+
+    let .Some(sbox) = resolve_setup_stock_box_2d(prog) else { assert false; return }
+    let edges = resolve_open_pocket_edges(cont, clearnc_core.ir.Transform2D.identity(), sbox)
+    assert edges.pos_x
+    assert edges.pos_y
+    assert !edges.neg_x
+    assert !edges.neg_y
+
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("strategy", .Ident("adaptive"))
+    f.insert("step_over", .Qty(clearnc_core.units.Quantity.percent(15.0)))
+    let op = clearnc_core.ir.ExpandedOp { kind: "pocket", fields: f }
+    let base = clearnc_core.ir.Move { op_kind: "pocket" }
+    let moves: Vec<clearnc_core.ir.Move> = []
+
+    let handled = try_compile_adaptive_or_open_pocket(
+        mut moves,
+        base,
+        op,
+        prog,
+        cont,
+        10.0,
+        0.0,
+        -5.0,
+        5.0,
+        0.0,
+        0.0,
+        1800.0,
+        30.0,
+        2.0,
+    )
+    assert handled
+    assert moves.len() >= 10
+
+    let saw_adaptive_meta = false
+    let saw_micro_lift = false
+    let saw_rct_boost = false
+    let max_x = -1e9
+    for mv in moves {
+        if mv.meta.extra_bool.lookup("adaptive_rough") ?? false { saw_adaptive_meta = true }
+        if mv.meta.extra_bool.lookup("micro_lift") ?? false { saw_micro_lift = true }
+        if mv.feed is .Some(fv) {
+            if fv > 1900.0 && !(mv.meta.extra_bool.lookup("micro_lift") ?? false) {
+                saw_rct_boost = true
+            }
+        }
+        if mv.x is .Some(x) {
+            if x > max_x { max_x = x }
+        }
+    }
+    assert saw_adaptive_meta
+    assert saw_micro_lift
+    assert saw_rct_boost
+    // Entered cleanly past +X open stock boundary (+83mm >= 73mm + 5mm + 2mm)!
+    assert max_x >= 80.0
+}

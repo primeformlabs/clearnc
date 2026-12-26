@@ -1,0 +1,1601 @@
+/// Deterministic evaluator and macro/loop/transform expander for ClearNC v1.
+namespace clearnc_core.expander
+
+priv struct EvalErr {
+    code: str,
+    rule: str,
+    msg: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+}
+
+priv struct Expander {
+    global_env: Map<str, clearnc_core.ir.EvalVal> = Map.new(),
+    macros: Map<str, clearnc_core.ast.MacroDecl> = Map.new(),
+    points: Map<str, Vec<(f64, f64)>> = Map.new(),
+    contours: Map<str, clearnc_core.ir.EvaluatedContour> = Map.new(),
+    contour_mirrors: Map<str, Vec<clearnc_core.ir.Transform2D>> = Map.new(),
+    coord_origin_x: f64 = 0.0,
+    coord_origin_y: f64 = 0.0,
+    op_counter: u64 = 0,
+}
+
+/// Parses and expands a ClearNC v1 program, collecting parse and expansion diagnostics in a `ValidationReport`.
+pub fn parse_and_expand(
+    source: str,
+) -> (Option<clearnc_core.ir.ExpandedProgram>, clearnc_core.diagnostics.ValidationReport) {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let ast = try { clearnc_core.parser.parse(source)? } catch {
+        clearnc_core.parser.ParseError { message, span } => {
+            report.add_error("CNC-P01", "parse_error", message, .Some(span), .None, .None, .None)
+            return (.None, report)
+        }
+    }
+    let prog = expand_program(ast, mut report)
+    (.Some(move prog), report)
+}
+
+/// Deterministically evaluates expressions, macros, loops, contours, and transforms into an `ExpandedProgram`.
+pub fn expand_program(
+    ast: clearnc_core.ast.ProgramAst,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> clearnc_core.ir.ExpandedProgram {
+    let macros: Map<str, clearnc_core.ast.MacroDecl> = Map.new()
+    for m in ast.macros {
+        macros.insert(m.name.clone(), m.clone())
+    }
+    let exp = Expander { macros: move macros }
+    run_expander(mut exp, ast, mut report)
+}
+
+priv fn add_eval_err(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    err: EvalErr,
+    setup: Option<str>,
+    step: Option<str>,
+) {
+    report.add_error(err.code, err.rule, err.msg, .Some(err.span), setup, step, .None)
+}
+
+priv fn as_length_mm(v: clearnc_core.ir.EvalVal, span: clearnc_core.diagnostics.SourceSpan) -> f64 fails { EvalErr } {
+    if v.as_qty() is .Some(q) {
+        if q.dimension == .Length { return q.value }
+    }
+    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Expected length in mm", span }
+}
+
+priv fn as_xy_mm(v: clearnc_core.ir.EvalVal, span: clearnc_core.diagnostics.SourceSpan) -> (f64, f64) fails { EvalErr } {
+    if v is .Tuple(items) {
+        if items.len() >= 2 {
+            let x = as_length_mm(items[0], span)?
+            let y = as_length_mm(items[1], span)?
+            return (x, y)
+        }
+    }
+    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Expected (x, y) tuple in mm", span }
+}
+
+priv fn kw_int(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> i64 fails { EvalErr } {
+    let .Some(v) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U14", rule: "missing_param", msg: "Missing required integer parameter '${key}'", span }
+    }
+    let .Some(q) = v.as_qty() else {
+        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Parameter '${key}' must be an integer", span }
+    }
+    try { q.as_int()? } catch {
+        clearnc_core.units.UnitError { message } => fail EvalErr {
+            code: "CNC-U01",
+            rule: "unit_mismatch",
+            msg: message,
+            span,
+        }
+    }
+}
+
+priv fn kw_len(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> f64 fails { EvalErr } {
+    let .Some(v) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U14", rule: "missing_param", msg: "Missing required length parameter '${key}'", span }
+    }
+    as_length_mm(v, span)?
+}
+
+priv fn parse_pos_int_field(tf: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<u64> {
+    let .Some(v) = tf.get_view(key) else { return .None }
+    let .Some(q) = v.as_qty() else { return .None }
+    if q.dimension == .Count && q.value >= 1.0 && (q.value - q.value.round()).abs() < 1e-6 {
+        .Some(q.value.round().to_u64())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_mirror_axes(mv: clearnc_core.ir.EvalVal) -> (bool, bool) {
+    let mx = false
+    let my = false
+    match mv {
+        .Ident(s) | .Str(s) => {
+            if s == "x" || s == "mirror_x" { mx = true }
+            if s == "y" || s == "mirror_y" { my = true }
+            if s == "xy" || s == "both" { mx = true; my = true }
+        }
+        .List(items) | .Tuple(items) => {
+            for it in items {
+                if it.as_str() is .Some(s) {
+                    if s == "x" || s == "mirror_x" { mx = true }
+                    if s == "y" || s == "mirror_y" { my = true }
+                    if s == "xy" || s == "both" { mx = true; my = true }
+                }
+            }
+        }
+        _ => {}
+    }
+    (mx, my)
+}
+
+priv fn build_mirror_transforms(mx: bool, my: bool) -> Vec<clearnc_core.ir.Transform2D> {
+    let out: Vec<clearnc_core.ir.Transform2D> = [clearnc_core.ir.Transform2D { label: "orig" }]
+    if mx {
+        let next: Vec<clearnc_core.ir.Transform2D> = []
+        let flip_x = clearnc_core.ir.Transform2D { a: -1.0, d: 1.0, label: "mirror_x" }
+        for base in out {
+            next.push(base.clone())
+            next.push(base.compose(flip_x))
+        }
+        out = move next
+    }
+    if my {
+        let next: Vec<clearnc_core.ir.Transform2D> = []
+        let flip_y = clearnc_core.ir.Transform2D { a: 1.0, d: -1.0, label: "mirror_y" }
+        for base in out {
+            next.push(base.clone())
+            next.push(base.compose(flip_y))
+        }
+        out = move next
+    }
+    out
+}
+
+priv fn expand_points_mirrors(pts: [(f64, f64)], mx: bool, my: bool) -> Vec<(f64, f64)> {
+    let xforms = build_mirror_transforms(mx, my)
+    let out: Vec<(f64, f64)> = []
+    for tf in xforms {
+        for p in pts {
+            let (tx, ty) = tf.apply_xy(p.0, p.1)
+            let dup = for existing in out {
+                if (existing.0 - tx).abs() < 1e-6 && (existing.1 - ty).abs() < 1e-6 { break true }
+            } else {
+                false
+            }
+            if !dup { out.push((tx, ty)) }
+        }
+    }
+    out
+}
+
+priv fn shift_xy_val(v: clearnc_core.ir.EvalVal, ox: f64, oy: f64) -> clearnc_core.ir.EvalVal {
+    match v {
+        .Tuple(items) => {
+            if items.len() >= 2 {
+                if items[0].as_qty() is .Some(xq) {
+                    if items[1].as_qty() is .Some(yq) {
+                        let out: Vec<clearnc_core.ir.EvalVal> = [
+                            .Qty(clearnc_core.units.Quantity.new(xq.value - ox, xq.dimension)),
+                            .Qty(clearnc_core.units.Quantity.new(yq.value - oy, yq.dimension)),
+                        ]
+                        for k in 2..items.len() {
+                            out.push(items[k].clone())
+                        }
+                        return .Tuple(move out)
+                    }
+                }
+            }
+            v.clone()
+        }
+        .List(items) => {
+            let out: Vec<clearnc_core.ir.EvalVal> = []
+            for it in items {
+                out.push(shift_xy_val(it, ox, oy))
+            }
+            .List(move out)
+        }
+        _ => v.clone(),
+    }
+}
+
+priv fn shift_contour_fields(mut f: Map<str, clearnc_core.ir.EvalVal>, ox: f64, oy: f64) {
+    let keys: [str; 6] = ["center", "from", "to", "point", "points", "vertices"]
+    for k in keys {
+        if f.lookup(k) is .Some(v) {
+            f.insert(k.clone(), shift_xy_val(v, ox, oy))
+        }
+    }
+}
+
+priv fn eval_fields(
+    exp: Expander,
+    fields: [clearnc_core.ast.KeyExpr],
+    env: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Map<str, clearnc_core.ir.EvalVal> {
+    let out: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    for kv in fields {
+        try {
+            let v = eval_expr(exp, kv.value, env)?
+            out.insert(kv.key.clone(), move v)
+        } catch {
+            err => add_eval_err(mut report, err, setup, step)
+        }
+    }
+    out
+}
+
+priv fn check_assert(
+    exp: Expander,
+    a: clearnc_core.ast.AssertStmt,
+    env: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    try {
+        let v = eval_expr(exp, a.condition, env)?
+        match v {
+            .Bool(true) => {}
+            .Bool(false) => {
+                report.add_error("CNC-U05", "assert_failed", a.message, .Some(a.span), setup, step, .None)
+            }
+            _ => {
+                report.add_error(
+                    "CNC-U05",
+                    "assert_non_bool",
+                    "assert condition did not evaluate to a boolean",
+                    .Some(a.span),
+                    setup,
+                    step,
+                    .None,
+                )
+            }
+        }
+    } catch {
+        err => add_eval_err(mut report, err, setup, step)
+    }
+}
+
+priv fn is_pure_math_func(name: str) -> bool {
+    match name {
+        "sin" | "cos" | "tan" | "abs" | "sqrt" | "min" | "max" | "dia_to_rad" | "rad_to_dia" => true,
+        _ => false,
+    }
+}
+
+priv fn eval_expr(
+    exp: Expander,
+    expr: clearnc_core.ast.Expr,
+    env: Map<str, clearnc_core.ir.EvalVal>,
+) -> clearnc_core.ir.EvalVal fails { EvalErr } {
+    match expr {
+        .Quantity { value, .. } => .Qty(value),
+        .Str { value, .. } => .Str(value.clone()),
+        .Bool { value, .. } => .Bool(value),
+        .Ident { name, .. } => {
+            if env.lookup(name) is .Some(v) {
+                v
+            } else {
+                .Ident(name.clone())
+            }
+        }
+        .Unary { op, operand, span } => {
+            let v = eval_expr(exp, operand.view(), env)?
+            let .Some(q) = v.as_qty() else {
+                fail EvalErr {
+                    code: "CNC-U01",
+                    rule: "unit_mismatch",
+                    msg: "Cannot apply unary operator to non-quantity",
+                    span,
+                }
+            }
+            .Qty(if op == '-' { q.neg() } else { q })
+        }
+        .Binary { op, left, right, span } => {
+            let lv = eval_expr(exp, left.view(), env)?
+            let rv = eval_expr(exp, right.view(), env)?
+            let .Some(lq) = lv.as_qty() else {
+                fail EvalErr {
+                    code: "CNC-U01",
+                    rule: "unit_mismatch",
+                    msg: "Cannot apply '${op}' to non-numeric operands",
+                    span,
+                }
+            }
+            let .Some(rq) = rv.as_qty() else {
+                fail EvalErr {
+                    code: "CNC-U01",
+                    rule: "unit_mismatch",
+                    msg: "Cannot apply '${op}' to non-numeric operands",
+                    span,
+                }
+            }
+            match op {
+                "+" => {
+                    let res = try { lq.add(rq)? } catch {
+                        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: message, span }
+                    }
+                    .Qty(res)
+                }
+                "-" => {
+                    let res = try { lq.sub(rq)? } catch {
+                        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: message, span }
+                    }
+                    .Qty(res)
+                }
+                "*" => {
+                    let res = try { lq.mul(rq)? } catch {
+                        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: message, span }
+                    }
+                    .Qty(res)
+                }
+                "/" => {
+                    let res = try { lq.div(rq)? } catch {
+                        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: message, span }
+                    }
+                    .Qty(res)
+                }
+                ">=" | "<=" | ">" | "<" | "==" | "!=" => {
+                    if lq.dimension != rq.dimension {
+                        fail EvalErr {
+                            code: "CNC-U01",
+                            rule: "unit_mismatch",
+                            msg: "Cannot compare ${lq.format()} with ${rq.format()}",
+                            span,
+                        }
+                    }
+                    let b = match op {
+                        ">=" => lq.value >= rq.value - 1e-9,
+                        "<=" => lq.value <= rq.value + 1e-9,
+                        ">" => lq.value > rq.value + 1e-9,
+                        "<" => lq.value < rq.value - 1e-9,
+                        "==" => (lq.value - rq.value).abs() <= 1e-9,
+                        _ => (lq.value - rq.value).abs() > 1e-9,
+                    }
+                    .Bool(b)
+                }
+                _ => fail EvalErr {
+                    code: "CNC-U01",
+                    rule: "unit_mismatch",
+                    msg: "Unknown binary operator '${op}'",
+                    span,
+                },
+            }
+        }
+        .Range { start, end, .. } => {
+            let sv = eval_expr(exp, start.view(), env)?
+            let ev = eval_expr(exp, end.view(), env)?
+            .Range { start: Box.new(move sv), end: Box.new(move ev) }
+        }
+        .Tuple { items, .. } => {
+            let out: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_expr(exp, it, env)?)
+            }
+            .Tuple(move out)
+        }
+        .List { items, .. } => {
+            let out: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(items.len())
+            for it in items {
+                out.push(eval_expr(exp, it, env)?)
+            }
+            .List(move out)
+        }
+        .LinePath { start, end, span } => {
+            let sv = eval_expr(exp, start.view(), env)?
+            let ev = eval_expr(exp, end.view(), env)?
+            let (sx, sy) = as_xy_mm(sv, span)?
+            let (ex, ey) = as_xy_mm(ev, span)?
+            .LinePath { start_x: sx, start_y: sy, end_x: ex, end_y: ey }
+        }
+        .Call { name, args, kwargs, span } => {
+            if name == "__dia__" {
+                if args.is_empty() {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'dia' requires a mm quantity", span }
+                }
+                let v = eval_expr(exp, args[0], env)?
+                if v.as_qty() is .Some(q) {
+                    if q.dimension is .Length | .Diameter {
+                        return .Qty(clearnc_core.units.Quantity.dia(q.value))
+                    }
+                }
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'dia' requires a mm quantity", span }
+            }
+            if name == "__rad__" {
+                if args.is_empty() {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'rad' requires a mm quantity", span }
+                }
+                let v = eval_expr(exp, args[0], env)?
+                if v.as_qty() is .Some(q) {
+                    if q.dimension is .Length | .Radius {
+                        return .Qty(clearnc_core.units.Quantity.rad(q.value))
+                    }
+                }
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'rad' requires a mm quantity", span }
+            }
+            if is_pure_math_func(name) {
+                let qargs: Vec<clearnc_core.units.Quantity> = Vec.with_capacity(args.len())
+                for a in args {
+                    let av = eval_expr(exp, a, env)?
+                    let .Some(q) = av.as_qty() else {
+                        fail EvalErr {
+                            code: "CNC-U01",
+                            rule: "unit_mismatch",
+                            msg: "${name}() requires numeric quantities",
+                            span,
+                        }
+                    }
+                    qargs.push(q)
+                }
+                let res = try { clearnc_core.units.apply_math_func(name, qargs.view_of())? } catch {
+                    clearnc_core.units.UnitError { message } => fail EvalErr {
+                        code: "CNC-U01",
+                        rule: "unit_mismatch",
+                        msg: message,
+                        span,
+                    }
+                }
+                return .Qty(res)
+            }
+            let ev_args: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(args.len())
+            for a in args {
+                ev_args.push(eval_expr(exp, a, env)?)
+            }
+            let ev_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+            for kv in kwargs {
+                ev_kw.insert(kv.key.clone(), eval_expr(exp, kv.value, env)?)
+            }
+            .Call { name: name.clone(), args: move ev_args, kwargs: move ev_kw }
+        }
+    }
+}
+
+priv fn build_transform_variants(
+    exp: Expander,
+    ts: clearnc_core.ast.TransformSpec,
+    env: Map<str, clearnc_core.ir.EvalVal>,
+) -> Vec<clearnc_core.ir.Transform2D> fails { EvalErr } {
+    let kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    for kv in ts.kwargs {
+        kw.insert(kv.key.clone(), eval_expr(exp, kv.value, env)?)
+    }
+    let pos_args: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(ts.args.len())
+    for a in ts.args {
+        pos_args.push(eval_expr(exp, a, env)?)
+    }
+
+    match ts.name {
+        "mirror_x" => [
+            clearnc_core.ir.Transform2D { label: "orig" },
+            clearnc_core.ir.Transform2D { a: -1.0, d: 1.0, label: "mirror_x" },
+        ],
+        "mirror_y" => [
+            clearnc_core.ir.Transform2D { label: "orig" },
+            clearnc_core.ir.Transform2D { a: 1.0, d: -1.0, label: "mirror_y" },
+        ],
+        "translate" => {
+            let dx = if kw.get_view("dx") is .Some(v) {
+                as_length_mm(v, ts.span)?
+            } else if pos_args.len() > 0 {
+                as_length_mm(pos_args[0], ts.span)?
+            } else {
+                0.0
+            }
+            let dy = if kw.get_view("dy") is .Some(v) {
+                as_length_mm(v, ts.span)?
+            } else if pos_args.len() > 1 {
+                as_length_mm(pos_args[1], ts.span)?
+            } else {
+                0.0
+            }
+            let dz = if kw.get_view("dz") is .Some(v) {
+                as_length_mm(v, ts.span)?
+            } else if pos_args.len() > 2 {
+                as_length_mm(pos_args[2], ts.span)?
+            } else {
+                0.0
+            }
+            [clearnc_core.ir.Transform2D { tx: dx, ty: dy, dz, label: "translate(${dx},${dy})" }]
+        }
+        "rotate" => {
+            let ang_opt: Option<clearnc_core.units.Quantity> = if kw.get_view("angle") is .Some(v) {
+                v.as_qty()
+            } else if pos_args.len() > 0 {
+                pos_args[0].as_qty()
+            } else {
+                .None
+            }
+            let .Some(ang) = ang_opt else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "rotate() requires angle in deg", span: ts.span }
+            }
+            if ang.dimension != .Angle {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "rotate() requires angle in deg", span: ts.span }
+            }
+            let (cx, cy) = if kw.get_view("around") is .Some(v) {
+                as_xy_mm(v, ts.span)?
+            } else if kw.get_view("center") is .Some(v) {
+                as_xy_mm(v, ts.span)?
+            } else {
+                (0.0f64, 0.0f64)
+            }
+            let r = ang.value * std.f64.PI / 180.0
+            let ca = r.cos()
+            let sa = r.sin()
+            [
+                clearnc_core.ir.Transform2D {
+                    a: ca,
+                    b: -sa,
+                    tx: cx - (ca * cx - sa * cy),
+                    c: sa,
+                    d: ca,
+                    ty: cy - (sa * cx + ca * cy),
+                    dz: 0.0,
+                    label: "rot(${ang.value}deg)",
+                },
+            ]
+        }
+        "grid" => {
+            let (ox, oy) = if kw.get_view("origin") is .Some(v) {
+                as_xy_mm(v, ts.span)?
+            } else {
+                (0.0f64, 0.0f64)
+            }
+            let nx = kw_int(kw, "nx", ts.span)?
+            let ny = kw_int(kw, "ny", ts.span)?
+            let dx = kw_len(kw, "dx", ts.span)?
+            let dy = kw_len(kw, "dy", ts.span)?
+            if nx < 1 || ny < 1 || (nx * ny).to_u64() > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "grid() count out of safe bounds", span: ts.span }
+            }
+            let out: Vec<clearnc_core.ir.Transform2D> = []
+            for ix in 0..nx.to_u64() {
+                for iy in 0..ny.to_u64() {
+                    out.push(clearnc_core.ir.Transform2D {
+                        tx: ox + ix.to_f64() * dx,
+                        ty: oy + iy.to_f64() * dy,
+                        label: "grid(${ix},${iy})",
+                    })
+                }
+            }
+            out
+        }
+        "bolt_circle" => {
+            let (cx, cy) = if kw.get_view("center") is .Some(v) {
+                as_xy_mm(v, ts.span)?
+            } else {
+                (0.0f64, 0.0f64)
+            }
+            let rad: f64 = if kw.get_view("dia") is .Some(v) {
+                let .Some(q) = v.as_qty() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires dia in mm", span: ts.span }
+                }
+                if !(q.dimension is .Length | .Diameter) {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires dia in mm", span: ts.span }
+                }
+                q.value / 2.0
+            } else if kw.get_view("rad") is .Some(v) {
+                let .Some(q) = v.as_qty() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires rad in mm", span: ts.span }
+                }
+                if !(q.dimension is .Length | .Radius) {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires rad in mm", span: ts.span }
+                }
+                q.value
+            } else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires dia or rad in mm", span: ts.span }
+            }
+            let count = kw_int(kw, "count", ts.span)?
+            let start_deg: f64 = if kw.get_view("start_angle") is .Some(v) {
+                v.as_f64() ?? 0.0
+            } else {
+                0.0
+            }
+            if count <= 0 || count.to_u64() > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "bolt_circle() count out of safe bounds", span: ts.span }
+            }
+            let n = count.to_u64()
+            let out: Vec<clearnc_core.ir.Transform2D> = Vec.with_capacity(n)
+            for idx in 0..n {
+                let ang_deg = start_deg + idx.to_f64() * (360.0 / n.to_f64())
+                let ang = ang_deg * std.f64.PI / 180.0
+                out.push(clearnc_core.ir.Transform2D {
+                    tx: cx + rad * ang.cos(),
+                    ty: cy + rad * ang.sin(),
+                    label: "bc(${idx + 1}/${n})",
+                })
+            }
+            out
+        }
+        "axial_repeat" => {
+            let count = kw_int(kw, "count", ts.span)?
+            let pitch_z = kw_len(kw, "pitch_z", ts.span)?
+            if count <= 0 || count.to_u64() > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "axial_repeat() count out of safe bounds", span: ts.span }
+            }
+            let n = count.to_u64()
+            let out: Vec<clearnc_core.ir.Transform2D> = Vec.with_capacity(n)
+            for idx in 0..n {
+                out.push(clearnc_core.ir.Transform2D {
+                    dz: idx.to_f64() * pitch_z,
+                    label: "axial(${idx + 1}/${n})",
+                })
+            }
+            out
+        }
+        other => fail EvalErr {
+            code: "CNC-U08",
+            rule: "unknown_transform",
+            msg: "Unknown transform '${other}'",
+            span: ts.span,
+        },
+    }
+}
+
+priv fn eval_for_in_items(
+    exp: Expander,
+    iterable: clearnc_core.ast.Expr,
+    env: Map<str, clearnc_core.ir.EvalVal>,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> Vec<clearnc_core.ir.EvalVal> fails { EvalErr } {
+    let val = eval_expr(exp, iterable, env)?
+    match val {
+        .List(items) => items,
+        .Ident(name) | .Str(name) => {
+            let .Some(pts) = exp.points.get_view(name) else {
+                fail EvalErr {
+                    code: "CNC-U13",
+                    rule: "unknown_points",
+                    msg: "for-in loop references unknown points list '${name}'.",
+                    span,
+                }
+            }
+            let out: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(pts.len())
+            for p in pts.view_of() {
+                out.push(.Tuple([
+                    .Qty(clearnc_core.units.Quantity.mm(p.0)),
+                    .Qty(clearnc_core.units.Quantity.mm(p.1)),
+                ]))
+            }
+            out
+        }
+        _ => fail EvalErr {
+            code: "CNC-U03",
+            rule: "invalid_for_iterable",
+            msg: "for-in loop expects a literal list `[...]` or a declared `points` name.",
+            span,
+        },
+    }
+}
+
+priv fn expand_multi_contour(
+    kind: str,
+    move ev: Map<str, clearnc_core.ir.EvalVal>,
+) -> Vec<Map<str, clearnc_core.ir.EvalVal>> {
+    let target_key: Option<str> = if ev.contains("contours") {
+        if kind == "pocket" || kind == "rest_pocket" || kind == "face_mill" {
+            .Some("boundary")
+        } else {
+            .Some("contour")
+        }
+    } else if ev.contains("boundaries") {
+        .Some("boundary")
+    } else if ev.get_view("contour") is .Some(.List(_)) {
+        .Some("contour")
+    } else if ev.get_view("boundary") is .Some(.List(_)) {
+        .Some("boundary")
+    } else {
+        .None
+    }
+
+    let .Some(tk) = target_key else { return [move ev] }
+    let src_key = if ev.contains("contours") {
+        "contours"
+    } else if ev.contains("boundaries") {
+        "boundaries"
+    } else {
+        tk.clone()
+    }
+
+    let .Some(list_val) = ev.remove(src_key) else { return [move ev] }
+    let .List(items) = list_val else {
+        ev.insert(tk, move list_val)
+        return [move ev]
+    }
+    if items.is_empty() { return [move ev] }
+
+    let out: Vec<Map<str, clearnc_core.ir.EvalVal>> = Vec.with_capacity(items.len())
+    for it in items {
+        let m = ev.clone()
+        m.insert(tk.clone(), it.clone())
+        out.push(move m)
+    }
+    out
+}
+
+priv fn expand_stmts(
+    mut exp: Expander,
+    stmts: [clearnc_core.ast.Stmt],
+    env: Map<str, clearnc_core.ir.EvalVal>,
+    defaults: Map<str, clearnc_core.ir.EvalVal>,
+    transform: clearnc_core.ir.Transform2D,
+    work_plane: Option<clearnc_core.ir.WorkPlaneSpec>,
+    macro_stack: [str],
+    setup_title: str,
+    step_title: str,
+    step_index: u64,
+    mut out_ops: Vec<clearnc_core.ir.ExpandedOp>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let scope_defaults = defaults.clone()
+    for stmt in stmts {
+        match stmt {
+            .Assert(a) => {
+                check_assert(exp, a, env, .Some(setup_title.clone()), .Some(step_title.clone()), mut report)
+            }
+            .Defaults { fields, .. } => {
+                let ev = eval_fields(exp, fields.view_of(), env, .Some(setup_title.clone()), .Some(step_title.clone()), mut report)
+                ev.for_each { k, v =>
+                    scope_defaults.insert(k.clone(), v.clone())
+                }
+            }
+            .Op { kind, fields, span } => {
+                let ev = eval_fields(exp, fields.view_of(), env, .Some(setup_title.clone()), .Some(step_title.clone()), mut report)
+                scope_defaults.for_each { k, v =>
+                    if !ev.contains(k) {
+                        ev.insert(k.clone(), v.clone())
+                    }
+                }
+                let variants = expand_multi_contour(kind, move ev)
+                for op_ev in variants {
+                    let cname: Option<str> = if op_ev.get_view("contour") is .Some(cv) {
+                        cv.as_str()
+                    } else if op_ev.get_view("boundary") is .Some(bv) {
+                        bv.as_str()
+                    } else {
+                        .None
+                    }
+                    let mirror_xforms: Option<Vec<clearnc_core.ir.Transform2D>> = if cname is .Some(cn) {
+                        exp.contour_mirrors.lookup(cn)
+                    } else {
+                        .None
+                    }
+                    if mirror_xforms is .Some(mxs) {
+                        for mxform in mxs {
+                            let comp_tf = transform.compose(mxform)
+                            exp.op_counter += 1
+                            out_ops.push(clearnc_core.ir.ExpandedOp {
+                                kind: kind.clone(),
+                                fields: op_ev.clone(),
+                                setup_title: setup_title.clone(),
+                                step_title: step_title.clone(),
+                                step_index,
+                                op_index: exp.op_counter,
+                                transform: move comp_tf,
+                                work_plane: work_plane.clone(),
+                                macro_trace: vec_str_from_slice(macro_stack),
+                                span,
+                            })
+                        }
+                    } else {
+                        exp.op_counter += 1
+                        out_ops.push(clearnc_core.ir.ExpandedOp {
+                            kind: kind.clone(),
+                            fields: op_ev.clone(),
+                            setup_title: setup_title.clone(),
+                            step_title: step_title.clone(),
+                            step_index,
+                            op_index: exp.op_counter,
+                            transform: transform.clone(),
+                            work_plane: work_plane.clone(),
+                            macro_trace: vec_str_from_slice(macro_stack),
+                            span,
+                        })
+                    }
+                }
+            }
+            .Repeat { count, var_name, body, span } => {
+                try {
+                    let cv = eval_expr(exp, count, env)?
+                    let .Some(q) = cv.as_qty() else {
+                        fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "repeat count must be an integer", span }
+                    }
+                    let n = try { q.as_int()? } catch {
+                        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: message, span }
+                    }
+                    if n < 0 || n.to_u64() > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                        fail EvalErr {
+                            code: "CNC-U03",
+                            rule: "bounded_loop",
+                            msg: "repeat count ${n} out of safe bounds (0..${clearnc_core.ir.MAX_LOOP_ITERATIONS})",
+                            span,
+                        }
+                    }
+                    for idx in 0..n.to_u64() {
+                        let loop_env = env.clone()
+                        if var_name is .Some(vn) {
+                            loop_env.insert(vn.clone(), .Qty(clearnc_core.units.Quantity.count(idx.to_f64())))
+                        }
+                        expand_stmts(
+                            mut exp,
+                            body.view_of(),
+                            loop_env,
+                            scope_defaults,
+                            transform,
+                            work_plane,
+                            macro_stack,
+                            setup_title,
+                            step_title,
+                            step_index,
+                            mut out_ops,
+                            mut report,
+                        )
+                    }
+                } catch {
+                    err => add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                }
+            }
+            .For { var_name, start, end, step, body, span } => {
+                try {
+                    let sv = eval_expr(exp, start, env)?
+                    let .Some(sq) = sv.as_qty() else {
+                        fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "for-loop start must be a quantity", span }
+                    }
+                    let ev = eval_expr(exp, end, env)?
+                    let .Some(eq) = ev.as_qty() else {
+                        fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "for-loop end must be a quantity", span }
+                    }
+                    let stq = match step {
+                        .Some(se) => {
+                            let stv = eval_expr(exp, se, env)?
+                            let .Some(q) = stv.as_qty() else {
+                                fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "for-loop step must be a quantity", span }
+                            }
+                            q
+                        }
+                        .None => clearnc_core.units.Quantity.new(1.0, sq.dimension),
+                    }
+                    if sq.dimension != eq.dimension || sq.dimension != stq.dimension {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "for-loop start, end, and step must share the same unit", span }
+                    }
+                    if stq.value.abs() < 1e-9 {
+                        fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "for-loop step cannot be zero", span }
+                    }
+                    let cur = sq.value
+                    let asc = stq.value > 0.0
+                    let iters: u64 = 0
+                    while if asc { cur <= eq.value + 1e-9 } else { cur >= eq.value - 1e-9 } {
+                        iters += 1
+                        if iters > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                            report.add_error(
+                                "CNC-U03",
+                                "bounded_loop",
+                                "for-loop exceeded safe iteration cap (${clearnc_core.ir.MAX_LOOP_ITERATIONS})",
+                                .Some(span),
+                                .Some(setup_title.clone()),
+                                .Some(step_title.clone()),
+                                .None,
+                            )
+                            break
+                        }
+                        let loop_env = env.clone()
+                        loop_env.insert(var_name.clone(), .Qty(clearnc_core.units.Quantity.new(cur, sq.dimension)))
+                        expand_stmts(
+                            mut exp,
+                            body.view_of(),
+                            loop_env,
+                            scope_defaults,
+                            transform,
+                            work_plane,
+                            macro_stack,
+                            setup_title,
+                            step_title,
+                            step_index,
+                            mut out_ops,
+                            mut report,
+                        )
+                        cur += stq.value
+                    }
+                } catch {
+                    err => add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                }
+            }
+            .ForIn { var_name, iterable, body, span } => {
+                try {
+                    let items = eval_for_in_items(exp, iterable, env, span)?
+                    if items.len() > clearnc_core.ir.MAX_LOOP_ITERATIONS {
+                        report.add_error(
+                            "CNC-U03",
+                            "bounded_loop",
+                            "for-in loop exceeded safe iteration cap (${clearnc_core.ir.MAX_LOOP_ITERATIONS})",
+                            .Some(span),
+                            .Some(setup_title.clone()),
+                            .Some(step_title.clone()),
+                            .None,
+                        )
+                    } else {
+                        for item in items {
+                            let loop_env = env.clone()
+                            loop_env.insert(var_name.clone(), item.clone())
+                            expand_stmts(
+                                mut exp,
+                                body.view_of(),
+                                loop_env,
+                                scope_defaults,
+                                transform,
+                                work_plane,
+                                macro_stack,
+                                setup_title,
+                                step_title,
+                                step_index,
+                                mut out_ops,
+                                mut report,
+                            )
+                        }
+                    }
+                } catch {
+                    err => add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                }
+            }
+            .MacroCall { name, args, kwargs, span } => {
+                let .Some(mdecl) = exp.macros.lookup(name) else {
+                    report.add_error(
+                        "CNC-U06",
+                        "unknown_macro",
+                        "Macro '${name}' is not defined.",
+                        .Some(span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let is_rec = for m in macro_stack {
+                    if m == name { break true }
+                } else {
+                    false
+                }
+                if is_rec {
+                    report.add_error(
+                        "CNC-U07",
+                        "macro_recursion",
+                        "Recursive macro call to '${name}' is forbidden.",
+                        .Some(span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                if macro_stack.len() >= clearnc_core.ir.MAX_MACRO_DEPTH {
+                    report.add_error(
+                        "CNC-U07",
+                        "macro_depth",
+                        "Macro nesting depth exceeded maximum (${clearnc_core.ir.MAX_MACRO_DEPTH}).",
+                        .Some(span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .None,
+                    )
+                    continue
+                }
+                let call_env = exp.global_env.clone()
+                let ok_args = true
+                for idx in 0..args.len() {
+                    if idx >= mdecl.params.len() {
+                        report.add_error(
+                            "CNC-U06",
+                            "macro_args",
+                            "Macro '${name}' received too many positional arguments.",
+                            .Some(span),
+                            .Some(setup_title.clone()),
+                            .Some(step_title.clone()),
+                            .None,
+                        )
+                        ok_args = false
+                        break
+                    }
+                    try {
+                        call_env.insert(mdecl.params[idx].clone(), eval_expr(exp, args[idx], env)?)
+                    } catch {
+                        err => {
+                            add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                            ok_args = false
+                        }
+                    }
+                }
+                for kv in kwargs {
+                    let known = for p_name in mdecl.params {
+                        if p_name == kv.key { break true }
+                    } else {
+                        false
+                    }
+                    if !known {
+                        report.add_error(
+                            "CNC-U06",
+                            "macro_args",
+                            "Macro '${name}' has no parameter named '${kv.key}'.",
+                            .Some(span),
+                            .Some(setup_title.clone()),
+                            .Some(step_title.clone()),
+                            .None,
+                        )
+                        ok_args = false
+                        continue
+                    }
+                    try {
+                        call_env.insert(kv.key.clone(), eval_expr(exp, kv.value, env)?)
+                    } catch {
+                        err => {
+                            add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                            ok_args = false
+                        }
+                    }
+                }
+                let missing: Vec<str> = []
+                for p_name in mdecl.params {
+                    if !call_env.contains(p_name) {
+                        missing.push(p_name.clone())
+                    }
+                }
+                if !missing.is_empty() {
+                    let mlist = std.text.join(missing, ", ")
+                    report.add_error(
+                        "CNC-U06",
+                        "macro_args",
+                        "Macro '${name}' missing required argument(s): ${mlist}",
+                        .Some(span),
+                        .Some(setup_title.clone()),
+                        .Some(step_title.clone()),
+                        .None,
+                    )
+                    ok_args = false
+                }
+                if ok_args {
+                    let next_stack = vec_str_from_slice(macro_stack)
+                    next_stack.push(name.clone())
+                    expand_stmts(
+                        mut exp,
+                        mdecl.body.view_of(),
+                        call_env,
+                        scope_defaults,
+                        transform,
+                        work_plane,
+                        next_stack.view_of(),
+                        setup_title,
+                        step_title,
+                        step_index,
+                        mut out_ops,
+                        mut report,
+                    )
+                }
+            }
+            .Apply { transforms, body, .. } => {
+                let instances: Vec<clearnc_core.ir.Transform2D> = [transform.clone()]
+                let ok_t = for ts in transforms {
+                    try {
+                        let variants = build_transform_variants(exp, ts, env)?
+                        let next: Vec<clearnc_core.ir.Transform2D> = []
+                        for base in instances {
+                            for v in variants {
+                                next.push(base.compose(v))
+                            }
+                        }
+                        instances = move next
+                    } catch {
+                        err => {
+                            add_eval_err(mut report, err, .Some(setup_title.clone()), .Some(step_title.clone()))
+                            break false
+                        }
+                    }
+                } else {
+                    true
+                }
+                if ok_t {
+                    for inst in instances {
+                        expand_stmts(
+                            mut exp,
+                            body.view_of(),
+                            env,
+                            scope_defaults,
+                            inst,
+                            work_plane,
+                            macro_stack,
+                            setup_title,
+                            step_title,
+                            step_index,
+                            mut out_ops,
+                            mut report,
+                        )
+                    }
+                }
+            }
+            .WorkPlane { name, fields, body, span } => {
+                let ev = eval_fields(exp, fields.view_of(), env, .Some(setup_title.clone()), .Some(step_title.clone()), mut report)
+                let tilt_a_deg = if ev.get_view("tilt_a") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                let tilt_b_deg = if ev.get_view("tilt_b") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                let rotate_c_deg = if ev.get_view("rotate_c") is .Some(v) { v.as_f64() ?? 0.0 } else { 0.0 }
+                let origin_mm = match ev.get_view("origin") {
+                    .Some(.Tuple(items)) => {
+                        let ox = if items.len() > 0 { items[0].as_f64() ?? 0.0 } else { 0.0 }
+                        let oy = if items.len() > 1 { items[1].as_f64() ?? 0.0 } else { 0.0 }
+                        let oz = if items.len() > 2 { items[2].as_f64() ?? 0.0 } else { 0.0 }
+                        clearnc_core.ir.Point3.new(ox, oy, oz)
+                    }
+                    _ => clearnc_core.ir.Point3 {},
+                }
+                let wp_name = if !name.is_empty() {
+                    name.clone()
+                } else if ev.get_view("name") is .Some(v) {
+                    v.as_str() ?? "A${tilt_a_deg}_B${tilt_b_deg}_C${rotate_c_deg}"
+                } else {
+                    "A${tilt_a_deg}_B${tilt_b_deg}_C${rotate_c_deg}"
+                }
+                let spec = clearnc_core.ir.WorkPlaneSpec {
+                    name: wp_name,
+                    tilt_a_deg,
+                    tilt_b_deg,
+                    rotate_c_deg,
+                    origin_mm,
+                    span,
+                }
+                expand_stmts(
+                    mut exp,
+                    body.view_of(),
+                    env,
+                    scope_defaults,
+                    transform,
+                    .Some(move spec),
+                    macro_stack,
+                    setup_title,
+                    step_title,
+                    step_index,
+                    mut out_ops,
+                    mut report,
+                )
+            }
+        }
+    }
+}
+
+priv fn vec_str_from_slice(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(xs.len())
+    for s in xs { out.push(s.clone()) }
+    out
+}
+
+priv fn merge_eval_maps(
+    base: Map<str, clearnc_core.ir.EvalVal>,
+    overrides: Map<str, clearnc_core.ir.EvalVal>,
+) -> Map<str, clearnc_core.ir.EvalVal> {
+    let out: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    base.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    overrides.for_each { k, v => out.insert(k.clone(), v.clone()) }
+    out
+}
+
+priv fn validate_contour_nondegenerate(
+    cont: clearnc_core.ir.EvaluatedContour,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(pts) {
+        if clearnc_core.geom2d.polygon_signed_area(pts.view_of()).abs() < 1e-4 {
+            report.add_error(
+                "CNC-G01",
+                "degenerate_contour",
+                "Contour '${cont.name}' has near-zero area.",
+                .Some(cont.span),
+                .None,
+                .None,
+                .None,
+            )
+        }
+    } else {
+        report.add_error(
+            "CNC-G01",
+            "degenerate_contour",
+            "Contour '${cont.name}' could not be resolved to a valid closed 2D polygon.",
+            .Some(cont.span),
+            .None,
+            .None,
+            .None,
+        )
+    }
+}
+
+priv fn run_expander(
+    mut exp: Expander,
+    ast: clearnc_core.ast.ProgramAst,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> clearnc_core.ir.ExpandedProgram {
+    // 1. Evaluate params in order.
+    for kv in ast.params {
+        try {
+            let v = eval_expr(exp, kv.value, exp.global_env)?
+            exp.global_env.insert(kv.key.clone(), move v)
+        } catch {
+            err => add_eval_err(mut report, err, .None, .None)
+        }
+    }
+
+    // 2. Check top-level asserts.
+    for a in ast.asserts {
+        check_assert(exp, a, exp.global_env, .None, .None, mut report)
+    }
+
+    // 3. Global coords, safety, defaults, machine, stock.
+    let coords_fields = eval_fields(exp, ast.coords.view_of(), exp.global_env, .None, .None, mut report)
+    if coords_fields.get_view("origin") is .Some(ov) {
+        if ov.as_xy() is .Some((ox, oy)) {
+            exp.coord_origin_x = ox
+            exp.coord_origin_y = oy
+        }
+    }
+    let global_safety = eval_fields(exp, ast.safety.view_of(), exp.global_env, .None, .None, mut report)
+    let global_defaults = eval_fields(exp, ast.defaults.view_of(), exp.global_env, .None, .None, mut report)
+    let machine = eval_fields(exp, ast.machine.view_of(), exp.global_env, .None, .None, mut report)
+    let stock = eval_fields(exp, ast.stock.view_of(), exp.global_env, .None, .None, mut report)
+
+    // 4. Tools + explicit slot extraction.
+    let tools: Map<str, clearnc_core.ir.ToolDef> = Map.new()
+    let tools_declared: Vec<str> = []
+    let tool_declared_slots: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+    for t in ast.tools {
+        let tf = eval_fields(exp, t.fields.view_of(), exp.global_env, .None, .None, mut report)
+        if !tools.contains(t.name) {
+            tools_declared.push(t.name.clone())
+        }
+        let explicit_num: Option<u64> = match parse_pos_int_field(tf, "station") {
+            .Some(n) => .Some(n),
+            .None => match parse_pos_int_field(tf, "pocket") {
+                .Some(n) => .Some(n),
+                .None => match parse_pos_int_field(tf, "tool_number") {
+                    .Some(n) => .Some(n),
+                    .None => parse_pos_int_field(tf, "index"),
+                },
+            },
+        }
+        let explicit_h: Option<u64> = match parse_pos_int_field(tf, "offset") {
+            .Some(n) => .Some(n),
+            .None => parse_pos_int_field(tf, "h_offset"),
+        }
+        let explicit_d = parse_pos_int_field(tf, "d_offset")
+        let slot_opt: Option<clearnc_core.ir.ToolSlot> = if explicit_num is .Some(tnum) {
+            .Some(clearnc_core.ir.ToolSlot.new(tnum, explicit_h, explicit_d))
+        } else if explicit_h.is_some() || explicit_d.is_some() {
+            let fallback_num: u64 = tools_declared.len()
+            .Some(clearnc_core.ir.ToolSlot.new(fallback_num, explicit_h, explicit_d))
+        } else {
+            .None
+        }
+        if slot_opt is .Some(sl) {
+            tool_declared_slots.insert(t.name.clone(), sl)
+        }
+        tools.insert(
+            t.name.clone(),
+            clearnc_core.ir.ToolDef {
+                name: t.name.clone(),
+                fields: move tf,
+                slot: slot_opt,
+                span: t.span,
+            },
+        )
+    }
+
+    // 5. Profiles (lathe).
+    let profiles: Map<str, clearnc_core.ir.EvaluatedProfile> = Map.new()
+    for p in ast.profiles {
+        let segs: Vec<clearnc_core.ir.EvaluatedProfileSeg> = []
+        for s in p.segments {
+            try {
+                let dv = eval_expr(exp, s.dia, exp.global_env)?
+                let zv = eval_expr(exp, s.z, exp.global_env)?
+                let dia_mm = dv.as_f64() ?? 0.0
+                let z_mm = zv.as_f64() ?? 0.0
+                let radius_mm: Option<f64> = match s.radius {
+                    .Some(re) => eval_expr(exp, re, exp.global_env)?.as_f64(),
+                    .None => .None,
+                }
+                let chamfer_mm: Option<f64> = match s.chamfer {
+                    .Some(ce) => eval_expr(exp, ce, exp.global_env)?.as_f64(),
+                    .None => .None,
+                }
+                let fillet_mm: Option<f64> = match s.fillet {
+                    .Some(fe) => eval_expr(exp, fe, exp.global_env)?.as_f64(),
+                    .None => .None,
+                }
+                segs.push(clearnc_core.ir.EvaluatedProfileSeg {
+                    kind: s.kind.clone(),
+                    dia_mm,
+                    z_mm,
+                    radius_mm,
+                    chamfer_mm,
+                    fillet_mm,
+                    direction: s.direction.clone(),
+                })
+            } catch {
+                err => add_eval_err(mut report, err, .None, .None)
+            }
+        }
+        profiles.insert(
+            p.name.clone(),
+            clearnc_core.ir.EvaluatedProfile {
+                name: p.name.clone(),
+                side: p.side.clone(),
+                segments: move segs,
+                span: p.span,
+            },
+        )
+    }
+
+    // 6. Contours.
+    let contours: Map<str, clearnc_core.ir.EvaluatedContour> = Map.new()
+    for c in ast.contours {
+        let centered = match c.coords {
+            .Some(mode) => mode == "centered",
+            .None => false,
+        }
+        let ox = if centered { 0.0 } else { exp.coord_origin_x }
+        let oy = if centered { 0.0 } else { exp.coord_origin_y }
+        let items: Vec<clearnc_core.ir.EvaluatedContourItem> = []
+        for it in c.items {
+            let f = eval_fields(exp, it.fields.view_of(), exp.global_env, .None, .None, mut report)
+            if ox.abs() > 1e-9 || oy.abs() > 1e-9 {
+                shift_contour_fields(mut f, ox, oy)
+            }
+            items.push(clearnc_core.ir.EvaluatedContourItem { kind: it.kind.clone(), fields: move f })
+        }
+        let evaluated = clearnc_core.ir.EvaluatedContour {
+            name: c.name.clone(),
+            items: move items,
+            span: c.span,
+        }
+        validate_contour_nondegenerate(evaluated, mut report)
+        if c.mirror is .Some(mexpr) {
+            try {
+                let mv = eval_expr(exp, mexpr, exp.global_env)?
+                let (mx, my) = parse_mirror_axes(mv)
+                if mx || my {
+                    let variants = build_mirror_transforms(mx, my)
+                    if variants.len() > 1 {
+                        exp.contour_mirrors.insert(c.name.clone(), move variants)
+                    }
+                }
+            } catch {
+                err => add_eval_err(mut report, err, .None, .None)
+            }
+        }
+        contours.insert(c.name.clone(), move evaluated)
+    }
+    exp.contours = contours.clone()
+
+    // 7. Points.
+    let points: Map<str, Vec<(f64, f64)>> = Map.new()
+    for pd in ast.points {
+        let centered = match pd.coords {
+            .Some(mode) => mode == "centered",
+            .None => false,
+        }
+        let ox = if centered { 0.0 } else { exp.coord_origin_x }
+        let oy = if centered { 0.0 } else { exp.coord_origin_y }
+        let pts: Vec<(f64, f64)> = []
+        for pe in pd.points {
+            try {
+                let v = eval_expr(exp, pe, exp.global_env)?
+                let (x, y) = as_xy_mm(v, pe.span())?
+                pts.push((x - ox, y - oy))
+            } catch {
+                err => add_eval_err(mut report, err, .None, .None)
+            }
+        }
+        if pd.mirror is .Some(mexpr) {
+            try {
+                let mv = eval_expr(exp, mexpr, exp.global_env)?
+                let (mx, my) = parse_mirror_axes(mv)
+                if mx || my {
+                    pts = expand_points_mirrors(pts.view_of(), mx, my)
+                }
+            } catch {
+                err => add_eval_err(mut report, err, .None, .None)
+            }
+        }
+        points.insert(pd.name.clone(), move pts)
+    }
+    exp.points = points.clone()
+
+    // 8. Setups & steps.
+    let setups: Vec<clearnc_core.ir.ExpandedSetup> = []
+    for s_idx in 0..ast.setups.len() {
+        let sdecl = ast.setups[s_idx]
+        let wh = eval_fields(exp, sdecl.workholding.view_of(), exp.global_env, .Some(sdecl.title.clone()), .None, mut report)
+        // Handle `stages: inherit` from earlier setup.
+        let wants_inherit = match wh.get_view("stages") {
+            .Some(v) => match v.as_str() {
+                .Some(s) => s == "inherit",
+                .None => false,
+            },
+            .None => false,
+        }
+        if wants_inherit {
+            let from_idx = parse_pos_int_field(wh, "from_setup")
+            if from_idx is .Some(fi) {
+                if fi >= 1 && fi <= setups.len() {
+                    let src_setup = setups[fi - 1]
+                    if src_setup.workholding.lookup("stages") is .Some(src_stages) {
+                        wh.insert("stages", move src_stages)
+                        let inherit_keys: [str; 4] = ["type", "clamp_clearance", "blend_overlap", "allow_overlapping_stages"]
+                        for ik in inherit_keys {
+                            if !wh.contains(ik) {
+                                if src_setup.workholding.lookup(ik) is .Some(iv) {
+                                    wh.insert(ik.clone(), move iv)
+                                }
+                            }
+                        }
+                    } else {
+                        report.add_error(
+                            "CNC-M06",
+                            "invalid_stages_inherit",
+                            "Setup '${sdecl.title}' specifies `stages: inherit` from Setup ${fi}, which defines no `stages`.",
+                            .Some(sdecl.span),
+                            .Some(sdecl.title.clone()),
+                            .None,
+                            .None,
+                        )
+                    }
+                } else {
+                    report.add_error(
+                        "CNC-M06",
+                        "invalid_stages_inherit",
+                        "Setup '${sdecl.title}' specifies `stages: inherit` with invalid `from_setup`.",
+                        .Some(sdecl.span),
+                        .Some(sdecl.title.clone()),
+                        .None,
+                        .None,
+                    )
+                }
+            } else {
+                report.add_error(
+                    "CNC-M06",
+                    "invalid_stages_inherit",
+                    "Setup '${sdecl.title}' specifies `stages: inherit`, which requires `from_setup: N`.",
+                    .Some(sdecl.span),
+                    .Some(sdecl.title.clone()),
+                    .None,
+                    .None,
+                )
+            }
+        }
+
+        let datum = eval_fields(exp, sdecl.datum.view_of(), exp.global_env, .Some(sdecl.title.clone()), .None, mut report)
+        let setup_safety = eval_fields(exp, sdecl.safety.view_of(), exp.global_env, .Some(sdecl.title.clone()), .None, mut report)
+        let safety = merge_eval_maps(global_safety, setup_safety)
+
+        let local_defaults = eval_fields(exp, sdecl.defaults.view_of(), exp.global_env, .Some(sdecl.title.clone()), .None, mut report)
+        let setup_defaults = merge_eval_maps(global_defaults, local_defaults)
+
+        let orient: str = match sdecl.orientation {
+            .Some(o) => o.clone(),
+            .None => if ast.flavor == "lathe" || ast.flavor == "mill_turn" { "Z" } else { "+Z" },
+        }
+
+        let steps: Vec<clearnc_core.ir.ExpandedStep> = []
+        for st_idx in 0..sdecl.steps.len() {
+            let st = sdecl.steps[st_idx]
+            let ops: Vec<clearnc_core.ir.ExpandedOp> = []
+            let empty_stack: Vec<str> = []
+            expand_stmts(
+                mut exp,
+                st.body.view_of(),
+                exp.global_env,
+                setup_defaults,
+                clearnc_core.ir.Transform2D.identity(),
+                .None,
+                empty_stack.view_of(),
+                sdecl.title,
+                st.title,
+                st_idx + 1,
+                mut ops,
+                mut report,
+            )
+            let step_stages: Option<clearnc_core.ir.EvalVal> = match st.stages {
+                .Some(e) => try { .Some(eval_expr(exp, e, exp.global_env)?) } catch {
+                    err => {
+                        add_eval_err(mut report, err, .Some(sdecl.title.clone()), .Some(st.title.clone()))
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let step_skip_stages: Option<clearnc_core.ir.EvalVal> = match st.skip_stages {
+                .Some(e) => try { .Some(eval_expr(exp, e, exp.global_env)?) } catch {
+                    err => {
+                        add_eval_err(mut report, err, .Some(sdecl.title.clone()), .Some(st.title.clone()))
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+            let step_already_done = match st.already_done {
+                .Some(e) => try { eval_expr(exp, e, exp.global_env)?.as_bool() ?? false } catch {
+                    err => {
+                        add_eval_err(mut report, err, .Some(sdecl.title.clone()), .Some(st.title.clone()))
+                        false
+                    }
+                },
+                .None => false,
+            }
+            for oi in 0..ops.len() {
+                if step_stages is .Some(ss) {
+                    if !ops[oi].fields.contains("stages") {
+                        ops[oi].fields.insert("stages", ss.clone())
+                    } else {
+                        ops[oi].fields.insert("_step_stages", ss.clone())
+                    }
+                }
+                if step_skip_stages is .Some(sk) {
+                    if !ops[oi].fields.contains("skip_stages") {
+                        ops[oi].fields.insert("skip_stages", sk.clone())
+                    } else {
+                        ops[oi].fields.insert("_step_skip_stages", sk.clone())
+                    }
+                }
+                if step_already_done {
+                    ops[oi].fields.insert("_already_done", .Bool(true))
+                }
+            }
+            steps.push(clearnc_core.ir.ExpandedStep {
+                index: st_idx + 1,
+                title: st.title.clone(),
+                order: st.order.clone(),
+                already_done: step_already_done,
+                ops: move ops,
+                span: st.span,
+            })
+        }
+
+        setups.push(clearnc_core.ir.ExpandedSetup {
+            index: s_idx + 1,
+            title: sdecl.title.clone(),
+            orientation: orient,
+            workholding: move wh,
+            datum: move datum,
+            safety: move safety,
+            steps: move steps,
+            span: sdecl.span,
+        })
+    }
+
+    clearnc_core.ir.ExpandedProgram {
+        spec_version: ast.spec_version.clone(),
+        name: ast.name.clone(),
+        flavor: ast.flavor.clone(),
+        units: ast.units.clone(),
+        material: ast.material.clone(),
+        hardness_hb: ast.hardness_hb,
+        author: ast.author.clone(),
+        tool_order: ast.tool_order.clone(),
+        params: exp.global_env.clone(),
+        machine,
+        stock,
+        tools,
+        tools_declared,
+        tool_declared_slots,
+        profiles,
+        contours,
+        points,
+        setups,
+    }
+}

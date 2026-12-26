@@ -1,0 +1,307 @@
+/// Independent Companion Tool-Setup (Touch-Off / Probe-Setter) G-Code Verifier
+/// (`clearnc_core.gcode_verify_tool_setup`).
+///
+/// Pure-Blood (`caps: []`), verifies that one-time tool touch-off setup programs:
+/// - Never issue cutting moves (`G01`/`G02`/`G03`/`G81`..`G84`)
+/// - Respect safe touch-off RPM ceiling (`<= TOOL_SETUP_MAX_RPM`)
+/// - Retract Z safely before every `M06` tool change and before `M30`/`M02`
+/// - Measure every expected tool pocket via valid setter cycle (`G65 P9023/P9857/P9858`,
+///   `G37`, `M00` manual touch-off, Siemens `CYCLE982`/`CYCLE971`, or Okuma `CALL OO30`).
+namespace clearnc_core.gcode_verify_tool_setup
+
+pub const TOOL_SETUP_MAX_RPM: f64 = 1500.0
+
+/// Lightweight controller config for independent tool-setup verification.
+@derive(Eq, Show)
+pub struct VerifyToolSetupConfig {
+    pub dialect: str,
+    pub allow_leading_percent: bool,
+    pub is_siemens: bool,
+    pub is_okuma: bool,
+    pub max_allowed_rpm: f64,
+}
+
+pub fn VerifyToolSetupConfig.mitsubishi_m80() -> VerifyToolSetupConfig {
+    VerifyToolSetupConfig {
+        dialect: "mitsubishi_m80",
+        allow_leading_percent: false,
+        is_siemens: false,
+        is_okuma: false,
+        max_allowed_rpm: TOOL_SETUP_MAX_RPM,
+    }
+}
+
+pub fn VerifyToolSetupConfig.fanuc_mill() -> VerifyToolSetupConfig {
+    VerifyToolSetupConfig {
+        dialect: "fanuc_mill",
+        allow_leading_percent: true,
+        is_siemens: false,
+        is_okuma: false,
+        max_allowed_rpm: TOOL_SETUP_MAX_RPM,
+    }
+}
+
+pub fn VerifyToolSetupConfig.haas_vf2() -> VerifyToolSetupConfig {
+    VerifyToolSetupConfig {
+        dialect: "haas_vf2",
+        allow_leading_percent: true,
+        is_siemens: false,
+        is_okuma: false,
+        max_allowed_rpm: TOOL_SETUP_MAX_RPM,
+    }
+}
+
+pub fn VerifyToolSetupConfig.siemens_840d() -> VerifyToolSetupConfig {
+    VerifyToolSetupConfig {
+        dialect: "siemens_840d",
+        allow_leading_percent: false,
+        is_siemens: true,
+        is_okuma: false,
+        max_allowed_rpm: TOOL_SETUP_MAX_RPM,
+    }
+}
+
+pub fn VerifyToolSetupConfig.okuma_osp() -> VerifyToolSetupConfig {
+    VerifyToolSetupConfig {
+        dialect: "okuma_osp",
+        allow_leading_percent: false,
+        is_siemens: false,
+        is_okuma: true,
+        max_allowed_rpm: TOOL_SETUP_MAX_RPM,
+    }
+}
+
+pub fn VerifyToolSetupConfig.for_controller(controller: str) -> VerifyToolSetupConfig {
+    match controller {
+        "mitsubishi_m80" => VerifyToolSetupConfig.mitsubishi_m80(),
+        "haas_vf2" | "haas_vf2ss" | "haas_umc750" => VerifyToolSetupConfig.haas_vf2(),
+        "siemens_840d" | "siemens_828d" => VerifyToolSetupConfig.siemens_840d(),
+        "okuma_osp" | "okuma_mu5000" => VerifyToolSetupConfig.okuma_osp(),
+        _ => VerifyToolSetupConfig.fanuc_mill(),
+    }
+}
+
+/// Verification result for a companion tool-setup program.
+@derive(Eq, Show)
+pub struct ToolSetupVerifyResult {
+    pub ok: bool,
+    pub tools_measured: Vec<u64> = [],
+    pub report: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+}
+
+priv fn add_ts_err(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    code: str,
+    rule: str,
+    line_no: u64,
+    message: str,
+    hint: Option<str>,
+) {
+    let span: Option<clearnc_core.diagnostics.SourceSpan> = if line_no > 0 {
+        .Some(clearnc_core.diagnostics.SourceSpan.new(line_no, 1))
+    } else {
+        .None
+    }
+    report.add_error(
+        code,
+        rule,
+        "[tool_setup L${line_no}] ${message}",
+        span,
+        .Some("tool_setup (NC L${line_no})"),
+        .None,
+        hint,
+    )
+}
+
+priv fn upper_ascii(s: view str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        buf.push_byte(if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b })
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn push_unique_u64(mut v: Vec<u64>, x: u64) {
+    for e in v {
+        if e == x { return }
+    }
+    v.push(x)
+}
+
+/// Independently verifies a companion tool-setup G-code program against safety rules and `expected_tools`.
+pub fn verify_tool_setup_gcode(
+    gcode: str,
+    expected_tools: [u64],
+    cfg: VerifyToolSetupConfig,
+) -> ToolSetupVerifyResult {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let measured: Vec<u64> = []
+    let raw_lines = gcode.lines()
+    let total_lines = raw_lines.len()
+
+    let saw_header = false
+    let saw_end = false
+    let z_at_home = false
+    let spindle_on = false
+    let active_tool: Option<u64> = .None
+
+    for i in 0..total_lines {
+        let line_no = i + 1
+        let raw = raw_lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed == "%" {
+            if !cfg.allow_leading_percent {
+                add_ts_err(mut report, "CNC-GC01", "gcode_syntax_error", line_no, "Tape delimiter '%' is forbidden on ${cfg.dialect}.", .None)
+            }
+            continue
+        }
+
+        let up = upper_ascii(trimmed)
+        if cfg.is_siemens && up.starts_with("%_N_") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_okuma && trimmed.starts_with("$") && up.ends_with(".MIN%") {
+            saw_header = true
+            continue
+        }
+        if cfg.is_siemens && trimmed.starts_with(";") {
+            if line_no <= 3 { saw_header = true }
+            continue
+        }
+
+        // Siemens SUPA / CYCLE982 / CYCLE971
+        if cfg.is_siemens {
+            if up.starts_with("SUPA") {
+                z_at_home = true
+                continue
+            }
+            if up.contains("CYCLE982") || up.contains("CYCLE971") {
+                if active_tool is .Some(t) { push_unique_u64(mut measured, t) }
+                continue
+            }
+        }
+        // Okuma CALL OO30 tool-setter check
+        if cfg.is_okuma && up.starts_with("CALL OO30") {
+            if active_tool is .Some(t) { push_unique_u64(mut measured, t) }
+            continue
+        }
+
+        let lexed = clearnc_core.gcode_lexer.lex_gcode_line(line_no, raw)
+        for err in lexed.errors {
+            add_ts_err(mut report, "CNC-GC01", err.rule, line_no, err.message, err.hint)
+        }
+        let pl = lexed.parsed
+        if pl.is_blank || pl.is_macro_b { continue }
+        if pl.program_number.is_some() { saw_header = true }
+        if !pl.has_any_code() { continue }
+
+        if pl.s is .Some(sv) {
+            if sv > cfg.max_allowed_rpm + 1.0 {
+                add_ts_err(
+                    mut report,
+                    "CNC-GC02",
+                    "tool_setup_excessive_rpm",
+                    line_no,
+                    "Tool setup spindle speed S${std.text.fmt_f64_fixed(sv, 0)} exceeds safe touch-off ceiling (${std.text.fmt_f64_fixed(cfg.max_allowed_rpm, 0)} RPM).",
+                    .Some("Keep tool touch-off spindle speed at or below 1500 RPM."),
+                )
+            }
+        }
+
+        if pl.has_m(3) || pl.has_m(4) { spindle_on = true }
+        if pl.has_m(5) { spindle_on = false }
+
+        if pl.has_g(28) || pl.has_g(53) || (cfg.is_okuma && pl.has_g(30)) {
+            z_at_home = true
+            continue
+        }
+
+        // Program end
+        if pl.has_m(30) || (cfg.is_okuma && pl.has_m(2)) {
+            saw_end = true
+            if spindle_on {
+                add_ts_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", line_no, "Tool setup ended while spindle was running (missing M05).", .None)
+            }
+            if !z_at_home {
+                add_ts_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", line_no, "Tool setup ended without safe Z-home retract.", .None)
+            }
+            continue
+        }
+
+        // Forbid cutting moves / canned cycles inside tool setup programs!
+        if pl.has_g(1) || pl.has_g(2) || pl.has_g(3) || pl.has_g(81) || pl.has_g(82) || pl.has_g(83) || pl.has_g(84) {
+            add_ts_err(
+                mut report,
+                "CNC-GC02",
+                "tool_setup_cutting_forbidden",
+                line_no,
+                "Cutting or drilling motion (G01/G02/G03/G81-G84) is forbidden in a companion tool-setup program.",
+                .Some("Use only safe positioning (G00/G28/G53) and dedicated touch-off cycles (G65 P9023/P9857/P9858, G37, M00)."),
+            )
+            continue
+        }
+
+        // M06 tool change
+        if pl.has_m(6) {
+            if spindle_on {
+                add_ts_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", line_no, "Tool change M06 issued while spindle was running.", .None)
+            }
+            if !z_at_home {
+                add_ts_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", line_no, "Tool change M06 issued without preceding safe Z-home retract.", .None)
+            }
+            if pl.t is .Some(tv) {
+                if tv > 0 { active_tool = .Some(tv.to_u64()) }
+            }
+            continue
+        }
+
+        // Recognized touch-off cycles: G37, G65 P9023/P9857/P9858, or manual M00
+        if pl.has_g(37) || pl.has_m(0) {
+            if active_tool is .Some(t) { push_unique_u64(mut measured, t) }
+            continue
+        }
+        if pl.has_g(65) {
+            let p_code = (pl.p ?? 0.0).round().to_i64()
+            if p_code == 9023 || p_code == 9857 || p_code == 9858 || p_code == 9851 {
+                if active_tool is .Some(t) { push_unique_u64(mut measured, t) }
+            }
+            continue
+        }
+
+        if pl.z.is_some() {
+            z_at_home = false
+        }
+    }
+
+    if !saw_header {
+        add_ts_err(mut report, "CNC-GC01", "gcode_syntax_error", 1, "Tool setup program is missing an O<number> / dialect header.", .None)
+    }
+    if !saw_end {
+        let end_ln: u64 = if total_lines == 0 { 1 } else { total_lines }
+        add_ts_err(mut report, "CNC-GC01", "gcode_syntax_error", end_ln, "Tool setup program is missing an M30/M02 program-end block.", .None)
+    }
+
+    for exp_t in expected_tools {
+        let found = for mt in measured {
+            if mt == exp_t { break true }
+        } else {
+            false
+        }
+        if !found {
+            add_ts_err(
+                mut report,
+                "CNC-GC04",
+                "tool_setup_missing_tool",
+                1,
+                "Expected tool T${exp_t} was not measured in companion tool-setup program.",
+                .Some("Add touch-off block for T${exp_t} before running production NC."),
+            )
+        }
+    }
+
+    let ok = report.ok()
+    ToolSetupVerifyResult { ok, tools_measured: move measured, report: move report }
+}

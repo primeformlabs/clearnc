@@ -1,0 +1,12 @@
+/// Standalone formal verification package for ClearNC 4-flavor modal safety FSMs using Blood `pkg/verify`.
+Package {
+    name: "clearnc_verify"
+    version: "0.1.0"
+    src: "src"
+    deps: [
+        Dep { name: "clearnc_core" }
+        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood", tag: "v0.0.19", path: "pkg/verify" } }
+    ]
+    caps: []
+    test_caps: []
+}

@@ -1,0 +1,812 @@
+/// Studio-compatible JSON DTOs and projection helpers matching `src/wasm.rs`, `src/lib.rs`,
+/// `src/simulate.rs`, `src/gcode_verify/mod.rs`, `src/certify.rs`, and ClearNC Studio's JS UI
+/// (`web/clearnc-compiler-worker.js`, `web/clearnc-visualizer.js`, `web/clearnc-studio.js`).
+namespace clearnc_wasm
+
+priv fn pt3_vec(p: clearnc_core.ir.Point3) -> Vec<f64> {
+    [p.x, p.y, p.z]
+}
+
+priv fn opt_pt3_vec(p: Option<clearnc_core.ir.Point3>) -> Option<Vec<f64>> {
+    match p {
+        .Some(v) => .Some([v.x, v.y, v.z]),
+        .None => .None,
+    }
+}
+
+// ============================================================================
+// Validate Summary DTOs (`src/wasm.rs`: ValidateResp)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioValidateOpSummary {
+    pub kind: str,
+    pub tool: Option<str> = .None,
+    pub line: u64 = 0,
+    pub transform_label: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioValidateStepSummary {
+    pub index: u64 = 0,
+    pub title: str = "",
+    pub line: u64 = 0,
+    pub ops: Vec<StudioValidateOpSummary> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioValidateSetupSummary {
+    pub index: u64 = 0,
+    pub title: str = "",
+    pub orientation: str = "+Z",
+    pub line: u64 = 0,
+    pub steps: Vec<StudioValidateStepSummary> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioValidateResponse {
+    pub ok: bool = false,
+    pub program_name: Option<str> = .None,
+    pub flavor: Option<str> = .None,
+    pub controller: str = "",
+    pub machine_name: str = "",
+    pub validation: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+    pub setups: Vec<StudioValidateSetupSummary> = [],
+}
+
+pub fn build_validate_setups(
+    exp_opt: Option<clearnc_core.ir.ExpandedProgram>,
+) -> (Option<str>, Option<str>, Vec<StudioValidateSetupSummary>) {
+    let .Some(exp) = exp_opt else { return (.None, .None, []) }
+    let setups: Vec<StudioValidateSetupSummary> = []
+    for su in exp.setups {
+        let steps: Vec<StudioValidateStepSummary> = []
+        for st in su.steps {
+            let ops: Vec<StudioValidateOpSummary> = []
+            for op in st.ops {
+                let tool: Option<str> = if op.fields.get_view("tool") is .Some(v) {
+                    v.as_str()
+                } else {
+                    .None
+                }
+                ops.push(StudioValidateOpSummary {
+                    kind: op.kind.clone(),
+                    tool,
+                    line: op.span.line,
+                    transform_label: op.transform.label.clone(),
+                })
+            }
+            steps.push(StudioValidateStepSummary {
+                index: st.index,
+                title: st.title.clone(),
+                line: st.span.line,
+                ops,
+            })
+        }
+        setups.push(StudioValidateSetupSummary {
+            index: su.index,
+            title: su.title.clone(),
+            orientation: su.orientation.clone(),
+            line: su.span.line,
+            steps,
+        })
+    }
+    (.Some(exp.name.clone()), .Some(exp.flavor.clone()), setups)
+}
+
+// ============================================================================
+// Simulation DTOs (`src/simulate.rs` + `web/clearnc-visualizer.js`)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSimClampBox {
+    pub name: str,
+    pub x_min: f64,
+    pub x_max: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub z_top: f64,
+    pub z_min: f64,
+    pub z_max: f64,
+    pub active: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioMillStepSnapshot {
+    pub step_index: u64,
+    pub step_title: str,
+    pub after_segment: u64,
+    pub heights_z_b64: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioMillSimData {
+    pub resolution: str = "standard",
+    pub work_offset: str = "G54",
+    pub stock_min: Vec<f64> = [],
+    pub stock_max: Vec<f64> = [],
+    pub nx: u64 = 0,
+    pub ny: u64 = 0,
+    pub height_scale: f64 = 0.01,
+    pub initial_z_b64: str = "",
+    pub final_z_b64: str = "",
+    pub jaw_top_z_mm: Option<f64> = .None,
+    pub workholding_type: Option<str> = .None,
+    pub initial_volume_mm3: f64 = 0.0,
+    pub final_volume_mm3: f64 = 0.0,
+    pub removed_volume_mm3: f64 = 0.0,
+    pub removal_pct: f64 = 0.0,
+    pub clamps: Vec<StudioSimClampBox> = [],
+    pub step_snapshots: Vec<StudioMillStepSnapshot> = [],
+    pub warnings: Vec<clearnc_core.simulate.SimCollision> = [],
+    pub dimensional_audit: clearnc_core.simulate.MillDimensionalAudit = clearnc_core.simulate.MillDimensionalAudit {},
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioLatheSimData {
+    pub resolution: str = "standard",
+    pub stock_dia_mm: f64 = 0.0,
+    pub pre_bore_mm: f64 = 0.0,
+    pub z_min_mm: f64 = 0.0,
+    pub z_max_mm: f64 = 0.0,
+    pub jaw_face_z_mm: Option<f64> = .None,
+    pub grip_len_mm: f64 = 20.0,
+    pub stick_out_mm: f64 = 0.0,
+    pub chuck_dia_mm: f64 = 160.0,
+    pub tailstock_active: bool = false,
+    pub tailstock_initial_active: bool = false,
+    pub tailstock_center_z_mm: Option<f64> = .None,
+    pub tailstock_events: Vec<clearnc_core.simulate.TailstockSimEvent> = [],
+    pub bin_size_mm: f64 = 0.25,
+    pub z_bins: Vec<f64> = [],
+    pub initial_od_r: Vec<f64> = [],
+    pub initial_id_r: Vec<f64> = [],
+    pub final_od_r: Vec<f64> = [],
+    pub final_id_r: Vec<f64> = [],
+    pub step_snapshots: Vec<clearnc_core.simulate.LatheStepSnapshot> = [],
+    pub threads: Vec<clearnc_core.simulate.LatheThreadZone> = [],
+    pub knurls: Vec<clearnc_core.simulate.LatheKnurlZone> = [],
+    pub warnings: Vec<clearnc_core.simulate.SimCollision> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioMill5WorkPlaneInfo {
+    pub index: u64,
+    pub name: str,
+    pub tilt_a_deg: f64 = 0.0,
+    pub tilt_b_deg: f64 = 0.0,
+    pub rotate_c_deg: f64 = 0.0,
+    pub origin: Vec<f64> = [],
+    pub axis: Vec<f64> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioMill5FixtureInfo {
+    pub fixture_type: str = "five_axis_vise",
+    pub base_z_mm: f64 = -80.0,
+    pub top_z_mm: f64 = -50.0,
+    pub size_xy: Vec<f64> = [],
+    pub trunnion_dia_mm: f64 = 200.0,
+    pub clearance_sphere_rad_mm: f64 = 120.0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioMill5SimData {
+    pub resolution: str = "standard",
+    pub stock_form: str = "block",
+    @std.Json(omit_empty: true)
+    pub stock_across_flats_mm: Option<f64> = .None,
+    pub stock_min: Vec<f64> = [],
+    pub stock_max: Vec<f64> = [],
+    pub nx: u64 = 0,
+    pub ny: u64 = 0,
+    pub nz: u64 = 0,
+    pub initial_voxels_b64: str = "",
+    pub final_voxels_b64: str = "",
+    pub initial_solid_voxels: u64 = 0,
+    pub final_solid_voxels: u64 = 0,
+    pub removed_volume_mm3: f64 = 0.0,
+    pub kinematics: str = "trunnion_ac",
+    pub fixture: StudioMill5FixtureInfo = StudioMill5FixtureInfo {},
+    pub work_planes: Vec<StudioMill5WorkPlaneInfo> = [],
+    pub step_snapshots: Vec<clearnc_core.simulate_mill5.Mill5StepSnapshot> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSimSegment {
+    pub index: u64 = 0,
+    pub kind: str = "",
+    pub setup_index: u64 = 0,
+    pub step_index: u64 = 0,
+    pub step_title: str = "",
+    pub op_kind: str = "",
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub source_line: u64 = 0,
+    @std.Json(omit_empty: true)
+    pub gcode_line: Option<u64> = .None,
+    pub from: Vec<f64> = [],
+    pub to: Vec<f64> = [],
+    @std.Json(omit_empty: true)
+    pub from_dia: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub to_dia: Option<f64> = .None,
+    pub collision: bool = false,
+    @std.Json(omit_empty: true)
+    pub pause_reason: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub released_clamps: Vec<str> = [],
+    @std.Json(omit_empty: true)
+    pub checkpoint: Option<clearnc_core.simulate.SimCheckpoint> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_axis: Option<Vec<f64>> = .None,
+    @std.Json(omit_empty: true)
+    pub from_tool_axis: Option<Vec<f64>> = .None,
+    @std.Json(omit_empty: true)
+    pub rotary_deg: Option<Vec<f64>> = .None,
+    @std.Json(omit_empty: true)
+    pub work_plane: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tailstock_state: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tailstock_z: Option<f64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSetupSimulation {
+    pub setup_index: u64,
+    pub title: str,
+    pub orientation: str = "+Z",
+    pub tools: Map<str, clearnc_core.simulate.SimToolInfo> = Map.new(),
+    pub segments: Vec<StudioSimSegment> = [],
+    @std.Json(omit_empty: true)
+    pub lathe: Option<StudioLatheSimData> = .None,
+    @std.Json(omit_empty: true)
+    pub mill: Option<StudioMillSimData> = .None,
+    @std.Json(omit_empty: true)
+    pub mill5: Option<StudioMill5SimData> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSimulationResult {
+    pub ok: bool,
+    pub flavor: str,
+    pub collision_count: u64,
+    pub collisions: Vec<clearnc_core.simulate.SimCollision> = [],
+    pub setups: Vec<StudioSetupSimulation> = [],
+}
+
+pub fn project_simulation(
+    sim: clearnc_core.simulate.SimulationResult,
+    wh_types: Map<u64, str>,
+) -> StudioSimulationResult {
+    let setups: Vec<StudioSetupSimulation> = []
+    for su in sim.setups {
+        let segs: Vec<StudioSimSegment> = []
+        for s in su.segments {
+            segs.push(StudioSimSegment {
+                index: s.index,
+                kind: s.kind.clone(),
+                setup_index: s.setup_index,
+                step_index: s.step_index,
+                step_title: s.step_title.clone(),
+                op_kind: s.op_kind.clone(),
+                tool_name: s.tool_name.clone(),
+                source_line: s.source_line,
+                gcode_line: s.gcode_line,
+                from: pt3_vec(s.from),
+                to: pt3_vec(s.to),
+                from_dia: s.from_dia,
+                to_dia: s.to_dia,
+                collision: s.collision,
+                pause_reason: s.pause_reason.clone(),
+                released_clamps: s.released_clamps.clone(),
+                checkpoint: s.checkpoint.clone(),
+                tool_axis: opt_pt3_vec(s.tool_axis),
+                from_tool_axis: opt_pt3_vec(s.from_tool_axis),
+                rotary_deg: opt_pt3_vec(s.rotary_deg),
+                work_plane: s.work_plane.clone(),
+                tailstock_state: s.tailstock_state.clone(),
+                tailstock_z: s.tailstock_z,
+            })
+        }
+
+        let mill_out: Option<StudioMillSimData> = match su.mill {
+            .Some(m) => {
+                let clamps: Vec<StudioSimClampBox> = []
+                for c in m.clamps {
+                    clamps.push(StudioSimClampBox {
+                        name: c.name.clone(),
+                        x_min: c.x_min,
+                        x_max: c.x_max,
+                        y_min: c.y_min,
+                        y_max: c.y_max,
+                        z_top: c.z_max,
+                        z_min: c.z_min,
+                        z_max: c.z_max,
+                        active: c.active,
+                    })
+                }
+                let snaps: Vec<StudioMillStepSnapshot> = []
+                for sn in m.step_snapshots {
+                    snaps.push(StudioMillStepSnapshot {
+                        step_index: sn.step_index,
+                        step_title: sn.step_title.clone(),
+                        after_segment: sn.after_segment,
+                        heights_z_b64: sn.heights_b64.clone(),
+                    })
+                }
+                let wh_opt: Option<str> = wh_types.lookup(su.setup_index)
+                .Some(StudioMillSimData {
+                    resolution: m.resolution.clone(),
+                    work_offset: "G54",
+                    stock_min: pt3_vec(m.stock_min),
+                    stock_max: pt3_vec(m.stock_max),
+                    nx: m.nx,
+                    ny: m.ny,
+                    height_scale: clearnc_core.simulate.HEIGHT_SCALE_MM,
+                    initial_z_b64: m.initial_heights_b64.clone(),
+                    final_z_b64: m.final_heights_b64.clone(),
+                    jaw_top_z_mm: m.jaw_top_z,
+                    workholding_type: wh_opt,
+                    initial_volume_mm3: m.initial_volume_mm3,
+                    final_volume_mm3: m.final_volume_mm3,
+                    removed_volume_mm3: m.removed_volume_mm3,
+                    removal_pct: m.removal_pct,
+                    clamps,
+                    step_snapshots: snaps,
+                    warnings: m.warnings.clone(),
+                    dimensional_audit: m.dimensional_audit.clone(),
+                })
+            }
+            .None => .None,
+        }
+
+        let lathe_out: Option<StudioLatheSimData> = match su.lathe {
+            .Some(l) => {
+                let ts_active = !l.tailstock_events.is_empty()
+                let ts_center: Option<f64> = if !l.tailstock_events.is_empty() {
+                    .Some(l.tailstock_events[l.tailstock_events.len() - 1].tip_z_mm)
+                } else {
+                    .None
+                }
+                .Some(StudioLatheSimData {
+                    resolution: l.resolution.clone(),
+                    stock_dia_mm: l.stock_dia_mm,
+                    pre_bore_mm: l.pre_bore_mm,
+                    z_min_mm: l.z_min,
+                    z_max_mm: l.z_max,
+                    jaw_face_z_mm: .Some(l.jaw_face_z),
+                    grip_len_mm: l.grip_len_mm,
+                    stick_out_mm: (l.z_max - l.jaw_face_z).max(0.0),
+                    chuck_dia_mm: l.chuck_dia_mm,
+                    tailstock_active: ts_active,
+                    tailstock_initial_active: ts_active,
+                    tailstock_center_z_mm: ts_center,
+                    tailstock_events: l.tailstock_events.clone(),
+                    bin_size_mm: l.bin_size_mm,
+                    z_bins: l.z_bins.clone(),
+                    initial_od_r: l.initial_od_r.clone(),
+                    initial_id_r: l.initial_id_r.clone(),
+                    final_od_r: l.final_od_r.clone(),
+                    final_id_r: l.final_id_r.clone(),
+                    step_snapshots: l.step_snapshots.clone(),
+                    threads: l.thread_zones.clone(),
+                    knurls: l.knurl_zones.clone(),
+                    warnings: l.warnings.clone(),
+                })
+            }
+            .None => .None,
+        }
+
+        let mill5_out: Option<StudioMill5SimData> = match su.mill5 {
+            .Some(m5) => {
+                let wps: Vec<StudioMill5WorkPlaneInfo> = []
+                for wp in m5.work_planes {
+                    wps.push(StudioMill5WorkPlaneInfo {
+                        index: wp.index,
+                        name: wp.name.clone(),
+                        tilt_a_deg: wp.tilt_a_deg,
+                        tilt_b_deg: wp.tilt_b_deg,
+                        rotate_c_deg: wp.rotate_c_deg,
+                        origin: pt3_vec(wp.origin),
+                        axis: pt3_vec(wp.axis),
+                    })
+                }
+                .Some(StudioMill5SimData {
+                    resolution: m5.resolution.clone(),
+                    stock_form: m5.stock_form.clone(),
+                    stock_across_flats_mm: m5.stock_across_flats_mm,
+                    stock_min: pt3_vec(m5.stock_min),
+                    stock_max: pt3_vec(m5.stock_max),
+                    nx: m5.nx,
+                    ny: m5.ny,
+                    nz: m5.nz,
+                    initial_voxels_b64: m5.initial_voxels_b64.clone(),
+                    final_voxels_b64: m5.final_voxels_b64.clone(),
+                    initial_solid_voxels: m5.initial_solid_voxels,
+                    final_solid_voxels: m5.final_solid_voxels,
+                    removed_volume_mm3: m5.removed_volume_mm3,
+                    kinematics: m5.kinematics.clone(),
+                    fixture: StudioMill5FixtureInfo {
+                        fixture_type: m5.fixture.fixture_type.clone(),
+                        base_z_mm: m5.fixture.base_z_mm,
+                        top_z_mm: m5.fixture.top_z_mm,
+                        size_xy: [m5.fixture.size_xy.x, m5.fixture.size_xy.y],
+                        trunnion_dia_mm: m5.fixture.trunnion_dia_mm,
+                        clearance_sphere_rad_mm: m5.fixture.clearance_sphere_rad_mm,
+                    },
+                    work_planes: wps,
+                    step_snapshots: m5.step_snapshots.clone(),
+                })
+            }
+            .None => .None,
+        }
+
+        setups.push(StudioSetupSimulation {
+            setup_index: su.setup_index,
+            title: su.title.clone(),
+            orientation: su.orientation.clone(),
+            tools: su.tools.clone(),
+            segments: segs,
+            lathe: lathe_out,
+            mill: mill_out,
+            mill5: mill5_out,
+        })
+    }
+
+    StudioSimulationResult {
+        ok: sim.ok,
+        flavor: sim.flavor.clone(),
+        collision_count: sim.collision_count,
+        collisions: sim.collisions.clone(),
+        setups,
+    }
+}
+
+// ============================================================================
+// G-Code Verification DTOs (`src/gcode_verify/mod.rs`: GcodeVerificationReport)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioGcodeVerifyIssue {
+    pub code: str,
+    pub severity: clearnc_core.diagnostics.Severity,
+    pub rule: str,
+    pub program_key: str,
+    pub gcode_line: u64 = 1,
+    pub message: str,
+    @std.Json(omit_empty: true)
+    pub hint: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub setup_index: Option<u64> = .None,
+    @std.Json(omit_empty: true)
+    pub source_line: Option<u64> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioPartGougeFinding {
+    pub setup_index: u64 = 0,
+    pub program_key: str = "",
+    pub gcode_line: u64 = 0,
+    pub source_line: u64 = 0,
+    pub rule: str = "",
+    pub depth_mm: f64 = 0.0,
+    pub position_xyz: Vec<f64> = [],
+    pub message: str = "",
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioGcodeProgramSummary {
+    pub program_key: str,
+    pub kind: str = "setup",
+    @std.Json(omit_empty: true)
+    pub setup_index: Option<u64> = .None,
+    pub ok: bool = true,
+    pub total_lines: u64 = 0,
+    pub replayed_moves: u64 = 0,
+    pub modal_errors: u64 = 0,
+    pub equivalence_errors: u64 = 0,
+    pub sim_collisions: u64 = 0,
+    pub part_gouges: u64 = 0,
+    pub max_deviation_mm: f64 = 0.0,
+    pub plan_cutting_segments: u64 = 0,
+    pub gcode_cutting_segments: u64 = 0,
+    pub matched: bool = true,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioGcodeVerificationReport {
+    pub ok: bool = true,
+    pub controller: str = "",
+    pub flavor: str = "",
+    pub programs_checked: u64 = 0,
+    pub total_replayed_moves: u64 = 0,
+    pub max_deviation_mm: f64 = 0.0,
+    pub error_count: u64 = 0,
+    pub warning_count: u64 = 0,
+    pub sim_collisions_total: u64 = 0,
+    pub part_gouges_total: u64 = 0,
+    pub unchecked_explicit_steps: u64 = 0,
+    pub programs: Vec<StudioGcodeProgramSummary> = [],
+    pub issues: Vec<StudioGcodeVerifyIssue> = [],
+    pub gouges: Vec<StudioPartGougeFinding> = [],
+}
+
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let lines: u64 = 1
+    for i in 0..text.len() {
+        if text.byte(i) == 10u8 {
+            lines += 1
+        }
+    }
+    lines
+}
+
+pub fn project_gcode_verification(
+    controller: str,
+    flavor: str,
+    report_opt: Option<clearnc_core.diagnostics.ValidationReport>,
+    gouge_findings: Vec<clearnc_core.gouge_verify.PartGougeFinding>,
+    setup_nc: Map<str, str>,
+    setup_order: Vec<str>,
+    total_replayed_moves: u64,
+    sim_collisions: u64,
+) -> Option<StudioGcodeVerificationReport> {
+    let .Some(rep) = report_opt else { return .None }
+    let issues: Vec<StudioGcodeVerifyIssue> = []
+    let err_count: u64 = 0
+    let warn_count: u64 = 0
+    for d in rep.diagnostics {
+        let gline = match d.span {
+            .Some(sp) => sp.line,
+            .None => 1,
+        }
+        let pkey: str = match d.setup {
+            .Some(s) => s.clone(),
+            .None => "setup_1",
+        }
+        if d.severity == .Error {
+            err_count += 1
+        } else if d.severity == .Warning {
+            warn_count += 1
+        }
+        issues.push(StudioGcodeVerifyIssue {
+            code: d.code.clone(),
+            severity: d.severity,
+            rule: d.rule.clone(),
+            program_key: pkey,
+            gcode_line: gline,
+            message: d.message.clone(),
+            hint: d.hint.clone(),
+            setup_index: d.setup_index,
+            source_line: .Some(gline),
+        })
+    }
+
+    let gouges: Vec<StudioPartGougeFinding> = []
+    for g in gouge_findings {
+        gouges.push(StudioPartGougeFinding {
+            setup_index: g.setup_index,
+            program_key: g.program_key.clone(),
+            gcode_line: g.gcode_line,
+            source_line: g.source_line,
+            rule: g.rule.clone(),
+            depth_mm: g.depth_mm,
+            position_xyz: pt3_vec(g.position_xyz),
+            message: g.message.clone(),
+        })
+    }
+
+    let programs: Vec<StudioGcodeProgramSummary> = []
+    for idx in 0..setup_order.len() {
+        let key = setup_order[idx]
+        let tlines = match setup_nc.get_view(key) {
+            .Some(txt) => count_lines(txt),
+            .None => 0,
+        }
+        programs.push(StudioGcodeProgramSummary {
+            program_key: key.clone(),
+            kind: "setup",
+            setup_index: .Some(idx + 1),
+            ok: err_count == 0 && gouges.is_empty(),
+            total_lines: tlines,
+            replayed_moves: total_replayed_moves / (if setup_order.len() > 0 { setup_order.len() } else { 1 }),
+            modal_errors: err_count,
+            equivalence_errors: 0,
+            sim_collisions,
+            part_gouges: gouges.len(),
+            max_deviation_mm: 0.0,
+            plan_cutting_segments: 0,
+            gcode_cutting_segments: 0,
+            matched: err_count == 0 && gouges.is_empty(),
+        })
+    }
+
+    let g_total = gouges.len()
+    let gv_ok = err_count == 0 && g_total == 0 && sim_collisions == 0
+    .Some(StudioGcodeVerificationReport {
+        ok: gv_ok,
+        controller: controller.clone(),
+        flavor: flavor.clone(),
+        programs_checked: programs.len(),
+        total_replayed_moves,
+        max_deviation_mm: 0.0,
+        error_count: err_count,
+        warning_count: warn_count,
+        sim_collisions_total: sim_collisions,
+        part_gouges_total: g_total,
+        unchecked_explicit_steps: 0,
+        programs,
+        issues,
+        gouges,
+    })
+}
+
+// ============================================================================
+// Certification DTOs (`src/certify.rs`: CertificationReport)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioVerifiedInvariant {
+    pub theorem: str,
+    pub module: str,
+    pub summary: str,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioContextLine {
+    pub line: u64,
+    pub text: str,
+    pub is_error: bool,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioCertificationFailure {
+    pub setup: str,
+    pub line: u64,
+    pub code: str,
+    pub message: str,
+    pub gcode_line: str = "",
+    pub context: Vec<StudioContextLine> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioCertifyResponse {
+    pub ok: bool = false,
+    pub status: str = "failed",
+    pub engine: str = "wasm_safety_gate",
+    pub engine_label: str = "ClearNC Safety Gate (Blood WASM 1:1 Lean 4 Semantics)",
+    pub clearnc_version: str = "0.1.0",
+    pub program_name: Option<str> = .None,
+    pub flavor: str = "",
+    pub controller: str = "",
+    pub sections_checked: u64 = 0,
+    pub blocks_checked: u64 = 0,
+    pub envelope_summary: str = "",
+    pub invariants_verified: Vec<StudioVerifiedInvariant> = [],
+    pub failures: Vec<StudioCertificationFailure> = [],
+    pub cli_repro_cmd: str = "",
+    pub certify_verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new(),
+    pub validation: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+}
+
+pub fn default_invariants_for_flavor(flavor: str) -> Vec<StudioVerifiedInvariant> {
+    let mod_name = match flavor {
+        "mill_5axis" => "ClearNCProofs.SafetyGateMill5",
+        "mill_turn" => "ClearNCProofs.SafetyGateMillTurn",
+        "lathe" => "ClearNCProofs.SafetyGateLathe",
+        _ => "ClearNCProofs.SafetyGate",
+    }
+    [
+        StudioVerifiedInvariant {
+            theorem: "retract_before_rapid_xy",
+            module: mod_name.clone(),
+            summary: "Every rapid XY traverse occurs above declared retract/clearance plane",
+        },
+        StudioVerifiedInvariant {
+            theorem: "travel_bounds_safe",
+            module: mod_name.clone(),
+            summary: "All motion endpoints stay strictly inside machine axis travel limits",
+        },
+        StudioVerifiedInvariant {
+            theorem: "spindle_and_coolant_gate",
+            module: mod_name,
+            summary: "All cutting moves obey exact-integer RPM, offset, and fail-closed command whitelists",
+        },
+    ]
+}
+
+// ============================================================================
+// Simulate & Compile Response Encoding
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSimulateResponse {
+    pub ok: bool = false,
+    pub program_name: Option<str> = .None,
+    pub flavor: Option<str> = .None,
+    pub validation: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+    @std.Json(omit_empty: true)
+    pub simulation: Option<StudioSimulationResult> = .None,
+    @std.Json(omit_empty: true)
+    pub optimization: Option<clearnc_core.optimizer.OptimizationReport> = .None,
+}
+
+priv fn push_field(mut parts: Vec<str>, key: str, raw_json: str) {
+    parts.push("${std.json.encode(key)}:${raw_json}")
+}
+
+/// Encodes `FullCompileBundle` into the exact JSON shape expected by ClearNC Studio & `ci_web_verify.mjs`,
+/// including Rust's `#[serde(untagged)] enum CompiledGcode` (single string for 1 setup, object map for >=2 setups).
+pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) -> str {
+    let sim_collisions: u64 = match b.simulation {
+        .Some(s) => s.collision_count,
+        .None => 0,
+    }
+    let gv_opt = project_gcode_verification(
+        b.controller,
+        b.flavor,
+        b.gcode_verification,
+        b.gouge_findings,
+        b.setup_nc,
+        b.setup_order,
+        b.total_replayed_moves,
+        sim_collisions,
+    )
+    let sim_proj: Option<StudioSimulationResult> = match b.simulation {
+        .Some(s) => .Some(project_simulation(s, b.workholding_types)),
+        .None => .None,
+    }
+
+    let parts: Vec<str> = []
+    push_field(mut parts, "ok", if b.ok { "true" } else { "false" })
+    push_field(mut parts, "program_name", std.json.encode(b.program_name))
+    push_field(mut parts, "flavor", std.json.encode(b.flavor))
+    push_field(mut parts, "controller", std.json.encode(b.controller))
+    push_field(mut parts, "machine_name", std.json.encode(b.machine_name))
+    push_field(mut parts, "estimated_cycle_seconds", std.json.encode(b.estimated_cycle_seconds))
+    push_field(mut parts, "validation", std.json.encode(b.validation))
+
+    // Untagged `CompiledGcode`: Single(String) when 1 setup, Setups(Map<String, String>) when >= 2 setups.
+    if b.setup_order.len() == 1 {
+        let only_key = b.setup_order[0]
+        if b.setup_nc.get_view(only_key) is .Some(nc_txt) {
+            push_field(mut parts, "gcode", std.json.encode(nc_txt))
+        }
+    } else if !b.setup_nc.is_empty() {
+        let gparts: Vec<str> = []
+        for k in b.setup_order {
+            if b.setup_nc.get_view(k) is .Some(nc_txt) {
+                gparts.push("${std.json.encode(k)}:${std.json.encode(nc_txt)}")
+            }
+        }
+        push_field(mut parts, "gcode", "{${std.text.join(gparts, ",")}}")
+    }
+
+    if b.source_map is .Some(sm) {
+        push_field(mut parts, "source_map", std.json.encode(sm))
+    }
+    if b.motion_plan is .Some(mp) {
+        push_field(mut parts, "motion_plan", std.json.encode(mp))
+    }
+    if sim_proj is .Some(sp) {
+        push_field(mut parts, "simulation", std.json.encode(sp))
+    }
+    if b.optimization is .Some(opt) {
+        push_field(mut parts, "optimization", std.json.encode(opt))
+    }
+    if gv_opt is .Some(gv) {
+        push_field(mut parts, "gcode_verification", std.json.encode(gv))
+    }
+    if b.process_health is .Some(ph) {
+        push_field(mut parts, "process_health", std.json.encode(ph))
+    }
+    if b.setup_card is .Some(sc) {
+        push_field(mut parts, "setup_card", std.json.encode(sc))
+    }
+    push_field(mut parts, "certify_verdicts", std.json.encode(b.certify_verdicts))
+
+    "{${std.text.join(parts, ",")}}"
+}

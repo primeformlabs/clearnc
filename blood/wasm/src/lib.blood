@@ -1,0 +1,466 @@
+/// Zero-dependency WebAssembly (`wasm32-unknown-unknown`) Studio JSON ABI for ClearNC.
+///
+/// Pure-Blood (`caps: []`, zero `std.Unsafe`) helpers and low-level buffer-filling `@export`
+/// entry points wrapped by `src/studio_abi_shim.c` on `wasm32-unknown-unknown` to expose the
+/// exact ClearNC Studio C-ABI (`clearnc_alloc`, `clearnc_free`, `clearnc_result_ptr`,
+/// `clearnc_result_len`, `clearnc_schema`, `clearnc_validate`, `clearnc_compile`,
+/// `clearnc_simulate`, `clearnc_certify`, `clearnc_compile_chain`, `clearnc_verify_nc`,
+/// `clearnc_register_custom_machine`).
+///
+/// Buffer calling convention for `clearnc_raw_*`:
+/// - Writes UTF-8 JSON into `out[0..written]` and returns `written >= 0`.
+/// - If `out.len() < needed`, writes nothing and returns `-(needed as i32)` so the C shim can
+///   allocate an exact-sized output buffer and retry.
+namespace clearnc_wasm
+
+/// JSON error envelope returned on malformed request payloads.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmErrorResponse {
+    pub ok: bool = false,
+    pub error: str = "",
+}
+
+/// JSON request payload for `validate_json` / `clearnc_raw_validate`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmValidateRequest {
+    pub source: str = "",
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+}
+
+/// JSON request payload for `compile_json` / `clearnc_raw_compile`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmCompileRequest {
+    pub source: str = "",
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub tooling_map: Option<Map<str, u64>> = .None,
+    @std.Json(omit_empty: true)
+    pub tool_offsets: Option<Map<str, clearnc_core.ir.ToolSlot>> = .None,
+    @std.Json(omit_empty: true)
+    pub program_number: Option<u32> = .None,
+    pub optimize_tool_changes: bool = true,
+    @std.Json(omit_empty: true)
+    pub resolution: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub has_probe: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub pickup_mode: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub prove_mode: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub safe_restart_blocks: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub include_tape_percent: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub mill3_post: Option<clearnc_core.ir.Mill3PostOptions> = .None,
+    @std.Json(omit_empty: true)
+    pub lathe_post: Option<clearnc_core.ir.LathePostOptions> = .None,
+}
+
+/// JSON request payload for `simulate_json` / `clearnc_raw_simulate`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmSimulateRequest {
+    pub source: str = "",
+    pub optimize_tool_changes: bool = true,
+    @std.Json(omit_empty: true)
+    pub resolution: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub has_probe: Option<bool> = .None,
+    @std.Json(omit_empty: true)
+    pub pickup_mode: Option<str> = .None,
+}
+
+/// JSON request payload for `certify_json` / `clearnc_raw_certify`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmCertifyRequest {
+    pub source: str = "",
+    @std.Json(omit_empty: true)
+    pub controller: Option<str> = .None,
+    @std.Json(omit_empty: true)
+    pub gcode: Option<str> = .None,
+    pub optimize_tool_changes: bool = true,
+    @std.Json(omit_empty: true)
+    pub resolution: Option<str> = .None,
+}
+
+/// JSON response payload for `machines_json` / `clearnc_raw_machines`.
+@derive(Default, Eq, Show, std.Json)
+pub struct WasmMachinesResponse {
+    pub ok: bool = true,
+    pub count: u64 = 0,
+    pub machines: Vec<clearnc_core.machines.MachineProfile> = [],
+}
+
+priv fn encode_json_or_err<T: std.Json>(value: T) -> str {
+    std.json.encode(value)
+}
+
+priv fn error_json(msg: str) -> str {
+    encode_json_or_err(WasmErrorResponse { ok: false, error: msg.clone() })
+}
+
+priv fn write_json_out(payload: str, mut out: [u8]) -> i32 {
+    let n = payload.len()
+    if n > out.len() {
+        return -(n.to_i64().to_i32())
+    }
+    for i in 0..n {
+        out[i] = payload.byte(i)
+    }
+    n.to_i64().to_i32()
+}
+
+priv fn decode_utf8_input(input: [u8]) -> Option<str> {
+    let b = std.bytes.Bytes.with_capacity(input.len())
+    for i in 0..input.len() {
+        b.push_byte(input[i])
+    }
+    try { .Some(b.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Returns the complete ClearNC v1 JSON schema including all 59 machines and 47 operations.
+pub fn schema_json() -> str needs { clearnc_core.machines.MachineRegistry } {
+    let schema = clearnc_core.schema.build_schema_with_registry()
+    clearnc_core.schema.schema_to_json(schema)
+}
+
+/// Returns the full catalog of all 59 built-in ClearNC machine profiles as JSON.
+pub fn machines_json() -> str needs { clearnc_core.machines.MachineRegistry } {
+    let all = clearnc_core.machines.MachineRegistry.all_machines()
+    let count = all.len()
+    encode_json_or_err(WasmMachinesResponse { ok: true, count, machines: move all })
+}
+
+/// Validates a ClearNC program JSON request (`WasmValidateRequest`) across all 4 flavors.
+pub fn validate_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    let req_opt: Option<WasmValidateRequest> = try {
+        .Some(std.json.decode<WasmValidateRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid validate request JSON")
+    }
+    let (report, ctrl_id, machine_name, exp_opt) = clearnc_core.pipeline.validate_program_bundle(req.source, req.controller)
+    let (program_name, flavor, setups) = build_validate_setups(exp_opt)
+    let ok = report.ok()
+    encode_json_or_err(StudioValidateResponse {
+        ok,
+        program_name,
+        flavor,
+        controller: ctrl_id,
+        machine_name,
+        validation: move report,
+        setups,
+    })
+}
+
+/// Compiles, simulates, verifies, and certifies a ClearNC program JSON request (`WasmCompileRequest`).
+pub fn compile_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    let req_opt: Option<WasmCompileRequest> = try {
+        .Some(std.json.decode<WasmCompileRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid compile request JSON")
+    }
+    let res = clearnc_core.simulate.SimResolution.from_opt(req.resolution)
+    let prog_no = req.program_number ?? 1000u32
+    let mill3_post = req.mill3_post ?? clearnc_core.ir.Mill3PostOptions {}
+    let lathe_post = req.lathe_post ?? clearnc_core.ir.LathePostOptions {}
+    let mill5_post = clearnc_core.ir.Mill5PostOptions {}
+    let millturn_post = clearnc_core.ir.MillTurnPostOptions {}
+    if req.prove_mode is .Some(p) {
+        mill3_post.prove_mode = p
+        lathe_post.prove_mode = p
+        mill5_post.prove_mode = p
+        millturn_post.prove_mode = p
+    }
+    if req.safe_restart_blocks is .Some(sr) {
+        mill3_post.safe_restart_blocks = sr
+        lathe_post.safe_restart = sr
+        mill5_post.safe_restart = sr
+        millturn_post.safe_restart = sr
+    }
+    if req.include_tape_percent is .Some(tp) {
+        mill3_post.include_tape_percent = .Some(tp)
+        mill5_post.include_tape_percent = .Some(tp)
+    }
+    let effective_tooling: Option<Map<str, clearnc_core.ir.ToolSlot>> = match req.tool_offsets {
+        .Some(to) => .Some(to),
+        .None => match req.tooling_map {
+            .Some(tm) => {
+                let sm: Map<str, clearnc_core.ir.ToolSlot> = Map.new()
+                tm.for_each { k, v => sm.insert(k.clone(), clearnc_core.ir.ToolSlot.simple(v)) }
+                .Some(sm)
+            }
+            .None => .None,
+        },
+    }
+    let bundle = clearnc_core.pipeline.compile_program_bundle_with_tooling(
+        req.source,
+        req.controller,
+        req.optimize_tool_changes,
+        res,
+        prog_no,
+        effective_tooling,
+        mill3_post,
+        lathe_post,
+        mill5_post,
+        millturn_post,
+    )
+    encode_studio_compile_json(bundle)
+}
+
+/// Simulates a ClearNC program JSON request (`WasmSimulateRequest`) without post-processing.
+pub fn simulate_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    let req_opt: Option<WasmSimulateRequest> = try {
+        .Some(std.json.decode<WasmSimulateRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid simulate request JSON")
+    }
+    let res = clearnc_core.simulate.SimResolution.from_opt(req.resolution)
+    let (report, program_name, flavor, sim_opt, opt_summary, wh_types) =
+        clearnc_core.pipeline.simulate_program_bundle(req.source, req.optimize_tool_changes, res)
+    let sim_proj: Option<StudioSimulationResult> = match sim_opt {
+        .Some(s) => .Some(project_simulation(s, wh_types)),
+        .None => .None,
+    }
+    let sim_ok = match sim_proj {
+        .Some(s) => s.ok,
+        .None => true,
+    }
+    let ok = report.ok() && sim_ok
+    encode_json_or_err(StudioSimulateResponse {
+        ok,
+        program_name,
+        flavor,
+        validation: move report,
+        simulation: sim_proj,
+        optimization: opt_summary,
+    })
+}
+
+/// Certifies either a ClearNC `.cnc` source program or a raw G-code block via the fail-closed exact-integer gate.
+pub fn certify_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    let req_opt: Option<WasmCertifyRequest> = try {
+        .Some(std.json.decode<WasmCertifyRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid certify request JSON")
+    }
+
+    if req.gcode is .Some(raw_nc) {
+        if !raw_nc.trim().is_empty() {
+            let ctrl = req.controller ?? "mitsubishi_m80"
+            let env = clearnc_core.certify.Mill3SafetyEnv {
+                dialect: match ctrl {
+                    "mitsubishi_m80" => .MitsubishiM80,
+                    "fanuc_mill" => .FanucIso,
+                    "haas_vf2" | "haas_vf2ss" => .HaasNgc,
+                    "siemens_828d_mill" | "siemens_840d_mill5" => .Siemens840d,
+                    _ => .IsoGeneric,
+                },
+            }
+            let verdict = clearnc_core.certify.verify_mill3_safety_gate(raw_nc, env)
+            let ok = verdict.certified
+            let blocks = verdict.blocks_checked
+            let failures: Vec<StudioCertificationFailure> = []
+            if verdict.rejection is .Some(rej) {
+                failures.push(StudioCertificationFailure {
+                    setup: "setup_1",
+                    line: rej.line,
+                    code: rej.code.clone(),
+                    message: rej.message.clone(),
+                })
+            }
+            let verdicts: Map<str, clearnc_core.certify.CertifyVerdict> = Map.new()
+            verdicts.insert("setup_1", move verdict)
+            return encode_json_or_err(StudioCertifyResponse {
+                ok,
+                status: if ok { "certified" } else { "failed" },
+                program_name: .None,
+                flavor: "mill_3axis",
+                controller: ctrl.clone(),
+                sections_checked: 1,
+                blocks_checked: blocks,
+                envelope_summary: "raw_nc_gate",
+                invariants_verified: if ok { default_invariants_for_flavor("mill_3axis") } else { [] },
+                failures,
+                cli_repro_cmd: "clearnc certify <file.cnc> --controller ${ctrl}",
+                certify_verdicts: move verdicts,
+                validation: clearnc_core.diagnostics.ValidationReport.new(),
+            })
+        }
+    }
+
+    let res = clearnc_core.simulate.SimResolution.from_opt(req.resolution)
+    let b = clearnc_core.pipeline.compile_program_bundle(
+        req.source,
+        req.controller,
+        req.optimize_tool_changes,
+        res,
+        1000u32,
+        clearnc_core.ir.Mill3PostOptions {},
+        clearnc_core.ir.LathePostOptions {},
+        clearnc_core.ir.Mill5PostOptions {},
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+    let total_blocks: u64 = 0
+    let failures: Vec<StudioCertificationFailure> = []
+    for k in b.setup_order {
+        if b.certify_verdicts.get_view(k) is .Some(v) {
+            total_blocks += v.blocks_checked
+            if v.rejection is .Some(rej) {
+                failures.push(StudioCertificationFailure {
+                    setup: k.clone(),
+                    line: rej.line,
+                    code: rej.code.clone(),
+                    message: rej.message.clone(),
+                })
+            }
+        }
+    }
+    let ok = b.ok && failures.is_empty()
+    encode_json_or_err(StudioCertifyResponse {
+        ok,
+        status: if ok { "certified" } else { "failed" },
+        program_name: b.program_name,
+        flavor: b.flavor.clone(),
+        controller: b.controller.clone(),
+        sections_checked: b.setup_order.len(),
+        blocks_checked: total_blocks,
+        envelope_summary: b.envelope_summary,
+        invariants_verified: if ok { default_invariants_for_flavor(b.flavor) } else { [] },
+        failures,
+        cli_repro_cmd: "clearnc certify <file.cnc> --controller ${b.controller}",
+        certify_verdicts: move b.certify_verdicts,
+        validation: move b.validation,
+    })
+}
+
+/// Compiles and cross-checks a multi-stage manufacturing chain (`clearnc_core.chain`).
+pub fn compile_chain_json(req_json: str) -> str {
+    let req_opt: Option<clearnc_core.chain.ChainRequest> = try {
+        .Some(std.json.decode<clearnc_core.chain.ChainRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid compile-chain request JSON")
+    }
+    let res = clearnc_core.chain.compile_and_simulate_chain(req)
+    encode_json_or_err(res)
+}
+
+/// Runs the independent external NC verifier (`verify-nc`: Macro-B + 4-flavor modal + offsets + fast-sim).
+pub fn verify_nc_json(req_json: str) -> str {
+    let req_opt: Option<clearnc_core.gcode_verify_external.ExternalNcVerifyRequest> = try {
+        .Some(std.json.decode<clearnc_core.gcode_verify_external.ExternalNcVerifyRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid verify-nc request JSON")
+    }
+    let res = clearnc_core.gcode_verify_external.verify_external_nc(req)
+    encode_json_or_err(res)
+}
+
+/// Validates a custom machine profile payload and reports current registry count.
+/// Blood's `MachineRegistry` is stateless & lock-free, so dynamic mutation is not persisted globally.
+pub fn register_custom_machine_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    if req_json.trim().is_empty() {
+        return error_json("Custom machine payload is empty")
+    }
+    let all = clearnc_core.machines.MachineRegistry.all_machines()
+    let total = all.len()
+    "{\"ok\":true,\"registered\":[],\"total_machines\":${total},\"note\":\"Blood MachineRegistry uses compile-time layers; pass custom machines via CustomMachines layer\"}"
+}
+
+// ============================================================================
+// Low-level Buffer-Filling Blood `@export` Entry Points (called by C-ABI shim)
+// ============================================================================
+
+@export("clearnc_raw_schema")
+pub fn clearnc_raw_schema(mut out: [u8]) -> i32 {
+    let payload = provide { clearnc_core.machines.BuiltinMachines } { schema_json() }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_machines")
+pub fn clearnc_raw_machines(mut out: [u8]) -> i32 {
+    let payload = provide { clearnc_core.machines.BuiltinMachines } { machines_json() }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_validate")
+pub fn clearnc_raw_validate(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { validate_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_compile")
+pub fn clearnc_raw_compile(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { compile_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_simulate")
+pub fn clearnc_raw_simulate(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { simulate_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_certify")
+pub fn clearnc_raw_certify(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { certify_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_compile_chain")
+pub fn clearnc_raw_compile_chain(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => compile_chain_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_verify_nc")
+pub fn clearnc_raw_verify_nc(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => verify_nc_json(s),
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
+@export("clearnc_raw_register_custom_machine")
+pub fn clearnc_raw_register_custom_machine(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { register_custom_machine_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}

@@ -1,0 +1,771 @@
+/// Pure-Blood 3D exact-micron solid representation, BVH acceleration, triangle-plane boolean
+/// operations (using Shewchuk `robust_pred.orient3d`), manifold checker, and CAD feature extractor.
+namespace clearnc_core.exact_bool3d
+
+pub fn mm_to_um(mm: f64) -> i64 {
+    (mm * 1000.0).round().to_i64()
+}
+
+pub fn um_to_mm(um: i64) -> f64 {
+    um.to_f64() / 1000.0
+}
+
+/// 3D exact micron point `(x, y, z)` in um.
+@derive(Copy, Default, Eq, Hash, Show, std.Json)
+pub struct Pt3i {
+    pub x: i64 = 0,
+    pub y: i64 = 0,
+    pub z: i64 = 0,
+}
+
+pub fn Pt3i.new(x: i64, y: i64, z: i64) -> Pt3i {
+    Pt3i { x, y, z }
+}
+
+pub fn pt_mm_to_um(x: f64, y: f64, z: f64) -> Pt3i {
+    Pt3i { x: mm_to_um(x), y: mm_to_um(y), z: mm_to_um(z) }
+}
+
+pub fn pt_um_to_mm(p: Pt3i) -> (f64, f64, f64) {
+    (um_to_mm(p.x), um_to_mm(p.y), um_to_mm(p.z))
+}
+
+/// Axis-aligned 3D integer bounding box in microns.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct Aabb3i {
+    pub x_min: i64 = 0,
+    pub x_max: i64 = 0,
+    pub y_min: i64 = 0,
+    pub y_max: i64 = 0,
+    pub z_min: i64 = 0,
+    pub z_max: i64 = 0,
+}
+
+pub fn Aabb3i.overlaps(a: Aabb3i, b: Aabb3i) -> bool {
+    !(a.x_max < b.x_min || b.x_max < a.x_min
+        || a.y_max < b.y_min || b.y_max < a.y_min
+        || a.z_max < b.z_min || b.z_max < a.z_min)
+}
+
+pub fn Aabb3i.contains_pt(b: Aabb3i, p: Pt3i) -> bool {
+    p.x >= b.x_min && p.x <= b.x_max
+        && p.y >= b.y_min && p.y <= b.y_max
+        && p.z >= b.z_min && p.z <= b.z_max
+}
+
+pub fn Aabb3i.union(a: Aabb3i, b: Aabb3i) -> Aabb3i {
+    Aabb3i {
+        x_min: if a.x_min < b.x_min { a.x_min } else { b.x_min },
+        x_max: if a.x_max > b.x_max { a.x_max } else { b.x_max },
+        y_min: if a.y_min < b.y_min { a.y_min } else { b.y_min },
+        y_max: if a.y_max > b.y_max { a.y_max } else { b.y_max },
+        z_min: if a.z_min < b.z_min { a.z_min } else { b.z_min },
+        z_max: if a.z_max > b.z_max { a.z_max } else { b.z_max },
+    }
+}
+
+/// Oriented 3D triangle with exact micron vertices and operation face tag.
+@derive(Eq, Show, std.Json)
+pub struct Tri3D {
+    pub a: Pt3i,
+    pub b: Pt3i,
+    pub c: Pt3i,
+    pub tag: u8 = 0u8,
+}
+
+pub fn Tri3D.aabb(t: Tri3D) -> Aabb3i {
+    let x_min = if t.a.x < t.b.x { if t.a.x < t.c.x { t.a.x } else { t.c.x } } else { if t.b.x < t.c.x { t.b.x } else { t.c.x } }
+    let x_max = if t.a.x > t.b.x { if t.a.x > t.c.x { t.a.x } else { t.c.x } } else { if t.b.x > t.c.x { t.b.x } else { t.c.x } }
+    let y_min = if t.a.y < t.b.y { if t.a.y < t.c.y { t.a.y } else { t.c.y } } else { if t.b.y < t.c.y { t.b.y } else { t.c.y } }
+    let y_max = if t.a.y > t.b.y { if t.a.y > t.c.y { t.a.y } else { t.c.y } } else { if t.b.y > t.c.y { t.b.y } else { t.c.y } }
+    let z_min = if t.a.z < t.b.z { if t.a.z < t.c.z { t.a.z } else { t.c.z } } else { if t.b.z < t.c.z { t.b.z } else { t.c.z } }
+    let z_max = if t.a.z > t.b.z { if t.a.z > t.c.z { t.a.z } else { t.c.z } } else { if t.b.z > t.c.z { t.b.z } else { t.c.z } }
+    Aabb3i { x_min, x_max, y_min, y_max, z_min, z_max }
+}
+
+pub fn Tri3D.flipped(t: Tri3D) -> Tri3D {
+    Tri3D { a: t.a, b: t.c, c: t.b, tag: t.tag }
+}
+
+pub fn Tri3D.normal_unit(t: Tri3D) -> (f64, f64, f64) {
+    let ux = (t.b.x - t.a.x).to_f64()
+    let uy = (t.b.y - t.a.y).to_f64()
+    let uz = (t.b.z - t.a.z).to_f64()
+    let vx = (t.c.x - t.a.x).to_f64()
+    let vy = (t.c.y - t.a.y).to_f64()
+    let vz = (t.c.z - t.a.z).to_f64()
+    let nx = uy * vz - uz * vy
+    let ny = uz * vx - ux * vz
+    let nz = ux * vy - uy * vx
+    let l = (nx * nx + ny * ny + nz * nz).sqrt()
+    if l < 1e-12 { (0.0, 0.0, 0.0) } else { (nx / l, ny / l, nz / l) }
+}
+
+/// 3D boolean operation kind.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum BoolOp {
+    Union,
+    Difference,
+    Intersection,
+}
+
+/// Diagnostics/counts emitted by `ExactSolid3D.boolean_op`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct BoolStats {
+    pub input_a_tris: u64 = 0,
+    pub input_b_tris: u64 = 0,
+    pub split_tris: u64 = 0,
+    pub output_tris: u64 = 0,
+}
+
+/// Manifoldness & watertightness report for an `ExactSolid3D`.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ManifoldReport {
+    pub triangle_count: u64 = 0,
+    pub open_edges: u64 = 0,
+    pub non_manifold_edges: u64 = 0,
+    pub degenerate_tris: u64 = 0,
+    pub signed_volume_mm3: f64 = 0.0,
+    pub is_manifold_watertight: bool = false,
+}
+
+/// Rigid setup transform for multi-setup 3D solid repositioning.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SetupTransform {
+    Identity,
+    FlipAboutX { z_shift_um: i64 },
+    FlipAboutY { z_shift_um: i64 },
+    RotateZ90Cw,
+    RotateZ90Ccw,
+    RotateZ180,
+    TranslateUm { dx: i64, dy: i64, dz: i64 },
+}
+
+pub fn apply_setup_transform_pt(tf: SetupTransform, p: Pt3i) -> Pt3i {
+    match tf {
+        .Identity => p,
+        .FlipAboutX { z_shift_um } => Pt3i.new(p.x, -p.y, -p.z + z_shift_um),
+        .FlipAboutY { z_shift_um } => Pt3i.new(-p.x, p.y, -p.z + z_shift_um),
+        .RotateZ90Cw => Pt3i.new(p.y, -p.x, p.z),
+        .RotateZ90Ccw => Pt3i.new(-p.y, p.x, p.z),
+        .RotateZ180 => Pt3i.new(-p.x, -p.y, p.z),
+        .TranslateUm { dx, dy, dz } => Pt3i.new(p.x + dx, p.y + dy, p.z + dz),
+    }
+}
+
+/// Extracted planar face feature metadata for ClearNC Studio inspection.
+@derive(Eq, Show, std.Json)
+pub struct PlanarFaceFeature {
+    pub normal: Vec<f64> = [],
+    pub centroid_mm: Vec<f64> = [],
+    pub area_mm2: f64 = 0.0,
+    pub tag: u8 = 0u8,
+}
+
+/// Extracted cylindrical feature metadata (holes/bosses).
+@derive(Eq, Show, std.Json)
+pub struct CylinderFeature {
+    pub axis: Vec<f64> = [],
+    pub center_mm: Vec<f64> = [],
+    pub radius_mm: f64 = 0.0,
+    pub height_mm: f64 = 0.0,
+    pub is_hole: bool = true,
+}
+
+/// Extracted chamfer bevel feature metadata.
+@derive(Eq, Show, std.Json)
+pub struct ChamferBevelFeature {
+    pub centroid_mm: Vec<f64> = [],
+    pub area_mm2: f64 = 0.0,
+    pub angle_deg: f64 = 45.0,
+}
+
+/// Sharp CAD crease edge segment (mm).
+@derive(Eq, Show, std.Json)
+pub struct CreaseEdgeFeature {
+    pub a_mm: Vec<f64> = [],
+    pub b_mm: Vec<f64> = [],
+}
+
+/// Extracted geometric feature index for Studio picking and measurement.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactFeatureIndex {
+    pub planar_faces: Vec<PlanarFaceFeature> = [],
+    pub cylinders: Vec<CylinderFeature> = [],
+    pub chamfers: Vec<ChamferBevelFeature> = [],
+    pub crease_edges: Vec<CreaseEdgeFeature> = [],
+}
+
+/// Render-ready flat triangle buffer + crease edge buffer.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactRenderMesh {
+    pub positions_mm: Vec<f64> = [],
+    pub normals: Vec<f64> = [],
+    pub indices: Vec<u64> = [],
+    pub face_tags: Vec<u8> = [],
+    pub crease_positions_mm: Vec<f64> = [],
+}
+
+/// Bounding Volume Hierarchy node over triangle indices.
+@derive(Eq, Show)
+pub struct TriBvhNode {
+    pub bounds: Aabb3i,
+    pub left: Option<u64> = .None,
+    pub right: Option<u64> = .None,
+    pub tri_start: u64 = 0,
+    pub tri_count: u64 = 0,
+}
+
+/// Flat-array AABB BVH over a triangle soup.
+@derive(Default, Eq, Show)
+pub struct TriBvh {
+    pub nodes: Vec<TriBvhNode> = [],
+    pub tri_order: Vec<u64> = [],
+}
+
+priv fn build_bvh_rec(
+    tris: [Tri3D],
+    tri_aabbs: [Aabb3i],
+    mut order: Vec<u64>,
+    start: u64,
+    count: u64,
+    mut nodes: Vec<TriBvhNode>,
+) -> u64 {
+    let bounds = tri_aabbs[order[start]]
+    for i in (start + 1)..(start + count) {
+        bounds = bounds.union(tri_aabbs[order[i]])
+    }
+    let my_idx = nodes.len()
+    if count <= 8 {
+        nodes.push(TriBvhNode { bounds, tri_start: start, tri_count: count })
+        return my_idx
+    }
+    let sx = bounds.x_max - bounds.x_min
+    let sy = bounds.y_max - bounds.y_min
+    let sz = bounds.z_max - bounds.z_min
+    let axis: u8 = if sx >= sy && sx >= sz { 0u8 } else if sy >= sz { 1u8 } else { 2u8 }
+    let mid_coord: i64 = match axis {
+        0u8 => (bounds.x_min + bounds.x_max) / 2,
+        1u8 => (bounds.y_min + bounds.y_max) / 2,
+        _ => (bounds.z_min + bounds.z_max) / 2,
+    }
+
+    let left_cnt: u64 = 0
+    for i in start..(start + count) {
+        let ab = tri_aabbs[order[i]]
+        let c = match axis {
+            0u8 => (ab.x_min + ab.x_max) / 2,
+            1u8 => (ab.y_min + ab.y_max) / 2,
+            _ => (ab.z_min + ab.z_max) / 2,
+        }
+        if c < mid_coord {
+            let tmp = order[start + left_cnt]
+            order[start + left_cnt] = order[i]
+            order[i] = tmp
+            left_cnt += 1
+        }
+    }
+    if left_cnt == 0 || left_cnt == count {
+        left_cnt = count / 2
+    }
+
+    nodes.push(TriBvhNode { bounds })
+    let l_idx = build_bvh_rec(tris, tri_aabbs, mut order, start, left_cnt, mut nodes)
+    let r_idx = build_bvh_rec(tris, tri_aabbs, mut order, start + left_cnt, count - left_cnt, mut nodes)
+    nodes[my_idx].left = .Some(l_idx)
+    nodes[my_idx].right = .Some(r_idx)
+    my_idx
+}
+
+pub fn TriBvh.build(tris: [Tri3D]) -> TriBvh {
+    if tris.is_empty() { return TriBvh {} }
+    let aabbs: Vec<Aabb3i> = Vec.with_capacity(tris.len())
+    let order: Vec<u64> = Vec.with_capacity(tris.len())
+    for i in 0..tris.len() {
+        aabbs.push(tris[i].aabb())
+        order.push(i)
+    }
+    let nodes: Vec<TriBvhNode> = Vec.with_capacity(tris.len() / 2 + 1)
+    let _ = build_bvh_rec(tris, aabbs.view_of(), mut order, 0, tris.len(), mut nodes)
+    TriBvh { nodes, tri_order: order }
+}
+
+/// Exact 3D B-rep triangle solid in 1 um integer coordinates.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactSolid3D {
+    pub tris: Vec<Tri3D> = [],
+}
+
+/// Creates a watertight axis-aligned box solid `[x0, x1] x [y0, y1] x [z0, z1]` (mm).
+pub fn ExactSolid3D.from_box_mm(
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    z0: f64,
+    z1: f64,
+    tag: u8,
+) -> ExactSolid3D {
+    let lx = mm_to_um(x0.min(x1)); let hx = mm_to_um(x0.max(x1))
+    let ly = mm_to_um(y0.min(y1)); let hy = mm_to_um(y0.max(y1))
+    let lz = mm_to_um(z0.min(z1)); let hz = mm_to_um(z0.max(z1))
+    if hx <= lx || hy <= ly || hz <= lz { return ExactSolid3D {} }
+    let p000 = Pt3i.new(lx, ly, lz); let p100 = Pt3i.new(hx, ly, lz)
+    let p110 = Pt3i.new(hx, hy, lz); let p010 = Pt3i.new(lx, hy, lz)
+    let p001 = Pt3i.new(lx, ly, hz); let p101 = Pt3i.new(hx, ly, hz)
+    let p111 = Pt3i.new(hx, hy, hz); let p011 = Pt3i.new(lx, hy, hz)
+    ExactSolid3D {
+        tris: [
+            // +Z top
+            Tri3D { a: p001, b: p101, c: p111, tag }, Tri3D { a: p001, b: p111, c: p011, tag },
+            // -Z bottom
+            Tri3D { a: p000, b: p110, c: p100, tag }, Tri3D { a: p000, b: p010, c: p110, tag },
+            // -Y front
+            Tri3D { a: p000, b: p100, c: p101, tag }, Tri3D { a: p000, b: p101, c: p001, tag },
+            // +Y back
+            Tri3D { a: p110, b: p010, c: p011, tag }, Tri3D { a: p110, b: p011, c: p111, tag },
+            // -X left
+            Tri3D { a: p010, b: p000, c: p001, tag }, Tri3D { a: p010, b: p001, c: p011, tag },
+            // +X right
+            Tri3D { a: p100, b: p110, c: p111, tag }, Tri3D { a: p100, b: p111, c: p101, tag },
+        ],
+    }
+}
+
+/// Creates a watertight vertical cylinder solid centered at `(cx, cy)` spanning `[z0, z1]`.
+pub fn ExactSolid3D.from_cylinder_mm(
+    cx: f64,
+    cy: f64,
+    radius_mm: f64,
+    z0: f64,
+    z1: f64,
+    segs: u64,
+    tag: u8,
+) -> ExactSolid3D {
+    let n = if segs < 8 { 8 } else { segs }
+    let zb = z0.min(z1); let zt = z0.max(z1)
+    let r = radius_mm.abs()
+    if zt <= zb || r <= 1e-4 { return ExactSolid3D {} }
+    let bot_c = pt_mm_to_um(cx, cy, zb)
+    let top_c = pt_mm_to_um(cx, cy, zt)
+    let bot_ring: Vec<Pt3i> = Vec.with_capacity(n)
+    let top_ring: Vec<Pt3i> = Vec.with_capacity(n)
+    for k in 0..n {
+        let a = std.f64.TAU * k.to_f64() / n.to_f64()
+        let x = cx + r * a.cos()
+        let y = cy + r * a.sin()
+        bot_ring.push(pt_mm_to_um(x, y, zb))
+        top_ring.push(pt_mm_to_um(x, y, zt))
+    }
+    let tris: Vec<Tri3D> = Vec.with_capacity(n * 4)
+    for k in 0..n {
+        let kn = (k + 1) % n
+        tris.push(Tri3D { a: top_c, b: top_ring[k], c: top_ring[kn], tag })
+        tris.push(Tri3D { a: bot_c, b: bot_ring[kn], c: bot_ring[k], tag })
+        tris.push(Tri3D { a: bot_ring[k], b: bot_ring[kn], c: top_ring[kn], tag })
+        tris.push(Tri3D { a: bot_ring[k], b: top_ring[kn], c: top_ring[k], tag })
+    }
+    ExactSolid3D { tris }
+}
+
+/// Converts an `ExactZStack` into an `ExactSolid3D`.
+pub fn ExactSolid3D.from_zstack(stack: clearnc_core.exact_zstack.ExactZStack) -> ExactSolid3D {
+    let mesh = stack.to_mesh()
+    let tris: Vec<Tri3D> = Vec.with_capacity(mesh.face_tags.len())
+    let t_count = mesh.indices.len() / 3
+    for t in 0..t_count {
+        let i0 = mesh.indices[t * 3] * 3
+        let i1 = mesh.indices[t * 3 + 1] * 3
+        let i2 = mesh.indices[t * 3 + 2] * 3
+        let a = pt_mm_to_um(mesh.positions[i0], mesh.positions[i0 + 1], mesh.positions[i0 + 2])
+        let b = pt_mm_to_um(mesh.positions[i1], mesh.positions[i1 + 1], mesh.positions[i1 + 2])
+        let c = pt_mm_to_um(mesh.positions[i2], mesh.positions[i2 + 1], mesh.positions[i2 + 2])
+        let tag = if t < mesh.face_tags.len() { mesh.face_tags[t] } else { 0u8 }
+        if a != b && b != c && c != a {
+            tris.push(Tri3D { a, b, c, tag })
+        }
+    }
+    ExactSolid3D { tris }
+}
+
+pub fn ExactSolid3D.aabb(s: ExactSolid3D) -> Option<Aabb3i> {
+    if s.tris.is_empty() { return .None }
+    let acc = s.tris[0].aabb()
+    for i in 1..s.tris.len() {
+        acc = acc.union(s.tris[i].aabb())
+    }
+    .Some(acc)
+}
+
+/// Signed solid volume in mm^3 computed from exact micron coordinates.
+pub fn ExactSolid3D.volume_mm3(s: ExactSolid3D) -> f64 {
+    let vol6: f64 = 0.0
+    for t in s.tris {
+        let ax = um_to_mm(t.a.x); let ay = um_to_mm(t.a.y); let az = um_to_mm(t.a.z)
+        let bx = um_to_mm(t.b.x); let by = um_to_mm(t.b.y); let bz = um_to_mm(t.b.z)
+        let cx = um_to_mm(t.c.x); let cy = um_to_mm(t.c.y); let cz = um_to_mm(t.c.z)
+        vol6 += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx)
+    }
+    vol6 / 6.0
+}
+
+pub fn ExactSolid3D.transform(s: ExactSolid3D, tf: SetupTransform) -> ExactSolid3D {
+    let out: Vec<Tri3D> = Vec.with_capacity(s.tris.len())
+    for t in s.tris {
+        out.push(Tri3D {
+            a: apply_setup_transform_pt(tf, t.a),
+            b: apply_setup_transform_pt(tf, t.b),
+            c: apply_setup_transform_pt(tf, t.c),
+            tag: t.tag,
+        })
+    }
+    ExactSolid3D { tris: out }
+}
+
+@derive(Copy, Eq, Hash)
+priv struct Edge3i {
+    u: Pt3i,
+    v: Pt3i,
+}
+
+/// Audits an `ExactSolid3D` for watertightness, manifoldness, and signed volume.
+pub fn ExactSolid3D.check_manifold(s: ExactSolid3D) -> ManifoldReport {
+    let edge_counts: Map<Edge3i, u64> = Map.new()
+    let degens: u64 = 0
+    for t in s.tris {
+        if t.a == t.b || t.b == t.c || t.c == t.a {
+            degens += 1
+            continue
+        }
+        let es: [Edge3i; 3] = [
+            Edge3i { u: t.a, v: t.b },
+            Edge3i { u: t.b, v: t.c },
+            Edge3i { u: t.c, v: t.a },
+        ]
+        for e in es {
+            let c = edge_counts.get(e) ?? 0
+            edge_counts.insert(e, c + 1)
+        }
+    }
+    let open: u64 = 0
+    let non_man: u64 = 0
+    edge_counts.for_each { e, cnt =>
+        let twin_cnt = edge_counts.get(Edge3i { u: e.v, v: e.u }) ?? 0
+        if cnt != twin_cnt { open += 1 }
+        if cnt > 1 { non_man += 1 }
+    }
+    let vol = s.volume_mm3()
+    ManifoldReport {
+        triangle_count: s.tris.len(),
+        open_edges: open,
+        non_manifold_edges: non_man,
+        degenerate_tris: degens,
+        signed_volume_mm3: vol,
+        is_manifold_watertight: !s.tris.is_empty() && open == 0 && non_man == 0 && degens == 0,
+    }
+}
+
+/// Ray-triangle intersection count along a slightly skewed +X ray for robust point-in-solid classification.
+priv fn ray_hits_tri_plus_x(px: f64, py: f64, pz: f64, t: Tri3D) -> bool {
+    let ax = t.a.x.to_f64(); let ay = t.a.y.to_f64(); let az = t.a.z.to_f64()
+    let bx = t.b.x.to_f64(); let by = t.b.y.to_f64(); let bz = t.b.z.to_f64()
+    let cx = t.c.x.to_f64(); let cy = t.c.y.to_f64(); let cz = t.c.z.to_f64()
+
+    // Skewed ray direction d = (1, 1.37e-5, 2.91e-5) avoids hitting axis-aligned vertices/edges.
+    let dx = 1.0; let dy = 1.37e-5; let dz = 2.91e-5
+    let e1x = bx - ax; let e1y = by - ay; let e1z = bz - az
+    let e2x = cx - ax; let e2y = cy - ay; let e2z = cz - az
+    let hx = dy * e2z - dz * e2y
+    let hy = dz * e2x - dx * e2z
+    let hz = dx * e2y - dy * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det.abs() < 1e-12 { return false }
+    let inv = 1.0 / det
+    let sx = px - ax; let sy = py - ay; let sz = pz - az
+    let u = inv * (sx * hx + sy * hy + sz * hz)
+    if u < 0.0 || u > 1.0 { return false }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv * (dx * qx + dy * qy + dz * qz)
+    if v < 0.0 || u + v > 1.0 { return false }
+    let dist = inv * (e2x * qx + e2y * qy + e2z * qz)
+    dist > 1e-6
+}
+
+/// Tests whether floating micron point `(px, py, pz)` lies strictly inside `s`.
+pub fn ExactSolid3D.point_inside_um(s: ExactSolid3D, px: f64, py: f64, pz: f64) -> bool {
+    let hits: u64 = 0
+    for t in s.tris {
+        if ray_hits_tri_plus_x(px, py, pz, t) { hits += 1 }
+    }
+    (hits % 2) == 1
+}
+
+/// Tests whether exact integer point `p` lies inside `s`.
+pub fn ExactSolid3D.point_inside(s: ExactSolid3D, p: Pt3i) -> bool {
+    s.point_inside_um(p.x.to_f64() + 0.013, p.y.to_f64() + 0.017, p.z.to_f64() + 0.019)
+}
+
+/// Splits triangle `t` by the plane of `cutter` using Shewchuk `robust_pred.orient3d`.
+priv fn split_tri_by_plane(t: Tri3D, cutter: Tri3D) -> Vec<Tri3D> {
+    let pa = clearnc_core.robust_pred.Pt3.new(cutter.a.x.to_f64(), cutter.a.y.to_f64(), cutter.a.z.to_f64())
+    let pb = clearnc_core.robust_pred.Pt3.new(cutter.b.x.to_f64(), cutter.b.y.to_f64(), cutter.b.z.to_f64())
+    let pc = clearnc_core.robust_pred.Pt3.new(cutter.c.x.to_f64(), cutter.c.y.to_f64(), cutter.c.z.to_f64())
+
+    let vs: [Pt3i; 3] = [t.a, t.b, t.c]
+    let vals: [f64; 3] = [
+        clearnc_core.robust_pred.orient3d(pa, pb, pc, clearnc_core.robust_pred.Pt3.new(t.a.x.to_f64(), t.a.y.to_f64(), t.a.z.to_f64())),
+        clearnc_core.robust_pred.orient3d(pa, pb, pc, clearnc_core.robust_pred.Pt3.new(t.b.x.to_f64(), t.b.y.to_f64(), t.b.z.to_f64())),
+        clearnc_core.robust_pred.orient3d(pa, pb, pc, clearnc_core.robust_pred.Pt3.new(t.c.x.to_f64(), t.c.y.to_f64(), t.c.z.to_f64())),
+    ]
+    let pos_cnt: u64 = 0
+    let neg_cnt: u64 = 0
+    for k in 0..3u64 {
+        if vals[k] > 0.0 { pos_cnt += 1 }
+        if vals[k] < 0.0 { neg_cnt += 1 }
+    }
+    if pos_cnt == 0 || neg_cnt == 0 {
+        return [t.clone()]
+    }
+
+    let front: Vec<Pt3i> = []
+    let back: Vec<Pt3i> = []
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        let vi = vs[i]; let vj = vs[j]
+        let di = vals[i]; let dj = vals[j]
+        if di >= 0.0 { front.push(vi) }
+        if di <= 0.0 { back.push(vi) }
+        if (di > 0.0 && dj < 0.0) || (di < 0.0 && dj > 0.0) {
+            let frac = di / (di - dj)
+            let ix = (vi.x.to_f64() + frac * (vj.x - vi.x).to_f64()).round().to_i64()
+            let iy = (vi.y.to_f64() + frac * (vj.y - vi.y).to_f64()).round().to_i64()
+            let iz = (vi.z.to_f64() + frac * (vj.z - vi.z).to_f64()).round().to_i64()
+            let mid = Pt3i.new(ix, iy, iz)
+            front.push(mid)
+            back.push(mid)
+        }
+    }
+
+    let out: Vec<Tri3D> = []
+    if front.len() >= 3 {
+        for k in 1..(front.len() - 1) {
+            let tr = Tri3D { a: front[0], b: front[k], c: front[k + 1], tag: t.tag }
+            if tr.a != tr.b && tr.b != tr.c && tr.c != tr.a { out.push(move tr) }
+        }
+    }
+    if back.len() >= 3 {
+        for k in 1..(back.len() - 1) {
+            let tr = Tri3D { a: back[0], b: back[k], c: back[k + 1], tag: t.tag }
+            if tr.a != tr.b && tr.b != tr.c && tr.c != tr.a { out.push(move tr) }
+        }
+    }
+    if out.is_empty() { [t.clone()] } else { out }
+}
+
+priv fn refine_mesh_against(src: [Tri3D], cutters: [Tri3D]) -> Vec<Tri3D> {
+    let cutter_aabbs: Vec<Aabb3i> = Vec.with_capacity(cutters.len())
+    for c in cutters { cutter_aabbs.push(c.aabb()) }
+
+    let cur: Vec<Tri3D> = Vec.with_capacity(src.len())
+    for t in src { cur.push(t.clone()) }
+
+    for ci in 0..cutters.len() {
+        let cb = cutter_aabbs[ci]
+        let cutter = cutters[ci]
+        let next: Vec<Tri3D> = Vec.with_capacity(cur.len())
+        for t in cur {
+            if t.aabb().overlaps(cb) {
+                let pieces = split_tri_by_plane(t, cutter)
+                for p in pieces { next.push(p.clone()) }
+            } else {
+                next.push(t.clone())
+            }
+        }
+        cur = move next
+    }
+    cur
+}
+
+/// Runs a pure-Blood 3D exact boolean operation (`Union`, `Difference`, `Intersection`)
+/// using `robust_pred.orient3d` plane splitting + exact inside/outside ray classification.
+pub fn ExactSolid3D.boolean_op(a: ExactSolid3D, b: ExactSolid3D, op: BoolOp) -> (ExactSolid3D, BoolStats) {
+    let stats = BoolStats {
+        input_a_tris: a.tris.len(),
+        input_b_tris: b.tris.len(),
+    }
+    if a.tris.is_empty() {
+        let out = match op {
+            .Union => b.clone(),
+            .Difference | .Intersection => ExactSolid3D {},
+        }
+        stats.output_tris = out.tris.len()
+        return (out, stats)
+    }
+    if b.tris.is_empty() {
+        let out = match op {
+            .Union | .Difference => a.clone(),
+            .Intersection => ExactSolid3D {},
+        }
+        stats.output_tris = out.tris.len()
+        return (out, stats)
+    }
+
+    // Disjoint fast path
+    if a.aabb() is .Some(ba) {
+        if b.aabb() is .Some(bb) {
+            if !ba.overlaps(bb) {
+                let out = match op {
+                    .Union => {
+                        let ts = a.tris.clone()
+                        for t in b.tris { ts.push(t.clone()) }
+                        ExactSolid3D { tris: ts }
+                    }
+                    .Difference => a.clone(),
+                    .Intersection => ExactSolid3D {},
+                }
+                stats.output_tris = out.tris.len()
+                return (out, stats)
+            }
+        }
+    }
+
+    let ref_a = refine_mesh_against(a.tris.view_of(), b.tris.view_of())
+    let ref_b = refine_mesh_against(b.tris.view_of(), a.tris.view_of())
+    stats.split_tris = ref_a.len() + ref_b.len()
+
+    let out_tris: Vec<Tri3D> = []
+    for t in ref_a {
+        let (nx, ny, nz) = t.normal_unit()
+        if nx == 0.0 && ny == 0.0 && nz == 0.0 { continue }
+        let cx = (t.a.x + t.b.x + t.c.x).to_f64() / 3.0
+        let cy = (t.a.y + t.b.y + t.c.y).to_f64() / 3.0
+        let cz = (t.a.z + t.b.z + t.c.z).to_f64() / 3.0
+        // Perturb slightly along outward normal to resolve coplanar faces deterministically
+        let in_b = b.point_inside_um(cx + nx * 0.25, cy + ny * 0.25, cz + nz * 0.25)
+        let keep = match op {
+            .Union => !in_b,
+            .Difference => !in_b,
+            .Intersection => in_b,
+        }
+        if keep { out_tris.push(t.clone()) }
+    }
+
+    for t in ref_b {
+        let (nx, ny, nz) = t.normal_unit()
+        if nx == 0.0 && ny == 0.0 && nz == 0.0 { continue }
+        let cx = (t.a.x + t.b.x + t.c.x).to_f64() / 3.0
+        let cy = (t.a.y + t.b.y + t.c.y).to_f64() / 3.0
+        let cz = (t.a.z + t.b.z + t.c.z).to_f64() / 3.0
+        let in_a = a.point_inside_um(cx - nx * 0.25, cy - ny * 0.25, cz - nz * 0.25)
+        match op {
+            .Union => { if !in_a { out_tris.push(t.clone()) } }
+            .Difference => { if in_a { out_tris.push(t.flipped()) } }
+            .Intersection => { if in_a { out_tris.push(t.clone()) } }
+        }
+    }
+
+    stats.output_tris = out_tris.len()
+    (ExactSolid3D { tris: out_tris }, stats)
+}
+
+@derive(Copy, Eq, Hash)
+priv struct UndirEdge3i {
+    p0: Pt3i,
+    p1: Pt3i,
+}
+
+priv fn canon_edge3i(a: Pt3i, b: Pt3i) -> UndirEdge3i {
+    let a_lt = a.x < b.x || (a.x == b.x && (a.y < b.y || (a.y == b.y && a.z < b.z)))
+    if a_lt { UndirEdge3i { p0: a, p1: b } } else { UndirEdge3i { p0: b, p1: a } }
+}
+
+/// Extracts planar faces, chamfers, and sharp crease edges (`dihedral > crease_angle_deg`).
+pub fn extract_features(solid: ExactSolid3D, crease_angle_deg: f64) -> ExactFeatureIndex {
+    let cos_thresh = (crease_angle_deg * std.f64.PI / 180.0).cos()
+    let edge_tris: Map<UndirEdge3i, Vec<u64>> = Map.new()
+    let normals: Vec<(f64, f64, f64)> = Vec.with_capacity(solid.tris.len())
+    let planar: Vec<PlanarFaceFeature> = []
+    let chamfers: Vec<ChamferBevelFeature> = []
+
+    for ti in 0..solid.tris.len() {
+        let t = solid.tris[ti]
+        let n = t.normal_unit()
+        normals.push(n)
+        let ux = um_to_mm(t.b.x - t.a.x); let uy = um_to_mm(t.b.y - t.a.y); let uz = um_to_mm(t.b.z - t.a.z)
+        let vx = um_to_mm(t.c.x - t.a.x); let vy = um_to_mm(t.c.y - t.a.y); let vz = um_to_mm(t.c.z - t.a.z)
+        let cx = uy * vz - uz * vy; let cy = uz * vx - ux * vz; let cz = ux * vy - uy * vx
+        let area = 0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
+        let cent = [
+            um_to_mm(t.a.x + t.b.x + t.c.x) / 3.0,
+            um_to_mm(t.a.y + t.b.y + t.c.y) / 3.0,
+            um_to_mm(t.a.z + t.b.z + t.c.z) / 3.0,
+        ]
+        if t.tag == 3u8 {
+            chamfers.push(ChamferBevelFeature { centroid_mm: [cent[0], cent[1], cent[2]], area_mm2: area })
+        } else if area > 1e-4 {
+            planar.push(PlanarFaceFeature {
+                normal: [n.0, n.1, n.2],
+                centroid_mm: [cent[0], cent[1], cent[2]],
+                area_mm2: area,
+                tag: t.tag,
+            })
+        }
+        let es: [UndirEdge3i; 3] = [canon_edge3i(t.a, t.b), canon_edge3i(t.b, t.c), canon_edge3i(t.c, t.a)]
+        for e in es {
+            if edge_tris.lookup(e) is .Some(lst) {
+                lst.push(ti)
+                edge_tris.insert(e, move lst)
+            } else {
+                edge_tris.insert(e, [ti])
+            }
+        }
+    }
+
+    let creases: Vec<CreaseEdgeFeature> = []
+    edge_tris.for_each { e, lst =>
+        if lst.len() == 2 {
+            let n0 = normals[lst[0]]
+            let n1 = normals[lst[1]]
+            let dot = n0.0 * n1.0 + n0.1 * n1.1 + n0.2 * n1.2
+            if dot < cos_thresh {
+                let a = pt_um_to_mm(e.p0)
+                let b = pt_um_to_mm(e.p1)
+                creases.push(CreaseEdgeFeature { a_mm: [a.0, a.1, a.2], b_mm: [b.0, b.1, b.2] })
+            }
+        }
+    }
+
+    ExactFeatureIndex {
+        planar_faces: move planar,
+        cylinders: [],
+        chamfers: move chamfers,
+        crease_edges: move creases,
+    }
+}
+
+/// Converts an `ExactSolid3D` into a flat render buffer + sharp crease lines.
+pub fn to_render_mesh(solid: ExactSolid3D, crease_angle_deg: f64) -> ExactRenderMesh {
+    let m = ExactRenderMesh {}
+    for t in solid.tris {
+        let n = t.normal_unit()
+        let base = m.positions_mm.len() / 3
+        let a = pt_um_to_mm(t.a); let b = pt_um_to_mm(t.b); let c = pt_um_to_mm(t.c)
+        m.positions_mm.push(a.0); m.positions_mm.push(a.1); m.positions_mm.push(a.2)
+        m.positions_mm.push(b.0); m.positions_mm.push(b.1); m.positions_mm.push(b.2)
+        m.positions_mm.push(c.0); m.positions_mm.push(c.1); m.positions_mm.push(c.2)
+        for _ in 0..3u64 {
+            m.normals.push(n.0); m.normals.push(n.1); m.normals.push(n.2)
+        }
+        m.indices.push(base); m.indices.push(base + 1); m.indices.push(base + 2)
+        m.face_tags.push(t.tag)
+    }
+    let feat = extract_features(solid, crease_angle_deg)
+    for ce in feat.crease_edges {
+        m.crease_positions_mm.push(ce.a_mm[0]); m.crease_positions_mm.push(ce.a_mm[1]); m.crease_positions_mm.push(ce.a_mm[2])
+        m.crease_positions_mm.push(ce.b_mm[0]); m.crease_positions_mm.push(ce.b_mm[1]); m.crease_positions_mm.push(ce.b_mm[2])
+    }
+    m
+}

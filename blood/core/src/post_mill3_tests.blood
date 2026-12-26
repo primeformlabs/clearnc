@@ -1,0 +1,408 @@
+/// Tests for `clearnc_core.post_mill3` across `mitsubishi_m80`, `fanuc_mill`, `haas_vf2`, `haas_vf2ss`.
+namespace clearnc_core.post_mill3
+
+priv fn make_move(kind: str, step_index: u64, step_title: str, op_kind: str) -> clearnc_core.ir.Move {
+    clearnc_core.ir.Move {
+        kind: kind.clone(),
+        step_index,
+        step_title: step_title.clone(),
+        op_kind: op_kind.clone(),
+        source_line: step_index * 10,
+    }
+}
+
+priv fn make_plan(
+    prog_name: str,
+    tools: Vec<str>,
+    setup_idx: u64,
+    work_offset: str,
+    moves: Vec<clearnc_core.ir.Move>,
+) -> clearnc_core.ir.MotionPlan {
+    clearnc_core.ir.MotionPlan {
+        program_name: prog_name.clone(),
+        flavor: "mill_3axis",
+        material: "6061-T6",
+        tools_used: tools.clone(),
+        tools_declared: tools.clone(),
+        setups: [
+            clearnc_core.ir.SetupMotion {
+                index: setup_idx,
+                title: "Op ${setup_idx} - Main",
+                orientation: "+Z",
+                work_offset: work_offset.clone(),
+                moves: moves.clone(),
+            },
+        ],
+    }
+}
+
+priv fn build_multi_op_moves() -> Vec<clearnc_core.ir.Move> {
+    let moves: Vec<clearnc_core.ir.Move> = []
+
+    // Step 1: Pocket (adaptive rough -> classic finish -> face_mill) with T01
+    let m1 = make_move("tool_change", 1, "Pocket & Face", "pocket")
+    m1.tool_name = .Some("em_10")
+    moves.push(m1)
+
+    let m2 = make_move("spindle", 1, "Pocket & Face", "pocket")
+    m2.spindle_rpm = .Some(6000.0)
+    moves.push(m2)
+
+    let m3 = make_move("coolant", 1, "Pocket & Face", "pocket")
+    m3.coolant = .Some("flood")
+    moves.push(m3)
+
+    // Z-only rapid followed by XY-only rapid -> XY positions first, then G00 G43 H01 Z25., then M08
+    let m4 = make_move("rapid", 1, "Pocket & Face", "pocket")
+    m4.z = .Some(25.0)
+    moves.push(m4)
+
+    let m5 = make_move("rapid", 1, "Pocket & Face", "pocket")
+    m5.x = .Some(10.0)
+    m5.y = .Some(20.0)
+    moves.push(m5)
+
+    let m6 = make_move("rapid", 1, "Pocket & Face", "pocket")
+    m6.z = .Some(2.0)
+    moves.push(m6)
+
+    // Adaptive roughing move -> Haas G187 P1
+    let m7 = make_move("linear", 1, "Pocket & Face", "pocket")
+    m7.z = .Some(-5.0)
+    m7.feed = .Some(800.0)
+    m7.meta.extra_bool.insert("adaptive_rough", true)
+    moves.push(m7)
+
+    // Modal continuation linear move (same Z, same F, only X changes) -> X50.
+    let m8 = make_move("linear", 1, "Pocket & Face", "pocket")
+    m8.x = .Some(50.0)
+    m8.y = .Some(20.0)
+    m8.z = .Some(-5.0)
+    m8.feed = .Some(800.0)
+    m8.meta.extra_bool.insert("adaptive_rough", true)
+    moves.push(m8)
+
+    // Classic pocket arc -> Haas G187 P2
+    let m9 = make_move("arc_ccw", 1, "Pocket & Face", "pocket")
+    m9.x = .Some(55.0)
+    m9.y = .Some(25.0)
+    m9.i = .Some(0.0)
+    m9.j = .Some(5.0)
+    m9.feed = .Some(800.0)
+    moves.push(m9)
+
+    // Face mill move -> MUST cancel Haas G187 BEFORE cutting!
+    let m10 = make_move("linear", 1, "Pocket & Face", "face_mill")
+    m10.x = .Some(0.0)
+    m10.y = .Some(25.0)
+    m10.feed = .Some(1200.0)
+    moves.push(m10)
+
+    // Step 2: 2x Peck Drill (grouped modal G83) with T02
+    let d1 = make_move("tool_change", 2, "Drill Mounting Holes", "drill")
+    d1.tool_name = .Some("drill_5")
+    moves.push(d1)
+
+    let d2 = make_move("spindle", 2, "Drill Mounting Holes", "drill")
+    d2.spindle_rpm = .Some(3000.0)
+    moves.push(d2)
+
+    let d3 = make_move("coolant", 2, "Drill Mounting Holes", "drill")
+    d3.coolant = .Some("tsc")
+    moves.push(d3)
+
+    let d4 = make_move("rapid", 2, "Drill Mounting Holes", "drill")
+    d4.x = .Some(20.0)
+    d4.y = .Some(15.0)
+    d4.z = .Some(25.0)
+    moves.push(d4)
+
+    let d5 = make_move("cycle_peck", 2, "Drill Mounting Holes", "drill")
+    d5.x = .Some(20.0)
+    d5.y = .Some(15.0)
+    d5.z = .Some(-15.0)
+    d5.feed = .Some(300.0)
+    d5.meta.r_plane_mm = .Some(2.0)
+    d5.meta.retract_z_mm = .Some(25.0)
+    d5.meta.peck_mm = .Some(3.0)
+    moves.push(d5)
+
+    // Second hole with identical cycle signature -> modal XY continuation inside G83
+    let d6 = make_move("rapid", 2, "Drill Mounting Holes", "drill")
+    d6.x = .Some(60.0)
+    d6.y = .Some(15.0)
+    moves.push(d6)
+
+    let d7 = make_move("cycle_peck", 2, "Drill Mounting Holes", "drill")
+    d7.x = .Some(60.0)
+    d7.y = .Some(15.0)
+    d7.z = .Some(-15.0)
+    d7.feed = .Some(300.0)
+    d7.meta.r_plane_mm = .Some(2.0)
+    d7.meta.retract_z_mm = .Some(25.0)
+    d7.meta.peck_mm = .Some(3.0)
+    moves.push(d7)
+
+    // Step 3: Rigid Tap M6x1.0 with T03
+    let t1 = make_move("tool_change", 3, "Tap M6x1.0", "tap")
+    t1.tool_name = .Some("tap_m6")
+    moves.push(t1)
+
+    let t2 = make_move("spindle", 3, "Tap M6x1.0", "tap")
+    t2.spindle_rpm = .Some(500.0)
+    moves.push(t2)
+
+    let t3 = make_move("coolant", 3, "Tap M6x1.0", "tap")
+    t3.coolant = .Some("air")
+    moves.push(t3)
+
+    let t4 = make_move("rapid", 3, "Tap M6x1.0", "tap")
+    t4.x = .Some(20.0)
+    t4.y = .Some(15.0)
+    t4.z = .Some(25.0)
+    moves.push(t4)
+
+    let t5 = make_move("cycle_tap", 3, "Tap M6x1.0", "tap")
+    t5.x = .Some(20.0)
+    t5.y = .Some(15.0)
+    t5.z = .Some(-12.0)
+    t5.spindle_rpm = .Some(500.0)
+    t5.feed = .Some(500.0)
+    t5.meta.r_plane_mm = .Some(3.0)
+    t5.meta.pitch_mm = .Some(1.0)
+    moves.push(t5)
+
+    // Clean setup_end moves
+    let e1 = make_move("coolant", 3, "Tap M6x1.0", "setup_end")
+    e1.coolant = .Some("off")
+    moves.push(e1)
+
+    let e2 = make_move("spindle", 3, "Tap M6x1.0", "setup_end")
+    e2.spindle_dir = .Some("stop")
+    moves.push(e2)
+
+    moves
+}
+
+test "fmt_num trims trailing zeros while keeping decimal point" {
+    assert fmt_num(10.0) == "10."
+    assert fmt_num(1.25) == "1.25"
+    assert fmt_num(0.0) == "0."
+    assert fmt_num(-0.0) == "0."
+    assert fmt_num(-0.0001) == "0."
+    assert fmt_num(-3.5) == "-3.5"
+    assert fmt_num(12.3456) == "12.346"
+    assert fmt_u64_pad2(1) == "01"
+    assert fmt_u64_pad2(12) == "12"
+    assert fmt_u64_pad4(5) == "0005"
+    assert fmt_u64_pad4(1001) == "1001"
+}
+
+test "post_mill3 mitsubishi_m80 framing, G52, modal suppression, G83 grouping, comma-R1 tap" {
+    let plan = make_plan("Bracket_Test", ["em_10", "drill_5", "tap_m6"], 1, "G54", build_multi_op_moves())
+    let (nc_map, smap) = post_mill3(plan, "mitsubishi_m80", .None, 1001)?
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        assert false
+        return
+    }
+    let lines = nc.lines()
+
+    // Mitsubishi M80 omits leading/trailing % by default (avoids P36 EOR alarm)
+    assert lines[0] == "O1001 (BRACKET_TEST S1)"
+    assert !nc.starts_with("%")
+    assert lines[lines.len() - 1] == "M30"
+
+    // Header & footer G52 reset
+    let g52_count: u64 = 0
+    for l in lines {
+        if l == "G52 X0. Y0. Z0." { g52_count += 1 }
+    }
+    assert g52_count == 2
+
+    // Crash-safe XY-before-G43 and deferred M08
+    assert nc.contains("G00 X10. Y20.\nG00 G43 H01 Z25.\nM08")
+    // Modal suppression on consecutive linear move (same Z & F)
+    assert nc.contains("G01 Z-5. F800.\nX50.")
+    // No unsolicited G187 smoothing on Mitsubishi M80
+    assert !nc.contains("G187")
+    // Grouped G83 peck drill with modal second hole + G80
+    assert nc.contains("G98 G83 X20. Y15. Z-15. R2. Q3. F300.\nX60. Y15.\nG80")
+    // Air blast falls back to M07 on ISO machines without air_on_mcode
+    assert nc.contains("M07 (AIR BLAST ON)")
+    // Mitsubishi ,R1 rigid tapping with F = pitch (1.)
+    assert nc.contains("G99 G84 Z-12. R3. F1. ,R1 S500 ,S500\nG80")
+
+    // SourceMap 1-based tracking covers all 3 steps
+    assert smap.entries.len() == 3
+    assert smap.entries[0].step_index == 1
+    assert smap.entries[0].gcode_start_line >= 1
+    assert smap.entries[0].gcode_end_line >= smap.entries[0].gcode_start_line
+    assert smap.step_for_gcode_line(smap.entries[1].gcode_start_line).is_some()
+
+    // Passes CNC-GC12 audit with zero issues
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .MitsubishiM80).is_empty()
+}
+
+test "post_mill3 fanuc_mill tape %, M29 rigid tap, no G52" {
+    let plan = make_plan("Bracket_Test", ["em_10", "drill_5", "tap_m6"], 1, "G54", build_multi_op_moves())
+    let (nc_map, _smap) = post_mill3(plan, "fanuc_mill", .None, 1001)?
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        assert false
+        return
+    }
+    let lines = nc.lines()
+
+    assert lines[0] == "%"
+    assert lines[1] == "O1001 (BRACKET_TEST S1)"
+    assert lines[lines.len() - 1] == "%"
+    assert !nc.contains("G52 X0. Y0. Z0.")
+    assert nc.contains("G91 G28 Z0.\nG90")
+    assert nc.contains("M29 S500\nG99 G84 Z-12. R3. F500.\nG80")
+    assert !nc.contains(",R1")
+    assert !nc.contains("G187")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .FanucIso).is_empty()
+}
+
+test "post_mill3 haas_vf2 G53 home, G187 smoothing lifecycle, M88/M89 TSC interlock, M83/M84 air, direct G84" {
+    let plan = make_plan("Bracket_Test", ["em_10", "drill_5", "tap_m6"], 1, "G54", build_multi_op_moves())
+    let (nc_map, _smap) = post_mill3(plan, "haas_vf2", .None, 1001)?
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        assert false
+        return
+    }
+    let lines = nc.lines()
+
+    assert lines[0] == "%"
+    assert nc.contains("CONTROLLER: HAAS VF-2 NGC")
+    // Haas VF-2 uses G53 G00 Z0. safe home (not G91 G28 Z0.)
+    assert nc.contains("G53 G00 Z0.")
+    assert !nc.contains("G91 G28 Z0.")
+    // Carousel ATC: no tool pre-staging on VF-2
+    assert !nc.contains("PRE-STAGE")
+    // Dynamic smoothing: G187 P1 for adaptive rough, G187 P2 for classic pocket, cancelled BEFORE face_mill!
+    assert nc.contains("G187 P1 (HAAS SMOOTHING ROUGH)")
+    assert nc.contains("G187 P2 (HAAS SMOOTHING MEDIUM)")
+    assert nc.contains("G187 (RESET HAAS SMOOTHING)\nG01 X0. F1200.")
+    // Haas TSC interlock: M88 emitted BEFORE S3000 M03, and M89 before T03 M06
+    assert nc.contains("M88 (THROUGH-SPINDLE COOLANT ON)\nS3000 M03")
+    assert nc.contains("M89 (THROUGH-SPINDLE COOLANT OFF)")
+    // Haas air blast M83/M84
+    assert nc.contains("M83 (AIR BLAST ON)")
+    assert nc.contains("M84 (AIR BLAST OFF)")
+    // Haas direct G84 rigid tapping (no M29!)
+    assert nc.contains("G99 G84 Z-12. R3. F500.\nG80")
+    assert !nc.contains("M29")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .HaasNgc).is_empty()
+}
+
+test "post_mill3 haas_vf2ss pre-staging and G91 G28 Z0 home" {
+    let plan = make_plan("Bracket_Test", ["em_10", "drill_5", "tap_m6"], 1, "G54", build_multi_op_moves())
+    let (nc_map, _smap) = post_mill3(plan, "haas_vf2ss", .None, 1001)?
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        assert false
+        return
+    }
+
+    assert nc.contains("CONTROLLER: HAAS VF-2SS NGC")
+    assert nc.contains("T01 M06 (EM_10)\nT02 (PRE-STAGE NEXT CAT40 TOOL)")
+    assert nc.contains("T02 M06 (DRILL_5)\nT03 (PRE-STAGE NEXT CAT40 TOOL)")
+    assert nc.contains("G91 G28 Z0.\nG90")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .HaasNgc).is_empty()
+}
+
+test "M00 clamp_swap pause resets z_at_home and modal state, and wraps checklists" {
+    let moves: Vec<clearnc_core.ir.Move> = []
+
+    let m1 = make_move("tool_change", 1, "Drill Before Swap", "drill")
+    m1.tool_name = .Some("drill_5")
+    moves.push(m1)
+
+    let m2 = make_move("spindle", 1, "Drill Before Swap", "drill")
+    m2.spindle_rpm = .Some(3000.0)
+    moves.push(m2)
+
+    let m3 = make_move("coolant", 1, "Drill Before Swap", "drill")
+    m3.coolant = .Some("flood")
+    moves.push(m3)
+
+    let m4 = make_move("rapid", 1, "Drill Before Swap", "drill")
+    m4.x = .Some(10.0)
+    m4.y = .Some(10.0)
+    m4.z = .Some(25.0)
+    moves.push(m4)
+
+    let m5 = make_move("cycle_drill", 1, "Drill Before Swap", "drill")
+    m5.x = .Some(10.0)
+    m5.y = .Some(10.0)
+    m5.z = .Some(-8.0)
+    m5.feed = .Some(300.0)
+    m5.meta.r_plane_mm = .Some(2.0)
+    m5.meta.retract_z_mm = .Some(25.0)
+    moves.push(m5)
+
+    // M00 clamp_swap pause with long Unicode checklist
+    let p = make_move("pause", 2, "Clamp Swap", "clamp_swap")
+    p.meta.reason = .Some("MOVE STRAP CLAMPS TO CENTER TAPPED HOLES")
+    p.meta.checklist = [
+        "1. Sweep Ø10.0mm bore (±0.05mm, ≤0.01mm TIR) at 180° → move clamps cleanly before cycle start",
+    ]
+    moves.push(p)
+
+    // Motion after M00 must emit explicit G00 (modal reset!)
+    let sp2 = make_move("spindle", 3, "Drill After Swap", "drill")
+    sp2.spindle_rpm = .Some(3000.0)
+    moves.push(sp2)
+
+    let r2 = make_move("rapid", 3, "Drill After Swap", "drill")
+    r2.x = .Some(40.0)
+    r2.y = .Some(40.0)
+    moves.push(r2)
+
+    // Subsequent tool change after M00 MUST re-home Z because operator may have jogged Z
+    let tc2 = make_move("tool_change", 4, "Finish Pocket", "pocket")
+    tc2.tool_name = .Some("em_10")
+    moves.push(tc2)
+
+    let plan = make_plan("Clamp_Swap_Plate", ["drill_5", "em_10"], 1, "G54", moves)
+    let (nc_map, _smap) = post_mill3(plan, "mitsubishi_m80", .None, 1001)?
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        assert false
+        return
+    }
+
+    assert nc.contains("G80")
+    assert nc.contains("M09\nM05")
+    assert nc.contains("M00 (MOVE STRAP CLAMPS TO CENTER TAPPED HOLES)")
+    assert nc.contains("DIA 10.0MM")
+    assert nc.contains("180 DEG")
+    assert nc.contains("S3000 M03\nG00 X40. Y40.")
+    assert nc.contains("G91 G28 Z0.\nG90\nT02 M06 (EM_10)")
+    assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .MitsubishiM80).is_empty()
+}
+
+test "post_mill3_registry resolves custom machine layer and safe_restart blocks" {
+    let custom = clearnc_core.machines.profile_haas_vf2()
+    custom.id = "shop_vf2_pro"
+    custom.options.header_controller_label = .Some("SHOP VF-2 PRO NGC")
+    let extras: Vec<clearnc_core.machines.MachineProfile> = [custom]
+
+    let plan = make_plan("Registry_Test", ["em_10", "drill_5", "tap_m6"], 1, "G54", build_multi_op_moves())
+    let opts = clearnc_core.ir.Mill3PostOptions {
+        safe_restart_blocks: true,
+        optional_stop_on_tool_change: true,
+    }
+
+    provide { clearnc_core.machines.BuiltinMachines, clearnc_core.machines.CustomMachines(move extras) } {
+        let (nc_map, _smap) = post_mill3_registry(plan, "shop_vf2_pro", .None, 2001, opts)?
+        let .Some(nc) = nc_map.get_view("setup_1") else {
+            assert false
+            return
+        }
+        assert nc.contains("O2001 (REGISTRY_TEST S1)")
+        assert nc.contains("CONTROLLER: SHOP VF-2 PRO NGC")
+        assert nc.contains("N100 G17 G21 G40 G49 G80 G90 G94")
+        assert nc.contains("N200 G17 G21 G40 G49 G80 G90 G94")
+        assert nc.contains("M01 (OPTIONAL STOP BEFORE DRILL_5)")
+        assert clearnc_core.sanitize.audit_gcode_controller_compliance(nc, .HaasNgc).is_empty()
+    }
+}

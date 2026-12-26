@@ -1,0 +1,116 @@
+namespace clearnc_core.gcode_lexer
+
+test "lexes standard ISO header, O-number, percent, comments, and all address words" {
+    let p = lex_gcode_line(1, "%")
+    assert p.errors.is_empty()
+    assert p.parsed.is_percent
+
+    let o = lex_gcode_line(2, "O1001 (SENSOR BRACKET S1)")
+    assert o.errors.is_empty()
+    assert o.parsed.program_number == .Some(1001)
+    assert o.parsed.has_paren_comment
+    assert o.parsed.comments.len() == 1
+    assert o.parsed.comments[0] == "SENSOR BRACKET S1"
+
+    let hdr = lex_gcode_line(3, "N100 G21 G17 G40 G49 G80 G90 G94 ; safety line")
+    assert hdr.errors.is_empty()
+    assert hdr.parsed.seq_number == .Some(100)
+    assert hdr.parsed.has_g(21) && hdr.parsed.has_g(17) && hdr.parsed.has_g(40)
+    assert hdr.parsed.has_g(49) && hdr.parsed.has_g(80) && hdr.parsed.has_g(90) && hdr.parsed.has_g(94)
+    assert hdr.parsed.has_semi_comment
+    assert hdr.parsed.comments.len() == 1
+    assert hdr.parsed.comments[0] == "safety line"
+
+    let all_words = lex_gcode_line(
+        4,
+        "G02 X10. Y-20.5 Z-.25 I+5. J0. K0. R12.5 P2. Q3.5 L2 F600. S8000 T01 H01 D01 M03",
+    )
+    assert all_words.errors.is_empty()
+    let pl = all_words.parsed
+    assert pl.has_g(2) && pl.has_m(3)
+    assert pl.x == .Some(10.0)
+    assert pl.y == .Some(-20.5)
+    assert pl.z == .Some(-0.25)
+    assert pl.i == .Some(5.0)
+    assert pl.j == .Some(0.0)
+    assert pl.k == .Some(0.0)
+    assert pl.r == .Some(12.5)
+    assert pl.p == .Some(2.0)
+    assert pl.q == .Some(3.5)
+    assert pl.l == .Some(2)
+    assert pl.f == .Some(600.0)
+    assert pl.s == .Some(8000.0)
+    assert pl.t == .Some(1)
+    assert pl.h == .Some(1)
+    assert pl.d == .Some(1.0)
+}
+
+test "lexes Mitsubishi comma words and fractional G sub-codes" {
+    let tap = lex_gcode_line(10, "G99 G84 Z-12. R2. F1.25 ,R1 S600 ,S600")
+    assert tap.errors.is_empty()
+    assert tap.parsed.has_g(99) && tap.parsed.has_g(84)
+    assert tap.parsed.comma_word('R') == .Some(1.0)
+    assert tap.parsed.comma_word('r') == .Some(1.0)
+    assert tap.parsed.comma_word('S') == .Some(600.0)
+    assert tap.parsed.f == .Some(1.25)
+    assert tap.parsed.s == .Some(600.0)
+
+    let ext_wcs = lex_gcode_line(11, "G54.1 P12 G05.1 Q1")
+    assert ext_wcs.errors.is_empty()
+    assert ext_wcs.parsed.has_g_sub(54, 1)
+    assert ext_wcs.parsed.has_g_sub(5, 1)
+    assert ext_wcs.parsed.p == .Some(12.0)
+    assert ext_wcs.parsed.q == .Some(1.0)
+
+    // Compact G-code without spaces between words.
+    let compact = lex_gcode_line(12, "G91G28Z0.")
+    assert compact.errors.is_empty()
+    assert compact.parsed.has_g(91) && compact.parsed.has_g(28)
+    assert compact.parsed.z == .Some(0.0)
+}
+
+test "rejects malformed words, numbers, comments, and unrecognized addresses" {
+    let unclosed = lex_gcode_line(1, "G00 X10. (UNCLOSED COMMENT")
+    assert !unclosed.errors.is_empty()
+
+    let nested = lex_gcode_line(2, "(OUTER (INNER) COMMENT)")
+    assert !nested.errors.is_empty()
+
+    let stray_close = lex_gcode_line(3, "G00 X10.)")
+    assert !stray_close.errors.is_empty()
+
+    let missing_num = lex_gcode_line(4, "G01 X Y10.")
+    assert !missing_num.errors.is_empty()
+
+    let multi_dot = lex_gcode_line(5, "G01 X1.2.3 F500.")
+    assert !multi_dot.errors.is_empty()
+
+    let bad_comma = lex_gcode_line(6, "G84 Z-10. ,1")
+    assert !bad_comma.errors.is_empty()
+
+    let bad_frac_g = lex_gcode_line(7, "G01.25 X10.")
+    assert !bad_frac_g.errors.is_empty()
+
+    let bad_letter = lex_gcode_line(8, "G00 V10.")
+    assert !bad_letter.errors.is_empty()
+
+    let bad_token = lex_gcode_line(9, "G00 @10.")
+    assert !bad_token.errors.is_empty()
+
+    let bad_t = lex_gcode_line(10, "T1.5 M06")
+    assert !bad_t.errors.is_empty()
+
+    let bad_m = lex_gcode_line(11, "M03.5")
+    assert !bad_m.errors.is_empty()
+}
+
+test "lex_gcode_program preserves line numbers and handles blank/CRLF lines" {
+    let nc = "O1001 (TEST)\r\n\r\nG21 G17 G90\r\nM30\r\n"
+    let prog = lex_gcode_program(nc)
+    assert prog.errors.is_empty()
+    assert prog.lines.len() == 4
+    assert prog.lines[0].line_no == 1 && prog.lines[0].program_number == .Some(1001)
+    assert prog.lines[1].line_no == 2 && prog.lines[1].is_blank
+    assert prog.lines[2].line_no == 3 && prog.lines[2].has_g(21)
+    assert prog.lines[3].line_no == 4 && prog.lines[3].has_m(30)
+}

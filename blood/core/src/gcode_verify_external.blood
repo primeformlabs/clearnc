@@ -1,0 +1,329 @@
+/// Independent External NC Program Verifier (`verify-nc`, `clearnc_core.gcode_verify_external`).
+///
+/// Pure-Blood (`caps: []`), composes:
+/// 1. `control_emu.emulate_program` (when Macro-B `#vars` / `WHILE` / `M98` / `G65` are present)
+/// 2. Flavor-dispatched modal & syntax verification (`mill_3axis`, `lathe`, `mill_5axis`, `mill_turn`)
+/// 3. External `ControllerOffsetTable` (`H`/`D`) validation (`CNC-GC02` `gcode_missing_tool_offset`)
+/// 4. `fast_sim.check_moves_fast_sim` 3D travel-bounds & fixture clamp keep-out collision checking (`CNC-GC05`).
+namespace clearnc_core.gcode_verify_external
+
+/// One external controller tool offset register entry (`T`, `H`, `D`).
+@derive(Default, Eq, Show, std.Json)
+pub struct ExternalToolOffset {
+    pub tool_number: u64 = 1,
+    pub h_length_mm: f64 = 0.0,
+    pub d_radius_mm: f64 = 0.0,
+    pub tool_name: str = "",
+}
+
+/// External controller tool offset table supplied by shop-floor crib / `verify-nc`.
+@derive(Default, Eq, Show, std.Json)
+pub struct ControllerOffsetTable {
+    pub entries: Vec<ExternalToolOffset> = [],
+}
+
+pub fn ControllerOffsetTable.has_h(t: ControllerOffsetTable, h_num: u64) -> bool {
+    for e in t.entries {
+        if e.tool_number == h_num { return true }
+    }
+    false
+}
+
+pub fn ControllerOffsetTable.has_d(t: ControllerOffsetTable, d_num: u64) -> bool {
+    for e in t.entries {
+        if e.tool_number == d_num { return true }
+    }
+    false
+}
+
+/// Optional stock dimensions for external NC verification.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ExternalStockSpec {
+    pub size_x_mm: f64 = 100.0,
+    pub size_y_mm: f64 = 100.0,
+    pub size_z_mm: f64 = 25.0,
+    pub top_z_mm: f64 = 0.0,
+}
+
+/// One fixture clamp / vise jaw keep-out box for `verify-nc`.
+@derive(Eq, Show, std.Json)
+pub struct ExternalClampBox {
+    pub name: str,
+    pub min_x: f64,
+    pub max_x: f64,
+    pub min_y: f64,
+    pub max_y: f64,
+    pub min_z: f64,
+    pub max_z: f64,
+}
+
+/// Optional fixture and machine travel envelope for `verify-nc`.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExternalFixtureSpec {
+    pub clamps: Vec<ExternalClampBox> = [],
+    @std.Json(omit_empty: true)
+    pub travel_bounds: Option<clearnc_core.fast_sim.FastSimBounds> = .None,
+}
+
+/// Request payload for `verify_external_nc`.
+@derive(Default, Eq, Show, std.Json)
+pub struct ExternalNcVerifyRequest {
+    pub gcode: str = "",
+    pub controller: str = "fanuc_mill",
+    pub flavor: str = "",
+    @std.Json(omit_empty: true)
+    pub offsets: Option<ControllerOffsetTable> = .None,
+    @std.Json(omit_empty: true)
+    pub stock: Option<ExternalStockSpec> = .None,
+    @std.Json(omit_empty: true)
+    pub fixture: Option<ExternalFixtureSpec> = .None,
+    pub emulate_macros: bool = true,
+}
+
+/// Unified external NC verification report (`verify-nc`).
+@derive(Default, Eq, Show, std.Json)
+pub struct ExternalNcVerifyReport {
+    pub ok: bool = true,
+    pub controller: str = "",
+    pub flavor: str = "",
+    pub macro_emulated: bool = false,
+    pub lines_checked: u64 = 0,
+    pub replayed_moves: u64 = 0,
+    pub clamp_collisions: u64 = 0,
+    pub travel_violations: u64 = 0,
+    pub report: clearnc_core.diagnostics.ValidationReport = clearnc_core.diagnostics.ValidationReport {},
+}
+
+/// Infers canonical ClearNC flavor (`"mill_3axis" | "lathe" | "mill_5axis" | "mill_turn"`) from
+/// explicit flavor or controller name.
+pub fn normalize_external_flavor(flavor: str, controller: str) -> str {
+    let f = flavor.trim()
+    if f == "mill_3axis" || f == "lathe" || f == "mill_5axis" || f == "mill_turn" {
+        return f
+    }
+    if f == "mill3" || f == "mill" { return "mill_3axis" }
+    if f == "mill5" || f == "5axis" { return "mill_5axis" }
+    if f == "millturn" { return "mill_turn" }
+
+    if controller.contains("lathe") || controller.contains("st10") || controller.contains("lb3000") {
+        return "lathe"
+    }
+    if controller.contains("mill5") || controller.contains("umc") || controller.contains("tr160") || controller.contains("dmu50") || controller.contains("mu5000") || controller.contains("head_table") {
+        return "mill_5axis"
+    }
+    if controller.contains("millturn") || controller.contains("integrex") || controller.contains("multus") {
+        return "mill_turn"
+    }
+    "mill_3axis"
+}
+
+priv fn gcode_needs_macro_emu(gcode: str) -> bool {
+    gcode.contains("#")
+        || gcode.contains("WHILE")
+        || gcode.contains("GOTO")
+        || gcode.contains("M98")
+        || gcode.contains("IF[")
+        || gcode.contains("IF [")
+}
+
+priv fn merge_report(
+    mut dst: clearnc_core.diagnostics.ValidationReport,
+    src: clearnc_core.diagnostics.ValidationReport,
+) {
+    for d in src.diagnostics {
+        match d.severity {
+            .Error => dst.add_error(d.code, d.rule, d.message, d.span, d.setup, d.step, d.hint),
+            .Warning => dst.add_warning(d.code, d.rule, d.message, d.span, d.setup, d.step, d.hint),
+            .Info => dst.add_info(d.code, d.rule, d.message, d.span, d.setup, d.step, d.hint),
+        }
+    }
+}
+
+/// Extracts replayed motion `Move` records and validates external `H`/`D` offset references.
+priv fn replay_moves_and_check_offsets(
+    nc_text: str,
+    offsets_opt: Option<ControllerOffsetTable>,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Vec<clearnc_core.ir.Move> {
+    let lexed = clearnc_core.gcode_lexer.lex_gcode_program(nc_text)
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let abs_g90 = true
+    let motion_mode: i64 = 0
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let cz: f64 = 25.0
+
+    for pl in lexed.lines {
+        if pl.is_blank || pl.is_percent || pl.is_macro_b { continue }
+
+        if offsets_opt is .Some(tbl) {
+            if !tbl.entries.is_empty() {
+                if pl.has_g(43) {
+                    if pl.h is .Some(hv) {
+                        if hv > 0 && !tbl.has_h(hv.to_u64()) {
+                            report.add_error(
+                                "CNC-GC02",
+                                "gcode_missing_tool_offset",
+                                "[external L${pl.line_no}] G43 H${hv} length offset is not defined in controller offset table.",
+                                .Some(clearnc_core.diagnostics.SourceSpan.new(pl.line_no, 1)),
+                                .Some("external (NC L${pl.line_no})"),
+                                .None,
+                                .Some("Add matching H${hv} entry to external ControllerOffsetTable."),
+                            )
+                        }
+                    }
+                }
+                if pl.has_g(41) || pl.has_g(42) {
+                    if pl.d is .Some(dv) {
+                        let di = dv.round().to_i64()
+                        if di > 0 && !tbl.has_d(di.to_u64()) {
+                            report.add_error(
+                                "CNC-GC02",
+                                "gcode_missing_tool_offset",
+                                "[external L${pl.line_no}] G41/G42 D${di} radius offset is not defined in controller offset table.",
+                                .Some(clearnc_core.diagnostics.SourceSpan.new(pl.line_no, 1)),
+                                .Some("external (NC L${pl.line_no})"),
+                                .None,
+                                .Some("Add matching D${di} entry to external ControllerOffsetTable."),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        for g in pl.g_codes {
+            if g == 90 { abs_g90 = true }
+            if g == 91 { abs_g90 = false }
+            if g == 0 || g == 1 || g == 2 || g == 3 { motion_mode = g }
+        }
+        if pl.has_g(28) || pl.has_g(53) || pl.has_g(52) || pl.has_g(10) {
+            continue
+        }
+
+        if pl.has_axis_word() {
+            let nx = if abs_g90 { pl.x ?? cx } else { cx + (pl.x ?? 0.0) }
+            let ny = if abs_g90 { pl.y ?? cy } else { cy + (pl.y ?? 0.0) }
+            let nz = if abs_g90 { pl.z ?? cz } else { cz + (pl.z ?? 0.0) }
+            let kind = match motion_mode {
+                0 => "rapid",
+                1 => "linear",
+                2 => "arc_cw",
+                3 => "arc_ccw",
+                _ => "rapid",
+            }
+            moves.push(clearnc_core.ir.Move {
+                kind,
+                x: .Some(nx),
+                y: .Some(ny),
+                z: .Some(nz),
+                i: pl.i,
+                j: pl.j,
+                r: pl.r,
+                feed: pl.f,
+                source_line: pl.line_no,
+                gcode_line: .Some(pl.line_no),
+            })
+            cx = nx
+            cy = ny
+            cz = nz
+        }
+    }
+    moves
+}
+
+/// Runs full independent external NC verification (`verify-nc`):
+/// Macro-B emulation -> flavor modal verifier -> offset table check -> fast-sim bounds/clamp check.
+pub fn verify_external_nc(req: ExternalNcVerifyRequest) -> ExternalNcVerifyReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    let flavor = normalize_external_flavor(req.flavor, req.controller)
+    let nc_to_verify = req.gcode.clone()
+    let macro_emulated = false
+
+    // 1. Macro-B emulation when requested and macro constructs are present
+    if req.emulate_macros && gcode_needs_macro_emu(req.gcode) {
+        let emu = clearnc_core.control_emu.emulate_program(
+            req.gcode,
+            clearnc_core.control_emu.ControlEmuOptions { program_key: "external" },
+        )
+        macro_emulated = true
+        merge_report(mut report, emu.report)
+        if emu.ok {
+            nc_to_verify = emu.resolved_gcode
+        }
+    }
+
+    let lines_checked = nc_to_verify.lines().len()
+    let setup_nc: Map<str, str> = Map.new()
+    setup_nc.insert("setup_1", nc_to_verify.clone())
+    let empty_plan = clearnc_core.ir.MotionPlan { program_name: "external", flavor: flavor.clone() }
+
+    // 2. Dispatch to flavor-specific modal & syntax verifier
+    let modal_rep = match flavor {
+        "lathe" => clearnc_core.gcode_verify_lathe.verify_lathe_gcode(
+            empty_plan,
+            setup_nc,
+            clearnc_core.gcode_verify_lathe.VerifyLatheConfig.for_controller(req.controller),
+        ),
+        "mill_5axis" => clearnc_core.gcode_verify_mill5.verify_mill5_gcode(
+            empty_plan,
+            setup_nc,
+            clearnc_core.gcode_verify_mill5.VerifyMill5Config.for_controller(req.controller),
+        ),
+        "mill_turn" => clearnc_core.gcode_verify_millturn.verify_millturn_gcode(
+            empty_plan,
+            setup_nc,
+            clearnc_core.gcode_verify_millturn.VerifyMillTurnConfig.for_controller(req.controller),
+        ),
+        _ => clearnc_core.gcode_verify_mill3.verify_mill3_gcode(
+            empty_plan,
+            setup_nc,
+            clearnc_core.gcode_verify_mill3.VerifyControllerConfig.for_controller(req.controller),
+        ),
+    }
+    merge_report(mut report, modal_rep)
+
+    // 3. Offset table check + motion replay
+    let replayed = replay_moves_and_check_offsets(nc_to_verify, req.offsets, mut report)
+    let replayed_count = replayed.len()
+
+    // 4. Fast-sim travel bounds & fixture clamp keep-out check
+    let clamp_collisions: u64 = 0
+    let travel_violations: u64 = 0
+    if req.fixture is .Some(fix) {
+        let boxes: Vec<clearnc_core.fast_sim.FastSimBox> = []
+        for c in fix.clamps {
+            boxes.push(clearnc_core.fast_sim.FastSimBox {
+                name: c.name.clone(),
+                min_x: c.min_x,
+                max_x: c.max_x,
+                min_y: c.min_y,
+                max_y: c.max_y,
+                min_z: c.min_z,
+                max_z: c.max_z,
+            })
+        }
+        let sim = clearnc_core.fast_sim.check_moves_fast_sim(
+            replayed.view_of(),
+            fix.travel_bounds,
+            boxes.view_of(),
+            "external",
+        )
+        clamp_collisions = sim.summary.clamp_collisions
+        travel_violations = sim.summary.travel_violations
+        merge_report(mut report, sim.report)
+    }
+
+    let ok = report.ok()
+    ExternalNcVerifyReport {
+        ok,
+        controller: req.controller.clone(),
+        flavor,
+        macro_emulated,
+        lines_checked,
+        replayed_moves: replayed_count,
+        clamp_collisions,
+        travel_violations,
+        report: move report,
+    }
+}

@@ -1,0 +1,450 @@
+/// Independent Multi-Tasking Mill-Turn G-Code Verifier (`clearnc_core.gcode_verify_millturn`).
+///
+/// Pure-Blood (`caps: []`), compiles independently of `machines.blood` and `post_millturn`.
+/// Supports:
+/// - Mazak Integrex (`M202` turning / `M200` milling, `M203`/`M204`/`M205` live spindle, `M511` sub-spindle handoff, `G68.2`/`G69`, `G12.1`/`G13.1`)
+/// - Okuma MULTUS (`$*.MIN%`, `G140` main / `G141` sub-spindle, `M110`/`M109` C-axis joint, `M13`/`M14`/`M12` live spindle, `CALL OO88`, `M02`)
+/// - Generic Fanuc Mill-Turn.
+namespace clearnc_core.gcode_verify_millturn
+
+pub const MILLTURN_COMPARE_TOL_MM: f64 = 0.05
+
+/// Lightweight controller config for independent mill-turn verification.
+@derive(Eq, Show)
+pub struct VerifyMillTurnConfig {
+    pub dialect: str,
+    pub is_mazak: bool,
+    pub is_okuma: bool,
+    pub allow_leading_percent: bool,
+    pub has_sub_spindle: bool,
+    pub b_min_deg: f64,
+    pub b_max_deg: f64,
+}
+
+pub fn VerifyMillTurnConfig.mazak_integrex() -> VerifyMillTurnConfig {
+    VerifyMillTurnConfig {
+        dialect: "mazak_integrex",
+        is_mazak: true,
+        is_okuma: false,
+        allow_leading_percent: true,
+        has_sub_spindle: true,
+        b_min_deg: -30.0,
+        b_max_deg: 210.0,
+    }
+}
+
+pub fn VerifyMillTurnConfig.okuma_multus() -> VerifyMillTurnConfig {
+    VerifyMillTurnConfig {
+        dialect: "okuma_multus",
+        is_mazak: false,
+        is_okuma: true,
+        allow_leading_percent: false,
+        has_sub_spindle: true,
+        b_min_deg: -30.0,
+        b_max_deg: 210.0,
+    }
+}
+
+pub fn VerifyMillTurnConfig.fanuc_millturn() -> VerifyMillTurnConfig {
+    VerifyMillTurnConfig {
+        dialect: "fanuc_millturn",
+        is_mazak: false,
+        is_okuma: false,
+        allow_leading_percent: true,
+        has_sub_spindle: true,
+        b_min_deg: -30.0,
+        b_max_deg: 210.0,
+    }
+}
+
+pub fn VerifyMillTurnConfig.for_controller(controller: str) -> VerifyMillTurnConfig {
+    if controller.contains("mazak") || controller.contains("integrex") {
+        return VerifyMillTurnConfig.mazak_integrex()
+    }
+    if controller.contains("okuma") || controller.contains("multus") {
+        return VerifyMillTurnConfig.okuma_multus()
+    }
+    VerifyMillTurnConfig.fanuc_millturn()
+}
+
+priv fn add_mt_err(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    code: str,
+    rule: str,
+    program_key: str,
+    line_no: u64,
+    message: str,
+    hint: Option<str>,
+    setup_idx: Option<u64>,
+) {
+    let setup_lbl = "${program_key} (NC L${line_no})"
+    let span: Option<clearnc_core.diagnostics.SourceSpan> = if line_no > 0 {
+        .Some(clearnc_core.diagnostics.SourceSpan.new(line_no, 1))
+    } else {
+        .None
+    }
+    report.add_error(code, rule, "[${program_key} L${line_no}] ${message}", span, .Some(setup_lbl), .None, hint)
+    if setup_idx is .Some(si) {
+        report.attach_last_hierarchy(.Some(si), .None, .None)
+    }
+}
+
+priv fn upper_ascii(s: view str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        buf.push_byte(if b >= 'a' && b <= 'z' { b - ('a' - 'A') } else { b })
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn fmt2(v: f64) -> str {
+    let c = if v.abs() < 0.005 { 0.0 } else { v }
+    std.text.fmt_f64_fixed(c, 2)
+}
+
+priv fn parse_setup_key(key: str) -> Option<u64> {
+    if !key.starts_with("setup_") { return .None }
+    let tail: view str = key[6..]
+    try { .Some(std.num.parse_u64(tail)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn verify_single_millturn_setup(
+    mut report: clearnc_core.diagnostics.ValidationReport,
+    program_key: str,
+    nc_text: str,
+    setup_idx: Option<u64>,
+    cfg: VerifyMillTurnConfig,
+) {
+    let raw_lines = nc_text.lines()
+    let total_lines = raw_lines.len()
+
+    let saw_header = false
+    let saw_end = false
+    let in_mill_mode = false
+    let on_sub_spindle = false
+    let turn_spindle_on = false
+    let live_spindle_on = false
+    let sync_active = false
+    let g50_clamped = false
+    let g96_active = false
+    let twp_active = false
+    let polar_active = false
+    let at_safe_home = true
+    let active_s: f64 = 0.0
+    let feed: Option<f64> = .None
+    let motion_mode: Option<i64> = .None
+
+    for i in 0..total_lines {
+        let line_no = i + 1
+        let raw = raw_lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() { continue }
+        if trimmed == "%" {
+            if !cfg.allow_leading_percent && !(cfg.is_okuma && saw_end) {
+                add_mt_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, line_no, "Tape delimiter '%' is forbidden on ${cfg.dialect}.", .None, setup_idx)
+            }
+            continue
+        }
+
+        let up = upper_ascii(trimmed)
+        if cfg.is_okuma && trimmed.starts_with("$") && up.ends_with(".MIN%") {
+            saw_header = true
+            continue
+        }
+
+        // Okuma MULTUS CALL OO88 3D coordinate conversion
+        if cfg.is_okuma && up.starts_with("CALL OO88") {
+            let paren_pos: Option<u64> = try { .Some(up.find("(")?) } catch { std.NotFound { .. } => .None }
+            let clean = match paren_pos {
+                .Some(p) => up[0..p].trim(),
+                .None => up.trim(),
+            }
+            if clean == "CALL OO88" {
+                twp_active = false
+            } else {
+                if !in_mill_mode {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Okuma CALL OO88 invoked outside C-axis milling mode (emit M110 first).", .None, setup_idx)
+                }
+                twp_active = true
+            }
+            continue
+        }
+
+        let lex_input = raw.clone()
+        if cfg.is_okuma && up.contains("G71") {
+            let parts = up.split(" ")
+            let kept: Vec<str> = []
+            for p in parts {
+                let t = p.trim()
+                if t.is_empty() { continue }
+                if t.starts_with("H") && t.contains(".") { continue }
+                kept.push(t)
+            }
+            lex_input = std.text.join(kept, " ")
+        }
+
+        let lexed = clearnc_core.gcode_lexer.lex_gcode_line(line_no, lex_input)
+        for err in lexed.errors {
+            add_mt_err(mut report, "CNC-GC01", err.rule, program_key, line_no, err.message, err.hint, setup_idx)
+        }
+        let pl = lexed.parsed
+        if pl.is_blank || pl.is_macro_b { continue }
+        if pl.program_number.is_some() { saw_header = true }
+        if !pl.has_any_code() { continue }
+
+        if pl.s is .Some(sv) { active_s = sv }
+        if pl.f is .Some(fv) { feed = .Some(fv) }
+
+        // B-axis travel limit check
+        if pl.b is .Some(bv) {
+            if bv < cfg.b_min_deg - 0.01 || bv > cfg.b_max_deg + 0.01 {
+                add_mt_err(
+                    mut report,
+                    "CNC-GC03",
+                    "gcode_rotary_limit",
+                    program_key,
+                    line_no,
+                    "Mill-turn B-axis angle B=${fmt2(bv)}deg exceeds machine limits (${fmt2(cfg.b_min_deg)}..${fmt2(cfg.b_max_deg)}deg).",
+                    .None,
+                    setup_idx,
+                )
+            }
+        }
+
+        // Safe home return
+        if pl.has_g(28) || pl.has_g(53) || (cfg.is_okuma && pl.has_g(30)) {
+            at_safe_home = true
+            continue
+        }
+
+        // Polar interpolation G12.1 / G13.1
+        if pl.has_g_sub(12, 1) {
+            if !in_mill_mode {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Polar interpolation G12.1 enabled outside C-axis milling mode.", .None, setup_idx)
+            }
+            polar_active = true
+            continue
+        }
+        if pl.has_g_sub(13, 1) {
+            polar_active = false
+            continue
+        }
+
+        // TWP G68.2 / G69
+        if pl.has_g_sub(68, 2) {
+            if !in_mill_mode {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Tilted work plane G68.2 enabled outside milling mode (emit M200 first).", .None, setup_idx)
+            }
+            twp_active = true
+            continue
+        }
+        if pl.has_g(69) {
+            twp_active = false
+            continue
+        }
+
+        // CSS clamp & G96/G97
+        if pl.has_g(50) && pl.s.is_some() {
+            if (pl.s ?? 0.0) > 0.0 { g50_clamped = true }
+        }
+        if pl.has_g(96) {
+            g96_active = true
+            if !g50_clamped {
+                add_mt_err(mut report, "CNC-GC02", "gcode_css_missing_clamp", program_key, line_no, "G96 CSS enabled in mill-turn program without preceding G50 S<max_rpm> clamp.", .None, setup_idx)
+            }
+        }
+        if pl.has_g(97) { g96_active = false }
+
+        // Okuma G140 (main spindle) / G141 (sub-spindle) selection
+        if cfg.is_okuma && (pl.has_g(140) || pl.has_g(141)) {
+            let target_sub = pl.has_g(141)
+            if target_sub && !cfg.has_sub_spindle {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Okuma G141 sub-spindle selected on machine without sub-spindle.", .None, setup_idx)
+            }
+            if target_sub != on_sub_spindle {
+                if twp_active {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Spindle switch (G140/G141) issued while CALL OO88 is still active.", .None, setup_idx)
+                }
+                if !at_safe_home {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Spindle switch (G140/G141) issued without prior safe retract.", .None, setup_idx)
+                }
+            }
+            on_sub_spindle = target_sub
+            continue
+        }
+
+        // Mazak mode switching (M200 milling, M202 turning, M511 sub-spindle sync handoff)
+        if cfg.is_mazak {
+            if pl.has_m(200) {
+                if turn_spindle_on {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Mazak M200 milling mode engaged while turning spindle is still running (missing M05).", .Some("Stop turning spindle with M05 before switching to M200 milling mode."), setup_idx)
+                }
+                in_mill_mode = true
+            }
+            if pl.has_m(202) {
+                if live_spindle_on {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Mazak M202 turning mode engaged while live milling spindle is still running (missing M205).", .Some("Stop live tool with M205 before M202."), setup_idx)
+                }
+                if twp_active || polar_active {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Mazak M202 turning mode engaged while G68.2 or G12.1 is still active.", .None, setup_idx)
+                }
+                in_mill_mode = false
+            }
+            if pl.has_m(511) {
+                if !cfg.has_sub_spindle {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mazak M511 sub-spindle handoff issued on machine without sub-spindle.", .None, setup_idx)
+                }
+                if twp_active {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mazak M511 sub-spindle handoff issued while G68.2 TWP is active.", .None, setup_idx)
+                }
+                sync_active = true
+                on_sub_spindle = true
+            }
+            if pl.has_m(510) {
+                sync_active = false
+            }
+        }
+
+        // Okuma C-axis joint mode switching (M110 milling ON, M109 turning ON)
+        if cfg.is_okuma {
+            if pl.has_m(110) {
+                if turn_spindle_on {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Okuma M110 C-axis joint engaged while turning spindle is still running (missing M05).", .None, setup_idx)
+                }
+                in_mill_mode = true
+            }
+            if pl.has_m(109) {
+                if live_spindle_on {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Okuma M109 C-axis cancel issued while live milling spindle is still running (missing M12).", .None, setup_idx)
+                }
+                if twp_active || polar_active {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_mode_conflict", program_key, line_no, "Okuma M109 C-axis cancel issued while CALL OO88 or G12.1 is still active.", .None, setup_idx)
+                }
+                in_mill_mode = false
+            }
+        }
+
+        // Spindle M-codes (turning vs live tool)
+        if pl.has_m(5) || pl.has_m(305) {
+            turn_spindle_on = false
+        } else if pl.has_m(3) || pl.has_m(4) || pl.has_m(303) || pl.has_m(304) {
+            if (cfg.is_mazak || cfg.is_okuma) && in_mill_mode {
+                add_mt_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_mode_conflict",
+                    program_key,
+                    line_no,
+                    "Turning spindle start (M03/M04) issued while C-axis milling mode (M200/M110) is active!",
+                    .Some("Cancel milling mode (M202 / M109) before starting main turning spindle, or use M203/M13 for live milling tool."),
+                    setup_idx,
+                )
+            }
+            turn_spindle_on = true
+        }
+
+        if pl.has_m(205) || (cfg.is_okuma && pl.has_m(12)) {
+            live_spindle_on = false
+        } else if pl.has_m(203) || pl.has_m(204) || (cfg.is_okuma && (pl.has_m(13) || pl.has_m(14))) {
+            if !in_mill_mode {
+                add_mt_err(
+                    mut report,
+                    "CNC-GC02",
+                    "gcode_mode_conflict",
+                    program_key,
+                    line_no,
+                    "Live milling spindle start (M203/M13) issued while machine is in turning mode!",
+                    .Some("Engage milling mode (M200 / M110) before starting live tool spindle."),
+                    setup_idx,
+                )
+            }
+            live_spindle_on = true
+        }
+
+        // Program end (M30 or Okuma M02)
+        if pl.has_m(30) || (cfg.is_okuma && pl.has_m(2)) {
+            saw_end = true
+            if turn_spindle_on || live_spindle_on {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn program ended while turning or live spindle was still running.", .None, setup_idx)
+            }
+            if twp_active {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn program ended with tilted work plane (G68.2/CALL OO88) still active.", .None, setup_idx)
+            }
+            if polar_active {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn program ended with polar interpolation (G12.1) still active (missing G13.1).", .None, setup_idx)
+            }
+            if !at_safe_home {
+                add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn program ended without safe home retract.", .None, setup_idx)
+            }
+            continue
+        }
+
+        // Threading under CSS check
+        if (pl.has_g(76) || pl.has_g(92) || pl.has_g(33)) && g96_active {
+            add_mt_err(mut report, "CNC-GC02", "gcode_threading_under_css", program_key, line_no, "Mill-turn threading executed under G96 CSS mode (switch to G97).", .None, setup_idx)
+        }
+
+        // Cutting moves check appropriate spindle for active mode
+        for g in pl.g_codes {
+            if g == 0 || g == 1 || g == 2 || g == 3 {
+                motion_mode = .Some(g)
+            }
+        }
+        let is_motion_g = pl.has_g(0) || pl.has_g(1) || pl.has_g(2) || pl.has_g(3)
+        if pl.has_axis_word() && (is_motion_g || motion_mode.is_some()) {
+            let mode = motion_mode ?? 0
+            if mode == 1 || mode == 2 || mode == 3 {
+                at_safe_home = false
+                let required_spindle = if in_mill_mode && (cfg.is_mazak || cfg.is_okuma) {
+                    live_spindle_on
+                } else {
+                    turn_spindle_on || live_spindle_on
+                }
+                if !required_spindle || active_s <= 0.0 {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn cutting move G0${mode} executed with required spindle stopped or S <= 0.", .None, setup_idx)
+                }
+                if (feed ?? 0.0) <= 0.0 {
+                    add_mt_err(mut report, "CNC-GC02", "gcode_unsafe_modal_state", program_key, line_no, "Mill-turn cutting move G0${mode} has missing or zero feedrate F.", .None, setup_idx)
+                }
+            }
+        }
+    }
+
+    let _ = sync_active
+
+    if !saw_header {
+        add_mt_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, 1, "Mill-turn G-code program is missing a program header.", .None, setup_idx)
+    }
+    if !saw_end {
+        let end_ln: u64 = if total_lines == 0 { 1 } else { total_lines }
+        add_mt_err(mut report, "CNC-GC01", "gcode_syntax_error", program_key, end_ln, "Mill-turn G-code program is missing an M30/M02 program-end block.", .None, setup_idx)
+    }
+}
+
+/// Verifies emitted multi-tasking mill-turn G-code across all setups.
+pub fn verify_millturn_gcode(
+    plan: clearnc_core.ir.MotionPlan,
+    setup_nc: Map<str, str>,
+    cfg: VerifyMillTurnConfig,
+) -> clearnc_core.diagnostics.ValidationReport {
+    let report = clearnc_core.diagnostics.ValidationReport.new()
+    for setup in plan.setups {
+        let key = "setup_${setup.index}"
+        if !setup_nc.contains(key) {
+            add_mt_err(mut report, "CNC-GC01", "gcode_syntax_error", key, 1, "Missing emitted mill-turn G-code for ${key}.", .None, .Some(setup.index))
+        }
+    }
+    let keys: Vec<str> = []
+    for k in setup_nc.keys_view() { keys.push(k.clone()) }
+    keys.sort()
+    for key in keys {
+        if setup_nc.get_view(key) is .Some(nc_text) {
+            verify_single_millturn_setup(mut report, key, nc_text, parse_setup_key(key), cfg)
+        }
+    }
+    report
+}
