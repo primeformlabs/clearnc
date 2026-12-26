@@ -73,6 +73,11 @@ impl ControllerDialect {
         )
     }
 
+    /// Whether a leading `%` line causes an EOR alarm on this controller in normal memory mode.
+    pub fn forbids_leading_tape_percent(&self) -> bool {
+        matches!(self, Self::MitsubishiM80)
+    }
+
     /// Resolve whether `%` tape framing should be emitted given an optional explicit override.
     pub fn resolve_include_tape_percent(&self, override_opt: Option<bool>) -> bool {
         override_opt.unwrap_or_else(|| self.default_include_tape_percent())

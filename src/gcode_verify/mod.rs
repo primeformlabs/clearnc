@@ -52,7 +52,7 @@ use millturn::verify_millturn_gcode_with_plan_sim;
 pub use tool_setup::{verify_tool_setup_gcode, verify_tool_setup_gcode_with_tooling};
 
 pub(crate) const POS_TOL_MM: f64 = 0.015;
-pub(crate) const ARC_RAD_TOL_MM: f64 = 0.05;
+pub(crate) const ARC_RAD_TOL_MM: f64 = 0.015;
 pub const COMPARE_TOL_MM: f64 = 0.05;
 pub(crate) const MAX_COMPARE_DIVERGENCES: usize = 64;
 

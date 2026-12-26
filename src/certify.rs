@@ -431,6 +431,7 @@ impl LatheEnvelope {
 enum Mill3DialectKind {
     IsoGeneric,
     FanucIso,
+    MitsubishiM80,
     HaasNgc,
     Siemens840d,
     OkumaOsp,
@@ -440,7 +441,7 @@ impl Mill3DialectKind {
     fn cli_str(self) -> &'static str {
         match self {
             Self::IsoGeneric => "iso",
-            Self::FanucIso => "fanuc",
+            Self::FanucIso | Self::MitsubishiM80 => "fanuc",
             Self::HaasNgc => "haas",
             Self::Siemens840d => "siemens",
             Self::OkumaOsp => "okuma",
@@ -921,9 +922,9 @@ fn build_mill3_envelope(
         Some(ControllerDialect::HaasNgc) => Mill3DialectKind::HaasNgc,
         Some(ControllerDialect::Siemens840d) => Mill3DialectKind::Siemens840d,
         Some(ControllerDialect::OkumaOsp) => Mill3DialectKind::OkumaOsp,
+        Some(ControllerDialect::MitsubishiM80) => Mill3DialectKind::MitsubishiM80,
         Some(
             ControllerDialect::FanucIso
-            | ControllerDialect::MitsubishiM80
             | ControllerDialect::MazakEia
             | ControllerDialect::BrotherSpeedio
             | ControllerDialect::SyntecMill
@@ -2321,7 +2322,7 @@ fn find_forbidden_dialect_cmd(d: Mill3DialectKind, b: &ParsedBlock) -> Option<St
                     .map(|g| format!("G{g}"))
             }
         }
-        Mill3DialectKind::FanucIso => {
+        Mill3DialectKind::FanucIso | Mill3DialectKind::MitsubishiM80 => {
             if b.cycle800_on || b.cycle800_off {
                 Some("CYCLE800".into())
             } else if b.traori_on {

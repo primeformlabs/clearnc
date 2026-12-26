@@ -1348,11 +1348,54 @@ pub fn post_millturn_for_machine_with_options(
                             }
                             "cycle_tap" => {
                                 let rpm = mv.spindle_rpm.unwrap_or(600.0).round() as i64;
-                                lines.push(format!("M29 S{rpm}"));
-                                lines.push(format!(
-                                    "G99 G84 X{} Y{} Z{} R{} F{}",
-                                    fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(feed)
-                                ));
+                                let pitch = mv.meta["pitch_mm"]
+                                    .as_f64()
+                                    .unwrap_or_else(|| feed / (rpm.max(1) as f64));
+                                match machine.options.rigid_tap_style {
+                                    crate::machines::RigidTapStyle::FanucM29 => {
+                                        lines.push(format!("M29 S{rpm}"));
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{} F{}",
+                                            fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(feed)
+                                        ));
+                                    }
+                                    crate::machines::RigidTapStyle::HaasDirectG84 => {
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{} F{}",
+                                            fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(feed)
+                                        ));
+                                    }
+                                    crate::machines::RigidTapStyle::MitsubishiCommaR1 => {
+                                        lines.push(format!(
+                                            "G99 G84 X{} Y{} Z{} R{} F{} ,R1 S{rpm} ,S{rpm}",
+                                            fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(pitch)
+                                        ));
+                                    }
+                                    crate::machines::RigidTapStyle::SiemensCycle84 => {
+                                        lines.push(format!(
+                                            "G00 X{} Y{}",
+                                            fmt_num(px), fmt_num(py)
+                                        ));
+                                        lines.push(format!(
+                                            "MCALL CYCLE84({}, {}, 2., {}, , 0., 3, , {}, 0., {rpm}., {rpm}.)",
+                                            fmt_num(r_pl), fmt_num(0.0), fmt_num(pz), fmt_num(pitch)
+                                        ));
+                                        lines.push("MCALL".into());
+                                    }
+                                    crate::machines::RigidTapStyle::BrotherG77 => {
+                                        lines.push(format!(
+                                            "G99 G77 X{} Y{} Z{} R{} I{} S{rpm}",
+                                            fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(pitch)
+                                        ));
+                                    }
+                                    crate::machines::RigidTapStyle::OkumaG284 => {
+                                        lines.push(format!("G71 Z{}", fmt_num(r_pl)));
+                                        lines.push(format!(
+                                            "G284 X{} Y{} Z{} R{} F{} M53",
+                                            fmt_num(px), fmt_num(py), fmt_num(pz), fmt_num(r_pl), fmt_num(feed)
+                                        ));
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -1369,10 +1412,48 @@ pub fn post_millturn_for_machine_with_options(
                         }
                         if mv.kind == "cycle_tap" {
                             modal.restore_turn_per_rev(&mut lines, "G99");
-                            if let Some(rpm) = mv.spindle_rpm.filter(|&r| r > 0.0) {
-                                lines.push(format!("M29 S{}", rpm.round() as i64));
+                            let rpm_opt = mv.spindle_rpm.filter(|&r| r > 0.0).map(|r| r.round() as i64);
+                            let pitch_opt = mv.meta["pitch_mm"].as_f64();
+                            match machine.options.rigid_tap_style {
+                                crate::machines::RigidTapStyle::FanucM29 => {
+                                    if let Some(rpm) = rpm_opt {
+                                        lines.push(format!("M29 S{rpm}"));
+                                    }
+                                    lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
+                                }
+                                crate::machines::RigidTapStyle::HaasDirectG84 => {
+                                    lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
+                                }
+                                crate::machines::RigidTapStyle::MitsubishiCommaR1 => {
+                                    let p_str = pitch_opt
+                                        .map(|p| format!(" F{}", fmt_num(p)))
+                                        .unwrap_or_else(|| fword.clone());
+                                    let s_str = rpm_opt
+                                        .map(|r| format!(" S{r} ,S{r}"))
+                                        .unwrap_or_default();
+                                    lines.push(format!("G84 Z{}{p_str} ,R1{s_str}", fmt_num(z_target)));
+                                }
+                                crate::machines::RigidTapStyle::OkumaG284 => {
+                                    lines.push(format!("G284 Z{}{fword} M53", fmt_num(z_target)));
+                                }
+                                crate::machines::RigidTapStyle::SiemensCycle84 => {
+                                    let p = pitch_opt.unwrap_or(1.0);
+                                    let r = rpm_opt.unwrap_or(600);
+                                    lines.push(format!(
+                                        "MCALL CYCLE84({}, {}, 2., {}, , 0., 3, , {}, 0., {r}., {r}.)",
+                                        fmt_num(retract), fmt_num(0.0), fmt_num(z_target), fmt_num(p)
+                                    ));
+                                    lines.push("MCALL".into());
+                                }
+                                crate::machines::RigidTapStyle::BrotherG77 => {
+                                    let p = pitch_opt.unwrap_or(1.0);
+                                    let s_str = rpm_opt.map(|r| format!(" S{r}")).unwrap_or_default();
+                                    lines.push(format!(
+                                        "G77 Z{} I{}{s_str}",
+                                        fmt_num(z_target), fmt_num(p)
+                                    ));
+                                }
                             }
-                            lines.push(format!("G84 Z{}{}", fmt_num(z_target), fword));
                             lines.push("G80".into());
                         } else if peck > 0.0 {
                             modal.ensure_turn_feed_mode(&mut lines, mv.feed_mode.as_deref(), "G98", "G99");
