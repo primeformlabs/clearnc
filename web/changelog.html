@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.29.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.30.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.29.1</span>
+        <span class="brand-tag">v0.30.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.29.1
+            Release Notes &middot; ClearNC v0.30.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 82 of 82 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 83 of 83 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,40 @@
           </article>
           -->
 
-          <!-- ===== v0.29.1 (LATEST): Mitsubishi M80 % Tape-Wrapper Fix + Tape % Toggle & Full Path/Polygon Pocket Clearing ===== -->
-          <article id="v0.29.1" class="release-entry latest" data-categories="5axis language gcode sim">
+          <!-- ===== v0.30.0 (LATEST): First-Principles Cutting Physics Engine, VM11 3-Zone Spindle Envelope, Steps Timeline Override Control & Phase 1 Hardening ===== -->
+          <article id="v0.30.0" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.0" target="_blank" rel="noopener noreferrer">v0.30.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 26, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Cutting Physics</span>
+                <span class="release-tag tag-sim">Override Control</span>
+                <span class="release-tag tag-language">Dialect Hardening</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Major Release &middot; Closed-Loop Cutting Physics, Machine-True Envelopes &amp; Operator Override Safety</span>
+                  <h2>First-Principles Cutting Physics Engine, Verified VM11 Spindle Envelope, Steps Timeline Override Control &amp; Dialect/Contour Hardening</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>First-Principles Cutting Physics &amp; Closed-Loop Milling Solver:</strong> Introduces <code>cutting_physics.rs</code> with Kienzle oblique helical-flute force integration, flute-root von Mises core stress (<code>TRS / SF</code>), stepped Euler-Bernoulli cantilever deflection, chip-gullet volumetric packing, work-hardening BUE surface-speed floors (<code>45 m/min</code> in <code>SUS304</code>), and exact conical spot-drill thrust &amp; cone-height geometry.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Verified VM11 (Mitsubishi M80V TypeB) 3-Zone Spindle Curve &amp; Flood-Only Guard:</strong> Adds the measured <code>SJ-V15-01ZT</code> 3-zone torque/power curve (<code>95.5 N&middot;m</code> to <code>1500 RPM</code>, <code>15 kW</code> to <code>4500 RPM</code>, high-speed derating to <code>8000 RPM</code>) and prevents flood-only machines from auto-enabling through-spindle coolant.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Steps Timeline Override Control &amp; Live Physics Tester:</strong> Adds a read-only Rapid / Feed / Spindle Override Control panel per operation in ClearNC Studio's Steps Timeline with physics-validated safe ranges, <code>Make Safer</code> / <code>Do NOT do</code> guidance (including pitch-locked tapping and BUE warnings), and a live interactive M80 override tester.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong><code>CNC-M16</code> Spot-Drill Cone Guard, Pocket <code>CNC-SIM05</code> &amp; Short-Slot Trochoidal Peel:</strong> Blocks cylindrical margin rub when spot-drill depth exceeds cone height, warns above <code>90%</code> cone height, enables real heightfield engagement-spike checks inside pockets, and extends pure trochoidal semicircle peel to short narrow slots (<code>L/W &gt;= 1.35</code>).</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Phase 1 Dialect Contracts &amp; Canonical Contour Carryover (#97):</strong> Enforces explicit rigid-tap / tape-percent dialect contracts across controllers (including Okuma mill-turn <code>G284</code> without <code>M29</code>), preserves canonical contour CAD carryover across setups, and adds orthogonal dialect/contour matrix tests.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full Rust test suite, Lean 4 formal G-code certification, Studio JS + 55-machine WASM verification, WASM size &amp; compile-latency budget, and cloud backend suites all pass cleanly on <code>v0.30.0</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.29.1: Mitsubishi M80 % Tape-Wrapper Fix + Tape % Toggle & Full Path/Polygon Pocket Clearing ===== -->
+          <article id="v0.29.1" class="release-entry" data-categories="5axis language gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.29.1" target="_blank" rel="noopener noreferrer">v0.29.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 21, 2026</span>
