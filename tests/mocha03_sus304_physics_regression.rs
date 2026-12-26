@@ -19,7 +19,142 @@ use clearnc::{
     validate_source_for_controller,
 };
 
-const MOCHA03_V2_OP1_BASE: &str = include_str!("../mocha03_v2_op1_base_a_g54.cnc");
+const MOCHA03_V2_OP1_BASE: &str = r#"clearnc v1
+
+program "MOCHA03_v2_Op1_BaseA_127_G54" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+  author:   engineer
+}
+
+params {
+  stock_x   = 92.0mm
+  stock_y   = 114.0mm
+  stock_h   = 128.0mm
+  back_alw  = 2.00mm
+  base_alw  = 1.00mm
+  part_x    = 90.0mm
+  part_y    = 114.0mm
+  front_alw = stock_x - part_x - back_alw
+
+  slot_w    = 9.10mm
+  slot_d    = 15.0mm
+  slot_len  = 15.0mm
+  slot_y1   = -17.0mm
+  slot_y2   = -97.0mm
+  slot_x1   = stock_x - back_alw - 35.0mm
+  slot_x2   = stock_x - back_alw - 75.0mm
+  wall_alw  = 0.25mm
+
+  fin_b_x     = stock_x / 2 - back_alw
+  fin_front_x = fin_b_x - part_x
+  fin_left_y  = stock_y / 2
+  fin_right_y = -stock_y / 2
+}
+
+stock {
+  form:         block
+  size:         (stock_x, stock_y, stock_h)
+  pre_machined: [front, rear]
+}
+
+tools {
+  referenced: false
+  tool face_63  { pocket: 1, type: face_mill,     dia: 63mm,  flutes: 5, reach: 45mm, holder_dia: 63mm, max_step_over: 60%, material: indexable_carbide }
+  tool rough_12 { pocket: 2, type: flat_end_mill, dia: 12mm,  flutes: 4, flute_len: 35mm, reach: 50mm, shank_dia: 12mm, holder_dia: 40mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool slot_8   { pocket: 4, type: flat_end_mill, dia: 8mm,   flutes: 3, flute_len: 23mm, reach: 26mm, shank_dia: 8mm,  holder_dia: 36mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool spot_6   { pocket: 6, type: spot_drill,    dia: 6mm,   angle: 120deg, reach: 30mm, shank_dia: 10mm, holder_dia: 36mm, material: coated_carbide }
+  tool drill_80 { pocket: 3, type: twist_drill,   dia: 8.0mm, angle: 118deg, max_depth: 35mm, reach: 42mm, shank_dia: 8.0mm, holder_dia: 36mm, depth_ref: full_dia, material: hss }
+  tool csk_10   { pocket: 7, type: chamfer_mill,  dia: 10mm,  angle: 90deg, tip_rad: 0.0mm, reach: 32mm, shank_dia: 10mm, holder_dia: 36mm, material: coated_carbide }
+}
+
+safety {
+  retract_z:     50mm
+  clearance_z:   2.0mm
+  cut_direction: climb
+  optional_stop: true
+}
+
+contour base_a_outer {
+  start (fin_b_x,            fin_left_y)
+  line  (fin_b_x,            fin_right_y)
+  line  (fin_front_x + 10mm, fin_right_y)
+  arc   (fin_front_x,        fin_right_y + 10mm) rad: 10mm cw
+  line  (fin_front_x,        fin_left_y - 10mm)
+  arc   (fin_front_x + 10mm, fin_left_y)         rad: 10mm cw
+  line  (fin_b_x,            fin_left_y)
+}
+
+points base_slot_pilots {
+  (-stock_x / 2 + slot_x1, stock_y / 2 + slot_y1),
+  (-stock_x / 2 + slot_x2, stock_y / 2 + slot_y1),
+  (-stock_x / 2 + slot_x2, stock_y / 2 + slot_y2),
+  (-stock_x / 2 + slot_x1, stock_y / 2 + slot_y2)
+}
+
+contour base_slot_rl { rect center: (-stock_x / 2 + slot_x1, stock_y / 2 + slot_y1), size: (slot_w, slot_len), corner_rad: slot_w / 2 }
+contour base_slot_fl { rect center: (-stock_x / 2 + slot_x2, stock_y / 2 + slot_y1), size: (slot_w, slot_len), corner_rad: slot_w / 2 }
+contour base_slot_fr { rect center: (-stock_x / 2 + slot_x2, stock_y / 2 + slot_y2), size: (slot_w, slot_len), corner_rad: slot_w / 2 }
+contour base_slot_rr { rect center: (-stock_x / 2 + slot_x1, stock_y / 2 + slot_y2), size: (slot_w, slot_len), corner_rad: slot_w / 2 }
+
+setup "Op 1 - Base Face A UP (90x114, Back B on Right +X, 4x Slot F)" (axis: +Z) {
+  workholding {
+    type:      vise
+    jaw_top_z: -105.0mm
+  }
+
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_left
+    y_zero:      stock_rear
+    z_zero:      finished_top_face
+  }
+
+  defaults { coolant: flood }
+
+  step "Face 1.0mm off Base A (+1.00 -> Z0.00)" {
+    defaults { tool: face_63, step_over: 60%, speed: 350 rpm, feed: 210 mm/min }
+    face_mill { from_z: base_alw, to_z: 0mm, step_down: 0.2mm }
+  }
+
+  step "Profile Base A (90 x 114, 2x R10) to Z-17.0 (clears 15mm foot)" {
+    defaults { tool: rough_12, z_top: 0mm, z_bottom: -17.0mm, step_down: 8.5mm }
+    profile_outside { contour: base_a_outer, leave_wall: 1.1mm }
+    profile_outside { contour: base_a_outer, leave_wall: wall_alw }
+    profile_outside { contour: base_a_outer }
+    check_tool      { mode: length_and_radius }
+  }
+
+  step "Spot & drill 4x Ø8.0mm Base A slot pilots (15mm deep)" {
+    spot_drill { tool: spot_6,   at: base_slot_pilots, z_top: 0mm }
+    drill      { tool: drill_80, at: base_slot_pilots, z_top: 0mm, depth: slot_d, depth_ref: full_dia, peck_mode: full_retract }
+    check_tool { tool: drill_80, mode: breakage }
+  }
+
+  step "Mill 4x 9.10x15.0mm Slot F thru-slots (X=35 & 75mm from B, Y=-17 & -97)" {
+    defaults { tool: slot_8, z_top: 0mm, z_bottom: -slot_d }
+    pocket         { boundary: base_slot_rl, entry: plunge, leave_wall: 0.12mm }
+    profile_inside { contour:  base_slot_rl }
+    pocket         { boundary: base_slot_fl, entry: plunge, leave_wall: 0.12mm }
+    profile_inside { contour:  base_slot_fl }
+    pocket         { boundary: base_slot_fr, entry: plunge, leave_wall: 0.12mm }
+    profile_inside { contour:  base_slot_fr }
+    pocket         { boundary: base_slot_rr, entry: plunge, leave_wall: 0.12mm }
+    profile_inside { contour:  base_slot_rr }
+    check_tool     { mode: breakage }
+  }
+
+  step "Break Base A outer & slot sharp edges (0.3mm)" {
+    defaults { tool: csk_10, z_face: 0mm, tip_offset: 0.5mm, size: 0.3mm }
+    edge_break { contour: base_a_outer, side: outside }
+    edge_break { contour: base_slot_rl, side: inside }
+    edge_break { contour: base_slot_fl, side: inside }
+    edge_break { contour: base_slot_fr, side: inside }
+    edge_break { contour: base_slot_rr, side: inside }
+  }
+}
+"#;
 
 #[test]
 fn mocha03_v2_op1_spot_drill_3mm_rejected_with_cnc_m16_before_gcode_emission() {
@@ -398,5 +533,98 @@ setup "Op 1" (axis: +Z) {
         op.fields.get("coolant").and_then(EvalVal::as_str),
         Some("flood"),
         "Flood-only mitsubishi_m80 (VM11) must NEVER auto-assign through_spindle coolant!"
+    );
+}
+
+#[test]
+fn mocha03_em6_short_slot_auto_uses_trochoidal_peel_zero_sim05_and_under_85pct_stress() {
+    let src = r#"clearnc v1
+program "MOCHA03_EM6_ShortSlot_Auto" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (92mm, 114mm, 127mm), pre_machined: [top, left, front, rear] }
+tools {
+  referenced: false
+  tool spot_6   { pocket: 6, type: spot_drill,    dia: 6mm,  flutes: 2, angle: 90deg,  reach: 30mm, shank_dia: 6mm,  holder_dia: 32mm, material: coated_carbide }
+  tool drill_80 { pocket: 3, type: twist_drill,   dia: 8mm,  angle: 118deg, max_depth: 35mm, reach: 42mm, shank_dia: 8mm, holder_dia: 36mm, depth_ref: full_dia, material: hss }
+  tool em_6     { pocket: 5, type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 22mm, reach: 26mm, shank_dia: 6mm, holder_dia: 32mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+}
+safety { retract_z: 50mm, clearance_z: 2mm, cut_direction: climb }
+points p1 { (9mm, 40mm) }
+contour slot_f { rect center: (9mm, 40mm), size: (9.10mm, 15.0mm), corner_rad: 4.55mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -105mm }
+  datum { work_offset: "G54", x_zero: stock_left, y_zero: stock_rear, z_zero: finished_top_face }
+  defaults { coolant: flood }
+  step "Spot, drill, mill short slot F with Ø6mm em_6 Auto" {
+    spot_drill     { tool: spot_6,   at: p1, z_top: 0mm }
+    drill          { tool: drill_80, at: p1, z_top: 0mm, depth: 15mm, depth_ref: full_dia, peck_mode: full_retract }
+    pocket         { tool: em_6, boundary: slot_f, z_top: 0mm, z_bottom: -15mm, entry: plunge, leave_wall: 0.12mm }
+    profile_inside { tool: em_6, contour:  slot_f, z_top: 0mm, z_bottom: -15mm }
+  }
+}
+"#;
+    let res = compile_program_full(
+        src,
+        Some("mitsubishi_m80"),
+        None,
+        Some(1274),
+        Some(false),
+        Some("standard"),
+    );
+    assert!(res.ok, "Expected clean compile:\n{:?}", res.validation.diagnostics);
+    let sim05: Vec<_> = res
+        .validation
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "CNC-SIM05")
+        .collect();
+    assert!(
+        sim05.is_empty(),
+        "Short 9.10x15.0mm slot with Ø6mm em_6 Auto must use true trochoidal peel with ZERO CNC-SIM05 spikes, got: {sim05:?}"
+    );
+    let ph = res.process_health.expect("process_health");
+    let pkt = ph
+        .ops
+        .iter()
+        .find(|o| o.op_kind == "pocket" && o.tool_name == "em_6")
+        .expect("em_6 pocket health");
+    let spct = pkt.stress_utilization_pct.expect("stress_utilization_pct");
+    assert!(
+        spct <= 85.0,
+        "em_6 Auto in SUS304 must stay <= 85% of allowable stress, got {spct:.1}%"
+    );
+    assert!(!pkt.in_bue_zone, "em_6 must not operate in BUE zone");
+}
+
+#[test]
+fn spot_drill_90deg_full_cone_depth_3mm_triggers_near_full_cone_warning() {
+    let src = r#"clearnc v1
+program "Spot90_FullCone_Guard" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (100mm, 80mm, 30mm) }
+tools {
+  tool spot_6 { pocket: 6, type: spot_drill, dia: 6mm, flutes: 2, angle: 90deg, reach: 30mm, shank_dia: 6mm, holder_dia: 32mm, material: coated_carbide }
+}
+points pts { (0mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -20mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+  step "Spot 3.0mm deep on Ø6x90deg (100% of h_cone=3.00mm)" {
+    spot_drill { tool: spot_6, at: pts, z_top: 0mm, depth: 3.0mm }
+  }
+}
+"#;
+    let (rep, _) = validate_source_for_controller(src, Some("mitsubishi_m80"));
+    assert!(
+        rep.diagnostics.iter().any(|d| d.code == "CNC-M16" && d.rule == "spot_drill_near_full_cone"),
+        "Expected CNC-M16 spot_drill_near_full_cone warning for depth=3.0mm on Ø6x90deg, got:\n{}",
+        rep.format_human()
     );
 }

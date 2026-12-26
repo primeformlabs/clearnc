@@ -1421,7 +1421,7 @@ fn detect_narrow_troch_slot(
             let half_c = (long_h - short_h).max(0.0);
             if cr >= short_h * 0.85
                 && short_h * 2.0 <= tdia * 3.0
-                && long_h >= short_h * 2.0
+                && long_h >= short_h * 1.35
                 && r_peel >= min_peel_r
                 && half_c > 0.5
             {

@@ -13253,6 +13253,23 @@ fn validate_mill3(
                                     Some(st_title),
                                     Some(&hint),
                                 );
+                            } else if sd_ttype == "spot_drill" && h_cone > 0.0 && sd_dep > 0.90 * h_cone {
+                                let safe_dep = 0.85 * h_cone;
+                                let hint = format!(
+                                    "Reduce spot_drill depth to <= {safe_dep:.2}mm (or omit `depth` for Auto web-relief sizing) to leave shoulder clearance below the Ø{sd_tdia:.1}mm cylindrical margin."
+                                );
+                                report.add_warning(
+                                    "CNC-M16",
+                                    "spot_drill_near_full_cone",
+                                    format!(
+                                        "Spot drill '{tool_name}' (Ø{sd_tdia:.1}mm × {sd_angle:.0}°) commands depth={sd_dep:.2}mm ({:.0}% of h_cone={h_cone:.2}mm) — almost zero shoulder margin before the unrelieved cylindrical shank rubs in solid stock.",
+                                        (sd_dep / h_cone) * 100.0
+                                    ),
+                                    Some(op.span),
+                                    Some(s_title),
+                                    Some(st_title),
+                                    Some(&hint),
+                                );
                             }
                             let spot_dia = (sd_tip_dia + 2.0 * sd_dep * (sd_angle.to_radians() * 0.5).tan()).min(sd_tdia);
                             for (px, py) in &pts {

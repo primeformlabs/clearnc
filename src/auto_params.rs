@@ -1594,12 +1594,11 @@ pub fn apply_milling_auto_params(
 
                     // First-principles closed-loop mechanics check & solver (`crate::cutting_physics`):
                     // - Direct solver for full-slot / narrow-pocket / slotting cuts (`ae_mm >= 0.85 * tdia`)
-                    // - Hard ceiling guard on non-HEM solid-endmill `step_down` & `feed` (genuine
-                    //   distributed low-ae HEM `is_low_ae_hem` is already coupled via distributed-flute
-                    //   cantilever deflection <= 22 um and 65% spindle duty above).
+                    // - Hard ceiling guard on solid-endmill `step_down` & `feed` (including work-hardening
+                    //   low-ae HEM so stainless tools never sit at 95–100% of allowable flute-root stress).
                     let mut physics_feed_ceiling: Option<(f64, f64)> = None;
                     if is_solid_em
-                        && !is_low_ae_hem
+                        && (!is_low_ae_hem || env.work_hardening)
                         && !matches!(kind.as_str(), "chamfer" | "edge_break" | "engrave" | "thread_mill")
                     {
                         const ER_COLLET_TIR_MM: f64 = 0.012;
@@ -1637,7 +1636,12 @@ pub fn apply_milling_auto_params(
                         } else {
                             120.0 // tool cantilever bending is already bounded to <= 22 um above; 120 um includes BT40 holder+spindle compliance
                         };
-                        let cand_exceeds_ceilings = cand_rep.von_mises_stress_mpa > cand_rep.allowable_stress_mpa
+                        let stress_cap_mpa = if env.work_hardening {
+                            0.85 * cand_rep.allowable_stress_mpa
+                        } else {
+                            cand_rep.allowable_stress_mpa
+                        };
+                        let cand_exceeds_ceilings = cand_rep.von_mises_stress_mpa > stress_cap_mpa
                             || cand_rep.deflection_um > eff_defl_cap_um
                             || cand_rep.gullet_packing_ratio > 0.35
                             || cand_rep.peak_torque_nm > 0.65 * avail_tq_at_rpm
@@ -1737,7 +1741,7 @@ pub fn apply_milling_auto_params(
                                             is_tsc,
                                         );
                                         let (akw, atq) = avail_spindle_at_rpm(actual_rpm);
-                                        if rep_u.von_mises_stress_mpa <= rep_u.allowable_stress_mpa
+                                        if rep_u.von_mises_stress_mpa <= stress_cap_mpa
                                             && rep_u.deflection_um <= eff_defl_cap_um
                                             && rep_u.gullet_packing_ratio <= 0.35
                                             && rep_u.peak_torque_nm <= 0.65 * atq
@@ -1759,6 +1763,32 @@ pub fn apply_milling_auto_params(
                                     let vf_cap_5 = ((vf_max_phys / 5.0).floor() * 5.0).max(vf_min_phys.ceil());
                                     chosen_vf_mm_min = round_feed_min(vf_safe_nom).min(vf_cap_5).max(vf_min_phys.ceil());
                                     physics_feed_ceiling = Some((vf_min_phys.ceil(), vf_cap_5));
+                                    if env.work_hardening {
+                                        let mut n_pass = cut_span_z
+                                            .map(|s| (s / solved_ap.max(0.1)).ceil().max(1.0) as u32)
+                                            .unwrap_or(win.axial_passes.max(1));
+                                        while n_pass < 200 {
+                                            let test_ap = cut_span_z
+                                                .map(|s| ceil2(s / (n_pass as f64)))
+                                                .unwrap_or(solved_ap);
+                                            let rep_a = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                                                &mat_phys,
+                                                &tool_spec,
+                                                &worst_eng.with_ap(test_ap),
+                                                actual_rpm,
+                                                chosen_vf_mm_min * phys_rct,
+                                                is_tsc,
+                                            );
+                                            if rep_a.von_mises_stress_mpa <= stress_cap_mpa {
+                                                solved_ap = test_ap.max(0.1);
+                                                break;
+                                            }
+                                            n_pass += 1;
+                                            if cut_span_z.is_none() {
+                                                solved_ap = round2((solved_ap * 0.85).max(0.1));
+                                            }
+                                        }
+                                    }
                                 }
 
                                 // Never raise `ap_out` above `ap_max` (which would violate process_health's
