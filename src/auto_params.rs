@@ -1637,7 +1637,7 @@ pub fn apply_milling_auto_params(
                             120.0 // tool cantilever bending is already bounded to <= 22 um above; 120 um includes BT40 holder+spindle compliance
                         };
                         let stress_cap_mpa = if env.work_hardening {
-                            0.85 * cand_rep.allowable_stress_mpa
+                            0.90 * cand_rep.allowable_stress_mpa
                         } else {
                             cand_rep.allowable_stress_mpa
                         };
