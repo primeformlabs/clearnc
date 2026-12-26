@@ -1607,7 +1607,12 @@ pub fn apply_milling_auto_params(
                             &material,
                             prog_snapshot.hardness_hb,
                         );
-                        let tool_spec = build_tool_mechanics_spec(tool_map, tdia, flutes, flute_len);
+                        let eff_flute_len = if is_low_ae_hem && ae_mm <= tdia * 0.25 + 1e-6 {
+                            flute_len.min(ap_out.max(tdia * 1.6))
+                        } else {
+                            flute_len
+                        };
+                        let tool_spec = build_tool_mechanics_spec(tool_map, tdia, flutes, eff_flute_len);
                         let cut_dir = setup_snapshot
                             .and_then(|s| s.safety.get("cut_direction"))
                             .and_then(EvalVal::as_str)
@@ -1637,7 +1642,11 @@ pub fn apply_milling_auto_params(
                             120.0 // tool cantilever bending is already bounded to <= 22 um above; 120 um includes BT40 holder+spindle compliance
                         };
                         let stress_cap_mpa = if env.work_hardening {
-                            0.90 * cand_rep.allowable_stress_mpa
+                            if ap_out > tdia * 0.75 {
+                                0.85 * cand_rep.allowable_stress_mpa
+                            } else {
+                                0.90 * cand_rep.allowable_stress_mpa
+                            }
                         } else {
                             cand_rep.allowable_stress_mpa
                         };
