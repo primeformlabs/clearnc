@@ -1,15 +1,15 @@
 {
   "name": "clearnc-embed-viewer",
-  "version": "0.30.0",
-  "tag": "v0.30.0",
-  "engine_version": "0.30.0",
+  "version": "0.30.1",
+  "tag": "v0.30.1",
+  "engine_version": "0.30.1",
   "wasm_sha256": "73ab31610f9fd74d8131b202310e924261501e18b3a0b064a1566ee40a0a98f6",
   "cache_control": "public, max-age=31536000, immutable",
   "entry": {
-    "visualizer": "./clearnc-visualizer.js?v=0.30.0",
-    "wasm": "./clearnc-wasm.js?v=0.30.0",
-    "worker": "./clearnc-compiler-worker.js?v=0.30.0",
-    "styles": "./clearnc-styles.js?v=0.30.0"
+    "visualizer": "./clearnc-visualizer.js?v=0.30.1",
+    "wasm": "./clearnc-wasm.js?v=0.30.1",
+    "worker": "./clearnc-compiler-worker.js?v=0.30.1",
+    "styles": "./clearnc-styles.js?v=0.30.1"
   },
   "files": {
     "clearnc.wasm": {

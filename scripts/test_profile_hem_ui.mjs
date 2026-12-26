@@ -168,7 +168,7 @@ test('FALLBACK_SCHEMA defines strategy, chip_thinning, tools, optimize, finish o
 test('normalizeSchema merges missing HEM & multi-tool params onto older remote profile_outside / profile_inside schemas', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.30.0',
+    engine_version: '0.30.1',
     operations: [
       {
         name: 'profile_outside',

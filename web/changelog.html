@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.30.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.30.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.30.0</span>
+        <span class="brand-tag">v0.30.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.30.0
+            Release Notes &middot; ClearNC v0.30.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 83 of 83 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 84 of 84 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,35 @@
           </article>
           -->
 
-          <!-- ===== v0.30.0 (LATEST): First-Principles Cutting Physics Engine, VM11 3-Zone Spindle Envelope, Steps Timeline Override Control & Phase 1 Hardening ===== -->
-          <article id="v0.30.0" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.30.1 (LATEST): Override Control Fix for Spot-Drill & Axial Holemaking BUE Floor ===== -->
+          <article id="v0.30.1" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.1" target="_blank" rel="noopener noreferrer">v0.30.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 26, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Override Control</span>
+                <span class="release-tag tag-sim">Spot-Drill Physics</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Patch Release &middot; Steps Timeline Override Control Accuracy</span>
+                  <h2>Eliminate False Peripheral-Milling BUE Alarm on Spot Drills &amp; Axial Holemaking</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Improved</span><span><strong>Axial Holemaking Override Envelope:</strong> Excludes <code>spot_drill</code>, <code>center_drill</code>, and <code>drill</code> ops from the peripheral end-milling <code>45 m/min</code> BUE cold-weld floor in <code>process_health.rs</code> so carbide spot drills running at their optimal conical-tip speeds (e.g. <code>35 m/min</code> in <code>SUS304</code>) no longer show false <code>DANGER - DO NOT RUN</code> alerts at <code>100%</code> or <code>Safer</code> override settings, and now display cone-tip feed guidance cleanly.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Added regression coverage in <code>tests/mocha03_sus304_physics_regression.rs</code> and verified full Rust, WASM, Studio JS, and backend suites on <code>v0.30.1</code>.</span></li>
+              </ul>
+              <div class="release-actions">
+                <a class="btn btn-secondary btn-sm" href="./studio.html">Open ClearNC Studio <span class="arr" aria-hidden="true">&rarr;</span></a>
+              </div>
+            </div>
+          </article>
+
+          <!-- ===== v0.30.0: First-Principles Cutting Physics Engine, VM11 3-Zone Spindle Envelope, Steps Timeline Override Control & Phase 1 Hardening ===== -->
+          <article id="v0.30.0" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.0" target="_blank" rel="noopener noreferrer">v0.30.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 26, 2026</span>

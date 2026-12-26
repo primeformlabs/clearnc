@@ -641,6 +641,7 @@ stock { form: block, size: (100mm, 100mm, 40mm), pre_machined: [top, left, front
 tools {
   referenced: false
   tool em_6   { pocket: 5, type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 22mm, reach: 26mm, shank_dia: 6mm, holder_dia: 32mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool spot_6 { pocket: 6, type: spot_drill,    dia: 6mm,  flutes: 2, angle: 90deg, reach: 30mm, shank_dia: 6mm, holder_dia: 32mm, material: coated_carbide }
   tool tap_m8 { pocket: 8, type: tap,           dia: 8mm,  spec: "M8x1.25", reach: 35mm, material: hss }
 }
 safety { retract_z: 50mm, clearance_z: 2mm, cut_direction: climb }
@@ -652,6 +653,9 @@ setup "Op 1" (axis: +Z) {
   defaults { coolant: flood }
   step "Slot F with Ø6mm em_6" {
     pocket { tool: em_6, boundary: slot_f, z_top: 0mm, z_bottom: -15mm, entry: helix, step_over: 10%, step_down: 2.5mm, feed: 200 mm/min, leave_wall: 0.12mm }
+  }
+  step "Spot Ø6x90deg in SUS304" {
+    spot_drill { tool: spot_6, at: tap_pt, z_top: 0mm }
   }
   step "Tap M8x1.25" {
     tap { tool: tap_m8, at: tap_pt, z_top: 0mm, depth: 12mm }
@@ -671,6 +675,16 @@ setup "Op 1" (axis: +Z) {
     assert!(ov.feed_max_pct >= 100 && ov.feed_max_pct <= 150, "feed_max_pct={}", ov.feed_max_pct);
     assert_eq!(ov.spindle_safer_pct, 100);
     assert!(ov.do_not_do.contains("BUE"), "do_not_do must warn about BUE: {}", ov.do_not_do);
+
+    let spot_op = ph.ops.iter().find(|o| o.tool_name == "spot_6").expect("spot_6 op");
+    let spot_ov = spot_op.override_envelope.as_ref().expect("spot_6 override_envelope");
+    assert!(!spot_ov.locked_100);
+    assert!(
+        spot_ov.bue_floor_vc_m_min.is_none(),
+        "spot_drill must NOT apply peripheral-milling 45 m/min BUE floor (would flag Auto Vc 35.2 as DANGER)"
+    );
+    assert!(spot_ov.spindle_min_pct < 100, "spot_drill spindle_min_pct should allow safe margin, got {}", spot_ov.spindle_min_pct);
+    assert!(spot_ov.do_not_do.contains("spot cone"), "spot_drill should use cone-tip do_not_do: {}", spot_ov.do_not_do);
 
     let tap_op = ph.ops.iter().find(|o| o.tool_name == "tap_m8").expect("tap_m8 op");
     let tap_ov = tap_op.override_envelope.as_ref().expect("tap override_envelope");

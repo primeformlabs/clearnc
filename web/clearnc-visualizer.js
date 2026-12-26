@@ -7,7 +7,7 @@
  * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
 
-export const CLEARNC_VIEWER_VERSION = '0.30.0';
+export const CLEARNC_VIEWER_VERSION = '0.30.1';
 
 import {
   buildCadMillMesh,
@@ -24,7 +24,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.30.0';
+} from './clearnc-cad.js?v=0.30.1';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -41,7 +41,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.30.0';
+} from './clearnc-step-preview.js?v=0.30.1';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -49,8 +49,8 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.30.0';
-import { MeasureController } from './clearnc-measure.js?v=0.30.0';
+} from './clearnc-tools-viz.js?v=0.30.1';
+import { MeasureController } from './clearnc-measure.js?v=0.30.1';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 

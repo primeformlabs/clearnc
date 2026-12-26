@@ -3293,7 +3293,11 @@ fn build_mill_override_envelope(
         crate::cutting_physics::ToolSubstrate::CoatedCarbide
     };
     let phys_bue_min_vc = mat_phys.vc_window_m_min(bue_sub).0;
-    let bue_floor_vc = if fam.work_hardening() && !is_hss && !matches!(kind, "tap" | "ream") {
+    let is_axial_hole = matches!(
+        kind,
+        "tap" | "ream" | "spot_drill" | "center_drill" | "drill" | "cross_drill" | "axial_drill"
+    );
+    let bue_floor_vc = if fam.work_hardening() && !is_hss && !is_axial_hole {
         Some(round1(phys_bue_min_vc))
     } else {
         None
