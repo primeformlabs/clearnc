@@ -2797,12 +2797,7 @@ fn evaluate_milling_op(
     let mut in_bue_zone = false;
     let mut spot_margin_rub_advisory: Option<String> = None;
 
-    let mut mill_phys_ctx: Option<(
-        crate::cutting_physics::MaterialPhysics,
-        crate::cutting_physics::ToolMechanicsSpec,
-        crate::cutting_physics::EngagementState,
-        f64,
-    )> = None;
+    let mut mill_phys_rep: Option<crate::cutting_physics::MillingMechanicsReport> = None;
     if is_solid_endmill_tool
         && !is_hole_op
         && !is_pitch_locked
@@ -2866,7 +2861,7 @@ fn evaluate_milling_op(
             stress_utilization_pct = Some(round1(mrep.stress_utilization_pct));
             gullet_packing_pct = Some(round1(mrep.gullet_packing_ratio * 100.0));
             in_bue_zone = mrep.in_bue_zone;
-            mill_phys_ctx = Some((mat_phys, tool_spec, eng, eff_vf));
+            mill_phys_rep = Some(mrep);
         }
     } else if kind == "spot_drill" {
         if let Some(tool_map) = tool {
@@ -3181,7 +3176,6 @@ fn evaluate_milling_op(
         kind,
         is_pitch_locked,
         is_hss,
-        is_tsc,
         fam,
         actual_rpm,
         actual_vc,
@@ -3199,7 +3193,7 @@ fn evaluate_milling_op(
         stress_utilization_pct,
         peak_force_n.or(Some(cutting_force_n.round())),
         max_rpm,
-        mill_phys_ctx.as_ref(),
+        mill_phys_rep.as_ref(),
     ));
 
     Some(ProcessHealthOp {
@@ -3273,7 +3267,6 @@ fn build_mill_override_envelope(
     kind: &str,
     is_pitch_locked: bool,
     is_hss: bool,
-    is_tsc: bool,
     fam: MaterialFamily,
     actual_rpm: f64,
     actual_vc: f64,
@@ -3291,12 +3284,7 @@ fn build_mill_override_envelope(
     base_stress_pct: Option<f64>,
     base_force_n: Option<f64>,
     max_rpm: f64,
-    mill_phys_ctx: Option<&(
-        crate::cutting_physics::MaterialPhysics,
-        crate::cutting_physics::ToolMechanicsSpec,
-        crate::cutting_physics::EngagementState,
-        f64,
-    )>,
+    mill_phys_rep: Option<&crate::cutting_physics::MillingMechanicsReport>,
 ) -> OverrideEnvelope {
     let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(&prog.material, prog.hardness_hb);
     let bue_sub = if is_hss {
@@ -3304,8 +3292,9 @@ fn build_mill_override_envelope(
     } else {
         crate::cutting_physics::ToolSubstrate::CoatedCarbide
     };
+    let phys_bue_min_vc = mat_phys.vc_window_m_min(bue_sub).0;
     let bue_floor_vc = if fam.work_hardening() && !is_hss && !matches!(kind, "tap" | "ream") {
-        Some(round1(mat_phys.vc_window_m_min(bue_sub).0))
+        Some(round1(phys_bue_min_vc))
     } else {
         None
     };
@@ -3355,25 +3344,18 @@ fn build_mill_override_envelope(
             break;
         }
     }
+    let kienzle_exp = (1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0);
+    let (akw_100, atq_100) = spindle_curve.available_at_rpm(actual_rpm);
     let feed_pct_ok = |pct: u32| -> bool {
         let scale = pct as f64 / 100.0;
-        if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
-            let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
-                mp,
-                ts,
-                eng,
-                actual_rpm,
-                eff_vf * scale,
-                is_tsc,
-            );
-            let (akw, atq) = spindle_curve.available_at_rpm(actual_rpm);
-            rep.stress_utilization_pct <= 100.0
-                && rep.gullet_packing_ratio <= 0.35
-                && rep.peak_torque_nm <= 0.85 * atq
-                && rep.cutting_power_kw <= 0.85 * akw
+        let force_scale = scale.powf(kienzle_exp);
+        if let Some(mrep) = mill_phys_rep {
+            mrep.stress_utilization_pct * force_scale <= 100.0
+                && mrep.gullet_packing_ratio * scale <= 0.35
+                && mrep.peak_torque_nm * force_scale <= 0.85 * atq_100
+                && mrep.cutting_power_kw * force_scale <= 0.85 * akw_100
         } else {
             let scaled_f = vf_mm_min * scale;
-            let force_scale = scale.powf((1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0));
             let tq_ok = torque_load_pct * force_scale <= 85.0 && power_load_pct * scale <= 85.0;
             let drill_ok = drill_torsion_pct.map_or(true, |dt| dt * force_scale <= 75.0);
             let cap_ok = if kind == "spot_drill" {
@@ -3404,6 +3386,8 @@ fn build_mill_override_envelope(
     feed_max_pct = feed_max_pct.max(feed_min_pct);
     let feed_safer_pct = if feed_max_pct < 100 {
         feed_max_pct
+    } else if feed_min_pct >= 90 {
+        feed_min_pct
     } else {
         let mid = ((feed_min_pct + 100) / 2 + 2) / 5 * 5;
         mid.clamp(feed_min_pct, 90)
@@ -3414,25 +3398,25 @@ fn build_mill_override_envelope(
         let scale = pct as f64 / 100.0;
         let rpm_s = actual_rpm * scale;
         let vc_s = actual_vc * scale;
-        let fz_s = base_fz / scale.max(0.1);
+        let fz_ratio = 1.0 / scale.max(0.1);
+        let fz_s = base_fz * fz_ratio;
         let bue_ok = bue_floor_vc.map_or(true, |bue| vc_s >= bue - 0.1);
         if !bue_ok {
             return false;
         }
-        if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
-            let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
-                mp, ts, eng, rpm_s, *eff_vf, is_tsc,
-            );
+        let force_scale = fz_ratio.powf(kienzle_exp);
+        if let Some(mrep) = mill_phys_rep {
+            if vc_s < phys_bue_min_vc - 0.1 || mrep.in_bue_zone {
+                return false;
+            }
             let (akw, atq) = spindle_curve.available_at_rpm(rpm_s);
-            !rep.in_bue_zone
-                && rep.stress_utilization_pct <= 100.0
-                && rep.gullet_packing_ratio <= 0.35
-                && rep.peak_torque_nm <= 0.85 * atq
-                && rep.cutting_power_kw <= 0.85 * akw
+            mrep.stress_utilization_pct * force_scale <= 100.0
+                && mrep.gullet_packing_ratio * fz_ratio <= 0.35
+                && mrep.peak_torque_nm * force_scale <= 0.85 * atq
+                && mrep.cutting_power_kw * force_scale * scale <= 0.85 * akw
         } else {
             let vc_floor = bue_floor_vc.unwrap_or(vc_opt_min * 0.75);
             let fz_ok = fz_s <= fz_opt_max * 1.15;
-            let force_scale = (1.0 / scale.max(0.1)).powf((1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0));
             let tq_ok = torque_load_pct * force_scale <= 85.0;
             vc_s >= vc_floor - 0.1 && fz_ok && tq_ok
         }
@@ -3583,15 +3567,16 @@ fn build_lathe_override_envelope(
     }
     let feed_min_pct: u32 = if fam.work_hardening() { 75 } else { 60 };
     let max_load = torque_load_pct.max(power_load_pct).max(1.0);
-    let feed_max_pct: u32 = (((85.0 / max_load) * 100.0 / 5.0).floor() as u32 * 5).clamp(feed_min_pct, 130);
+    let feed_max_pct: u32 = ((((85.0 / max_load) * 100.0 / 5.0).floor().clamp(0.0, 200.0)) as u32 * 5)
+        .clamp(feed_min_pct, 130);
     let feed_safer_pct = if feed_max_pct < 100 { feed_max_pct } else { 85.max(feed_min_pct) };
     let spindle_min_pct: u32 = if let Some(bue) = bue_floor_vc {
-        (((bue / actual_vc.max(1.0)) * 100.0 / 5.0).ceil() as u32 * 5).clamp(70, 100)
+        ((((bue / actual_vc.max(1.0)) * 100.0 / 5.0).ceil().clamp(0.0, 200.0)) as u32 * 5).clamp(70, 100)
     } else {
         80
     };
     let spindle_max_pct: u32 = if actual_rpm > 1.0 {
-        (((max_rpm / actual_rpm) * 100.0 / 5.0).floor() as u32 * 5).clamp(100, 120)
+        ((((max_rpm / actual_rpm) * 100.0 / 5.0).floor().clamp(0.0, 200.0)) as u32 * 5).clamp(100, 120)
     } else {
         110
     };

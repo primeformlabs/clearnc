@@ -1909,7 +1909,7 @@ where
             let (rep_hi, rep_hi_proud) = eval_with_runout(&cand_eng, rpm, hi);
             if let Err(reason) = check_ceilings(&rep_hi, &rep_hi_proud, avail_kw, avail_tq, hi) {
                 governing = reason;
-                for _ in 0..28 {
+                for _ in 0..16 {
                     let mid = 0.5 * (lo + hi);
                     let (rep_mid, rep_mid_proud) = eval_with_runout(&cand_eng, rpm, mid);
                     match check_ceilings(&rep_mid, &rep_mid_proud, avail_kw, avail_tq, mid) {
