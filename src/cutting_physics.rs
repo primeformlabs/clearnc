@@ -1107,10 +1107,10 @@ pub fn evaluate_milling_mechanics(
 
     let below_wh_floor = h_mean_mm + 1e-12 < h_min_mm;
 
-    // 24 angular steps across one tooth-passing interval [0, 2*PI / Z_f)
-    const N_THETA: usize = 24;
+    // 16 angular steps across one tooth-passing interval [0, 2*PI / Z_f)
+    const N_THETA: usize = 16;
     let ap = engagement.ap_mm;
-    let n_z = ((ap / 0.25).ceil() as usize).clamp(8, 64);
+    let n_z = ((ap / 0.50).ceil() as usize).clamp(6, 24);
     let dz = ap / (n_z as f64);
 
     let beta_rad = tool.helix_deg.to_radians();
@@ -1120,6 +1120,7 @@ pub fn evaluate_milling_mechanics(
     let (kte, kre) = material.edge_ploughing_loads_n_mm(tool.edge_hone_mm);
     let kc = material.kc1_1_mpa;
     let one_minus_mc = (1.0 - material.mc_exponent).clamp(0.40, 0.95);
+    let kc_fz_pow = kc * fz.powf(one_minus_mc);
     let mu_r = material.radial_ratio;
 
     // Critical flute-to-shank washout section L_crit from tool tip (z = 0).
@@ -1151,9 +1152,7 @@ pub fn evaluate_milling_mechanics(
                 if phi >= phi_st && phi <= phi_ex {
                     let (sin_phi, cos_phi) = phi.sin_cos();
                     if sin_phi > 1e-9 {
-                        let h = fz * sin_phi;
-                        let h_pow = h.powf(one_minus_mc);
-                        let shear_n_mm = kc * h_pow;
+                        let shear_n_mm = kc_fz_pow * sin_phi.powf(one_minus_mc);
                         let dft = bue_mult * (shear_n_mm + kte) * dz;
                         let dfr = bue_mult * (mu_r * shear_n_mm + kre) * dz;
                         let dfa = tan_beta * dft;
@@ -1909,7 +1908,7 @@ where
             let (rep_hi, rep_hi_proud) = eval_with_runout(&cand_eng, rpm, hi);
             if let Err(reason) = check_ceilings(&rep_hi, &rep_hi_proud, avail_kw, avail_tq, hi) {
                 governing = reason;
-                for _ in 0..16 {
+                for _ in 0..12 {
                     let mid = 0.5 * (lo + hi);
                     let (rep_mid, rep_mid_proud) = eval_with_runout(&cand_eng, rpm, mid);
                     match check_ceilings(&rep_mid, &rep_mid_proud, avail_kw, avail_tq, mid) {
