@@ -628,3 +628,53 @@ setup "Op 1" (axis: +Z) {
         rep.format_human()
     );
 }
+
+#[test]
+fn process_health_emits_validated_override_envelope_for_sus304_and_tap() {
+    let src = r#"clearnc v1
+program "Override_Envelope_Check" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (100mm, 100mm, 40mm), pre_machined: [top, left, front, rear] }
+tools {
+  referenced: false
+  tool em_6   { pocket: 5, type: flat_end_mill, dia: 6mm,  flutes: 3, flute_len: 22mm, reach: 26mm, shank_dia: 6mm, holder_dia: 32mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool tap_m8 { pocket: 8, type: tap,           dia: 8mm,  spec: "M8x1.25", reach: 35mm, material: hss }
+}
+safety { retract_z: 50mm, clearance_z: 2mm, cut_direction: climb }
+contour slot_f { rect center: (0mm, 0mm), size: (9.10mm, 15.0mm), corner_rad: 4.55mm }
+points tap_pt { (25mm, 25mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -30mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  defaults { coolant: flood }
+  step "Slot F with Ø6mm em_6" {
+    pocket { tool: em_6, boundary: slot_f, z_top: 0mm, z_bottom: -15mm, entry: helix, step_over: 10%, step_down: 2.5mm, feed: 200 mm/min, leave_wall: 0.12mm }
+  }
+  step "Tap M8x1.25" {
+    tap { tool: tap_m8, at: tap_pt, z_top: 0mm, depth: 12mm }
+  }
+}
+"#;
+    let res = compile_program_full(src, Some("mitsubishi_m80"), None, Some(1275), Some(false), Some("fast"));
+    let ph = res.process_health.expect("process_health");
+    let em_op = ph.ops.iter().find(|o| o.tool_name == "em_6").expect("em_6 op");
+    let ov = em_op.override_envelope.as_ref().expect("em_6 override_envelope");
+    assert!(!ov.locked_100);
+    assert_eq!(ov.rapid_prove_out_pct, 25);
+    assert!(ov.forbid_joint_spindle_drop, "SUS304 carbide must forbid joint Feed+Spindle drop");
+    assert!(ov.bue_floor_vc_m_min.unwrap_or(0.0) >= 40.0, "SUS304 carbide BUE floor must be populated");
+    assert!(ov.spindle_min_pct >= 65 && ov.spindle_min_pct <= 95, "spindle_min_pct={}", ov.spindle_min_pct);
+    assert!(ov.feed_min_pct >= 50 && ov.feed_min_pct < 100, "feed_min_pct={}", ov.feed_min_pct);
+    assert!(ov.feed_max_pct >= 100 && ov.feed_max_pct <= 150, "feed_max_pct={}", ov.feed_max_pct);
+    assert_eq!(ov.spindle_safer_pct, 100);
+    assert!(ov.do_not_do.contains("BUE"), "do_not_do must warn about BUE: {}", ov.do_not_do);
+
+    let tap_op = ph.ops.iter().find(|o| o.tool_name == "tap_m8").expect("tap_m8 op");
+    let tap_ov = tap_op.override_envelope.as_ref().expect("tap override_envelope");
+    assert!(tap_ov.locked_100, "tap must be locked at 100%");
+    assert_eq!((tap_ov.feed_min_pct, tap_ov.feed_max_pct), (100, 100));
+    assert_eq!((tap_ov.spindle_min_pct, tap_ov.spindle_max_pct), (100, 100));
+}

@@ -937,6 +937,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this._pendingVisualizerJump = null;
     this._timelineCollapsedGroups = new Set();
     this._timelineExpandedSteps = new Set();
+    this._timelineExpandedOverrides = new Set();
+    this._timelineOverrideState = new Map();
     this._diagActiveFilters = new Set();
     this._diagCollapsedGroups = new Set();
     this._vizChromeObserver = null;
@@ -5854,6 +5856,108 @@ export class ClearNCStudioElement extends HTMLElement {
 
     const totalCycleS = this.lastCompile?.estimated_cycle_seconds || 0;
     const simSetups = this.lastSimulation?.setups || [];
+    const healthOpsAll = this.lastCompile?.process_health?.ops || [];
+
+    const computeStepOverrideEnvelope = (setupIndex, stepIndex) => {
+      const matched = healthOpsAll.filter(
+        (o) => o && o.setup_index === setupIndex && o.step_index === stepIndex && o.override_envelope
+      );
+      if (matched.length === 0) return null;
+      let gov = matched[0];
+      let govScore = -1;
+      for (const o of matched) {
+        const sc = (o.override_envelope.locked_100 ? 1000 : 0) + (o.stress_utilization_pct || 0) + (o.overall_status === 'risk' ? 500 : o.overall_status === 'caution' ? 100 : 0);
+        if (sc > govScore) {
+          govScore = sc;
+          gov = o;
+        }
+      }
+      const base = gov.override_envelope;
+      const locked100 = matched.some((o) => o.override_envelope.locked_100);
+      const feedMin = locked100 ? 100 : Math.max(...matched.map((o) => o.override_envelope.feed_min_pct));
+      const feedMax = locked100 ? 100 : Math.max(feedMin, Math.min(...matched.map((o) => o.override_envelope.feed_max_pct)));
+      const feedSafer = locked100 ? 100 : Math.max(feedMin, Math.min(feedMax, Math.min(...matched.map((o) => o.override_envelope.feed_safer_pct))));
+      const spMin = locked100 ? 100 : Math.max(...matched.map((o) => o.override_envelope.spindle_min_pct));
+      const spMax = locked100 ? 100 : Math.max(spMin, Math.min(...matched.map((o) => o.override_envelope.spindle_max_pct)));
+      const spSafer = locked100 ? 100 : Math.max(spMin, Math.min(spMax, Math.max(...matched.map((o) => o.override_envelope.spindle_safer_pct))));
+      return {
+        ...base,
+        gov_tool: gov.tool_name,
+        gov_op: gov.op_kind,
+        locked_100: locked100,
+        rapid_prove_out_pct: Math.min(...matched.map((o) => o.override_envelope.rapid_prove_out_pct)),
+        rapid_max_pct: Math.min(...matched.map((o) => o.override_envelope.rapid_max_pct)),
+        feed_min_pct: feedMin,
+        feed_safer_pct: feedSafer,
+        feed_max_pct: feedMax,
+        spindle_min_pct: spMin,
+        spindle_safer_pct: spSafer,
+        spindle_max_pct: spMax,
+        forbid_joint_spindle_drop: matched.some((o) => o.override_envelope.forbid_joint_spindle_drop),
+      };
+    };
+
+    const evaluateLiveOverride = (env, rapidPct, feedPct, spindlePct) => {
+      const fScale = feedPct / 100;
+      const sScale = Math.max(0.1, spindlePct / 100);
+      const ratio = fScale / sScale;
+      const rpm = Math.round(env.base_rpm * sScale);
+      const vc = env.base_vc_m_min * sScale;
+      const feed = env.base_feed_mm_min * fScale;
+      const fz = env.base_fz_mm * ratio;
+      const bueFloor = env.bue_floor_vc_m_min;
+      const bueHit = bueFloor != null && vc < bueFloor - 0.1;
+      const jointTrap = env.forbid_joint_spindle_drop && feedPct < 95 && spindlePct < 95 && Math.abs(ratio - 1.0) <= 0.12;
+      const mc = Number.isFinite(env.kienzle_mc) ? env.kienzle_mc : 0.24;
+      const kienzleScale = Math.pow(Math.max(0.2, ratio), Math.max(0.5, 1.0 - mc)) * (bueHit ? 1.38 : 1.0);
+      const estForceN = env.base_force_n != null ? Math.round(env.base_force_n * kienzleScale) : null;
+      const estStressPct = env.base_stress_pct != null ? Math.round(env.base_stress_pct * kienzleScale * 10) / 10 : null;
+
+      const dangers = [];
+      const cautions = [];
+      if (env.locked_100 && (feedPct !== 100 || spindlePct !== 100)) {
+        dangers.push('Synchronized tap/thread — Feed & Spindle MUST stay 100%');
+      }
+      if (bueHit) {
+        dangers.push(
+          jointTrap
+            ? `BUE cold-weld zone (Vc ${vc.toFixed(1)} < ${bueFloor.toFixed(0)} m/min) + joint drop keeps chip load ${(ratio * 100).toFixed(0)}%`
+            : `BUE cold-weld zone (Vc ${vc.toFixed(1)} < ${bueFloor.toFixed(0)} m/min)`
+        );
+      }
+      if (estStressPct != null && estStressPct > 100.0) {
+        dangers.push(`Flute-core stress ${estStressPct.toFixed(0)}% exceeds 100% limit — snap risk`);
+      }
+      if (rpm > env.max_rpm + 1) {
+        dangers.push(`Exceeds machine max speed (${rpm} > ${env.max_rpm} rpm)`);
+      }
+      if (!env.locked_100 && spindlePct < env.spindle_min_pct && !bueHit) {
+        dangers.push(`Spindle ${spindlePct}% below safe min (${env.spindle_min_pct}%)`);
+      }
+      if (!env.locked_100 && feedPct > env.feed_max_pct && (estStressPct == null || estStressPct <= 100.0)) {
+        dangers.push(`Feed ${feedPct}% exceeds safe max (${env.feed_max_pct}%)`);
+      }
+      if (dangers.length === 0) {
+        if (!env.locked_100 && (feedPct < env.feed_min_pct || (env.forbid_joint_spindle_drop && fz < env.fz_opt_min_mm * 0.90))) {
+          cautions.push(`Chip load ${fz.toFixed(4)} below rubbing floor — work-hardening risk`);
+        }
+        if (estStressPct != null && estStressPct > 85.0) {
+          cautions.push(`Elevated flute stress (${estStressPct.toFixed(0)}%) — lower Feed to ${env.feed_safer_pct}%`);
+        }
+        if (!env.locked_100 && spindlePct > env.spindle_max_pct) {
+          cautions.push(`Spindle ${spindlePct}% above optimal Vc window — faster wear`);
+        }
+        if (rapidPct === 100) {
+          cautions.push('Rapid 100%: use 25% on first prove-out approach');
+        }
+      }
+      const level = dangers.length > 0 ? 'danger' : cautions.length > 0 ? 'caution' : 'safe';
+      const label = level === 'danger' ? 'DANGER — DO NOT RUN' : level === 'caution' ? 'CAUTION' : 'SAFE';
+      const reason = dangers[0] || cautions[0] || `Inside validated physics window (${env.gov_tool})`;
+      return { level, label, reason, rpm, vc, feed, fz, estForceN, estStressPct };
+    };
+
+    const stepEnvByKey = new Map();
 
     const refAxisShort = (ax) => {
       const k = String(ax || '').toLowerCase();
@@ -6186,6 +6290,94 @@ export class ClearNCStudioElement extends HTMLElement {
           `
           : '';
 
+      const stepOvrEnv = computeStepOverrideEnvelope(sm.setupIndex, sm.stepIndex);
+      if (stepOvrEnv) stepEnvByKey.set(sm.key, stepOvrEnv);
+      const isOvrOpen = this._timelineExpandedOverrides.has(sm.key);
+      const ovrState = this._timelineOverrideState.get(sm.key) || {
+        rapid: stepOvrEnv ? stepOvrEnv.rapid_prove_out_pct : 25,
+        feed: 100,
+        spindle: 100,
+      };
+      const isOvrModified = ovrState.feed !== 100 || ovrState.spindle !== 100 || ovrState.rapid !== (stepOvrEnv?.rapid_prove_out_pct ?? 25);
+      const liveEval = stepOvrEnv ? evaluateLiveOverride(stepOvrEnv, ovrState.rapid, ovrState.feed, ovrState.spindle) : null;
+
+      const ovrStripHtml = stepOvrEnv
+        ? `
+          <div class="tl-ovr-strip" data-ovr-wrap="${escapeHtml(sm.key)}">
+            <div class="tl-ovr-pills">
+              <span class="tl-ovr-pill" title="Prove-out approach rapid -> verified max">Rapid <b>${stepOvrEnv.rapid_prove_out_pct}%→${stepOvrEnv.rapid_max_pct}%</b></span>
+              ${
+                stepOvrEnv.locked_100
+                  ? `<span class="tl-ovr-pill is-locked">Feed &amp; Spindle <b>LOCKED 100%</b></span>`
+                  : `
+                    <span class="tl-ovr-pill" title="Validated safe Feed override window">Feed <b>${stepOvrEnv.feed_min_pct}–${stepOvrEnv.feed_max_pct}%</b> <em>(safer ${stepOvrEnv.feed_safer_pct}%)</em></span>
+                    <span class="tl-ovr-pill ${stepOvrEnv.forbid_joint_spindle_drop ? 'is-bue' : ''}" title="Validated safe Spindle override window">Spindle <b>${stepOvrEnv.spindle_min_pct}–${stepOvrEnv.spindle_max_pct}%</b> <em>(keep ${stepOvrEnv.spindle_safer_pct}%)</em></span>
+                  `
+              }
+            </div>
+            <button type="button" class="tl-ovr-toggle ${isOvrOpen ? 'is-open' : ''} ${liveEval && liveEval.level !== 'safe' && isOvrModified ? `is-${liveEval.level}` : ''}" data-action="tl-toggle-ovr" data-step-key="${escapeHtml(sm.key)}" aria-expanded="${isOvrOpen ? 'true' : 'false'}" title="Test M80 Rapid / Feed / Spindle overrides live (read-only)">
+              Overrides${isOvrModified ? ` (${ovrState.feed}/${ovrState.spindle}%)` : ''} ${isOvrOpen ? '▾' : '▸'}
+            </button>
+          </div>
+          ${
+            isOvrOpen && liveEval
+              ? `
+                <div class="tl-ovr-panel" data-ovr-panel="${escapeHtml(sm.key)}">
+                  <div class="tl-ovr-hdr">
+                    <span class="tl-ovr-verdict is-${liveEval.level}" data-ovr-verdict="${escapeHtml(sm.key)}">${escapeHtml(liveEval.label)}</span>
+                    <span class="tl-ovr-actions">
+                      ${
+                        stepOvrEnv.locked_100
+                          ? ''
+                          : `<button type="button" class="tl-ovr-btn" data-action="tl-ovr-safer" data-step-key="${escapeHtml(sm.key)}" title="Preview safest validated panel override">Safer (${stepOvrEnv.feed_safer_pct}/${stepOvrEnv.spindle_safer_pct}%)</button>`
+                      }
+                      <button type="button" class="tl-ovr-btn" data-action="tl-ovr-reset" data-step-key="${escapeHtml(sm.key)}" title="Reset overrides to 100%">100%</button>
+                    </span>
+                  </div>
+                  <div class="tl-ovr-controls">
+                    <div class="tl-ovr-row">
+                      <span class="tl-ovr-lbl">Rapid</span>
+                      <div class="tl-ovr-btns">
+                        ${[25, 50, 100]
+                          .map(
+                            (v) =>
+                              `<button type="button" class="tl-ovr-step ${ovrState.rapid === v ? 'active' : ''}" data-action="tl-ovr-rapid" data-step-key="${escapeHtml(sm.key)}" data-val="${v}">${v}%</button>`
+                          )
+                          .join('')}
+                      </div>
+                      <span class="tl-ovr-range">Prove ${stepOvrEnv.rapid_prove_out_pct}%</span>
+                    </div>
+                    <div class="tl-ovr-row">
+                      <span class="tl-ovr-lbl">Feed</span>
+                      <input type="range" class="tl-ovr-slider" min="50" max="150" step="5" value="${ovrState.feed}" ${stepOvrEnv.locked_100 ? 'disabled' : ''} data-action="tl-ovr-slider" data-axis="feed" data-step-key="${escapeHtml(sm.key)}" />
+                      <span class="tl-ovr-val" data-ovr-feed-val="${escapeHtml(sm.key)}">${ovrState.feed}%</span>
+                      <span class="tl-ovr-range">Safe ${stepOvrEnv.feed_min_pct}–${stepOvrEnv.feed_max_pct}%</span>
+                    </div>
+                    <div class="tl-ovr-row">
+                      <span class="tl-ovr-lbl">Spindle</span>
+                      <input type="range" class="tl-ovr-slider" min="50" max="120" step="5" value="${ovrState.spindle}" ${stepOvrEnv.locked_100 ? 'disabled' : ''} data-action="tl-ovr-slider" data-axis="spindle" data-step-key="${escapeHtml(sm.key)}" />
+                      <span class="tl-ovr-val" data-ovr-spindle-val="${escapeHtml(sm.key)}">${ovrState.spindle}%</span>
+                      <span class="tl-ovr-range">Safe ${stepOvrEnv.spindle_min_pct}–${stepOvrEnv.spindle_max_pct}%</span>
+                    </div>
+                  </div>
+                  <div class="tl-ovr-telemetry" data-ovr-telemetry="${escapeHtml(sm.key)}">
+                    <span>S <b>${liveEval.rpm}</b> rpm (Vc <b>${liveEval.vc.toFixed(1)}</b>)</span>
+                    <span>F <b>${liveEval.feed.toFixed(0)}</b> (fz <b>${liveEval.fz.toFixed(4)}</b>)</span>
+                    ${liveEval.estStressPct != null ? `<span>Stress <b>${liveEval.estStressPct.toFixed(1)}%</b></span>` : ''}
+                    ${liveEval.estForceN != null ? `<span>Force <b>${liveEval.estForceN} N</b></span>` : ''}
+                  </div>
+                  <div class="tl-ovr-reason is-${liveEval.level}" data-ovr-reason="${escapeHtml(sm.key)}">${escapeHtml(liveEval.reason)}</div>
+                  <div class="tl-ovr-rules">
+                    <div class="tl-ovr-rule is-safer"><b>Make safer:</b> ${escapeHtml(stepOvrEnv.make_safer_tip)}</div>
+                    <div class="tl-ovr-rule is-forbid"><b>Do not do:</b> ${escapeHtml(stepOvrEnv.do_not_do)}</div>
+                  </div>
+                </div>
+              `
+              : ''
+          }
+        `
+        : '';
+
       return `
         <div class="step-card ${isSelected ? 'selected' : ''} ${isStepExpanded ? 'is-ops-open' : ''}"
              data-setup-idx="${sm.setupIndex}"
@@ -6215,6 +6407,7 @@ export class ClearNCStudioElement extends HTMLElement {
               ${ncBadge}
             </div>
           </div>
+          ${ovrStripHtml}
           ${mtpChipsHtml}
           ${opsListHtml}
         </div>
@@ -6370,6 +6563,108 @@ export class ClearNCStudioElement extends HTMLElement {
           this._timelineExpandedSteps.add(key);
         }
         this._renderTimeline();
+      });
+    });
+
+    // Step Override Control drawer toggle & interactive read-only live tester
+    const updateOvrLiveDom = (key) => {
+      const env = stepEnvByKey.get(key);
+      if (!env) return;
+      const st = this._timelineOverrideState.get(key) || { rapid: env.rapid_prove_out_pct, feed: 100, spindle: 100 };
+      const ev = evaluateLiveOverride(env, st.rapid, st.feed, st.spindle);
+      const escKey = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(key) : key.replace(/"/g, '\\"');
+      const vEl = this.timelineListEl.querySelector(`[data-ovr-verdict="${escKey}"]`);
+      if (vEl) {
+        vEl.className = `tl-ovr-verdict is-${ev.level}`;
+        vEl.textContent = ev.label;
+      }
+      const fEl = this.timelineListEl.querySelector(`[data-ovr-feed-val="${escKey}"]`);
+      if (fEl) fEl.textContent = `${st.feed}%`;
+      const sEl = this.timelineListEl.querySelector(`[data-ovr-spindle-val="${escKey}"]`);
+      if (sEl) sEl.textContent = `${st.spindle}%`;
+      const tEl = this.timelineListEl.querySelector(`[data-ovr-telemetry="${escKey}"]`);
+      if (tEl) {
+        tEl.innerHTML =
+          `<span>S <b>${ev.rpm}</b> rpm (Vc <b>${ev.vc.toFixed(1)}</b>)</span>` +
+          `<span>F <b>${ev.feed.toFixed(0)}</b> (fz <b>${ev.fz.toFixed(4)}</b>)</span>` +
+          (ev.estStressPct != null ? `<span>Stress <b>${ev.estStressPct.toFixed(1)}%</b></span>` : '') +
+          (ev.estForceN != null ? `<span>Force <b>${ev.estForceN} N</b></span>` : '');
+      }
+      const rEl = this.timelineListEl.querySelector(`[data-ovr-reason="${escKey}"]`);
+      if (rEl) {
+        rEl.className = `tl-ovr-reason is-${ev.level}`;
+        rEl.textContent = ev.reason;
+      }
+    };
+
+    this.timelineListEl.querySelectorAll('[data-ovr-panel], [data-ovr-wrap]').forEach((el) => {
+      el.addEventListener('click', (e) => e.stopPropagation());
+    });
+    this.timelineListEl.querySelectorAll('[data-action="tl-toggle-ovr"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.stepKey;
+        if (!key) return;
+        if (this._timelineExpandedOverrides.has(key)) {
+          this._timelineExpandedOverrides.delete(key);
+        } else {
+          this._timelineExpandedOverrides.add(key);
+        }
+        this._renderTimeline();
+      });
+    });
+    this.timelineListEl.querySelectorAll('[data-action="tl-ovr-rapid"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.stepKey;
+        const val = Number(btn.dataset.val);
+        const env = stepEnvByKey.get(key);
+        if (!env || !Number.isFinite(val)) return;
+        const cur = this._timelineOverrideState.get(key) || { rapid: env.rapid_prove_out_pct, feed: 100, spindle: 100 };
+        this._timelineOverrideState.set(key, { ...cur, rapid: val });
+        this._renderTimeline();
+      });
+    });
+    this.timelineListEl.querySelectorAll('[data-action="tl-ovr-safer"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.stepKey;
+        const env = stepEnvByKey.get(key);
+        if (!env) return;
+        this._timelineOverrideState.set(key, {
+          rapid: env.rapid_prove_out_pct,
+          feed: env.feed_safer_pct,
+          spindle: env.spindle_safer_pct,
+        });
+        this._renderTimeline();
+      });
+    });
+    this.timelineListEl.querySelectorAll('[data-action="tl-ovr-reset"]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.stepKey;
+        const env = stepEnvByKey.get(key);
+        if (!env) return;
+        this._timelineOverrideState.set(key, {
+          rapid: env.rapid_prove_out_pct,
+          feed: 100,
+          spindle: 100,
+        });
+        this._renderTimeline();
+      });
+    });
+    this.timelineListEl.querySelectorAll('[data-action="tl-ovr-slider"]').forEach((inp) => {
+      inp.addEventListener('click', (e) => e.stopPropagation());
+      inp.addEventListener('input', (e) => {
+        e.stopPropagation();
+        const key = inp.dataset.stepKey;
+        const axis = inp.dataset.axis;
+        const val = Number(inp.value);
+        const env = stepEnvByKey.get(key);
+        if (!env || !axis || !Number.isFinite(val)) return;
+        const cur = this._timelineOverrideState.get(key) || { rapid: env.rapid_prove_out_pct, feed: 100, spindle: 100 };
+        this._timelineOverrideState.set(key, { ...cur, [axis]: val });
+        updateOvrLiveDom(key);
       });
     });
 

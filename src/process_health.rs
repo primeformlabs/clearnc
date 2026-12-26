@@ -157,6 +157,57 @@ pub struct ProcessHealthOp {
     pub nose_rad_mm: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub auto_derived: Vec<crate::auto_params::AutoDerivedField>,
+    /// Physics-validated Rapid / Feed / Spindle panel override envelope for shop-floor operator control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_envelope: Option<OverrideEnvelope>,
+}
+
+/// First-principles validated machine-panel override envelope (Rapid %, Feed %, Spindle %)
+/// computed directly from `cutting_physics`, chip-load rubbing bounds, BUE speed floor,
+/// and the active machine's torque/power curve.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverrideEnvelope {
+    /// Recommended prove-out Rapid override `%` (e.g. `25`).
+    pub rapid_prove_out_pct: u32,
+    /// Max safe Rapid override `%` once prove-out approach is confirmed (`100`).
+    pub rapid_max_pct: u32,
+    /// Minimum safe Feed override `%` (above work-hardening rubbing floor `h_min`).
+    pub feed_min_pct: u32,
+    /// Recommended "make it safer" Feed override `%` (lowers force while staying above rubbing floor).
+    pub feed_safer_pct: u32,
+    /// Maximum safe Feed override `%` (bounded by flute-core stress, deflection, gullet & torque).
+    pub feed_max_pct: u32,
+    /// Minimum safe Spindle override `%` (bounded by BUE speed floor, `1/S%` chip-load spike & torque).
+    pub spindle_min_pct: u32,
+    /// Recommended "make it safer" Spindle override `%` (`100` in work-hardening stainless).
+    pub spindle_safer_pct: u32,
+    /// Maximum safe Spindle override `%` (bounded by `max_rpm`, `Vc_max`, and rubbing floor).
+    pub spindle_max_pct: u32,
+    /// True for synchronized pitch-locked cycles (`tap`, `thread`) where overrides must stay 100%.
+    pub locked_100: bool,
+    /// True when lowering Feed & Spindle together (e.g. 70% + 70%) keeps chip load 100% while triggering BUE.
+    pub forbid_joint_spindle_drop: bool,
+    /// Carbide BUE cold-welding floor in m/min when applicable (e.g. `45.0` for SUS304).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bue_floor_vc_m_min: Option<f64>,
+    /// Kienzle chip-thickness exponent `mc` (`F ∝ fz^(1 - mc)`) for live interactive override scaling.
+    pub kienzle_mc: f64,
+    pub base_rpm: f64,
+    pub base_feed_mm_min: f64,
+    pub base_vc_m_min: f64,
+    pub base_fz_mm: f64,
+    pub fz_opt_min_mm: f64,
+    pub fz_opt_max_mm: f64,
+    pub vc_opt_max_m_min: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_stress_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_force_n: Option<f64>,
+    pub max_rpm: f64,
+    /// Concise 1-line "make it safer" operator instruction.
+    pub make_safer_tip: String,
+    /// Concise 1-line "DO NOT DO" operator rule with physical reason.
+    pub do_not_do: String,
 }
 
 /// Proactive cumulative tool-life / cut-distance advisory for work-hardening & abrasive alloys.
@@ -1613,6 +1664,21 @@ fn evaluate_lathe_op(
         None,
     );
 
+    let override_envelope = Some(build_lathe_override_envelope(
+        kind,
+        is_pitch_locked,
+        fam,
+        actual_rpm,
+        actual_vc,
+        fpr,
+        &speed_gauge,
+        &feed_gauge,
+        torque_load_pct,
+        power_load_pct,
+        max_rpm,
+        cutting_force_n,
+    ));
+
     Some(ProcessHealthOp {
         setup_index: setup.index,
         setup_title: setup.title.clone(),
@@ -1663,6 +1729,7 @@ fn evaluate_lathe_op(
         flutes: None,
         nose_rad_mm: Some(round2(nose_rad)),
         auto_derived: Vec::new(),
+        override_envelope,
     })
 }
 
@@ -2730,6 +2797,12 @@ fn evaluate_milling_op(
     let mut in_bue_zone = false;
     let mut spot_margin_rub_advisory: Option<String> = None;
 
+    let mut mill_phys_ctx: Option<(
+        crate::cutting_physics::MaterialPhysics,
+        crate::cutting_physics::ToolMechanicsSpec,
+        crate::cutting_physics::EngagementState,
+        f64,
+    )> = None;
     if is_solid_endmill_tool
         && !is_hole_op
         && !is_pitch_locked
@@ -2793,6 +2866,7 @@ fn evaluate_milling_op(
             stress_utilization_pct = Some(round1(mrep.stress_utilization_pct));
             gullet_packing_pct = Some(round1(mrep.gullet_packing_ratio * 100.0));
             in_bue_zone = mrep.in_bue_zone;
+            mill_phys_ctx = Some((mat_phys, tool_spec, eng, eff_vf));
         }
     } else if kind == "spot_drill" {
         if let Some(tool_map) = tool {
@@ -3102,6 +3176,32 @@ fn evaluate_milling_op(
         }
     }
 
+    let override_envelope = Some(build_mill_override_envelope(
+        prog,
+        kind,
+        is_pitch_locked,
+        is_hss,
+        is_tsc,
+        fam,
+        actual_rpm,
+        actual_vc,
+        vf_mm_min,
+        flutes,
+        actual_fz.unwrap_or_else(|| vf_mm_min / (actual_rpm.max(1.0) * flutes.max(1.0))),
+        &speed_gauge,
+        &feed_gauge,
+        vc_opt_min,
+        vc_opt_max,
+        spindle_curve,
+        torque_load_pct,
+        power_load_pct,
+        drill_torsion_pct,
+        stress_utilization_pct,
+        peak_force_n.or(Some(cutting_force_n.round())),
+        max_rpm,
+        mill_phys_ctx.as_ref(),
+    ));
+
     Some(ProcessHealthOp {
         setup_index: setup.index,
         setup_title: setup.title.clone(),
@@ -3163,7 +3263,344 @@ fn evaluate_milling_op(
         flutes: Some(flutes),
         nose_rad_mm: None,
         auto_derived: Vec::new(),
+        override_envelope,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mill_override_envelope(
+    prog: &ExpandedProgram,
+    kind: &str,
+    is_pitch_locked: bool,
+    is_hss: bool,
+    is_tsc: bool,
+    fam: MaterialFamily,
+    actual_rpm: f64,
+    actual_vc: f64,
+    vf_mm_min: f64,
+    flutes: f64,
+    base_fz: f64,
+    speed_gauge: &ParamGauge,
+    feed_gauge: &ParamGauge,
+    vc_opt_min: f64,
+    vc_opt_max: f64,
+    spindle_curve: SpindleCurve,
+    torque_load_pct: f64,
+    power_load_pct: f64,
+    drill_torsion_pct: Option<f64>,
+    base_stress_pct: Option<f64>,
+    base_force_n: Option<f64>,
+    max_rpm: f64,
+    mill_phys_ctx: Option<&(
+        crate::cutting_physics::MaterialPhysics,
+        crate::cutting_physics::ToolMechanicsSpec,
+        crate::cutting_physics::EngagementState,
+        f64,
+    )>,
+) -> OverrideEnvelope {
+    let mat_phys = crate::cutting_physics::MaterialPhysics::lookup(&prog.material, prog.hardness_hb);
+    let bue_sub = if is_hss {
+        crate::cutting_physics::ToolSubstrate::Hss
+    } else {
+        crate::cutting_physics::ToolSubstrate::CoatedCarbide
+    };
+    let bue_floor_vc = if fam.work_hardening() && !is_hss && !matches!(kind, "tap" | "ream") {
+        Some(round1(mat_phys.vc_window_m_min(bue_sub).0))
+    } else {
+        None
+    };
+    let fz_opt_min = (feed_gauge.opt_min / (actual_rpm.max(1.0) * flutes.max(1.0))).max(0.004);
+    let fz_opt_max = (feed_gauge.opt_max / (actual_rpm.max(1.0) * flutes.max(1.0))).max(fz_opt_min * 1.2);
+
+    if is_pitch_locked {
+        return OverrideEnvelope {
+            rapid_prove_out_pct: 25,
+            rapid_max_pct: 100,
+            feed_min_pct: 100,
+            feed_safer_pct: 100,
+            feed_max_pct: 100,
+            spindle_min_pct: 100,
+            spindle_safer_pct: 100,
+            spindle_max_pct: 100,
+            locked_100: true,
+            forbid_joint_spindle_drop: false,
+            bue_floor_vc_m_min: None,
+            kienzle_mc: round2(mat_phys.mc_exponent),
+            base_rpm: actual_rpm.round(),
+            base_feed_mm_min: round1(vf_mm_min),
+            base_vc_m_min: round1(actual_vc),
+            base_fz_mm: (base_fz * 10000.0).round() / 10000.0,
+            fz_opt_min_mm: (fz_opt_min * 10000.0).round() / 10000.0,
+            fz_opt_max_mm: (fz_opt_max * 10000.0).round() / 10000.0,
+            vc_opt_max_m_min: round1(vc_opt_max),
+            base_stress_pct,
+            base_force_n,
+            max_rpm: max_rpm.round(),
+            make_safer_tip: "Rapid 25% on approach · Keep Feed & Spindle locked at 100% (synchronized pitch).".into(),
+            do_not_do: "DO NOT change Feed or Spindle override during tapping — breaks tap immediately.".into(),
+        };
+    }
+
+    // 1. Feed Override Sweep (50..=150% in 5% steps at Spindle = 100%)
+    let rub_fz_floor = if fam.work_hardening() && !matches!(kind, "chamfer" | "edge_break" | "engrave") {
+        fz_opt_min * 0.90
+    } else {
+        base_fz * 0.50
+    };
+    let mut feed_min_pct: u32 = 100;
+    for pct in (50u32..=100).step_by(5) {
+        let fz_p = base_fz * (pct as f64 / 100.0);
+        if fz_p >= rub_fz_floor - 1e-6 {
+            feed_min_pct = pct;
+            break;
+        }
+    }
+    let mut feed_max_pct: u32 = feed_min_pct;
+    for pct in (50u32..=150).step_by(5) {
+        let scale = pct as f64 / 100.0;
+        let ok = if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
+            let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                mp,
+                ts,
+                eng,
+                actual_rpm,
+                eff_vf * scale,
+                is_tsc,
+            );
+            let (akw, atq) = spindle_curve.available_at_rpm(actual_rpm);
+            rep.stress_utilization_pct <= 100.0
+                && rep.gullet_packing_ratio <= 0.35
+                && rep.peak_torque_nm <= 0.85 * atq
+                && rep.cutting_power_kw <= 0.85 * akw
+        } else {
+            let scaled_f = vf_mm_min * scale;
+            let force_scale = scale.powf((1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0));
+            let tq_ok = torque_load_pct * force_scale <= 85.0 && power_load_pct * scale <= 85.0;
+            let drill_ok = drill_torsion_pct.map_or(true, |dt| dt * force_scale <= 75.0);
+            let cap_ok = if kind == "spot_drill" {
+                pct <= 110
+            } else {
+                scaled_f <= feed_gauge.opt_max * 1.15
+            };
+            tq_ok && drill_ok && cap_ok
+        };
+        if ok {
+            feed_max_pct = pct;
+        }
+    }
+    feed_max_pct = feed_max_pct.max(feed_min_pct);
+    let feed_safer_pct = if feed_max_pct < 100 {
+        feed_max_pct
+    } else {
+        let mid = ((feed_min_pct + 100) / 2 + 2) / 5 * 5;
+        mid.clamp(feed_min_pct, 90)
+    };
+
+    // 2. Spindle Override Sweep (50..=120% in 5% steps at Feed = 100%)
+    let mut spindle_min_pct: u32 = 100;
+    for pct in (50u32..=100).step_by(5) {
+        let scale = pct as f64 / 100.0;
+        let rpm_s = actual_rpm * scale;
+        let vc_s = actual_vc * scale;
+        let fz_s = base_fz / scale.max(0.1);
+        let bue_ok = bue_floor_vc.map_or(true, |bue| vc_s >= bue - 0.1);
+        let ok = if let Some((mp, ts, eng, eff_vf)) = mill_phys_ctx {
+            let rep = crate::cutting_physics::evaluate_milling_mechanics_at_feed(
+                mp, ts, eng, rpm_s, *eff_vf, is_tsc,
+            );
+            let (akw, atq) = spindle_curve.available_at_rpm(rpm_s);
+            bue_ok
+                && !rep.in_bue_zone
+                && rep.stress_utilization_pct <= 100.0
+                && rep.gullet_packing_ratio <= 0.35
+                && rep.peak_torque_nm <= 0.85 * atq
+                && rep.cutting_power_kw <= 0.85 * akw
+        } else {
+            let vc_floor = bue_floor_vc.unwrap_or(vc_opt_min * 0.75);
+            let fz_ok = fz_s <= fz_opt_max * 1.15;
+            let force_scale = (1.0 / scale.max(0.1)).powf((1.0 - mat_phys.mc_exponent).clamp(0.5, 1.0));
+            let tq_ok = torque_load_pct * force_scale <= 85.0;
+            bue_ok && vc_s >= vc_floor - 0.1 && fz_ok && tq_ok
+        };
+        if ok {
+            spindle_min_pct = pct;
+            break;
+        }
+    }
+
+    let mut spindle_max_pct: u32 = 100;
+    for pct in (100u32..=120).step_by(5) {
+        let scale = pct as f64 / 100.0;
+        let rpm_s = actual_rpm * scale;
+        let vc_s = actual_vc * scale;
+        let fz_s = base_fz / scale;
+        let rpm_ok = rpm_s <= max_rpm + 1e-6;
+        let vc_ok = vc_s <= vc_opt_max * 1.15 + 0.5;
+        let fz_ok = !fam.work_hardening() || fz_s >= rub_fz_floor * 0.90;
+        if rpm_ok && vc_ok && fz_ok {
+            spindle_max_pct = pct;
+        }
+    }
+    let spindle_safer_pct: u32 = if fam.work_hardening() {
+        100
+    } else {
+        100.min(spindle_max_pct)
+    };
+    let forbid_joint_spindle_drop = fam.work_hardening() && bue_floor_vc.is_some();
+
+    let safer_stress_note = base_stress_pct
+        .map(|s| {
+            let est = s * (feed_safer_pct as f64 / 100.0).powf(1.0 - mat_phys.mc_exponent);
+            format!(" (stress {:.0}% -> {:.0}%)", s, est)
+        })
+        .unwrap_or_default();
+
+    let make_safer_tip = if fam.work_hardening() {
+        format!(
+            "Rapid 25% on approach · Keep Spindle 100% · Lower Feed to {feed_safer_pct}%{safer_stress_note}."
+        )
+    } else {
+        format!(
+            "Rapid 25% on approach · Lower Feed to {feed_safer_pct}%{safer_stress_note} · Keep Spindle {spindle_safer_pct}%."
+        )
+    };
+
+    let do_not_do = if forbid_joint_spindle_drop {
+        let bue = bue_floor_vc.unwrap_or(45.0);
+        format!(
+            "DO NOT drop Spindle < {spindle_min_pct}% ({} BUE < {bue:.0} m/min), DO NOT drop Feed & Spindle together (70%+70% keeps chip load 100% + triggers BUE), DO NOT push Feed > {feed_max_pct}%.",
+            fam.display_name()
+        )
+    } else if kind == "spot_drill" {
+        format!(
+            "DO NOT exceed Feed > {feed_max_pct}% (chips spot cone tip) or drop Spindle < {spindle_min_pct}%."
+        )
+    } else {
+        format!(
+            "DO NOT push Feed > {feed_max_pct}% (tool load limit), DO NOT drop Feed < {feed_min_pct}% (rubbing), DO NOT drop Spindle < {spindle_min_pct}%."
+        )
+    };
+
+    OverrideEnvelope {
+        rapid_prove_out_pct: 25,
+        rapid_max_pct: 100,
+        feed_min_pct,
+        feed_safer_pct,
+        feed_max_pct,
+        spindle_min_pct,
+        spindle_safer_pct,
+        spindle_max_pct,
+        locked_100: false,
+        forbid_joint_spindle_drop,
+        bue_floor_vc_m_min: bue_floor_vc,
+        kienzle_mc: round2(mat_phys.mc_exponent),
+        base_rpm: actual_rpm.round(),
+        base_feed_mm_min: round1(vf_mm_min),
+        base_vc_m_min: round1(actual_vc),
+        base_fz_mm: (base_fz * 10000.0).round() / 10000.0,
+        fz_opt_min_mm: (fz_opt_min * 10000.0).round() / 10000.0,
+        fz_opt_max_mm: (fz_opt_max * 10000.0).round() / 10000.0,
+        vc_opt_max_m_min: round1(vc_opt_max.max(speed_gauge.opt_max.min(vc_opt_max * 1.2))),
+        base_stress_pct,
+        base_force_n,
+        max_rpm: max_rpm.round(),
+        make_safer_tip,
+        do_not_do,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_lathe_override_envelope(
+    kind: &str,
+    is_pitch_locked: bool,
+    fam: MaterialFamily,
+    actual_rpm: f64,
+    actual_vc: f64,
+    fpr: f64,
+    speed_gauge: &ParamGauge,
+    feed_gauge: &ParamGauge,
+    torque_load_pct: f64,
+    power_load_pct: f64,
+    max_rpm: f64,
+    cutting_force_n: f64,
+) -> OverrideEnvelope {
+    let bue_floor_vc = if fam.work_hardening() && !is_pitch_locked {
+        Some(45.0)
+    } else {
+        None
+    };
+    if is_pitch_locked {
+        return OverrideEnvelope {
+            rapid_prove_out_pct: 25,
+            rapid_max_pct: 100,
+            feed_min_pct: 100,
+            feed_safer_pct: 100,
+            feed_max_pct: 100,
+            spindle_min_pct: 100,
+            spindle_safer_pct: 100,
+            spindle_max_pct: 100,
+            locked_100: true,
+            forbid_joint_spindle_drop: false,
+            bue_floor_vc_m_min: None,
+            kienzle_mc: 0.25,
+            base_rpm: actual_rpm.round(),
+            base_feed_mm_min: round1(fpr * actual_rpm),
+            base_vc_m_min: round1(actual_vc),
+            base_fz_mm: (fpr * 10000.0).round() / 10000.0,
+            fz_opt_min_mm: (feed_gauge.opt_min * 10000.0).round() / 10000.0,
+            fz_opt_max_mm: (feed_gauge.opt_max * 10000.0).round() / 10000.0,
+            vc_opt_max_m_min: round1(speed_gauge.opt_max),
+            base_stress_pct: None,
+            base_force_n: Some(cutting_force_n.round()),
+            max_rpm: max_rpm.round(),
+            make_safer_tip: "Rapid 25% on approach · Keep Feed & Spindle locked at 100% (synchronized thread pitch).".into(),
+            do_not_do: "DO NOT change Feed or Spindle override during threading/tapping.".into(),
+        };
+    }
+    let feed_min_pct: u32 = if fam.work_hardening() { 75 } else { 60 };
+    let max_load = torque_load_pct.max(power_load_pct).max(1.0);
+    let feed_max_pct: u32 = (((85.0 / max_load) * 100.0 / 5.0).floor() as u32 * 5).clamp(feed_min_pct, 130);
+    let feed_safer_pct = if feed_max_pct < 100 { feed_max_pct } else { 85.max(feed_min_pct) };
+    let spindle_min_pct: u32 = if let Some(bue) = bue_floor_vc {
+        (((bue / actual_vc.max(1.0)) * 100.0 / 5.0).ceil() as u32 * 5).clamp(70, 100)
+    } else {
+        80
+    };
+    let spindle_max_pct: u32 = if actual_rpm > 1.0 {
+        (((max_rpm / actual_rpm) * 100.0 / 5.0).floor() as u32 * 5).clamp(100, 120)
+    } else {
+        110
+    };
+    OverrideEnvelope {
+        rapid_prove_out_pct: 25,
+        rapid_max_pct: 100,
+        feed_min_pct,
+        feed_safer_pct,
+        feed_max_pct,
+        spindle_min_pct,
+        spindle_safer_pct: 100,
+        spindle_max_pct,
+        locked_100: false,
+        forbid_joint_spindle_drop: fam.work_hardening(),
+        bue_floor_vc_m_min: bue_floor_vc,
+        kienzle_mc: 0.25,
+        base_rpm: actual_rpm.round(),
+        base_feed_mm_min: round1(fpr * actual_rpm),
+        base_vc_m_min: round1(actual_vc),
+        base_fz_mm: (fpr * 10000.0).round() / 10000.0,
+        fz_opt_min_mm: (feed_gauge.opt_min * 10000.0).round() / 10000.0,
+        fz_opt_max_mm: (feed_gauge.opt_max * 10000.0).round() / 10000.0,
+        vc_opt_max_m_min: round1(speed_gauge.opt_max),
+        base_stress_pct: None,
+        base_force_n: Some(cutting_force_n.round()),
+        max_rpm: max_rpm.round(),
+        make_safer_tip: format!("Rapid 25% on approach · Keep Spindle 100% · Lower Feed to {feed_safer_pct}% ({kind})."),
+        do_not_do: if fam.work_hardening() {
+            format!("DO NOT drop Spindle < {spindle_min_pct}% (BUE zone) or drop Feed < {feed_min_pct}% (work-hardening).")
+        } else {
+            format!("DO NOT exceed Feed > {feed_max_pct}% or drop Spindle < {spindle_min_pct}%.")
+        },
+    }
 }
 
 // ============================================================================
