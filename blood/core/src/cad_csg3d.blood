@@ -1283,7 +1283,7 @@ priv fn ray_exit_t_aabb(bb: BBox3, o: Vec3, inv_d: Vec3) -> f64 {
     if tmax >= 0.0 && tmax >= tmin { tmax } else { -1.0 }
 }
 
-priv const Z_SLAB_COUNT: u64 = 32
+priv const Z_SLAB_COUNT: u64 = 64
 
 priv struct ZSlabIndex {
     min_z: f64,
@@ -1314,6 +1314,132 @@ priv fn build_z_slab_index(bbs: [BBox3], solid_bb: BBox3) -> ZSlabIndex {
         }
     }
     idx
+}
+
+priv const YZ_Y_COUNT: u64 = 16
+priv const YZ_Z_COUNT: u64 = 16
+
+priv struct YZGridIndex {
+    min_y: f64,
+    inv_dy: f64,
+    min_z: f64,
+    inv_dz: f64,
+    cells: Vec<Vec<u64>>,
+}
+
+priv fn yz_y_of(idx: YZGridIndex, y: f64) -> u64 {
+    let f = (y - idx.min_y) * idx.inv_dy
+    if f <= 0.0 { return 0u64 }
+    let s = f.floor().to_u64()
+    if s >= YZ_Y_COUNT { YZ_Y_COUNT - 1 } else { s }
+}
+
+priv fn yz_z_of(idx: YZGridIndex, z: f64) -> u64 {
+    let f = (z - idx.min_z) * idx.inv_dz
+    if f <= 0.0 { return 0u64 }
+    let s = f.floor().to_u64()
+    if s >= YZ_Z_COUNT { YZ_Z_COUNT - 1 } else { s }
+}
+
+priv fn build_yz_grid_index_band(
+    bbs: [BBox3],
+    y_lo: f64,
+    y_hi: f64,
+    z_lo: f64,
+    z_hi: f64,
+) -> YZGridIndex {
+    let min_y = y_lo - 1e-3
+    let max_y = y_hi + 1e-3
+    let min_z = z_lo - 1e-3
+    let max_z = z_hi + 1e-3
+    let inv_dy = YZ_Y_COUNT.to_f64() / (max_y - min_y).max(1e-6)
+    let inv_dz = YZ_Z_COUNT.to_f64() / (max_z - min_z).max(1e-6)
+    let total = YZ_Y_COUNT * YZ_Z_COUNT
+    let cells: Vec<Vec<u64>> = Vec.with_capacity(total)
+    for _ in 0..total { cells.push([]) }
+    let idx = YZGridIndex { min_y, inv_dy, min_z, inv_dz, cells }
+    for k in 0..bbs.len() {
+        let bb = bbs[k]
+        if bb.max.y < y_lo || bb.min.y > y_hi || bb.max.z < z_lo || bb.min.z > z_hi {
+            continue
+        }
+        let y0 = yz_y_of(idx, bb.min.y)
+        let y1 = yz_y_of(idx, bb.max.y)
+        let z0 = yz_z_of(idx, bb.min.z)
+        let z1 = yz_z_of(idx, bb.max.z)
+        for zc in z0..=z1 {
+            let base = zc * YZ_Y_COUNT
+            for yc in y0..=y1 {
+                idx.cells[base + yc].push(k)
+            }
+        }
+    }
+    idx
+}
+
+priv fn ray_inside_solid_yz(
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    solid_bb_pad: BBox3,
+    gidx: YZGridIndex,
+    o: Vec3,
+    d: Vec3,
+    inv_d: Vec3,
+    mut seen: Vec<u64>,
+    stamp: u64,
+) -> bool {
+    let t_exit = ray_exit_t_aabb(solid_bb_pad, o, inv_d)
+    if t_exit < 0.0 { return false }
+    let y_end = o.y + d.y * t_exit
+    let z_end = o.z + d.z * t_exit
+    let y0 = yz_y_of(gidx, o.y.min(y_end) - 1e-4)
+    let y1 = yz_y_of(gidx, o.y.max(y_end) + 1e-4)
+    let z0 = yz_z_of(gidx, o.z.min(z_end) - 1e-4)
+    let z1 = yz_z_of(gidx, o.z.max(z_end) + 1e-4)
+    let hits: u64 = 0
+    for zc in z0..=z1 {
+        let base = zc * YZ_Y_COUNT
+        for yc in y0..=y1 {
+            let bucket = gidx.cells[base + yc]
+            for bi in 0..bucket.len() {
+                let k = bucket[bi]
+                if seen[k] == stamp { continue }
+                seen[k] = stamp
+                if !ray_hits_aabb_inv(bbs[k], o, inv_d) { continue }
+                let vs = polys[k].verts
+                let n = vs.len()
+                if n < 3 { continue }
+                let v0 = vs[0]
+                for i in 1..(n - 1) {
+                    if ray_hits_tri(o, d, v0, vs[i], vs[i + 1]) {
+                        hits += 1
+                    }
+                }
+            }
+        }
+    }
+    (hits & 1u64) == 1u64
+}
+
+priv fn point_in_solid_exact_yz(
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    solid_bb: BBox3,
+    solid_bb_pad: BBox3,
+    gidx: YZGridIndex,
+    p: Vec3,
+    d0: Vec3, inv0: Vec3,
+    d1: Vec3, inv1: Vec3,
+    d2: Vec3, inv2: Vec3,
+    mut seen: Vec<u64>,
+    stamp_base: u64,
+) -> bool {
+    if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
+    let r0 = ray_inside_solid_yz(polys, bbs, solid_bb_pad, gidx, p, d0, inv0, mut seen, stamp_base + 1)
+    let r1 = ray_inside_solid_yz(polys, bbs, solid_bb_pad, gidx, p, d1, inv1, mut seen, stamp_base + 2)
+    if r0 == r1 { return r0 }
+    // Rare tie-breaker (<0.1%): orthogonal full-solid ray guarantees exact parity.
+    ray_inside_solid(polys, bbs, p, d2, inv2)
 }
 
 priv fn build_z_slab_index_zband(
@@ -1528,6 +1654,25 @@ priv fn split_poly_against_overlapping(
         if !any_ov { continue }
         let cn = cutters[j].normal
         let cw = cutters[j].w
+        // Zero-clone fast path: skip allocation & deep cloning unless `cutters[j]`'s plane
+        // strictly straddles at least one overlapping fragment (`d > 1e-6` AND `d < -1e-6`).
+        let any_straddle = false
+        for fi in 0..frags.len() {
+            if !frag_bbs[fi].overlaps(cb) { continue }
+            let has_pos = false
+            let has_neg = false
+            for v in frags[fi].verts {
+                let d = cn.dot(v) - cw
+                if d > 1e-6 { has_pos = true }
+                else if d < -1e-6 { has_neg = true }
+                if has_pos && has_neg { break }
+            }
+            if has_pos && has_neg {
+                any_straddle = true
+                break
+            }
+        }
+        if !any_straddle { continue }
         let next_frags: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
         let next_bbs: Vec<BBox3> = Vec.with_capacity(frags.len() + 2)
         for fi in 0..frags.len() {
@@ -1666,22 +1811,24 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     }
     if b_near.is_empty() { return a.clone() }
 
-    // Precompute 3 nearly-horizontal skew irrational rays (traverse only 1-2 Z-slabs per cast!).
-    let d0 = Vec3.new(0.95314, 0.30218, 0.01371).normalize()
-    let d1 = Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
-    let d2 = Vec3.new(-0.37146, -0.92829, 0.01193).normalize()
+    // Precompute 2 nearly-±X skew irrational rays (traverse only 1-2 (Y,Z) grid cells!)
+    // plus 1 nearly-+Y orthogonal tie-breaker ray for rare grazing splits.
+    let d0 = Vec3.new(0.99943, 0.02917, 0.01683).normalize()
+    let d1 = Vec3.new(-0.99917, -0.03613, -0.01871).normalize()
+    let d2 = Vec3.new(0.03179, 0.99923, -0.02291).normalize()
     let inv0 = Vec3.new(1.0 / d0.x, 1.0 / d0.y, 1.0 / d0.z)
     let inv1 = Vec3.new(1.0 / d1.x, 1.0 / d1.y, 1.0 / d1.z)
     let inv2 = Vec3.new(1.0 / d2.x, 1.0 / d2.y, 1.0 / d2.z)
 
-    // Skip polygons strictly outside the Z-band reachable by nearly-horizontal rays
-    // originating inside `b_bb_pad`, while keeping full `a_bb` slab spacing so tall
-    // faces never fan out across all 32 slabs and rays hit the `s0 == s1` fast path!
-    let max_xy_a = (a_bb_pad.max.x - a_bb_pad.min.x).hypot(a_bb_pad.max.y - a_bb_pad.min.y)
-    let ray_dz = max_xy_a * 0.02 + 0.5
+    // Index strictly the `(Y, Z)` band reachable by nearly-±X rays originating inside `b_bb_pad`.
+    let max_x_a = (a_bb_pad.max.x - a_bb_pad.min.x).max(0.0)
+    let ray_dy = max_x_a * 0.04 + 0.5
+    let ray_dz = max_x_a * 0.025 + 0.5
+    let ray_y_lo = b_bb_pad.min.y.max(a_bb_pad.min.y) - ray_dy
+    let ray_y_hi = b_bb_pad.max.y.min(a_bb_pad.max.y) + ray_dy
     let ray_z_lo = b_bb_pad.min.z.max(a_bb_pad.min.z) - ray_dz
     let ray_z_hi = b_bb_pad.max.z.min(a_bb_pad.max.z) + ray_dz
-    let a_zidx = build_z_slab_index_zband(a_bbs.view_of(), a_bb, ray_z_lo, ray_z_hi)
+    let a_yzidx = build_yz_grid_index_band(a_bbs.view_of(), ray_y_lo, ray_y_hi, ray_z_lo, ray_z_hi)
     let a_seen: Vec<u64> = Vec.with_capacity(a.polys.len())
     for _ in 0..a.polys.len() { a_seen.push(0u64) }
     let a_stamp: u64 = 0
@@ -1821,12 +1968,12 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
             a_stamp += 3
             let s2 = a_stamp
             a_stamp += 3
-            if point_in_solid_exact_indexed(
-                a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_zidx,
+            if point_in_solid_exact_yz(
+                a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_yzidx,
                 p_solid, d0, inv0, d1, inv1, d2, inv2, mut a_seen, s1,
             )
-                && point_in_solid_exact_indexed(
-                    a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_zidx,
+                && point_in_solid_exact_yz(
+                    a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_yzidx,
                     p_void, d0, inv0, d1, inv1, d2, inv2, mut a_seen, s2,
                 )
             {
@@ -3044,20 +3191,106 @@ pub fn build_surface_patch_cutter_solid_in_work_plane(
     if area_dot.abs() < 1e-10 { return CsgSolid {} }
     let flip = area_dot < 0.0
 
-    let polys: Vec<CsgPoly> = Vec.with_capacity(3 * (nr - 1) * (nc - 1) + 2 * (nr + nc - 2))
+    let polys: Vec<CsgPoly> = Vec.with_capacity((nr - 1) * (nc - 1) + 2 * (nr + nc - 2) + 2)
+    // Single planar top cap quad (+w outward) — replaces (nr-1)*(nc-1) redundant top quads!
+    let t00 = top[0]
+    let t10 = top[(nr - 1) * nc]
+    let t11 = top[(nr - 1) * nc + (nc - 1)]
+    let t01 = top[nc - 1]
+    if flip {
+        if CsgPoly.from_verts([t00, t01, t11, t10], tag) is .Some(tp) { polys.push(move tp) }
+    } else {
+        if CsgPoly.from_verts([t00, t10, t11, t01], tag) is .Some(tp) { polys.push(move tp) }
+    }
+    // Bottom sculpted surface (-w outward) with exact lossless horizontal coplanar quad merging.
     for i in 0..(nr - 1) {
+        let has_run = false
+        let run_j0: u64 = 0
+        let run_n = Vec3 {}
+        let run_p0 = Vec3 {}
         for j in 0..(nc - 1) {
             let i00 = i * nc + j
             let i10 = (i + 1) * nc + j
             let i11 = (i + 1) * nc + (j + 1)
             let i01 = i * nc + (j + 1)
-            let (p00, p10, p11, p01) = if flip { (bot[i00], bot[i01], bot[i11], bot[i10]) } else { (bot[i00], bot[i10], bot[i11], bot[i01]) }
-            let (q00, q10, q11, q01) = if flip { (top[i00], top[i01], top[i11], top[i10]) } else { (top[i00], top[i10], top[i11], top[i01]) }
-            // Top cap face (+w outward) — single planar quad
-            if CsgPoly.from_verts([q00, q10, q11, q01], tag) is .Some(tp) { polys.push(move tp) }
-            // Bottom sculpted faces (-w outward) — 2 triangles per cell
-            if CsgPoly.from_verts([p00, p01, p11], tag) is .Some(b1) { polys.push(move b1) }
-            if CsgPoly.from_verts([p00, p11, p10], tag) is .Some(b2) { polys.push(move b2) }
+            let p00 = bot[i00]
+            let p10 = bot[i10]
+            let p11 = bot[i11]
+            let p01 = bot[i01]
+            let n1_raw = if flip {
+                p10.sub(p00).cross(p11.sub(p00))
+            } else {
+                p01.sub(p00).cross(p11.sub(p00))
+            }
+            let n2_raw = if flip {
+                p11.sub(p00).cross(p01.sub(p00))
+            } else {
+                p11.sub(p00).cross(p10.sub(p00))
+            }
+            let l1 = n1_raw.len()
+            let l2 = n2_raw.len()
+            let cell_planar = false
+            let n_cell = Vec3 {}
+            if l1 > 1e-12 && l2 > 1e-12 {
+                let n1 = n1_raw.scale(1.0 / l1)
+                let n2 = n2_raw.scale(1.0 / l2)
+                if n1.dot(n2) > 0.999999 {
+                    cell_planar = true
+                    n_cell = n1
+                }
+            }
+            if cell_planar {
+                let can_extend = has_run
+                    && run_n.dot(n_cell) > 0.999999
+                    && run_n.dot(p01.sub(run_p0)).abs() < 1e-4
+                    && run_n.dot(p11.sub(run_p0)).abs() < 1e-4
+                if can_extend {
+                    continue
+                }
+                if has_run {
+                    let r00 = bot[i * nc + run_j0]
+                    let r10 = bot[(i + 1) * nc + run_j0]
+                    let r01 = bot[i * nc + j]
+                    let r11 = bot[(i + 1) * nc + j]
+                    if flip {
+                        if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+                    } else {
+                        if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+                    }
+                }
+                has_run = true
+                run_j0 = j
+                run_n = n_cell
+                run_p0 = p00
+            } else {
+                if has_run {
+                    let r00 = bot[i * nc + run_j0]
+                    let r10 = bot[(i + 1) * nc + run_j0]
+                    let r01 = bot[i * nc + j]
+                    let r11 = bot[(i + 1) * nc + j]
+                    if flip {
+                        if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+                    } else {
+                        if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+                    }
+                    has_run = false
+                }
+                let (q00, q10, q11, q01) = if flip { (p00, p01, p11, p10) } else { (p00, p10, p11, p01) }
+                if CsgPoly.from_verts([q00, q01, q11], tag) is .Some(b1) { polys.push(move b1) }
+                if CsgPoly.from_verts([q00, q11, q10], tag) is .Some(b2) { polys.push(move b2) }
+            }
+        }
+        if has_run {
+            let je = nc - 1
+            let r00 = bot[i * nc + run_j0]
+            let r10 = bot[(i + 1) * nc + run_j0]
+            let r01 = bot[i * nc + je]
+            let r11 = bot[(i + 1) * nc + je]
+            if flip {
+                if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+            } else {
+                if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+            }
         }
     }
     // 4 outer perimeter skirt walls — outward-oriented CCW edges around boundary

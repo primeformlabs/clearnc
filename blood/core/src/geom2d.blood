@@ -304,10 +304,10 @@ priv fn arc_sagitta_segs(radius: f64, sweep_abs: f64, chord_tol_mm: f64) -> u64 
     if r <= 1e-4 || sweep_abs <= 1e-6 { return 1u64 }
     let tol = chord_tol_mm.max(1e-4).min(r * 0.5)
     let half_step = (1.0 - tol / r).clamp(-1.0, 1.0).acos()
-    if half_step <= 1e-6 { return 96u64 }
+    if half_step <= 1e-6 { return 128u64 }
     let raw = (sweep_abs / (2.0 * half_step)).ceil().to_u64()
     let n = ((raw + 1u64) / 2u64) * 2u64
-    if n < 2u64 { 2u64 } else if n > 96u64 { 96u64 } else { n }
+    if n < 2u64 { 2u64 } else if n > 128u64 { 128u64 } else { n }
 }
 
 /// Tessellates a single bulge arc from `p0` to `p1` (excluding `p1` so loops stitch cleanly).
@@ -867,7 +867,10 @@ pub fn contour_to_polygon(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<
                 } else {
                     20.0
                 }
-                return .Some(circle_polygon(c.x, c.y, dia.max(0.2), DEFAULT_CIRCLE_SEGS))
+                let eff_dia = dia.max(0.2)
+                let sag_n = arc_sagitta_segs(eff_dia * 0.5, std.f64.TAU, 0.015)
+                let n_segs = if sag_n > DEFAULT_CIRCLE_SEGS { sag_n } else { DEFAULT_CIRCLE_SEGS }
+                return .Some(circle_polygon(c.x, c.y, eff_dia, n_segs))
             }
             "hex" => {
                 let c = eval_xy(it.fields, "center") ?? Vec2.zero()
