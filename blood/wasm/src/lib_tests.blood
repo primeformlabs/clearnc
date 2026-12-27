@@ -82,15 +82,16 @@ test "WASM schema and machines JSON entrypoints + buffer-size negotiation ABI" {
     assert schema_txt.contains("mitsubishi_m80")
     assert schema_txt.contains("haas_vf_tr160_2")
 
-    // 2. Machines catalog (59 machines)
+    // 2. Machines catalog (61 machines)
     let need_mach = clearnc_raw_machines(mut empty)
     assert need_mach < 0
     let buf_mach = Vec.filled((-need_mach).to_i64().to_u64(), 0u8)
     let got_mach = clearnc_raw_machines(mut buf_mach)
     assert got_mach == -need_mach
     let mach_txt = bytes_to_str(buf_mach.view_of(), got_mach)
-    assert mach_txt.contains("\"count\":60")
+    assert mach_txt.contains("\"count\":61")
     assert mach_txt.contains("haas_vf2ss")
+    assert mach_txt.contains("dmg_mori_dmu340_gantry")
 }
 
 test "WASM validate, compile, simulate, and certify JSON entrypoints work end-to-end" {

@@ -218,7 +218,7 @@ pub fn VerifyMill5Config.for_controller(controller: str) -> VerifyMill5Config {
             c_min_deg: -360.0,
             c_max_deg: 360.0,
         },
-        "dmg_mori_dmu65_monoblock" | "dmg_mori_dmu200_gantry" => VerifyMill5Config {
+        "dmg_mori_dmu65_monoblock" | "dmg_mori_dmu200_gantry" | "dmg_mori_dmu340_gantry" => VerifyMill5Config {
             dialect: controller.clone(),
             kinematics: "trunnion_ac",
             allow_leading_percent: false,

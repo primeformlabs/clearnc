@@ -142,6 +142,23 @@ pub fn Mill5MachineConfig.dmg_mori_dmu200_gantry() -> Mill5MachineConfig {
     }
 }
 
+pub fn Mill5MachineConfig.dmg_mori_dmu340_gantry() -> Mill5MachineConfig {
+    Mill5MachineConfig {
+        id: "dmg_mori_dmu340_gantry",
+        header_label: "DMG MORI DMU 340 GANTRY SINUMERIK 840D",
+        dialect: .Siemens840d,
+        archetype: "trunnion_ac",
+        a_limits_deg: .Some((-120.0, 120.0)),
+        c_limits_deg: .Some((-360.0, 360.0)),
+        taper: "HSK-A63",
+        prestage_next_tool: true,
+        tsc_on_mcode: .Some("M07"),
+        tsc_off_mcode: .Some("M09"),
+        rigid_tap_style: .SiemensCycle84,
+        emit_siemens_native_cycles: true,
+    }
+}
+
 pub fn Mill5MachineConfig.hermle_c250() -> Mill5MachineConfig {
     Mill5MachineConfig {
         id: "hermle_c250",
@@ -386,6 +403,7 @@ pub fn Mill5MachineConfig.resolve(controller: str) -> Mill5MachineConfig fails {
         "dmg_mori_dmu50_siemens" | "dmu50" => Mill5MachineConfig.dmg_mori_dmu50_siemens(),
         "dmg_mori_dmu65_monoblock" | "dmu65" => Mill5MachineConfig.dmg_mori_dmu65_monoblock(),
         "dmg_mori_dmu200_gantry" | "dmu200_gantry" | "dmu200" => Mill5MachineConfig.dmg_mori_dmu200_gantry(),
+        "dmg_mori_dmu340_gantry" | "dmu340_gantry" | "dmu340" => Mill5MachineConfig.dmg_mori_dmu340_gantry(),
         "hermle_c250" => Mill5MachineConfig.hermle_c250(),
         "hermle_c400" => Mill5MachineConfig.hermle_c400(),
         "makino_d500_fanuc" | "makino_d500" => Mill5MachineConfig.makino_d500_fanuc(),
@@ -428,6 +446,7 @@ pub fn builtin_mill5_configs() -> Vec<Mill5MachineConfig> {
         Mill5MachineConfig.makino_d200z(),
         Mill5MachineConfig.okuma_mu5000v(),
         Mill5MachineConfig.dmg_mori_dmu200_gantry(),
+        Mill5MachineConfig.dmg_mori_dmu340_gantry(),
         Mill5MachineConfig.head_table_bc(),
     ]
 }

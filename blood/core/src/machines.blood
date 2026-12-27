@@ -637,8 +637,8 @@ pub fn validate_machine_profile(p: MachineProfile) -> () fails { MachineValidati
     }
 }
 
-/// Returns the complete 59-machine built-in catalog aggregated across all 4 machining flavors
-/// (26 `mill_3axis` + 18 `mill_5axis` + 12 `lathe` + 3 `mill_turn` = 59).
+/// Returns the complete 61-machine built-in catalog aggregated across all 4 machining flavors
+/// (26 `mill_3axis` + 20 `mill_5axis` + 12 `lathe` + 3 `mill_turn` = 61).
 pub fn builtin_machines() -> Vec<MachineProfile> {
     let all = Vec.with_capacity<MachineProfile>(64)
     all.append_move(mill3_machines())

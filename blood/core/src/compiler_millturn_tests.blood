@@ -1194,6 +1194,30 @@ test "dmg_mori_dmu200_gantry large 5-axis envelope is registered in machines and
     assert cfg.id == "dmg_mori_dmu200_gantry"
 }
 
+test "dmg_mori_dmu340_gantry large 5-axis envelope is registered in machines and post_mill5" {
+    let found = false
+    for m in clearnc_core.machines.mill5_machines() {
+        if m.id == "dmg_mori_dmu340_gantry" {
+            assert m.kinematics.x_travel_mm == 3400.0
+            assert m.kinematics.y_travel_mm == 2800.0
+            assert m.kinematics.z_travel_mm == 1500.0
+            assert m.kinematics.clearance_sphere_rad_mm == .Some(900.0)
+            found = true
+        }
+    }
+    assert found
+    let cfg = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmg_mori_dmu340_gantry")?
+    assert cfg.id == "dmg_mori_dmu340_gantry"
+    let cfg_alias = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmu340")?
+    assert cfg_alias.id == "dmg_mori_dmu340_gantry"
+    let cfg_alias2 = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmu340_gantry")?
+    assert cfg_alias2.id == "dmg_mori_dmu340_gantry"
+    let vcfg = clearnc_core.gcode_verify_mill5.VerifyMill5Config.for_controller("dmg_mori_dmu340_gantry")
+    assert vcfg.is_siemens
+    assert vcfg.a_min_deg == -120.0
+    assert vcfg.a_max_deg == 120.0
+}
+
 test "mill_5axis tilt_b 180deg face_mill subtracts bottom Z slab in exact CSG" {
     let src = """
     clearnc v1
