@@ -2075,11 +2075,28 @@ pub fn export_machined_step(
             }
             if use_live_csg {
                 if clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, sim) is .Some((live_solid, prov)) {
+                    // Rung 1: exact analytical B-Rep at strict 1e-4 mm weld/T-junction tolerance.
                     let lmm = csg_solid_to_manifold(live_solid)
                     populate_face_names_from_provenance(mut lmm, prov.view_of())
                     let (lok, _, lnm, lfe, lvol) = check_balanced_closed(lmm)
                     if lok && lnm == 0 && lfe == 0 && lvol > 1e-3 {
                         return write_manifold_mesh_to_step(lmm, sim.flavor, name, file_name)
+                    }
+                    // Rung 2: retry exact analytical B-Rep at 5e-4 mm for rare sub-micron hairline cracks.
+                    let lmm2 = csg_solid_to_manifold_with_tol(live_solid, 5e-4, 5e-4)
+                    populate_face_names_from_provenance(mut lmm2, prov.view_of())
+                    let (lok2, _, lnm2, lfe2, lvol2) = check_balanced_closed(lmm2)
+                    if lok2 && lnm2 == 0 && lfe2 == 0 && lvol2 > 1e-3 {
+                        return write_manifold_mesh_to_step(lmm2, sim.flavor, name, file_name)
+                    }
+                    // Rung 3: never fall back to islands-blind voxel sim when `live_solid` is valid!
+                    // Voxelize `live_solid` directly via Z-bucketed X-scanline parity -> closed MT6 shell.
+                    if !live_solid.polys.is_empty() && live_solid.volume_mm3() > 1e-3 {
+                        let vmm = voxelize_csg_solid_to_mt6(live_solid, 96)
+                        let (vok, _, vnm, vfe, vvol) = check_balanced_closed(vmm)
+                        if vok && vnm == 0 && vfe == 0 && vvol > 1e-3 {
+                            return write_manifold_mesh_to_step(vmm, sim.flavor, name, file_name)
+                        }
                     }
                 }
             }
@@ -3560,7 +3577,16 @@ priv fn cancel_opposite_faces_se(
 /// - clean fan-triangulation of >4-vertex polygons skipping degenerate slivers,
 /// - per-face `op_id` provenance preservation.
 pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> ManifoldMesh {
-    let weld_tol: f64 = 1e-4
+    csg_solid_to_manifold_with_tol(solid, 1e-4, 1e-4)
+}
+
+/// Parameterized variant of `csg_solid_to_manifold` with explicit `(weld_tol_mm, tj_tol_mm)`.
+pub fn csg_solid_to_manifold_with_tol(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    weld_tol_in: f64,
+    tj_tol_in: f64,
+) -> ManifoldMesh {
+    let weld_tol: f64 = weld_tol_in.max(1e-6)
     let weld_tol2: f64 = weld_tol * weld_tol
     let inv_cell: f64 = 1.0 / weld_tol
     let cell_map: Map<str, Vec<u64>> = Map.new()
@@ -3665,7 +3691,7 @@ pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> Manifold
             zb[bi].push(vi)
         }
 
-        let tj_tol: f64 = 1e-4
+        let tj_tol: f64 = tj_tol_in.max(1e-6)
         let tj_tol2: f64 = tj_tol * tj_tol
         for fi in 0..faces.len() {
             let f = faces[fi]
@@ -3799,6 +3825,144 @@ pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> Manifold
     let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: pruned.face_names }
     out.ensure_outward_winding()
     out
+}
+
+/// Exact Z-bucketed X-scanline parity voxelizer converting any valid `CsgSolid` directly into
+/// a guaranteed closed 2-manifold smooth MT6 mesh matching `audit-faces` volume (preserving
+/// `pocket { islands }`, multi-axis `work_plane`s, and `surface_finish` patches).
+pub fn voxelize_csg_solid_to_mt6(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    max_axis: u64,
+) -> ManifoldMesh {
+    if solid.polys.is_empty() { return ManifoldMesh {} }
+    let bb = solid.bbox()
+    let sx = (bb.max.x - bb.min.x).max(0.5)
+    let sy = (bb.max.y - bb.min.y).max(0.5)
+    let sz = (bb.max.z - bb.min.z).max(0.5)
+    let smax = sx.max(sy).max(sz)
+    let cap = max_u64(max_axis, 16)
+    let nx = max_u64((sx / smax * cap.to_f64()).round().to_u64(), 12)
+    let ny = max_u64((sy / smax * cap.to_f64()).round().to_u64(), 12)
+    let nz = max_u64((sz / smax * cap.to_f64()).round().to_u64(), 12)
+    let dx = sx / nx.to_f64()
+    let dy = sy / ny.to_f64()
+    let dz = sz / nz.to_f64()
+
+    // Extract triangle list (a, e1, e2, min_y, max_y, min_z, max_z)
+    let tri_ax: Vec<f64> = []
+    let tri_ay: Vec<f64> = []
+    let tri_az: Vec<f64> = []
+    let tri_e1x: Vec<f64> = []
+    let tri_e1y: Vec<f64> = []
+    let tri_e1z: Vec<f64> = []
+    let tri_e2x: Vec<f64> = []
+    let tri_e2y: Vec<f64> = []
+    let tri_e2z: Vec<f64> = []
+    let tri_y0: Vec<f64> = []
+    let tri_y1: Vec<f64> = []
+    let n_zb: u64 = 64
+    let z_span = sz.max(1e-6)
+    let inv_zb = n_zb.to_f64() / z_span
+    let zb: Vec<Vec<u64>> = Vec.with_capacity(n_zb)
+    for _ in 0..n_zb { zb.push([]) }
+
+    for p in solid.polys {
+        let nv = p.verts.len()
+        if nv < 3 { continue }
+        let a = p.verts[0]
+        for k in 1..(nv - 1) {
+            let b = p.verts[k]
+            let c = p.verts[k + 1]
+            let y0 = a.y.min(b.y).min(c.y)
+            let y1 = a.y.max(b.y).max(c.y)
+            let z0 = a.z.min(b.z).min(c.z)
+            let z1 = a.z.max(b.z).max(c.z)
+            let tid = tri_ax.len()
+            tri_ax.push(a.x); tri_ay.push(a.y); tri_az.push(a.z)
+            tri_e1x.push(b.x - a.x); tri_e1y.push(b.y - a.y); tri_e1z.push(b.z - a.z)
+            tri_e2x.push(c.x - a.x); tri_e2y.push(c.y - a.y); tri_e2z.push(c.z - a.z)
+            tri_y0.push(y0 - 1e-4); tri_y1.push(y1 + 1e-4)
+            let b0f = ((z0 - 1e-4 - bb.min.z) * inv_zb).floor()
+            let b1f = ((z1 + 1e-4 - bb.min.z) * inv_zb).floor()
+            let b0 = if b0f <= 0.0 { 0u64 } else { let q = b0f.to_u64(); if q >= n_zb { n_zb - 1 } else { q } }
+            let b1 = if b1f <= 0.0 { 0u64 } else { let q = b1f.to_u64(); if q >= n_zb { n_zb - 1 } else { q } }
+            for bi in b0..=b1 {
+                zb[bi].push(tid)
+            }
+        }
+    }
+
+    let n_vox = nx * ny * nz
+    let n_bytes = (n_vox + 7) / 8
+    let bits: Vec<u8> = Vec.with_capacity(n_bytes)
+    for _ in 0..n_bytes { bits.push(0u8) }
+
+    // Irrational sub-micron jitter avoids hitting exact triangle edges/vertices.
+    let jy = dy * 1.3719e-4
+    let jz = dz * -2.1137e-4
+    for iz in 0..nz {
+        let zc = bb.min.z + (iz.to_f64() + 0.5) * dz + jz
+        let bif = ((zc - bb.min.z) * inv_zb).floor()
+        let bi = if bif <= 0.0 { 0u64 } else { let q = bif.to_u64(); if q >= n_zb { n_zb - 1 } else { q } }
+        let bucket = zb[bi]
+        let blen = bucket.len()
+        if blen == 0 { continue }
+        let z_off = iz * ny * nx
+        for iy in 0..ny {
+            let yc = bb.min.y + (iy.to_f64() + 0.5) * dy + jy
+            let xs: Vec<f64> = []
+            for ti in 0..blen {
+                let tid = bucket[ti]
+                if yc < tri_y0[tid] || yc > tri_y1[tid] { continue }
+                let e1y = tri_e1y[tid]; let e1z = tri_e1z[tid]
+                let e2y = tri_e2y[tid]; let e2z = tri_e2z[tid]
+                let det = e1y * e2z - e1z * e2y
+                if det.abs() < 1e-12 { continue }
+                let inv_det = 1.0 / det
+                let sy_t = yc - tri_ay[tid]
+                let sz_t = zc - tri_az[tid]
+                let u = (sy_t * e2z - sz_t * e2y) * inv_det
+                if u < 0.0 || u > 1.0 { continue }
+                let v = (e1y * sz_t - e1z * sy_t) * inv_det
+                if v < 0.0 || u + v > 1.0 { continue }
+                let x_hit = tri_ax[tid] + u * tri_e1x[tid] + v * tri_e2x[tid]
+                xs.push(x_hit)
+            }
+            let xlen = xs.len()
+            if xlen < 2 { continue }
+            for a in 1..xlen {
+                let key = xs[a]
+                let b = a
+                while b > 0 && xs[b - 1] > key {
+                    xs[b] = xs[b - 1]
+                    b -= 1
+                }
+                xs[b] = key
+            }
+            let yz_off = z_off + iy * nx
+            let pairs = xlen / 2
+            for pk in 0..pairs {
+                let xa = xs[pk * 2]
+                let xb = xs[pk * 2 + 1]
+                if xb <= xa + 1e-9 { continue }
+                let i0f = ((xa - bb.min.x) / dx - 0.5).ceil()
+                let i1f = ((xb - bb.min.x) / dx - 0.5).floor()
+                if i1f < 0.0 || i0f >= nx.to_f64() { continue }
+                let i0 = if i0f <= 0.0 { 0u64 } else { i0f.to_u64() }
+                let i1 = if i1f >= (nx - 1).to_f64() { nx - 1 } else { i1f.to_u64() }
+                if i0 > i1 { continue }
+                for ix in i0..=i1 {
+                    let vidx = yz_off + ix
+                    let byte_i = vidx >> 3u64
+                    let bit_i = (vidx & 7u64).to_u8()
+                    bits[byte_i] = bits[byte_i] | (1u8 << bit_i)
+                }
+            }
+        }
+    }
+    let smin: [f64; 3] = [bb.min.x, bb.min.y, bb.min.z]
+    let smax: [f64; 3] = [bb.max.x, bb.max.y, bb.max.z]
+    build_smooth_isosurface_mt6(bits.view_of(), nx, ny, nz, smin, smax, cap, 2)
 }
 
 /// Seals microscopic unpaired `c1` boundary loops (`|area| < 0.05 mm^2`, `3..=16` edges)

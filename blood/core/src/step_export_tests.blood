@@ -850,3 +850,22 @@ test "surface_finish patch_rows respects tilted work_plane basis and stays water
     assert ok && nm == 0 && fe == 0
     assert (mvol - 31760.0).abs() < 0.5
 }
+
+test "voxelize_csg_solid_to_mt6 preserves islands and closed manifold volume" {
+    // Frame 40x40x12 with a 12x12 centered through-pocket (vol = 19200 - 1728 = 17472 mm^3).
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -12.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    )
+    let hole = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-6.0, -6.0, -13.0),
+        clearnc_core.cad_csg3d.Vec3.new(6.0, 6.0, 1.0),
+        1u8,
+    )
+    let solid = stock.subtract(hole)
+    let mm = clearnc_core.step_export.voxelize_csg_solid_to_mt6(solid, 40)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 17472.0).abs() / 17472.0 < 0.05
+}
