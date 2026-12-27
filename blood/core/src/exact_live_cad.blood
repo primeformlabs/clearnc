@@ -28,6 +28,10 @@ pub const EV_GROOVE: u8 = 6u8
 pub const EV_WRAPPED_POCKET: u8 = 7u8
 pub const EV_REVOLVED_BOSS: u8 = 8u8
 pub const EV_PROFILE_OUTSIDE: u8 = 9u8
+pub const EV_CHAMFER: u8 = 10u8
+pub const EV_DOVETAIL: u8 = 11u8
+pub const EV_SWARF: u8 = 12u8
+pub const EV_PATCH_GRID: u8 = 13u8
 
 /// Source-code provenance entry mapping a compact `op_id` back to its ClearNC line/step/tool
 /// AND exact simulation move range `[start_seg, end_seg]` for "View at Operation Timeline".
@@ -82,6 +86,8 @@ pub struct ExactLiveSetup {
     pub stock_min: [f64; 3] = [0.0, 0.0, 0.0],
     pub stock_max: [f64; 3] = [0.0, 0.0, 0.0],
     pub hex_flat_r: f64 = 0.0,
+    pub carry_from_setup: u64 = 0,
+    pub carry_flip: str = "",
     pub events: Vec<ExactLiveEvent> = [],
     pub provenance: Vec<ProvenanceEntry> = [],
 }
@@ -257,10 +263,11 @@ pub fn decode_csg_solid_bytes(raw: [u8]) -> Option<clearnc_core.cad_csg3d.CsgSol
     .Some(clearnc_core.cad_csg3d.CsgSolid { polys })
 }
 
-/// Compact binary serialization of an `ExactLiveSessionData` timeline (`ELS3` with provenance + move ranges).
+/// Compact binary serialization of an `ExactLiveSessionData` timeline (`ELS4` with
+/// multi-setup carry-over, provenance, and move ranges).
 pub fn encode_live_session_bytes(sess: ExactLiveSessionData) -> Vec<u8> {
     let b = std.bytes.Bytes.with_capacity(32768)
-    b.push_byte('E'); b.push_byte('L'); b.push_byte('S'); b.push_byte('3')
+    b.push_byte('E'); b.push_byte('L'); b.push_byte('S'); b.push_byte('4')
     push_str_len(mut b, sess.flavor)
     b.push_u32_le(sess.setups.len().to_u32())
     for su in sess.setups {
@@ -269,6 +276,8 @@ pub fn encode_live_session_bytes(sess: ExactLiveSessionData) -> Vec<u8> {
         for k in 0..3u64 { push_q4_i32(mut b, su.stock_min[k]) }
         for k in 0..3u64 { push_q4_i32(mut b, su.stock_max[k]) }
         push_q4_i32(mut b, su.hex_flat_r)
+        b.push_u32_le(su.carry_from_setup.to_u32())
+        push_str_len(mut b, su.carry_flip)
         b.push_u32_le(su.provenance.len().to_u32())
         for pe in su.provenance {
             b.push_u32_le(pe.id)
@@ -318,17 +327,18 @@ pub fn encode_live_session_bytes(sess: ExactLiveSessionData) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
-/// Deserializes an `ExactLiveSessionData` produced by `encode_live_session_bytes` (`ELS3` with
-/// backward-compatible `ELS2` and `ELS1` reads).
+/// Deserializes an `ExactLiveSessionData` produced by `encode_live_session_bytes` (`ELS4` with
+/// backward-compatible `ELS3`, `ELS2`, and `ELS1` reads).
 pub fn decode_live_session_bytes(raw: [u8]) -> Option<ExactLiveSessionData> {
     let r = BinReader { buf: raw }
     let .Some(m0) = r.read_u8() else { return .None }
     let .Some(m1) = r.read_u8() else { return .None }
     let .Some(m2) = r.read_u8() else { return .None }
     let .Some(m3) = r.read_u8() else { return .None }
-    if m0 != 'E' || m1 != 'L' || m2 != 'S' || (m3 != '1' && m3 != '2' && m3 != '3') { return .None }
-    let is_v2 = m3 == '2' || m3 == '3'
-    let is_v3 = m3 == '3'
+    if m0 != 'E' || m1 != 'L' || m2 != 'S' || (m3 != '1' && m3 != '2' && m3 != '3' && m3 != '4') { return .None }
+    let is_v2 = m3 == '2' || m3 == '3' || m3 == '4'
+    let is_v3 = m3 == '3' || m3 == '4'
+    let is_v4 = m3 == '4'
     let .Some(flavor) = r.read_str() else { return .None }
     let .Some(ns32) = r.read_u32_le() else { return .None }
     let ns = ns32.to_u64()
@@ -347,6 +357,14 @@ pub fn decode_live_session_bytes(raw: [u8]) -> Option<ExactLiveSessionData> {
             smax[k] = v
         }
         let .Some(hex_flat_r) = r.read_q4_f64() else { return .None }
+        let carry_from_setup: u64 = if is_v4 {
+            let .Some(cf) = r.read_u32_le() else { return .None }
+            cf.to_u64()
+        } else { 0 }
+        let carry_flip: str = if is_v4 {
+            let .Some(fl) = r.read_str() else { return .None }
+            fl
+        } else { "" }
         let provenance: Vec<ProvenanceEntry> = []
         if is_v2 {
             let .Some(npv32) = r.read_u32_le() else { return .None }
@@ -442,6 +460,8 @@ pub fn decode_live_session_bytes(raw: [u8]) -> Option<ExactLiveSessionData> {
             stock_min: smin,
             stock_max: smax,
             hex_flat_r,
+            carry_from_setup,
+            carry_flip,
             events,
             provenance,
         })
@@ -480,18 +500,87 @@ priv fn eval_drill_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_cor
 }
 
 priv fn eval_contour_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Option<Vec<(f64, f64)>> {
-    let cname = match map_str_lc(op.fields, "boundary") {
-        .Some(n) => n,
-        .None => match map_str_lc(op.fields, "contour") {
-            .Some(n) => n,
-            .None => return .None,
-        },
+    let list = eval_contour_list_lc(prog, op)
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
+    let names: Vec<str> = []
+    for key in ["boundary", "contour", "contours"] {
+        if op.fields.get_view(key) is .Some(v) {
+            match v {
+                .Str(s) | .Ident(s) => {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(s) {
+                            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !names.is_empty() { break }
     }
-    let .Some(cont) = prog.contours.get_view(cname) else { return .None }
-    let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { return .None }
-    let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
-    for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
-    .Some(pts)
+    let out: Vec<Vec<(f64, f64)>> = []
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                if pts.len() >= 3 { out.push(move pts) }
+            }
+        }
+    }
+    out
+}
+
+priv fn eval_xy_field_lc(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<(f64, f64)> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    match v {
+        .Tuple(items) => if items.len() >= 2 {
+            .Some((items[0].as_f64() ?? 0.0, items[1].as_f64() ?? 0.0))
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn eval_tslot_endpoints_lc(op: clearnc_core.ir.ExpandedOp) -> Option<(f64, f64, f64, f64)> {
+    if eval_xy_field_lc(op.fields, "from") is .Some(fxy) && eval_xy_field_lc(op.fields, "to") is .Some(txy) {
+        let a = op.transform.apply_xy(fxy.0, fxy.1)
+        let b = op.transform.apply_xy(txy.0, txy.1)
+        return .Some((a.0, a.1, b.0, b.1))
+    }
+    if eval_xy_field_lc(op.fields, "center") is .Some(cxy) {
+        let len = (map_f64_lc(op.fields, "length") ?? 0.0).abs()
+        if len > 0.1 {
+            let ang = (map_f64_lc(op.fields, "angle") ?? 0.0) * std.f64.PI / 180.0
+            let dx = len * 0.5 * ang.cos()
+            let dy = len * 0.5 * ang.sin()
+            let a = op.transform.apply_xy(cxy.0 - dx, cxy.1 - dy)
+            let b = op.transform.apply_xy(cxy.0 + dx, cxy.1 + dy)
+            return .Some((a.0, a.1, b.0, b.1))
+        }
+    }
+    .None
+}
+
+priv fn make_slot_rect_lc(x0: f64, y0: f64, x1: f64, y1: f64, width: f64) -> Vec<(f64, f64)> {
+    let hw = (width * 0.5).max(0.1)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    let (tx, ty): (f64, f64) = if len > 1e-6 { (dx / len, dy / len) } else { (1.0, 0.0) }
+    let nx = -ty
+    let ny = tx
+    [
+        (x0 - nx * hw, y0 - ny * hw),
+        (x1 - nx * hw, y1 - ny * hw),
+        (x1 + nx * hw, y1 + ny * hw),
+        (x0 + nx * hw, y0 + ny * hw),
+    ]
 }
 
 priv fn op_tool_corner_rad_lc(prog: clearnc_core.ir.ExpandedProgram, tool_name: str) -> f64 {
@@ -510,7 +599,7 @@ priv fn op_tool_corner_rad_lc(prog: clearnc_core.ir.ExpandedProgram, tool_name: 
 
 priv fn is_live_mill_op_lc(op: clearnc_core.ir.ExpandedOp) -> bool {
     let k = op.kind
-    if k == "helical_channel" || k == "pocket" || k == "rest_pocket" || k == "slot" || k == "profile_inside" || k == "profile_outside" || k == "face_mill" || k == "revolved_boss" {
+    if k == "helical_channel" || k == "pocket" || k == "rest_pocket" || k == "slot" || k == "profile_inside" || k == "profile_outside" || k == "face_mill" || k == "revolved_boss" || k == "edge_break" || k == "chamfer" || k == "t_slot" || k == "engrave" || k == "surface_finish" || k == "swarf" {
         return true
     }
     if (k == "drill" || k == "hole") && op.work_plane.is_some() {
@@ -1113,7 +1202,7 @@ pub fn build_exact_live_session_data(
                 } else if op.kind == "helical_channel" {
                     let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                     let tool_dia = match prog.tools.get_view(op_tn) {
-                        .Some(td) => (map_f64_lc(td.fields, "dia") ?? 8.0).max(0.5),
+                        .Some(td) => (map_f64_lc(td.fields, "dia") ?? 8.0).max(0.2),
                         .None => 8.0,
                     }
                     let side_s = map_str_lc(op.fields, "side") ?? "od"
@@ -1316,13 +1405,289 @@ pub fn build_exact_live_session_data(
                             })
                         }
                     }
+                } else if op.kind == "edge_break" || op.kind == "chamfer" {
+                    let clist = eval_contour_list_lc(prog, op)
+                    if !clist.is_empty() {
+                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let z_face = (map_f64_lc(op.fields, "z_face") ?? (map_f64_lc(op.fields, "z_top") ?? 0.0)) + op.transform.dz
+                        let sz = (map_f64_lc(op.fields, "size") ?? 0.5).abs()
+                        let side_str = map_str_lc(op.fields, "side") ?? "outside"
+                        let ttype_eb = match prog.tools.get_view(op_tn) {
+                            .Some(td) => map_str_lc(td.fields, "type") ?? "",
+                            .None => "",
+                        }
+                        let is_fillet = (map_str_lc(op.fields, "kind") ?? "") == "fillet"
+                            || ttype_eb == "corner_round" || ttype_eb == "corner_rounding_mill"
+                        let side_flag: u8 = if is_fillet {
+                            if side_str == "inside" { 3u8 } else { 2u8 }
+                        } else {
+                            if side_str == "inside" { 1u8 } else { 0u8 }
+                        }
+                        if sz >= 0.02 {
+                            for pts2d in clist {
+                                step_evs.push(ExactLiveEvent {
+                                    kind: EV_CHAMFER,
+                                    tag: 1u8,
+                                    op_id,
+                                    p0: orig,
+                                    p1: w,
+                                    p2: u,
+                                    p3: v,
+                                    pts2d: pts2d.clone(),
+                                    meridian_od: [(z_face, sz, side_flag)],
+                                })
+                            }
+                        }
+                    }
+                } else if op.kind == "t_slot" {
+                    if eval_tslot_endpoints_lc(op) is .Some((x0, y0, x1, y1)) {
+                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? -10.0) + op.transform.dz
+                        let slot_w = (map_f64_lc(op.fields, "slot_width") ?? 12.0).max(0.5)
+                        let neck_w = (map_f64_lc(op.fields, "neck_width") ?? (slot_w * 0.55)).max(0.2)
+                        let ttype_ts = match prog.tools.get_view(op_tn) {
+                            .Some(td) => map_str_lc(td.fields, "type") ?? "",
+                            .None => "",
+                        }
+                        let is_dovetail = map_f64_lc(op.fields, "dovetail_angle").is_some() || ttype_ts == "dovetail_mill"
+                        let is_lollipop = ttype_ts == "lollipop_mill"
+                        let c_thick = match prog.tools.get_view(op_tn) {
+                            .Some(td) => map_f64_lc(td.fields, "cutter_thickness") ?? if is_lollipop {
+                                map_f64_lc(td.fields, "dia") ?? ((z_top - z_bot).abs() * 0.45).max(1.0)
+                            } else {
+                                ((z_top - z_bot).abs() * 0.45).max(1.0)
+                            },
+                            .None => ((z_top - z_bot).abs() * 0.45).max(1.0),
+                        }
+                        let z_mid = (z_bot + c_thick.abs()).min(z_top)
+                        if is_dovetail {
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_DOVETAIL,
+                                tag: 1u8,
+                                op_id,
+                                p0: orig,
+                                p1: w,
+                                p2: u,
+                                p3: v,
+                                pts2d: [(x0, y0), (x1, y1)],
+                                meridian_od: [(z_mid, z_bot, 0u8), (neck_w * 0.5, slot_w * 0.5, 0u8)],
+                            })
+                        } else {
+                            let wide_rect = make_slot_rect_lc(x0, y0, x1, y1, slot_w)
+                            let loll_r: f64 = if is_lollipop {
+                                match prog.tools.get_view(op_tn) {
+                                    .Some(td) => (map_f64_lc(td.fields, "dia") ?? 4.0) * 0.5,
+                                    .None => 0.0,
+                                }
+                            } else { 0.0 }
+                            let ts_meta: Vec<(f64, f64, u8)> = if loll_r >= 0.15 {
+                                [(z_mid, z_bot, 1u8), (loll_r, 0.0, 0u8)]
+                            } else {
+                                [(z_mid, z_bot, 1u8)]
+                            }
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_POCKET,
+                                tag: 1u8,
+                                op_id,
+                                p0: orig,
+                                p1: w,
+                                p2: u,
+                                p3: v,
+                                pts2d: wide_rect,
+                                meridian_od: ts_meta,
+                            })
+                        }
+                        if z_top > z_mid + 0.05 {
+                            let neck_rect = make_slot_rect_lc(x0, y0, x1, y1, neck_w)
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_POCKET,
+                                tag: 1u8,
+                                op_id,
+                                p0: orig,
+                                p1: w,
+                                p2: u,
+                                p3: v,
+                                pts2d: neck_rect,
+                                meridian_od: [(z_top, z_mid, 0u8)],
+                            })
+                        }
+                    }
+                } else if op.kind == "swarf" {
+                    let top_pts: Vec<[f64; 3]> = []
+                    let bot_pts: Vec<[f64; 3]> = []
+                    if op.fields.get_view("top_rail") is .Some(.List(tl)) {
+                        for it in tl {
+                            if it is .Tuple(c) && c.len() >= 3 {
+                                top_pts.push([c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0])
+                            }
+                        }
+                    }
+                    if op.fields.get_view("bot_rail") is .Some(.List(bl)) {
+                        for it in bl {
+                            if it is .Tuple(c) && c.len() >= 3 {
+                                bot_pts.push([c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0])
+                            }
+                        }
+                    }
+                    let n_st = if top_pts.len() < bot_pts.len() { top_pts.len() } else { bot_pts.len() }
+                    if n_st >= 2 {
+                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let tr = match prog.tools.get_view(op_tn) {
+                            .Some(td) => ((map_f64_lc(td.fields, "dia") ?? 6.0) * 0.5).max(0.2),
+                            .None => 3.0,
+                        }
+                        for i in 0..(n_st - 1) {
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_SWARF,
+                                tag: 1u8,
+                                op_id,
+                                p0: top_pts[i],
+                                p1: bot_pts[i],
+                                p2: top_pts[i + 1],
+                                p3: bot_pts[i + 1],
+                                meridian_od: [(tr, 0.0, 0u8)],
+                            })
+                        }
+                    }
+                } else if op.kind == "surface_finish" {
+                    let patch_xy: Vec<(f64, f64)> = []
+                    let patch_z: Vec<(f64, f64, u8)> = []
+                    let p_nr: u64 = 0
+                    let p_nc: u64 = 0
+                    if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) && rows_v.len() >= 2 {
+                        for rv in rows_v {
+                            if rv is .List(cols_v) && cols_v.len() >= 2 {
+                                let row_c: u64 = 0
+                                for cv in cols_v {
+                                    if cv is .Tuple(pt) && pt.len() >= 3 {
+                                        patch_xy.push((pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0))
+                                        patch_z.push((pt[2].as_f64() ?? 0.0, 0.0, 0u8))
+                                        row_c += 1
+                                    }
+                                }
+                                if p_nc == 0 || row_c < p_nc { p_nc = row_c }
+                                if row_c >= 2 { p_nr += 1 }
+                            }
+                        }
+                    }
+                    if p_nr >= 2 && p_nc >= 2 && patch_xy.len() >= p_nr * p_nc {
+                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        step_evs.push(ExactLiveEvent {
+                            kind: EV_PATCH_GRID,
+                            tag: 1u8,
+                            op_id,
+                            p0: [p_nr.to_f64(), p_nc.to_f64(), z_top],
+                            pts2d: patch_xy,
+                            meridian_od: patch_z,
+                        })
+                    } else {
+                    let clist = eval_contour_list_lc(prog, op)
+                    if !clist.is_empty() {
+                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? (z_top - 4.0)) + op.transform.dz
+                        let fillet_rad = op_tool_corner_rad_lc(prog, op_tn)
+                        let sf_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
+                            [(z_top, z_bot, 0u8), (fillet_rad, 0.0, 0u8)]
+                        } else {
+                            [(z_top, z_bot, 0u8)]
+                        }
+                        for pts2d in clist {
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_POCKET,
+                                tag: 1u8,
+                                op_id,
+                                p0: orig,
+                                p1: w,
+                                p2: u,
+                                p3: v,
+                                pts2d: pts2d.clone(),
+                                meridian_od: sf_meta.clone(),
+                            })
+                        }
+                    }
+                    }
+                } else if op.kind == "engrave" {
+                    let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                    let (orig, u, v, w) = op_wp_basis_lc(op)
+                    let z_face = (map_f64_lc(op.fields, "z_face") ?? 0.0) + op.transform.dz
+                    let depth = (map_f64_lc(op.fields, "depth") ?? 0.25).abs().max(0.05)
+                    let clist = eval_contour_list_lc(prog, op)
+                    if !clist.is_empty() {
+                        if map_f64_lc(op.fields, "wrap_dia") is .Some(wrap_dia) && wrap_dia > 0.5 {
+                            let r_ref = wrap_dia * 0.5
+                            let c_deg = match op.work_plane {
+                                .Some(wp) => wp.rotate_c_deg,
+                                .None => 0.0,
+                            }
+                            let orig_r = (orig[0] * orig[0] + orig[1] * orig[1]).sqrt()
+                            let r_base = if orig_r > 0.5 { orig_r } else { r_ref }
+                            let r_floor = (r_base - depth).max(0.1)
+                            let r_start = r_base
+                            let r_top = r_start + 0.5
+                            for pts2d in clist {
+                                step_evs.push(ExactLiveEvent {
+                                    kind: EV_WRAPPED_POCKET,
+                                    tag: 1u8,
+                                    op_id,
+                                    p0: [orig[2], c_deg * std.f64.PI / 180.0, r_ref],
+                                    p1: [r_floor, r_top, r_start],
+                                    p2: [0.0, 0.0, 0.0],
+                                    pts2d: pts2d.clone(),
+                                })
+                            }
+                        } else {
+                            for pts2d in clist {
+                                step_evs.push(ExactLiveEvent {
+                                    kind: EV_POCKET,
+                                    tag: 1u8,
+                                    op_id,
+                                    p0: orig,
+                                    p1: w,
+                                    p2: u,
+                                    p3: v,
+                                    pts2d: pts2d.clone(),
+                                    meridian_od: [(z_face, z_face - depth, 0u8)],
+                                })
+                            }
+                        }
+                    } else if clearnc_core.engrave_tslot.engrave_strokes_world(op, prog) is .Some((_, layout)) {
+                        let sw = match prog.tools.get_view(op_tn) {
+                            .Some(td) => clearnc_core.engrave_tslot.engrave_effective_dia_mm(op, td.fields).max(0.15),
+                            .None => 0.5,
+                        }
+                        for stroke in layout.strokes {
+                            if stroke.points.len() < 2 { continue }
+                            for si_s in 0..(stroke.points.len() - 1) {
+                                let a = stroke.points[si_s]
+                                let b = stroke.points[si_s + 1]
+                                let rect = make_slot_rect_lc(a.0, a.1, b.0, b.1, sw)
+                                step_evs.push(ExactLiveEvent {
+                                    kind: EV_POCKET,
+                                    tag: 1u8,
+                                    op_id,
+                                    p0: orig,
+                                    p1: w,
+                                    p2: u,
+                                    p3: v,
+                                    pts2d: rect,
+                                    meridian_od: [(z_face, z_face - depth, 0u8)],
+                                })
+                            }
+                        }
+                    }
                 } else if op.kind == "drill" || op.kind == "hole" {
                     let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                     let dia = match prog.tools.get_view(op_tn) {
                         .Some(td) => map_f64_lc(td.fields, "dia") ?? 6.0,
                         .None => map_f64_lc(op.fields, "dia") ?? 6.0,
                     }
-                    let rad = (dia * 0.5).max(0.5)
+                    let rad = (dia * 0.5).max(0.1)
                     let depth = (map_f64_lc(op.fields, "depth") ?? 10.0).abs().max(0.5)
                     let segs: f64 = clearnc_core.cad_csg3d.adaptive_hole_segs(rad).to_f64()
                     if on_sub_spindle && op.work_plane.is_none() {
@@ -1408,12 +1773,19 @@ pub fn build_exact_live_session_data(
         }
 
         populate_prov_seg_ranges_lc(mut prov, events.view_of())
+        let (carry_from_setup, carry_flip) = if sim.flavor == "mill_3axis" || sim.flavor == "mill_5axis" {
+            resolve_setup_carry(prog.setups.view_of(), si)
+        } else {
+            (0u64, "")
+        }
         setups.push(ExactLiveSetup {
             setup_index: su.setup_index,
             stock_form,
             stock_min: smin,
             stock_max: smax,
             hex_flat_r,
+            carry_from_setup,
+            carry_flip,
             events,
             provenance: prov,
         })
@@ -1896,6 +2268,86 @@ priv fn apply_event_at_progress(
         let cutter = clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, live_d, segs, ev.tag).with_op_id(ev.op_id)
         return cur.subtract_fast(cutter)
     }
+    if ev.kind == EV_CHAMFER {
+        if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return cur.clone() }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let z_face = ev.meridian_od[0].0
+        let sz = ev.meridian_od[0].1
+        let flag = ev.meridian_od[0].2
+        if flag == 2u8 || flag == 3u8 {
+            let side_str: str = if flag == 3u8 { "inside" } else { "outside" }
+            return clearnc_core.cad_csg3d.subtract_fillet_edge_break(
+                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), 6u64, orig, u, v, w, ev.tag, ev.op_id,
+            )
+        }
+        let side_str: str = if flag == 1u8 { "inside" } else { "outside" }
+        return clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
+            cur,
+            ev.pts2d.view_of(),
+            side_str,
+            z_face,
+            sz * t.clamp(0.0, 1.0),
+            orig,
+            u,
+            v,
+            w,
+            ev.tag,
+            ev.op_id,
+        )
+    }
+    if ev.kind == EV_SWARF {
+        if ev.meridian_od.is_empty() { return cur.clone() }
+        let top0 = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let bot0 = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let top1 = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let bot1 = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let tr = ev.meridian_od[0].0
+        let cutter = clearnc_core.cad_csg3d.build_swarf_segment_cutter_solid(
+            top0, bot0, top1, bot1, tr, ev.tag,
+        ).with_op_id(ev.op_id)
+        return cur.subtract_fast(cutter)
+    }
+    if ev.kind == EV_PATCH_GRID {
+        let nr = ev.p0[0].round().to_u64()
+        let nc = ev.p0[1].round().to_u64()
+        let z_top = ev.p0[2]
+        if nr < 2 || nc < 2 || ev.pts2d.len() < nr * nc || ev.meridian_od.len() < nr * nc {
+            return cur.clone()
+        }
+        let rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
+        for i in 0..nr {
+            let row: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(nc)
+            for j in 0..nc {
+                let idx = i * nc + j
+                row.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[idx].0, ev.pts2d[idx].1, ev.meridian_od[idx].0))
+            }
+            rows.push(move row)
+        }
+        let cutter = clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
+            rows.view_of(), z_top + 1.0, ev.tag,
+        ).with_op_id(ev.op_id)
+        return cur.subtract_fast(cutter)
+    }
+    if ev.kind == EV_DOVETAIL {
+        if ev.pts2d.len() < 2 || ev.meridian_od.len() < 2 { return cur.clone() }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let z_mid = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let top_hw = ev.meridian_od[1].0
+        let bot_hw = ev.meridian_od[1].1
+        let live_bot = z_mid + (z_bot - z_mid) * t.clamp(0.0, 1.0)
+        let cutter = clearnc_core.cad_csg3d.build_dovetail_ribbon_in_work_plane(
+            ev.pts2d[0].0, ev.pts2d[0].1, ev.pts2d[1].0, ev.pts2d[1].1,
+            top_hw, bot_hw, orig, u, v, w, z_mid, live_bot, ev.tag,
+        ).with_op_id(ev.op_id)
+        return cur.subtract_fast(cutter)
+    }
     if ev.kind == EV_POCKET {
         if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return cur.clone() }
         let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
@@ -1904,6 +2356,7 @@ priv fn apply_event_at_progress(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
         if fillet_rad >= 0.15 {
@@ -1914,7 +2367,7 @@ priv fn apply_event_at_progress(
                 u,
                 v,
                 w,
-                z_top + 1.5,
+                z_top + z_pad,
                 live_bot,
                 fillet_rad,
                 ev.tag,
@@ -1927,7 +2380,7 @@ priv fn apply_event_at_progress(
             u,
             v,
             w,
-            z_top + 1.5,
+            z_top + z_pad,
             live_bot,
             ev.tag,
         ).with_op_id(ev.op_id)
@@ -2956,79 +3409,41 @@ pub fn eval_live_frame_cnce(
         }
     }
 
+    let has_carry = su.carry_from_setup >= 1 && su.carry_from_setup <= si
+    let (live_prov, cur_op_map): (Vec<ProvenanceEntry>, Vec<u32>) = if has_carry {
+        let (_, mp, cm) = eval_setup_initial_with_carry(sess, si, 0u64)
+        (mp, cm)
+    } else {
+        (su.provenance.clone(), [])
+    }
+
     // Reuse checkpoint when advancing monotonically within the same setup!
     let (start_ev, base_solid) = if ckpt_setup == si && ckpt_done <= done_count && !ckpt_solid_bytes.is_empty() {
         match decode_csg_solid_bytes(ckpt_solid_bytes) {
             .Some(s) => (ckpt_done, s),
-            .None => (0u64, make_initial_solid(su)),
+            .None => if has_carry {
+                let (cs, _, _) = eval_setup_initial_with_carry(sess, si, 0u64)
+                (0u64, cs)
+            } else {
+                (0u64, make_initial_solid(su))
+            },
         }
+    } else if has_carry {
+        let (cs, _, _) = eval_setup_initial_with_carry(sess, si, 0u64)
+        (0u64, cs)
     } else {
         (0u64, make_initial_solid(su))
     }
 
-    // Skip superseded `EV_TURN_REPLACE` / `EV_GROOVE` events on cold jumps or wide scrubs:
-    // both replace the full revolved solid, so only the last one in `[start_ev, done_count)` matters!
-    let loop_start = start_ev
-    let scan = done_count
-    while scan > start_ev {
-        scan -= 1
-        let k = su.events[scan].kind
-        if k == EV_TURN_REPLACE || k == EV_GROOVE {
-            loop_start = scan
-            break
-        }
-    }
-
-    // Skip superseded shallower `EV_FLUTE` passes when a deeper pass of the same flute
-    // (`flute_group_id > 0` in `p2[2]`) is also completed in `[loop_start, done_count)`.
-    let last_flute_idx: Map<u64, u64> = Map.new()
-    for ei in loop_start..done_count {
-        let ev = su.events[ei]
-        if ev.kind == EV_FLUTE {
-            let gid = ev.p2[2].round().to_i64()
-            if gid > 0 { last_flute_idx.insert(gid.to_u64(), ei) }
-        }
-    }
-
-    let solid = base_solid
-    let ei = loop_start
-    while ei < done_count {
-        let ev = su.events[ei]
-        if ev.kind == EV_FLUTE {
-            let gid = ev.p2[2].round().to_i64()
-            if gid > 0 {
-                if last_flute_idx.lookup(gid.to_u64()) is .Some(last_ei) {
-                    if ei < last_ei { ei += 1; continue }
-                }
-            }
-            // Batch consecutive compatible completed flutes into 1 boolean op per Z-layer!
-            let fbatch: Vec<ExactLiveEvent> = [ev.clone()]
-            let ej = ei + 1
-            while ej < done_count {
-                let evj = su.events[ej]
-                if evj.kind != EV_FLUTE { break }
-                let gj = evj.p2[2].round().to_i64()
-                if gj > 0 {
-                    if last_flute_idx.lookup(gj.to_u64()) is .Some(lj) {
-                        if ej < lj { ej += 1; continue }
-                    }
-                }
-                if !flutes_batch_compatible_lc(ev, evj) { break }
-                fbatch.push(evj.clone())
-                ej += 1
-            }
-            solid = apply_flute_batch_lc(solid, fbatch.view_of())
-            ei = ej
-            continue
-        }
-        let (prev_od, prev_od_ops): (Vec<(f64, f64, u8)>, Vec<u32>) = if ev.kind == EV_TURN_REPLACE || ev.kind == EV_GROOVE {
-            prev_completed_od_with_ops_before(su.events.view_of(), ei, su.provenance.view_of())
-        } else {
-            ([], [])
-        }
-        solid = apply_event_at_progress(solid, ev, 1.0, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), su.provenance.view_of())
-        ei += 1
-    }
+    let solid = eval_setup_events_with_prov(
+        sess,
+        si,
+        base_solid,
+        start_ev,
+        done_count,
+        cur_op_map.view_of(),
+        live_prov.view_of(),
+    )
 
     // Persist checkpoint bytes ONLY if `done_count` actually changed (zero re-encode during partial cut!).
     let next_ckpt_bytes: Vec<u8> = if ckpt_setup == si && ckpt_done == done_count && !ckpt_solid_bytes.is_empty() {
@@ -3042,40 +3457,181 @@ pub fn eval_live_frame_cnce(
     // Apply active in-progress event(s) cleanly without polluting the completed checkpoint!
     let live_solid = solid
     for ei in done_count..ne {
-        let ev = su.events[ei]
-        if pos < ev.start_seg.to_f64() { break }
-        let span = (ev.end_seg.to_f64() - ev.start_seg.to_f64() + 1.0).max(1.0)
-        let t = ((pos - ev.start_seg.to_f64()) / span).clamp(0.0, 1.0)
+        let ev_raw = su.events[ei]
+        if pos < ev_raw.start_seg.to_f64() { break }
+        let span = (ev_raw.end_seg.to_f64() - ev_raw.start_seg.to_f64() + 1.0).max(1.0)
+        let t = ((pos - ev_raw.start_seg.to_f64()) / span).clamp(0.0, 1.0)
         if t > 0.001 {
+            let ev = ev_raw.clone()
+            let oid = ev.op_id.to_u64()
+            if oid > 0 && oid < cur_op_map.len() { ev.op_id = cur_op_map[oid] }
             let (prev_od, prev_od_ops): (Vec<(f64, f64, u8)>, Vec<u32>) = if ev.kind == EV_TURN_REPLACE || ev.kind == EV_GROOVE {
-                prev_completed_od_with_ops_before(su.events.view_of(), ei, su.provenance.view_of())
+                prev_completed_od_with_ops_before(su.events.view_of(), ei, live_prov.view_of())
             } else {
                 ([], [])
             }
-            live_solid = apply_event_at_progress(live_solid, ev, t, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), su.provenance.view_of())
+            live_solid = apply_event_at_progress(live_solid, ev, t, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), live_prov.view_of())
         }
     }
 
     // Physical invariant: NO METAL IN AIR — drop any detached trepanned floating slugs before render.
     let (clean_live, _) = clearnc_core.cad_csg3d.prune_detached_islands(live_solid, .None)
     let is_lathe = sess.flavor == "lathe"
-    let frame = encode_csg_to_cnce_with_provenance(clean_live, seg_idx.to_u32(), is_lathe, 30.0, su.provenance.view_of())
+    let frame = encode_csg_to_cnce_with_provenance(clean_live, seg_idx.to_u32(), is_lathe, 30.0, live_prov.view_of())
     (frame, si, done_count, next_ckpt_bytes)
 }
 
-/// Evaluates the exact final `CsgSolid` AND its setup provenance table for the last setup of
-/// `(prog, sim)` (single source of truth for live `Exact 3D` and `--emit-step` AP214 export).
-pub fn eval_final_csg_solid_with_provenance(
-    prog: clearnc_core.ir.ExpandedProgram,
-    sim: clearnc_core.simulate.SimulationResult,
-) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
-    let sess = build_exact_live_session_data(prog, sim)
-    if sess.setups.is_empty() { return .None }
-    let su = sess.setups[sess.setups.len() - 1]
-    let done_count = su.events.len()
-    let loop_start: u64 = 0
+/// Resolves whether setup index `si` (0-based) inherits carried stock from a prior setup
+/// via `workholding { from_setup: N, flip: "..." }` (supports all 10 canonical ClearNC flip
+/// modes plus legacy aliases). Returns `(0, "")` when setup `si` starts from fresh raw stock.
+pub fn resolve_setup_carry(
+    setups: [clearnc_core.ir.ExpandedSetup],
+    si: u64,
+) -> (u64, str) {
+    if si == 0 || si >= setups.len() { return (0u64, "") }
+    let exp_su = setups[si]
+    if map_str_lc(exp_su.workholding, "workpiece") is .Some(wp) {
+        if std.text.ascii_lower_str(wp.trim()) == "stock" {
+            return (0u64, "")
+        }
+    }
+    let raw_flip_opt: Option<str> = match exp_su.workholding.get_view("flip") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => clearnc_core.datum_frame.normalize_flip_mode(s),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let raw_from_opt: Option<u64> = match exp_su.workholding.get_view("from_setup") {
+        .Some(v) => match v.as_qty() {
+            .Some(q) => {
+                let k = q.value.round().to_i64()
+                if k >= 1 && k.to_u64() <= si { .Some(k.to_u64()) } else { .None }
+            }
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if raw_from_opt is .Some(fs) {
+        let flip_mode = match raw_flip_opt {
+            .Some(fl) => fl,
+            .None => {
+                let prev_axis = setups[fs - 1].orientation
+                let prev_rot = clearnc_core.datum_frame.default_rotation_for_axis(prev_axis)
+                clearnc_core.datum_frame.find_flip_between(prev_rot, exp_su.orientation)
+            }
+        }
+        return (fs, flip_mode)
+    }
+    if raw_flip_opt is .Some(fl) {
+        return (si, fl)
+    }
+    (0u64, "")
+}
+
+/// Transforms a carried `CsgSolid` from prior setup `[prev_min, prev_max]` into the current
+/// setup `[cur_min, cur_max]` local frame using the exact right-handed inverse (`R^T`) of
+/// `datum_frame.flip_rotation_matrix(raw_flip)`, rotating around the stock bounding-box center.
+pub fn flip_carry_solid(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    prev_min: [f64; 3],
+    prev_max: [f64; 3],
+    cur_min: [f64; 3],
+    cur_max: [f64; 3],
+    raw_flip: str,
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    if solid.polys.is_empty() { return solid.clone() }
+    let r = clearnc_core.datum_frame.flip_rotation_matrix(raw_flip)
+    // `r` maps new-setup local `s` -> prior-setup local `p = r * s`.
+    // Therefore `s = r^T * (p - p_ctr) + s_ctr`, whose columns are the rows of `r`.
+    let u = clearnc_core.cad_csg3d.Vec3.new(r[0][0].to_f64(), r[0][1].to_f64(), r[0][2].to_f64())
+    let v = clearnc_core.cad_csg3d.Vec3.new(r[1][0].to_f64(), r[1][1].to_f64(), r[1][2].to_f64())
+    let w = clearnc_core.cad_csg3d.Vec3.new(r[2][0].to_f64(), r[2][1].to_f64(), r[2][2].to_f64())
+    let p_ctr = clearnc_core.cad_csg3d.Vec3.new(
+        (prev_min[0] + prev_max[0]) * 0.5,
+        (prev_min[1] + prev_max[1]) * 0.5,
+        (prev_min[2] + prev_max[2]) * 0.5,
+    )
+    let s_ctr = clearnc_core.cad_csg3d.Vec3.new(
+        (cur_min[0] + cur_max[0]) * 0.5,
+        (cur_min[1] + cur_max[1]) * 0.5,
+        (cur_min[2] + cur_max[2]) * 0.5,
+    )
+    let rp = u.scale(p_ctr.x).add(v.scale(p_ctr.y)).add(w.scale(p_ctr.z))
+    let origin = s_ctr.sub(rp)
+    clearnc_core.cad_csg3d.transform_csg_solid(solid, origin, u, v, w)
+}
+
+priv fn remap_solid_op_ids(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    id_map: [u32],
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    if solid.polys.is_empty() || id_map.is_empty() { return solid.clone() }
+    let polys: Vec<clearnc_core.cad_csg3d.CsgPoly> = Vec.with_capacity(solid.polys.len())
+    for p in solid.polys {
+        let np = p.clone()
+        let oid = np.op_id.to_u64()
+        if oid > 0 && oid < id_map.len() {
+            np.op_id = id_map[oid]
+        }
+        polys.push(move np)
+    }
+    clearnc_core.cad_csg3d.CsgSolid { polys }
+}
+
+priv fn merge_setup_prov_lc(
+    mut out_prov: Vec<ProvenanceEntry>,
+    src_prov: [ProvenanceEntry],
+) -> Vec<u32> {
+    if out_prov.is_empty() {
+        out_prov.push(ProvenanceEntry {
+            id: 0u32,
+            line: 1u32,
+            end_line: 1u32,
+            step: "Stock",
+            kind: "stock",
+            tool: "",
+            label: "Raw Stock",
+        })
+    }
+    let max_id: u32 = 0u32
+    for pe in src_prov {
+        if pe.id > max_id { max_id = pe.id }
+    }
+    let id_map: Vec<u32> = Vec.with_capacity(max_id.to_u64() + 1)
+    for _ in 0..=(max_id.to_u64()) { id_map.push(0u32) }
+    for pe in src_prov {
+        if pe.id == 0u32 { continue }
+        let new_id = out_prov.len().to_u32()
+        id_map[pe.id.to_u64()] = new_id
+        out_prov.push(ProvenanceEntry {
+            id: new_id,
+            line: pe.line,
+            end_line: pe.end_line,
+            start_seg: pe.start_seg,
+            end_seg: pe.end_seg,
+            step: pe.step.clone(),
+            kind: pe.kind.clone(),
+            tool: pe.tool.clone(),
+            label: pe.label.clone(),
+        })
+    }
+    id_map
+}
+
+priv fn eval_setup_events_with_prov(
+    sess: ExactLiveSessionData,
+    si: u64,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    start_ev: u64,
+    done_count: u64,
+    op_id_map: [u32],
+    prov: [ProvenanceEntry],
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    let su = sess.setups[si]
+    let loop_start = start_ev
     let scan = done_count
-    while scan > 0 {
+    while scan > start_ev {
         scan -= 1
         let k = su.events[scan].kind
         if k == EV_TURN_REPLACE || k == EV_GROOVE {
@@ -3083,7 +3639,6 @@ pub fn eval_final_csg_solid_with_provenance(
             break
         }
     }
-    // Skip superseded shallower `EV_FLUTE` passes sharing the same `flute_group_id`.
     let last_flute_idx: Map<u64, u64> = Map.new()
     for ei in loop_start..done_count {
         let ev = su.events[ei]
@@ -3092,47 +3647,119 @@ pub fn eval_final_csg_solid_with_provenance(
             if gid > 0 { last_flute_idx.insert(gid.to_u64(), ei) }
         }
     }
-    let solid = make_initial_solid(su)
+    let solid = base_solid.clone()
     let ei = loop_start
     while ei < done_count {
-        let ev = su.events[ei]
-        if ev.kind == EV_FLUTE {
-            let gid = ev.p2[2].round().to_i64()
+        let ev_raw = su.events[ei]
+        if ev_raw.kind == EV_FLUTE {
+            let gid = ev_raw.p2[2].round().to_i64()
             if gid > 0 {
                 if last_flute_idx.lookup(gid.to_u64()) is .Some(last_ei) {
                     if ei < last_ei { ei += 1; continue }
                 }
             }
-            let fbatch: Vec<ExactLiveEvent> = [ev.clone()]
+            let fbatch: Vec<ExactLiveEvent> = []
+            let ev0 = ev_raw.clone()
+            let oid0 = ev0.op_id.to_u64()
+            if oid0 > 0 && oid0 < op_id_map.len() { ev0.op_id = op_id_map[oid0] }
+            fbatch.push(move ev0)
             let ej = ei + 1
             while ej < done_count {
-                let evj = su.events[ej]
-                if evj.kind != EV_FLUTE { break }
-                let gj = evj.p2[2].round().to_i64()
+                let evj_raw = su.events[ej]
+                if evj_raw.kind != EV_FLUTE { break }
+                let gj = evj_raw.p2[2].round().to_i64()
                 if gj > 0 {
                     if last_flute_idx.lookup(gj.to_u64()) is .Some(lj) {
                         if ej < lj { ej += 1; continue }
                     }
                 }
-                if !flutes_batch_compatible_lc(ev, evj) { break }
-                fbatch.push(evj.clone())
+                if !flutes_batch_compatible_lc(ev_raw, evj_raw) { break }
+                let evj = evj_raw.clone()
+                let oidj = evj.op_id.to_u64()
+                if oidj > 0 && oidj < op_id_map.len() { evj.op_id = op_id_map[oidj] }
+                fbatch.push(move evj)
                 ej += 1
             }
             solid = apply_flute_batch_lc(solid, fbatch.view_of())
             ei = ej
             continue
         }
+        let ev = ev_raw.clone()
+        let oid = ev.op_id.to_u64()
+        if oid > 0 && oid < op_id_map.len() { ev.op_id = op_id_map[oid] }
         let (prev_od, prev_od_ops): (Vec<(f64, f64, u8)>, Vec<u32>) = if ev.kind == EV_TURN_REPLACE || ev.kind == EV_GROOVE {
-            prev_completed_od_with_ops_before(su.events.view_of(), ei, su.provenance.view_of())
+            prev_completed_od_with_ops_before(su.events.view_of(), ei, prov)
         } else {
             ([], [])
         }
-        solid = apply_event_at_progress(solid, ev, 1.0, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), su.provenance.view_of())
+        solid = apply_event_at_progress(solid, ev, 1.0, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), prov)
         ei += 1
     }
+    solid.clone()
+}
+
+priv fn eval_setup_initial_with_carry(
+    sess: ExactLiveSessionData,
+    si: u64,
+    depth: u64,
+) -> (clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>, Vec<u32>) {
+    let su = sess.setups[si]
+    if depth < 8 && su.carry_from_setup >= 1 && su.carry_from_setup <= si {
+        let prev_si = su.carry_from_setup - 1
+        let prev_su = sess.setups[prev_si]
+        let (prev_init, prev_prov, prev_cur_map) = eval_setup_initial_with_carry(sess, prev_si, depth + 1)
+        let prev_solid = eval_setup_events_with_prov(
+            sess,
+            prev_si,
+            prev_init,
+            0u64,
+            prev_su.events.len(),
+            prev_cur_map.view_of(),
+            prev_prov.view_of(),
+        )
+        let (prev_clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(prev_solid, .None)
+        let carried_src = if prev_clean.polys.is_empty() { prev_solid } else { prev_clean }
+        let flipped = flip_carry_solid(
+            carried_src,
+            prev_su.stock_min,
+            prev_su.stock_max,
+            su.stock_min,
+            su.stock_max,
+            su.carry_flip,
+        )
+        let merged_prov: Vec<ProvenanceEntry> = []
+        let prev_remap = merge_setup_prov_lc(mut merged_prov, prev_prov.view_of())
+        let remapped_flipped = remap_solid_op_ids(flipped, prev_remap.view_of())
+        let cur_remap = merge_setup_prov_lc(mut merged_prov, su.provenance.view_of())
+        return (remapped_flipped, merged_prov, cur_remap)
+    }
+    (make_initial_solid(su), su.provenance.clone(), [])
+}
+
+/// Evaluates the exact final `CsgSolid` AND its setup provenance table for the last setup of
+/// `(prog, sim)` (single source of truth for live `Exact 3D` and `--emit-step` AP214 export).
+/// Automatically carries and flips stock across multi-setup `from_setup` / `flip` chains!
+pub fn eval_final_csg_solid_with_provenance(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    let sess = build_exact_live_session_data(prog, sim)
+    if sess.setups.is_empty() { return .None }
+    let last_si = sess.setups.len() - 1
+    let su = sess.setups[last_si]
+    let (init_solid, merged_prov, cur_map) = eval_setup_initial_with_carry(sess, last_si, 0u64)
+    let solid = eval_setup_events_with_prov(
+        sess,
+        last_si,
+        init_solid,
+        0u64,
+        su.events.len(),
+        cur_map.view_of(),
+        merged_prov.view_of(),
+    )
     // Physical invariant: NO METAL IN AIR — prune any detached trepanned floating slugs.
     let (clean_solid, _) = clearnc_core.cad_csg3d.prune_detached_islands(solid, .None)
-    if clean_solid.polys.is_empty() { .None } else { .Some((clean_solid, su.provenance.clone())) }
+    if clean_solid.polys.is_empty() { .None } else { .Some((clean_solid, merged_prov)) }
 }
 
 /// Evaluates the exact final `CsgSolid` for the last setup of `(prog, sim)` using the exact same

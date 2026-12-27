@@ -91,7 +91,8 @@ priv fn is_milling_tool_type(tt: str) -> bool {
     match tt {
         "face_mill" | "flat_end_mill" | "ball_end_mill" | "bull_end_mill"
         | "roughing_end_mill" | "chamfer_mill" | "thread_mill"
-        | "engraving_mill" | "t_slot_cutter" => true,
+        | "engraving_mill" | "t_slot_cutter" | "dovetail_mill" | "lollipop_mill"
+        | "corner_round" | "corner_rounding_mill" => true,
         _ => false,
     }
 }

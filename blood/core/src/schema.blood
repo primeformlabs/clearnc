@@ -970,6 +970,8 @@ priv fn schema_op_mill_3axis_edge_break_32() -> OperationSchema {
                 p("contours", "contour_list", false, .None, "[outer, slot_l, slot_r]", "Plural alias for `contour`: list of contours to edge-break in shortest-travel order", []),
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("side", "enum", false, .Some("outside"), "outside", "Which side of the contour edge to break", ["outside", "inside"]),
+                p("kind", "enum", false, .Some("chamfer"), "chamfer", "Edge-break profile: 45-degree chamfer or circular corner-rounding fillet", ["chamfer", "fillet"]),
+                p("segments", "count", false, .Some("6"), "6", "Optional arc facet count (3..12) when kind: fillet", []),
                 p("z_face", "mm", true, .Some("0mm"), "0mm", "Z elevation of the top edge face", []),
                 p("size", "mm", true, .Some("0.8mm"), "0.8mm", "Chamfer width or edge-break size", []),
                 p("floor_z", "mm", false, .Some("-5mm"), "-5mm", "Optional step floor Z below edge for chamfer tip collision verification", []),
@@ -989,9 +991,12 @@ priv fn schema_op_mill_3axis_engrave_33() -> OperationSchema {
         summary: "Single-line CNC vector text engraving (part numbers, serials, revision codes) with minimal pen-lifts",
         params: [
                 p("tool", "tool_ref", true, .Some("engrave_v"), "engrave_v", "Engraver, spot drill, chamfer mill, or ball end mill declared in tools block", []),
-                p("text", "string", true, .Some("\"PART-01 REV A\""), "\"PART-01 REV A\"", "ASCII text string to engrave (A-Z, 0-9, -, ., /, _, :, +, #, (), space)", []),
-                p("at", "xy", true, .Some("(0mm, 0mm)"), "(0mm, 0mm)", "Anchor XY position on the part face", []),
-                p("height", "mm", true, .Some("6mm"), "6mm", "Character cap height in mm", []),
+                p("text", "string", false, .Some("\"PART-01 REV A\""), "\"PART-01 REV A\"", "ASCII text string to engrave (required unless `contour`/`contours` is supplied)", []),
+                p("contour", "contour_ref | contour_list", false, .None, "logo_outline", "Optional CAD glyph/logo contour (or list) for font-agnostic contour-mode engraving", []),
+                p("contours", "contour_list", false, .None, "[glyph_1, glyph_2]", "Plural alias for `contour`: list of CAD glyph/logo contours to engrave", []),
+                p("wrap_dia", "mm", false, .None, "42mm", "Optional cylindrical wrap diameter for rotary/axial-wrapped engraving (e.g. curved shafts)", []),
+                p("at", "xy", false, .Some("(0mm, 0mm)"), "(0mm, 0mm)", "Anchor XY position on the part face (text mode)", []),
+                p("height", "mm", false, .Some("6mm"), "6mm", "Character cap height in mm (text mode)", []),
                 p("depth", "mm", true, .Some("0.25mm"), "0.25mm", "Engraving depth below z_face (typically 0.1-0.5mm)", []),
                 p("z_face", "mm", false, .Some("0mm"), "0mm", "Surface Z elevation to engrave on (default 0mm)", []),
                 p("angle", "deg", false, .Some("0deg"), "0deg", "Optional counter-clockwise rotation angle around anchor point", []),
@@ -1021,6 +1026,7 @@ priv fn schema_op_mill_3axis_t_slot_34() -> OperationSchema {
                 p("z_bottom", "mm", true, .Some("-14mm"), "-14mm", "Bottom floor Z of the wide lower T-slot cavity", []),
                 p("slot_width", "mm", true, .Some("18mm"), "18mm", "Width of the wide lower T-cavity (>= tool.dia)", []),
                 p("neck_width", "mm", true, .Some("11mm"), "11mm", "Width of the pre-milled upper throat (>= tool.neck_dia + 0.2mm)", []),
+                p("dovetail_angle", "deg", false, .None, "60deg", "Optional angled undercut flank angle (15..85 deg) for dovetail_mill slots", []),
                 p("entry", "enum", true, .Some("open_edge"), "open_edge", "Safe non-plunging entry strategy: open_edge or pre_bore", ["open_edge", "pre_bore"]),
                 p("entry_at", "xy", false, .Some("(-40mm, 0mm)"), "(-40mm, 0mm)", "Pre-bored entry hole center XY (for entry: pre_bore)", []),
                 p("entry_dia", "mm", false, .Some("20mm"), "20mm", "Pre-bored entry hole diameter (>= tool.dia + 0.5mm)", []),
@@ -1046,6 +1052,7 @@ priv fn schema_op_mill_3axis_surface_finish_35() -> OperationSchema {
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Upper Z bound of 3D surface", []),
                 p("z_bottom", "mm", true, .Some("-8mm"), "-8mm", "Lower Z bound of 3D surface", []),
+                p("patch_rows", "point3_grid", false, .None, "[[(x,y,z), ...], ...]", "Optional sampled 3D surface patch grid (nu x nv rows of (x,y,z)) for exact sculpted surface finishing", []),
                 p("scallop", "mm", false, .Some("0.0125mm"), "0.0125mm", "Target cusp/scallop height for step-over calculation", []),
                 p("step_over", "%", false, .Some("10%"), "10%", "Optional explicit raster step-over percentage", []),
                 p("speed", "rpm | m/min", true, .Some("10000 rpm"), "10000 rpm", "Spindle speed", []),
@@ -1916,7 +1923,27 @@ priv fn all_operations() -> Vec<OperationSchema> {
         schema_op_mill_3axis_revolved_boss_49(),
         schema_op_mill_5axis_revolved_boss_50(),
         schema_op_mill_turn_revolved_boss_51(),
+        schema_op_mill_5axis_swarf_52(),
     ]
+}
+
+priv fn schema_op_mill_5axis_swarf_52() -> OperationSchema {
+    OperationSchema {
+        name: "swarf",
+        flavor: "mill_5axis",
+        category: "5axis",
+        summary: "Simultaneous 5-axis ruled side-flank swarf cutting along matched 3D top and bottom rails",
+        params: [
+                p("tool", "tool_ref", true, .Some("em6"), "em6", "Flat or tapered end mill declared in tools block", []),
+                p("top_rail", "point3_list", true, .Some("[(0mm, 0mm, 0mm), (20mm, 0mm, 0mm)]"), "[(0mm, 0mm, 0mm), (20mm, 0mm, 0mm)]", "Ordered 3D top rail stations (x, y, z)", []),
+                p("bot_rail", "point3_list", true, .Some("[(0mm, 0mm, -10mm), (20mm, 2mm, -10mm)]"), "[(0mm, 0mm, -10mm), (20mm, 2mm, -10mm)]", "Matched ordered 3D bottom rail stations (x, y, z)", []),
+                p("lead_deg", "deg", false, .Some("0deg"), "0deg", "Optional forward lead tilt angle in degrees", []),
+                p("side", "enum", false, .Some("climb"), "climb", "Cut direction hint (climb, conventional, center)", ["climb", "conventional", "center"]),
+                p("speed", "rpm | m/min", true, .Some("10000 rpm"), "10000 rpm", "Spindle speed", []),
+                p("feed", "mm/min | mm/tooth", true, .Some("1200 mm/min"), "1200 mm/min", "Swarf cutting feed rate", []),
+                p_coolant(),
+            ],
+    }
 }
 
 priv fn all_blocks() -> Vec<OperationSchema> {

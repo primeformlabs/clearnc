@@ -197,7 +197,7 @@ priv fn resolve_mill3_rpm(
                 }
             }
         }
-        let dia = dia_raw.max(0.5)
+        let dia = dia_raw.max(0.2)
         .Some(((1000.0 * sp.value) / (std.f64.PI * dia)).round())
     } else {
         .Some(sp.value)
@@ -954,7 +954,7 @@ priv fn compute_face_mill_cross_positions(
     along_y: bool,
     cut_dir: str,
 ) -> Vec<f64> {
-    let min_single_overhang = (tdia * 0.05).clamp(1.0, 3.0).min(tdia * 0.15)
+    let min_single_overhang = (tdia * 0.05).clamp(0.1, 3.0).min(tdia * 0.15)
     if cross_len <= tdia - 2.0 * min_single_overhang + 1e-6 {
         return [0.0]
     }
@@ -962,7 +962,7 @@ priv fn compute_face_mill_cross_positions(
     let edge_overhang = (tdia * 0.08).clamp(2.0, 5.0).min(tdia * 0.15).max(min_single_overhang)
     let outer_c = (cross_len * 0.5 - tr + edge_overhang).max(0.0)
     let span = 2.0 * outer_c
-    let eff_step = max_ae.clamp(1.0, (tdia * 0.92).max(1.0))
+    let eff_step = max_ae.clamp(0.05, (tdia * 0.92).max(0.05))
     let n_gaps = (span / eff_step).ceil().to_u64()
     let n_passes = n_gaps + 1
     let step_descending = (!along_y && cut_dir != "conventional") || (along_y && cut_dir == "conventional")
@@ -997,7 +997,7 @@ priv fn compile_face_mill(
     op2_clip: Option<clearnc_core.op2_stock_clip.Mill3Op2StockClip>,
     stage_cfg_opt: Option<clearnc_core.workholding_stages.StageConfig>,
 ) -> (f64, f64) {
-    let tdia = q_or(tool_fields, "dia", 50.0).max(1.0)
+    let tdia = q_or(tool_fields, "dia", 50.0).max(0.2)
     let tr = tdia * 0.5
     let raw_from_z = q_or(op.fields, "from_z", 1.0) + op.transform.dz
     let to_z = q_or(op.fields, "to_z", 0.0) + op.transform.dz
@@ -1023,15 +1023,15 @@ priv fn compile_face_mill(
     let max_ae = if op.fields.get_view("step_over") is .Some(sv) {
         if sv.as_qty() is .Some(q) {
             if q.dimension == .Percent {
-                (tdia * q.value.clamp(10.0, 95.0) / 100.0).max(1.0)
+                (tdia * q.value.clamp(10.0, 95.0) / 100.0).max(0.05)
             } else {
-                q.value.clamp(1.0, tdia * 0.95)
+                q.value.clamp(0.05, tdia * 0.95)
             }
         } else {
-            (tdia * default_so_pct / 100.0).max(1.0)
+            (tdia * default_so_pct / 100.0).max(0.05)
         }
     } else {
-        (tdia * default_so_pct / 100.0).max(1.0)
+        (tdia * default_so_pct / 100.0).max(0.05)
     }
 
     let passes_x = compute_face_mill_cross_positions(sy, tdia, max_ae, false, cut_dir)
@@ -1472,7 +1472,7 @@ priv fn compile_pocket(
     let .Some(bname) = bname_opt else { return }
     let .Some(cont) = prog.contours.get_view(bname) else { return }
 
-    let tdia = q_or(tool_fields, "dia", 10.0).max(0.5)
+    let tdia = q_or(tool_fields, "dia", 10.0).max(0.2)
     let tr = tdia * 0.5
     let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
     let z_bottom = match q_opt(op.fields, "z_bottom") {
@@ -1867,7 +1867,7 @@ priv fn compile_rest_pocket(
     let .Some(bname) = bname_opt else { return }
     let .Some(cont) = prog.contours.get_view(bname) else { return }
 
-    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.2)
     let tr = tdia * 0.5
     let from_dia = resolve_from_tool_dia(op, prog, rest_stock, bname, tdia)
     let from_rad = from_dia * 0.5
@@ -1968,7 +1968,7 @@ priv fn compile_surface_finish(
     clearance_z: f64,
     feed: f64,
 ) {
-    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.2)
     let tr = tdia * 0.5
     let z_top = q_or(op.fields, "z_top", 0.0) + op.transform.dz
     let z_fin = match q_opt(op.fields, "z_bottom") {
@@ -2180,7 +2180,7 @@ priv fn compile_profile_slot_or_chamfer(
     stage_face_plans: [clearnc_core.workholding_stages.FaceMillStagePlan],
     step_inside_polys: [Vec<clearnc_core.geom2d.Vec2>],
 ) {
-    let tdia = q_or(tool_fields, "dia", 10.0).max(0.5)
+    let tdia = q_or(tool_fields, "dia", 10.0).max(0.2)
     let tr = tdia * 0.5
     let plunge_feed = (feed * 4.0).round() / 10.0
     let is_chamfer = op.kind == "edge_break" || op.kind == "chamfer"
@@ -2492,7 +2492,7 @@ priv fn compile_back_chamfer(
     cut_dir: str,
     feed: f64,
 ) {
-    let tdia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tdia = q_or(tool_fields, "dia", 6.0).max(0.2)
     let tr = tdia * 0.5
     let z_back = (q_opt(op.fields, "z_back") ?? q_or(op.fields, "z_face", -20.0)) + op.transform.dz
     let sz = q_or(op.fields, "size", 0.5).max(0.05)
@@ -2804,7 +2804,7 @@ priv fn compile_revolved_boss(
         if p.1 > max_boss_r { max_boss_r = p.1 }
     }
     let z_top = q_or(op.fields, "z_top", z_max).max(z_min + 0.1)
-    let tool_dia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tool_dia = q_or(tool_fields, "dia", 6.0).max(0.2)
     let tool_r = tool_dia * 0.5
     let ttype = str_opt(tool_fields, "type") ?? "flat_end_mill"
     let corner_r = if ttype == "ball_end_mill" {
@@ -3319,7 +3319,7 @@ pub fn compile_mill3_with_smoothing(
                             op_slice.push(moves[mi].clone())
                         }
                         let so_pct = q_or(op.fields, "step_over", 45.0).clamp(10.0, 90.0)
-                        let nom_ae = (tdia * so_pct / 100.0).max(0.5)
+                        let nom_ae = (tdia * so_pct / 100.0).max(0.05)
                         let rep = clearnc_core.setup_opt.modulate_engagement_feeds(
                             mut op_slice,
                             ipw,

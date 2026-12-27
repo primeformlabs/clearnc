@@ -7,7 +7,7 @@
  * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
 
-export const CLEARNC_VIEWER_VERSION = '0.29.45';
+export const CLEARNC_VIEWER_VERSION = '0.29.49';
 
 import {
   buildCadMillMesh,
@@ -24,7 +24,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.29.45';
+} from './clearnc-cad.js?v=0.29.49';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -41,7 +41,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.29.45';
+} from './clearnc-step-preview.js?v=0.29.49';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -49,8 +49,8 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.29.45';
-import { MeasureController } from './clearnc-measure.js?v=0.29.45';
+} from './clearnc-tools-viz.js?v=0.29.49';
+import { MeasureController } from './clearnc-measure.js?v=0.29.49';
 import {
   parseStepToMesh,
   tessellateStepWithSolidcoreWasm,
@@ -61,7 +61,7 @@ import {
   ALIGN_AXIS_IDS,
   computeAlignedSnapOffsets,
   flipAlignInPlace,
-} from './clearnc-step-diff.js?v=0.29.45';
+} from './clearnc-step-diff.js?v=0.29.49';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 
@@ -4344,7 +4344,7 @@ export class ClearNCVisualizer {
     this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
     this.showStepDiff = false;   // Default OFF: color-coded Green/Blue/Red STEP deviation heatmap
     this.targetCadMesh = null;
-    // Pure-client Upload Target STEP & 3D Visual Diff state (v0.29.45)
+    // Pure-client Upload Target STEP & 3D Visual Diff state (v0.29.49)
     this._uStepMesh = null;
     this._uStepName = '';
     this._uStepAlign = { axisMap: '+Z', flip: false, rotXDeg: 0, rotYDeg: 0, yawDeg: 0, dxMm: 0, dyMm: 0, dzMm: 0 };
@@ -4358,7 +4358,7 @@ export class ClearNCVisualizer {
     this._uStepBusy = false;
     this._uStepSourceKey = '';
     this._uStepGen = 0;
-    // Bidirectional Surface <-> Code Provenance state (v0.29.45)
+    // Bidirectional Surface <-> Code Provenance state (v0.29.49)
     this._allowTargetStepCodeLink = false;
     this._selectedOpId = 0;
     this._selectedPatchMode = 'op'; // 'patch' | 'op'
@@ -8016,7 +8016,7 @@ export class ClearNCVisualizer {
     this.stop();
   }
 
-  /* ===== BIDIRECTIONAL SURFACE <-> CODE PROVENANCE (v0.29.45) ===== */
+  /* ===== BIDIRECTIONAL SURFACE <-> CODE PROVENANCE (v0.29.49) ===== */
 
   setAllowTargetStepCodeLink(allowed) {
     this._allowTargetStepCodeLink = Boolean(allowed);
@@ -8334,7 +8334,7 @@ export class ClearNCVisualizer {
     return true;
   }
 
-  /* ===== UPLOAD TARGET STEP & 3D VISUAL DIFF (v0.29.45) ===== */
+  /* ===== UPLOAD TARGET STEP & 3D VISUAL DIFF (v0.29.49) ===== */
 
   _getCurrentMachinedTriData() {
     const active = this._getActiveExactRenderFrame(this.setupIdx);

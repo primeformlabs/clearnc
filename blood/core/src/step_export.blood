@@ -2086,7 +2086,7 @@ pub fn export_machined_step(
             let csg_solid = if sim.flavor == "mill_turn" {
                 build_millturn_final_csg(prog, exp_su, st_form, st_min, st_max, st_af)
             } else {
-                build_mill5_final_csg(prog, exp_su, st_form, st_min, st_max)
+                build_mill5_final_csg_with_carry(prog, sim, sim.setups.len() - 1, true)
             }
         // Revolved turning meridian: keep exact pure-revolved check before calling expensive fallback.
         if !csg_solid.polys.is_empty() {
@@ -2096,7 +2096,7 @@ pub fn export_machined_step(
                 return write_manifold_mesh_to_step(mm, sim.flavor, name, file_name)
             }
             if sim.flavor == "mill_5axis" {
-                let sharp_solid = build_mill5_final_csg_impl(prog, exp_su, st_form, st_min, st_max, false)
+                let sharp_solid = build_mill5_final_csg_with_carry(prog, sim, sim.setups.len() - 1, false)
                 if !sharp_solid.polys.is_empty() {
                     let smm = csg_solid_to_manifold(sharp_solid)
                     let (sok, _, snm, sfe, svol) = check_balanced_closed(smm)
@@ -2158,20 +2158,41 @@ priv fn eval_drill_points(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_cor
 }
 
 priv fn eval_contour_pts2d(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Option<Vec<(f64, f64)>> {
-    let cname = match map_str_se(op.fields, "boundary") {
-        .Some(n) => n,
-        .None => match map_str_se(op.fields, "contour") {
-            .Some(n) => n,
-            .None => return .None,
-        },
+    let list = eval_contour_list_se(prog, op)
+    if list.is_empty() { .None } else { .Some(list[0].clone()) }
+}
+
+priv fn eval_contour_list_se(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
+    let names: Vec<str> = []
+    for key in ["boundary", "contour", "contours"] {
+        if op.fields.get_view(key) is .Some(v) {
+            match v {
+                .Str(s) | .Ident(s) => {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(s) {
+                            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !names.is_empty() { break }
     }
-    let .Some(cont) = prog.contours.get_view(cname) else { return .None }
-    let .Some(poly) = clearnc_core.geom2d.contour_to_polygon(cont) else { return .None }
-    let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
-    for p in poly {
-        pts.push(op.transform.apply_xy(p.x, p.y))
+    let out: Vec<Vec<(f64, f64)>> = []
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                if pts.len() >= 3 { out.push(move pts) }
+            }
+        }
     }
-    .Some(pts)
+    out
 }
 
 priv fn rev_verts_to_tuples(
@@ -2467,13 +2488,199 @@ priv fn apply_live_mill_op_to_csg_ex(
         return (cur.subtract_fast(cutter), true)
     }
 
+    if k == "edge_break" || k == "chamfer" {
+        let clist = eval_contour_list_se(prog, op)
+        if clist.is_empty() { return (cur.clone(), false) }
+        let (orig, u, v, w) = op_work_plane_basis(op)
+        let z_face = (map_f64_se(op.fields, "z_face") ?? (map_f64_se(op.fields, "z_top") ?? 0.0)) + op.transform.dz
+        let sz = (map_f64_se(op.fields, "size") ?? 0.5).abs()
+        let side_str = map_str_se(op.fields, "side") ?? "outside"
+        let eb_tool = map_str_se(op.fields, "tool") ?? ""
+        let ttype_eb = match prog.tools.get_view(eb_tool) {
+            .Some(td) => map_str_se(td.fields, "type") ?? "",
+            .None => "",
+        }
+        let is_fillet = (map_str_se(op.fields, "kind") ?? "") == "fillet"
+            || ttype_eb == "corner_round" || ttype_eb == "corner_rounding_mill"
+        let next_s = cur.clone()
+        for pts2d in clist {
+            next_s = if is_fillet {
+                clearnc_core.cad_csg3d.subtract_fillet_edge_break(
+                    next_s, pts2d.view_of(), side_str, z_face, sz, 6u64, orig, u, v, w, 1u8, 0u32,
+                )
+            } else {
+                clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
+                    next_s, pts2d.view_of(), side_str, z_face, sz, orig, u, v, w, 1u8, 0u32,
+                )
+            }
+        }
+        return (next_s, true)
+    }
+
+    if k == "t_slot" {
+        let tool_name = map_str_se(op.fields, "tool") ?? ""
+        let (orig, u, v, w) = op_work_plane_basis(op)
+        let fx_opt: Option<(f64, f64)> = match op.fields.get_view("from") { .Some(.Tuple(it)) => if it.len() >= 2 { .Some((it[0].as_f64() ?? 0.0, it[1].as_f64() ?? 0.0)) } else { .None }, _ => .None }
+        let tx_opt: Option<(f64, f64)> = match op.fields.get_view("to") { .Some(.Tuple(it)) => if it.len() >= 2 { .Some((it[0].as_f64() ?? 0.0, it[1].as_f64() ?? 0.0)) } else { .None }, _ => .None }
+        let (x0, y0, x1, y1): (f64, f64, f64, f64) = if fx_opt is .Some(a) && tx_opt is .Some(b) {
+            let ta = op.transform.apply_xy(a.0, a.1)
+            let tb = op.transform.apply_xy(b.0, b.1)
+            (ta.0, ta.1, tb.0, tb.1)
+        } else {
+            return (cur.clone(), false)
+        }
+        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? -10.0) + op.transform.dz
+        let slot_w = (map_f64_se(op.fields, "slot_width") ?? 12.0).max(0.5)
+        let neck_w = (map_f64_se(op.fields, "neck_width") ?? (slot_w * 0.55)).max(0.2)
+        let ttype_ts = match prog.tools.get_view(tool_name) {
+            .Some(td) => map_str_se(td.fields, "type") ?? "",
+            .None => "",
+        }
+        let is_dovetail = map_f64_se(op.fields, "dovetail_angle").is_some() || ttype_ts == "dovetail_mill"
+        let c_thick = match prog.tools.get_view(tool_name) {
+            .Some(td) => map_f64_se(td.fields, "cutter_thickness") ?? ((z_top - z_bot).abs() * 0.45).max(1.0),
+            .None => ((z_top - z_bot).abs() * 0.45).max(1.0),
+        }
+        let z_mid = (z_bot + c_thick.abs()).min(z_top)
+        let next_s = if is_dovetail {
+            cur.subtract_fast(
+                clearnc_core.cad_csg3d.build_dovetail_ribbon_in_work_plane(x0, y0, x1, y1, neck_w * 0.5, slot_w * 0.5, orig, u, v, w, z_mid, z_bot, 1u8),
+            )
+        } else {
+            cur.subtract_fast(
+                clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(x0, y0, x1, y1, slot_w * 0.5, orig, u, v, w, z_mid, z_bot, 1u8),
+            )
+        }
+        if z_top > z_mid + 0.05 {
+            next_s = next_s.subtract_fast(
+                clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(x0, y0, x1, y1, neck_w * 0.5, orig, u, v, w, z_top + 0.5, z_mid, 1u8),
+            )
+        }
+        return (next_s, true)
+    }
+
+    if k == "swarf" {
+        let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = []
+        let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = []
+        if op.fields.get_view("top_rail") is .Some(.List(tl)) {
+            for it in tl {
+                if it is .Tuple(c) && c.len() >= 3 {
+                    top_pts.push(clearnc_core.cad_csg3d.Vec3.new(c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0))
+                }
+            }
+        }
+        if op.fields.get_view("bot_rail") is .Some(.List(bl)) {
+            for it in bl {
+                if it is .Tuple(c) && c.len() >= 3 {
+                    bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0))
+                }
+            }
+        }
+        let n_st = if top_pts.len() < bot_pts.len() { top_pts.len() } else { bot_pts.len() }
+        if n_st < 2 { return (cur.clone(), false) }
+        let tn = map_str_se(op.fields, "tool") ?? ""
+        let tr = match prog.tools.get_view(tn) {
+            .Some(td) => ((map_f64_se(td.fields, "dia") ?? 6.0) * 0.5).max(0.2),
+            .None => 3.0,
+        }
+        let next_s = cur.clone()
+        for i in 0..(n_st - 1) {
+            let cutter = clearnc_core.cad_csg3d.build_swarf_segment_cutter_solid(
+                top_pts[i], bot_pts[i], top_pts[i + 1], bot_pts[i + 1], tr, 1u8,
+            )
+            next_s = next_s.subtract_fast(cutter)
+        }
+        return (next_s, true)
+    }
+
+    if k == "surface_finish" {
+        if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) && rows_v.len() >= 2 {
+            let rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = []
+            for rv in rows_v {
+                if rv is .List(cols_v) && cols_v.len() >= 2 {
+                    let row: Vec<clearnc_core.cad_csg3d.Vec3> = []
+                    for cv in cols_v {
+                        if cv is .Tuple(pt) && pt.len() >= 3 {
+                            row.push(clearnc_core.cad_csg3d.Vec3.new(pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0, pt[2].as_f64() ?? 0.0))
+                        }
+                    }
+                    if row.len() >= 2 { rows.push(move row) }
+                }
+            }
+            if rows.len() >= 2 {
+                let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                let cutter = clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                return (cur.subtract_fast(cutter), true)
+            }
+        }
+        let clist = eval_contour_list_se(prog, op)
+        if clist.is_empty() { return (cur.clone(), false) }
+        let (orig, u, v, w) = op_work_plane_basis(op)
+        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? (z_top - 4.0)) + op.transform.dz
+        let fillet_rad = if allow_fillets { op_tool_corner_rad_se(prog, op) } else { 0.0 }
+        let next_s = cur.clone()
+        for pts2d in clist {
+            next_s = if fillet_rad >= 0.15 {
+                clearnc_core.cad_csg3d.subtract_filleted_planar_pocket(
+                    next_s, pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, fillet_rad, 1u8, 0u32,
+                )
+            } else {
+                next_s.subtract_fast(
+                    clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                        pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, 1u8,
+                    ),
+                )
+            }
+        }
+        return (next_s, true)
+    }
+
+    if k == "engrave" {
+        let (orig, u, v, w) = op_work_plane_basis(op)
+        let z_face = (map_f64_se(op.fields, "z_face") ?? 0.0) + op.transform.dz
+        let depth = (map_f64_se(op.fields, "depth") ?? 0.25).abs().max(0.05)
+        let clist = eval_contour_list_se(prog, op)
+        let next_s = cur.clone()
+        if !clist.is_empty() {
+            for pts2d in clist {
+                let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                    pts2d.view_of(), orig, u, v, w, z_face + 0.5, z_face - depth, 1u8,
+                )
+                next_s = next_s.subtract_fast(cutter)
+            }
+            return (next_s, true)
+        }
+        if clearnc_core.engrave_tslot.engrave_strokes_world(op, prog) is .Some((_, layout)) {
+            let etool = map_str_se(op.fields, "tool") ?? ""
+            let sw = match prog.tools.get_view(etool) {
+                .Some(td) => clearnc_core.engrave_tslot.engrave_effective_dia_mm(op, td.fields).max(0.15),
+                .None => 0.5,
+            }
+            for stroke in layout.strokes {
+                if stroke.points.len() < 2 { continue }
+                for si_s in 0..(stroke.points.len() - 1) {
+                    let a = stroke.points[si_s]
+                    let b = stroke.points[si_s + 1]
+                    let cutter = clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(
+                        a.0, a.1, b.0, b.1, sw * 0.5, orig, u, v, w, z_face + 0.5, z_face - depth, 1u8,
+                    )
+                    next_s = next_s.subtract_fast(cutter)
+                }
+            }
+            return (next_s, true)
+        }
+        return (cur.clone(), false)
+    }
+
     if k == "drill" || k == "hole" {
         let tool_name = map_str_se(op.fields, "tool") ?? ""
         let dia = match prog.tools.get_view(tool_name) {
             .Some(td) => map_f64_se(td.fields, "dia") ?? 6.0,
             .None => map_f64_se(op.fields, "dia") ?? 6.0,
         }
-        let rad = (dia * 0.5).max(0.5)
+        let rad = (dia * 0.5).max(0.1)
         let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
         let depth = (map_f64_se(op.fields, "depth") ?? 10.0).abs().max(0.5)
         let (orig, u, v, w) = op_work_plane_basis(op)
@@ -2500,7 +2707,7 @@ priv fn apply_live_mill_op_to_csg_ex(
 
 priv fn is_live_mill_op(op: clearnc_core.ir.ExpandedOp) -> bool {
     let k = op.kind
-    if k == "helical_channel" || k == "pocket" || k == "rest_pocket" || k == "slot" || k == "profile_inside" || k == "profile_outside" || k == "face_mill" || k == "revolved_boss" {
+    if k == "helical_channel" || k == "pocket" || k == "rest_pocket" || k == "slot" || k == "profile_inside" || k == "profile_outside" || k == "face_mill" || k == "revolved_boss" || k == "edge_break" || k == "chamfer" || k == "t_slot" || k == "engrave" || k == "surface_finish" || k == "swarf" {
         return true
     }
     if (k == "drill" || k == "hole") && op.work_plane.is_some() {
@@ -3026,20 +3233,40 @@ pub fn build_mill5_exact_cad_model(
     stock_max: clearnc_core.ir.Point3,
     step_after_segs: [(u64, str, u64)],
 ) -> clearnc_core.volumetric_mill3.MillVolumetricMesh {
+    let (model, _) = build_mill5_exact_cad_model_with_init(
+        prog, exp_setup, stock_form, stock_min, stock_max, step_after_segs, .None,
+    )
+    model
+}
+
+/// Builds the exact live 3D CAD mesh AND final `CsgSolid` for a `mill_5axis` setup, optionally
+/// starting from a carried/flipped `init_solid_opt` from a prior setup (`Op 1 -> Op 2`).
+pub fn build_mill5_exact_cad_model_with_init(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    stock_form: str,
+    stock_min: clearnc_core.ir.Point3,
+    stock_max: clearnc_core.ir.Point3,
+    step_after_segs: [(u64, str, u64)],
+    init_solid_opt: Option<clearnc_core.cad_csg3d.CsgSolid>,
+) -> (clearnc_core.volumetric_mill3.MillVolumetricMesh, clearnc_core.cad_csg3d.CsgSolid) {
     let smin: [f64; 3] = [stock_min.x, stock_min.y, stock_min.z]
     let smax: [f64; 3] = [stock_max.x, stock_max.y, stock_max.z]
     let stock_r = ((smax[0] - smin[0]).max(smax[1] - smin[1]) * 0.5).max(1.0)
-    let init_solid = if stock_form.contains("cyl") || stock_form.contains("tube") || stock_form.contains("bar") {
-        clearnc_core.cad_csg3d.cylinder_solid(
-            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, smin[2]),
-            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
-            stock_r,
-            (smax[2] - smin[2]).max(1.0),
-            48,
-            0u8,
-        )
-    } else {
-        clearnc_core.cad_csg3d.box_solid(arr_to_csg_v(smin), arr_to_csg_v(smax), 0u8)
+    let init_solid = match init_solid_opt {
+        .Some(s) => s.clone(),
+        .None => if stock_form.contains("cyl") || stock_form.contains("tube") || stock_form.contains("bar") {
+            clearnc_core.cad_csg3d.cylinder_solid(
+                clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, smin[2]),
+                clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+                stock_r,
+                (smax[2] - smin[2]).max(1.0),
+                48,
+                0u8,
+            )
+        } else {
+            clearnc_core.cad_csg3d.box_solid(arr_to_csg_v(smin), arr_to_csg_v(smax), 0u8)
+        },
     }
     let initial_mesh = clearnc_core.cad_csg3d.csg_to_greedy_mesh(init_solid, 30.0)
 
@@ -3076,7 +3303,8 @@ pub fn build_mill5_exact_cad_model(
         })
     }
 
-    clearnc_core.volumetric_mill3.MillVolumetricMesh {
+    let final_mesh = clearnc_core.cad_csg3d.csg_to_greedy_mesh(cur_solid, 30.0)
+    (clearnc_core.volumetric_mill3.MillVolumetricMesh {
         nx: 0,
         ny: 0,
         nz: 0,
@@ -3084,8 +3312,8 @@ pub fn build_mill5_exact_cad_model(
         stock_max,
         initial_mesh,
         step_meshes,
-        final_mesh: clearnc_core.cad_csg3d.csg_to_greedy_mesh(cur_solid, 30.0),
-    }
+        final_mesh,
+    }, cur_solid)
 }
 
 /// Builds the exact final `CsgSolid` for a `mill_5axis` setup (for AP214 STEP export).
@@ -3096,21 +3324,25 @@ priv fn build_mill5_final_csg_impl(
     stock_min: clearnc_core.ir.Point3,
     stock_max: clearnc_core.ir.Point3,
     allow_fillets: bool,
+    init_solid_opt: Option<clearnc_core.cad_csg3d.CsgSolid>,
 ) -> clearnc_core.cad_csg3d.CsgSolid {
     let smin: [f64; 3] = [stock_min.x, stock_min.y, stock_min.z]
     let smax: [f64; 3] = [stock_max.x, stock_max.y, stock_max.z]
     let stock_r = ((smax[0] - smin[0]).max(smax[1] - smin[1]) * 0.5).max(1.0)
-    let cur = if stock_form.contains("cyl") || stock_form.contains("tube") || stock_form.contains("bar") {
-        clearnc_core.cad_csg3d.cylinder_solid(
-            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, smin[2]),
-            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
-            stock_r,
-            (smax[2] - smin[2]).max(1.0),
-            48,
-            0u8,
-        )
-    } else {
-        clearnc_core.cad_csg3d.box_solid(arr_to_csg_v(smin), arr_to_csg_v(smax), 0u8)
+    let cur = match init_solid_opt {
+        .Some(s) => s.clone(),
+        .None => if stock_form.contains("cyl") || stock_form.contains("tube") || stock_form.contains("bar") {
+            clearnc_core.cad_csg3d.cylinder_solid(
+                clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, smin[2]),
+                clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+                stock_r,
+                (smax[2] - smin[2]).max(1.0),
+                48,
+                0u8,
+            )
+        } else {
+            clearnc_core.cad_csg3d.box_solid(arr_to_csg_v(smin), arr_to_csg_v(smax), 0u8)
+        },
     }
     for st in exp_setup.steps {
         for op in st.ops {
@@ -3121,6 +3353,63 @@ priv fn build_mill5_final_csg_impl(
     cur
 }
 
+priv fn setup_stock_bounds_se(
+    su: clearnc_core.simulate.SetupSimulation,
+) -> (str, clearnc_core.ir.Point3, clearnc_core.ir.Point3) {
+    match su.mill5 {
+        .Some(m5) => (m5.stock_form.clone(), m5.stock_min, m5.stock_max),
+        .None => match su.mill {
+            .Some(m) => ("block", m.stock_min, m.stock_max),
+            .None => ("block", clearnc_core.ir.Point3 { x: -50.0, y: -50.0, z: -20.0 }, clearnc_core.ir.Point3 { x: 50.0, y: 50.0, z: 0.0 }),
+        },
+    }
+}
+
+priv fn build_mill5_final_csg_with_carry_depth(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    si: u64,
+    allow_fillets: bool,
+    depth: u64,
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    if si >= prog.setups.len() || si >= sim.setups.len() {
+        return clearnc_core.cad_csg3d.CsgSolid {}
+    }
+    let exp_su = prog.setups[si]
+    let (st_form, st_min, st_max) = setup_stock_bounds_se(sim.setups[si])
+    let init_opt: Option<clearnc_core.cad_csg3d.CsgSolid> = if depth < 8 {
+        let (carry_from, carry_flip) = clearnc_core.exact_live_cad.resolve_setup_carry(prog.setups.view_of(), si)
+        if carry_from >= 1 && carry_from <= si {
+            let prev_si = carry_from - 1
+            let (_, p_min, p_max) = setup_stock_bounds_se(sim.setups[prev_si])
+            let prev_solid = build_mill5_final_csg_with_carry_depth(prog, sim, prev_si, allow_fillets, depth + 1)
+            let flipped = clearnc_core.exact_live_cad.flip_carry_solid(
+                prev_solid,
+                [p_min.x, p_min.y, p_min.z],
+                [p_max.x, p_max.y, p_max.z],
+                [st_min.x, st_min.y, st_min.z],
+                [st_max.x, st_max.y, st_max.z],
+                carry_flip,
+            )
+            if flipped.polys.is_empty() { .None } else { .Some(flipped) }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    build_mill5_final_csg_impl(prog, exp_su, st_form, st_min, st_max, allow_fillets, init_opt)
+}
+
+priv fn build_mill5_final_csg_with_carry(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    si: u64,
+    allow_fillets: bool,
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    build_mill5_final_csg_with_carry_depth(prog, sim, si, allow_fillets, 0u64)
+}
+
 pub fn build_mill5_final_csg(
     prog: clearnc_core.ir.ExpandedProgram,
     exp_setup: clearnc_core.ir.ExpandedSetup,
@@ -3128,7 +3417,7 @@ pub fn build_mill5_final_csg(
     stock_min: clearnc_core.ir.Point3,
     stock_max: clearnc_core.ir.Point3,
 ) -> clearnc_core.cad_csg3d.CsgSolid {
-    build_mill5_final_csg_impl(prog, exp_setup, stock_form, stock_min, stock_max, true)
+    build_mill5_final_csg_impl(prog, exp_setup, stock_form, stock_min, stock_max, true, .None)
 }
 
 priv fn cancel_opposite_faces_se(

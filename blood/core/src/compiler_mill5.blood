@@ -267,7 +267,7 @@ pub fn op_spindle_rpm(
                         }
                     }
                 }
-                let dia = dia_raw.max(0.5)
+                let dia = dia_raw.max(0.2)
                 return ((1000.0 * sp.value) / (std.f64.PI * dia)).round()
             }
             return sp.value
@@ -315,7 +315,7 @@ priv fn is_standard_3plus2_op(op: clearnc_core.ir.ExpandedOp) -> bool {
     match op.kind {
         "check_tool"
         | "locate_datum"
-        | "sampled_5axis"
+        | "sampled_5axis" | "swarf"
         | "helical_channel"
         | "clamp_swap"
         | "reclamp"
@@ -1609,6 +1609,94 @@ pub fn compile_mill5_with_pickup_mode(
             }
 
             // ----------------------------------------------------------------
+            // 3b. swarf (simultaneous 5-axis ruled side-flank cutting)
+            // ----------------------------------------------------------------
+            if op.kind == "swarf" {
+                prev_short_link = .None
+                let .Some(tname) = op_tool_name(op) else { continue }
+                let rpm = op_spindle_rpm(prog, op, tname)
+                let cool = op_coolant(op)
+                ensure_tool(
+                    mut st, mut tools_used, tname, rpm, cool, retract_z, clr_sphere,
+                    step.index, step.title, op.kind, op.span.line, setup.title,
+                )
+                emit_wp_cancel(
+                    mut st, retract_z, clr_sphere, step.index, step.title, op.span.line, setup.title,
+                )
+                let top_pts: Vec<[f64; 3]> = []
+                let bot_pts: Vec<[f64; 3]> = []
+                if op.fields.get_view("top_rail") is .Some(.List(tl)) {
+                    for it in tl {
+                        if it is .Tuple(c) && c.len() >= 3 {
+                            top_pts.push([c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0])
+                        }
+                    }
+                }
+                if op.fields.get_view("bot_rail") is .Some(.List(bl)) {
+                    for it in bl {
+                        if it is .Tuple(c) && c.len() >= 3 {
+                            bot_pts.push([c[0].as_f64() ?? 0.0, c[1].as_f64() ?? 0.0, c[2].as_f64() ?? 0.0])
+                        }
+                    }
+                }
+                let n_st = if top_pts.len() < bot_pts.len() { top_pts.len() } else { bot_pts.len() }
+                if n_st >= 2 {
+                    let swarf_feed = q_or(op.fields, "feed", 1000.0)
+                    let rtcp_meta = clearnc_core.ir.MoveMeta {}
+                    rtcp_meta.extra_bool.insert("rtcp", true)
+                    rtcp_meta.extra_str.insert("feed_mode", "mm_min")
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "rtcp_on", tool_name: .Some(tname.clone()), meta: rtcp_meta,
+                        setup_title: setup.title.clone(), step_index: step.index,
+                        step_title: step.title.clone(), op_kind: op.kind.clone(), source_line: op.span.line,
+                    })
+                    for i in 0..n_st {
+                        let tp = top_pts[i]
+                        let bp = bot_pts[i]
+                        let ax = normalize_vec3(tp[0] - bp[0], tp[1] - bp[1], tp[2] - bp[2])
+                        if i == 0 {
+                            st.moves.push(clearnc_core.ir.Move {
+                                kind: "rapid",
+                                x: .Some(r4(tp[0] + ax[0] * clearance_z)),
+                                y: .Some(r4(tp[1] + ax[1] * clearance_z)),
+                                z: .Some(r4(tp[2] + ax[2] * clearance_z)),
+                                tx: .Some(r4(ax[0])), ty: .Some(r4(ax[1])), tz: .Some(r4(ax[2])),
+                                setup_title: setup.title.clone(), step_index: step.index,
+                                step_title: step.title.clone(), op_kind: op.kind.clone(), source_line: op.span.line,
+                            })
+                        }
+                        st.moves.push(clearnc_core.ir.Move {
+                            kind: "linear",
+                            x: .Some(r4(bp[0])), y: .Some(r4(bp[1])), z: .Some(r4(bp[2])),
+                            tx: .Some(r4(ax[0])), ty: .Some(r4(ax[1])), tz: .Some(r4(ax[2])),
+                            feed: .Some(r4(swarf_feed)),
+                            setup_title: setup.title.clone(), step_index: step.index,
+                            step_title: step.title.clone(), op_kind: op.kind.clone(), source_line: op.span.line,
+                        })
+                        st.cur_global = bp
+                        st.cur_axis = ax
+                    }
+                    let last_t = top_pts[n_st - 1]
+                    let last_ax = st.cur_axis
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "rapid",
+                        x: .Some(r4(last_t[0] + last_ax[0] * clearance_z)),
+                        y: .Some(r4(last_t[1] + last_ax[1] * clearance_z)),
+                        z: .Some(r4(last_t[2] + last_ax[2] * clearance_z)),
+                        tx: .Some(r4(last_ax[0])), ty: .Some(r4(last_ax[1])), tz: .Some(r4(last_ax[2])),
+                        setup_title: setup.title.clone(), step_index: step.index,
+                        step_title: step.title.clone(), op_kind: op.kind.clone(), source_line: op.span.line,
+                    })
+                    st.moves.push(clearnc_core.ir.Move {
+                        kind: "rtcp_off",
+                        setup_title: setup.title.clone(), step_index: step.index,
+                        step_title: step.title.clone(), op_kind: op.kind.clone(), source_line: op.span.line,
+                    })
+                }
+                continue
+            }
+
+            // ----------------------------------------------------------------
             // 3. sampled_5axis (simultaneous 5-axis RTCP + optional G93)
             // ----------------------------------------------------------------
             if op.kind == "sampled_5axis" {
@@ -1917,7 +2005,7 @@ pub fn compile_mill5_with_pickup_mode(
                 if extra_w <= 0.05 {
                     lat_offsets.push(0.0)
                 } else {
-                    let lat_step = (tool_dia * 0.5).max(0.5)
+                    let lat_step = (tool_dia * 0.5).max(0.05)
                     let n_lat_i = (extra_w / lat_step).ceil().to_i64()
                     let n_lat: u64 = if n_lat_i < 1 { 1 } else { n_lat_i.to_u64() }
                     for li in 0..=n_lat {

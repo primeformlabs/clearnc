@@ -916,9 +916,99 @@ priv fn check_milling_point_against_ops(
     let best_out_sd: f64 = -1e9
     let best_out_cname: str = ""
 
+    let chamfer_count: u64 = 0
+    let chamfer_min_z: f64 = 1e9
+    let chamfer_line: u64 = 0u64
+    let engrave_count: u64 = 0
+    let engrave_min_z: f64 = 1e9
+    let engrave_line: u64 = 0u64
+    let tslot_count: u64 = 0
+    let tslot_min_z: f64 = 1e9
+    let tslot_line: u64 = 0u64
+    let sf_count: u64 = 0
+    let sf_min_z: f64 = 1e9
+    let sf_line: u64 = 0u64
+    let swarf_count: u64 = 0
+    let swarf_min_z: f64 = 1e9
+    let swarf_line: u64 = 0u64
+
     for oi in 0..ops.len() {
         let op = ops[oi]
         if op_uses_controller_crc(op) { continue }
+        if op.kind == "edge_break" || op.kind == "chamfer" {
+            let zf = (map_f64(op.fields, "z_face") ?? (map_f64(op.fields, "z_top") ?? 0.0)) + op.transform.dz
+            let sz = (map_f64(op.fields, "size") ?? 0.5).abs()
+            let tip_off = (map_f64(op.fields, "tip_offset") ?? 0.5).abs()
+            let z_lim = zf - sz - tip_off - 0.15
+            chamfer_count += 1
+            if z_lim < chamfer_min_z {
+                chamfer_min_z = z_lim
+                chamfer_line = op.span.line
+            }
+            continue
+        }
+        if op.kind == "engrave" {
+            let zf = (map_f64(op.fields, "z_face") ?? 0.0) + op.transform.dz
+            let dep = (map_f64(op.fields, "depth") ?? 0.25).abs()
+            let z_lim = zf - dep - 0.05
+            engrave_count += 1
+            if z_lim < engrave_min_z {
+                engrave_min_z = z_lim
+                engrave_line = op.span.line
+            }
+            continue
+        }
+        if op.kind == "t_slot" {
+            let z_bot = (map_f64(op.fields, "z_bottom") ?? -10.0) + op.transform.dz
+            tslot_count += 1
+            if z_bot < tslot_min_z {
+                tslot_min_z = z_bot
+                tslot_line = op.span.line
+            }
+            continue
+        }
+        if op.kind == "swarf" {
+            if op.fields.get_view("bot_rail") is .Some(.List(bl)) {
+                for it in bl {
+                    if it is .Tuple(c) && c.len() >= 3 {
+                        let bz = c[2].as_f64() ?? 0.0
+                        swarf_count += 1
+                        if bz < swarf_min_z {
+                            swarf_min_z = bz
+                            swarf_line = op.span.line
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if op.kind == "surface_finish" {
+            let sf_lf = (map_f64(op.fields, "leave_floor") ?? 0.0).max(0.0)
+            let sf_zt = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
+            let sf_zb = match map_f64(op.fields, "z_bottom") {
+                .Some(v) => v + op.transform.dz,
+                .None => sf_zt - 4.0,
+            }
+            let z_lim = sf_zb + sf_lf
+            if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) {
+                for rv in rows_v {
+                    if rv is .List(cols_v) {
+                        for cv in cols_v {
+                            if cv is .Tuple(pt) && pt.len() >= 3 {
+                                let pz_g = (pt[2].as_f64() ?? 0.0) + op.transform.dz + sf_lf
+                                if pz_g < z_lim { z_lim = pz_g }
+                            }
+                        }
+                    }
+                }
+            }
+            sf_count += 1
+            if z_lim < sf_min_z {
+                sf_min_z = z_lim
+                sf_line = op.span.line
+            }
+            continue
+        }
         let lw = (map_f64(op.fields, "leave_wall") ?? 0.0).max(0.0)
         let lf = (map_f64(op.fields, "leave_floor") ?? 0.0).max(0.0)
         let zt = (map_f64(op.fields, "z_top") ?? 0.0) + op.transform.dz
@@ -997,6 +1087,63 @@ priv fn check_milling_point_against_ops(
                     }
                 }
             }
+        }
+    }
+
+    // 0. Group-conservative depth checks for edge_break/chamfer, engrave, and t_slot
+    if chamfer_count > 0 && inside_count == 0 && outside_count == 0 {
+        if pz < chamfer_min_z - GOUGE_TOL_MM {
+            let dg = chamfer_min_z - pz
+            let gs = std.text.fmt_f64_fixed(dg, 3)
+            record_worst_gouge(
+                mut worst_map, setup_idx, program_key, "mill_chamfer_depth_gouge", dg,
+                chamfer_line, gcode_line, global_pos,
+                "Chamfer/edge_break overcut of ${gs}mm below bevel depth limit on G-code line ${gcode_line}.",
+            )
+        }
+    }
+    if engrave_count > 0 && inside_count == 0 && outside_count == 0 {
+        if pz < engrave_min_z - GOUGE_TOL_MM {
+            let dg = engrave_min_z - pz
+            let gs = std.text.fmt_f64_fixed(dg, 3)
+            record_worst_gouge(
+                mut worst_map, setup_idx, program_key, "mill_engrave_depth_gouge", dg,
+                engrave_line, gcode_line, global_pos,
+                "Engrave overcut of ${gs}mm below commanded depth on G-code line ${gcode_line}.",
+            )
+        }
+    }
+    if tslot_count > 0 && inside_count == 0 && outside_count == 0 {
+        if pz < tslot_min_z - GOUGE_TOL_MM {
+            let dg = tslot_min_z - pz
+            let gs = std.text.fmt_f64_fixed(dg, 3)
+            record_worst_gouge(
+                mut worst_map, setup_idx, program_key, "mill_tslot_floor_gouge", dg,
+                tslot_line, gcode_line, global_pos,
+                "T-slot floor overcut of ${gs}mm below z_bottom on G-code line ${gcode_line}.",
+            )
+        }
+    }
+    if sf_count > 0 && inside_count == 0 && outside_count == 0 {
+        if pz < sf_min_z - GOUGE_TOL_MM {
+            let dg = sf_min_z - pz
+            let gs = std.text.fmt_f64_fixed(dg, 3)
+            record_worst_gouge(
+                mut worst_map, setup_idx, program_key, "mill_surface_floor_gouge", dg,
+                sf_line, gcode_line, global_pos,
+                "3D surface_finish floor overcut of ${gs}mm below z_bottom on G-code line ${gcode_line}.",
+            )
+        }
+    }
+    if swarf_count > 0 && inside_count == 0 && outside_count == 0 {
+        if pz < swarf_min_z - GOUGE_TOL_MM {
+            let dg = swarf_min_z - pz
+            let gs = std.text.fmt_f64_fixed(dg, 3)
+            record_worst_gouge(
+                mut worst_map, setup_idx, program_key, "mill_swarf_floor_gouge", dg,
+                swarf_line, gcode_line, global_pos,
+                "5-axis swarf overcut of ${gs}mm below bottom rail on G-code line ${gcode_line}.",
+            )
         }
     }
 

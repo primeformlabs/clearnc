@@ -949,6 +949,70 @@ pub fn validate_mill5_program(
                             }
                         }
                     }
+                    // Parity checks for 5-axis `t_slot` and `engrave` (incl. contour / wrap_dia mode).
+                    if kind == "t_slot" {
+                        let ts_dia = field_f64(tdef.fields, "dia") ?? 0.0
+                        if field_f64(tdef.fields, "neck_dia") is .Some(nd) {
+                            if nd <= 0.0 || (ts_dia > 0.0 && nd >= ts_dia) {
+                                report.add_error(
+                                    "CNC-U03",
+                                    "invalid_tslot_cutter_geometry",
+                                    "5-axis T-slot cutter '${tool_name}' neck_dia (${nd}mm) must satisfy 0 < neck_dia < dia (${ts_dia}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    } else if kind == "swarf" {
+                        let tr_len: u64 = match op.fields.get_view("top_rail") {
+                            .Some(.List(items)) => items.len(),
+                            _ => 0,
+                        }
+                        let br_len: u64 = match op.fields.get_view("bot_rail") {
+                            .Some(.List(items)) => items.len(),
+                            _ => 0,
+                        }
+                        if tr_len < 2 || br_len < 2 || tr_len != br_len {
+                            report.add_error(
+                                "CNC-5X05",
+                                "invalid_swarf_rails",
+                                "5-axis 'swarf' requires matched-length `top_rail` and `bot_rail` lists with >= 2 3D stations (got ${tr_len} and ${br_len}).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    } else if kind == "engrave" {
+                        let etxt = field_str(op.fields, "text") ?? ""
+                        let has_c = op.fields.get_view("contour").is_some() || op.fields.get_view("contours").is_some()
+                        if etxt.trim().is_empty() && !has_c {
+                            report.add_error(
+                                "CNC-U14",
+                                "missing_required_parameter",
+                                "5-axis operation 'engrave' requires non-empty `text` or `contour`/`contours`.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                        if field_f64(op.fields, "wrap_dia") is .Some(wd) {
+                            if wd <= 0.0 {
+                                report.add_error(
+                                    "CNC-U03",
+                                    "non_positive_value",
+                                    "5-axis operation 'engrave' wrap_dia must be > 0, got ${wd}mm.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

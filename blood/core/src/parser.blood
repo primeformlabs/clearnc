@@ -862,13 +862,6 @@ priv fn parse_stmt(mut p: Parser) -> clearnc_core.ast.Stmt fails { ParseError } 
             span: tok.span,
         }
     }
-    if is_reserved_5axis(tok.value) {
-        fail ParseError {
-            message: "'${tok.value}' is reserved for ClearNC v2 (mill_5axis) and is not supported in v1",
-            span: tok.span,
-        }
-    }
-
     match tok.value {
         "assert" => .Assert { stmt: parse_assert(mut p)? },
         "repeat" => {

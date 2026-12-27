@@ -2373,6 +2373,427 @@ pub fn extrude_contour_in_work_plane(
     CsgSolid {}
 }
 
+/// Builds a closed rectangular stroke ribbon solid inside work plane `(origin, u, v, w)`
+/// centered on segment `(x0, y0) -> (x1, y1)` with half-width `half_w`, spanning `[z_bot, z_top]`.
+/// Used by both `t_slot` (neck + undercut) and `engrave` stroke carving.
+pub fn build_stroke_ribbon_in_work_plane(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    half_w: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+) -> CsgSolid {
+    let hw = half_w.max(0.05)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    let (tx, ty): (f64, f64) = if len > 1e-6 { (dx / len, dy / len) } else { (1.0, 0.0) }
+    let nx = -ty
+    let ny = tx
+    let p0x = x0 - tx * hw
+    let p0y = y0 - ty * hw
+    let p1x = x1 + tx * hw
+    let p1y = y1 + ty * hw
+    let rect: Vec<(f64, f64)> = [
+        (p0x - nx * hw, p0y - ny * hw),
+        (p1x - nx * hw, p1y - ny * hw),
+        (p1x + nx * hw, p1y + ny * hw),
+        (p0x + nx * hw, p0y + ny * hw),
+    ]
+    extrude_contour_in_work_plane(rect.view_of(), origin, u, v, w, z_top, z_bot, tag)
+}
+
+/// Builds a closed watertight frustum solid connecting two same-length CCW 2D rings
+/// `top_pts` (at `z_top`) and `bot_pts` (at `z_bot`) in work plane `(origin, u, v, w)`.
+priv fn build_frustum_same_len_in_work_plane(
+    top_pts: [(f64, f64)],
+    bot_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+) -> Option<CsgSolid> {
+    let n = top_pts.len()
+    if n < 3 || bot_pts.len() != n || z_top <= z_bot + 1e-4 {
+        return .None
+    }
+    let top_tris = triangulate_ccw_2d(top_pts)
+    let bot_tris = triangulate_ccw_2d(bot_pts)
+    if top_tris.len() + 2 != n || bot_tris.len() + 2 != n {
+        return .None
+    }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + n * 2)
+    let wn = w.normalize()
+    let wn_neg = wn.scale(-1.0)
+    // Top cap (+w)
+    for t in top_tris {
+        let a = origin.add(u.scale(top_pts[t.0].0)).add(v.scale(top_pts[t.0].1)).add(w.scale(z_top))
+        let b = origin.add(u.scale(top_pts[t.1].0)).add(v.scale(top_pts[t.1].1)).add(w.scale(z_top))
+        let c = origin.add(u.scale(top_pts[t.2].0)).add(v.scale(top_pts[t.2].1)).add(w.scale(z_top))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn, wn.dot(a), tag, 0u32) else { return .None }
+        polys.push(move p)
+    }
+    // Bottom cap (-w, reversed winding)
+    for t in bot_tris {
+        let a = origin.add(u.scale(bot_pts[t.0].0)).add(v.scale(bot_pts[t.0].1)).add(w.scale(z_bot))
+        let b = origin.add(u.scale(bot_pts[t.2].0)).add(v.scale(bot_pts[t.2].1)).add(w.scale(z_bot))
+        let c = origin.add(u.scale(bot_pts[t.1].0)).add(v.scale(bot_pts[t.1].1)).add(w.scale(z_bot))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, 0u32) else { return .None }
+        polys.push(move p)
+    }
+    // Sloped bevel walls (split cleanly into 2 triangles per edge so non-coplanar corners stay exact)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ti = origin.add(u.scale(top_pts[i].0)).add(v.scale(top_pts[i].1)).add(w.scale(z_top))
+        let tj = origin.add(u.scale(top_pts[j].0)).add(v.scale(top_pts[j].1)).add(w.scale(z_top))
+        let bi = origin.add(u.scale(bot_pts[i].0)).add(v.scale(bot_pts[i].1)).add(w.scale(z_bot))
+        let bj = origin.add(u.scale(bot_pts[j].0)).add(v.scale(bot_pts[j].1)).add(w.scale(z_bot))
+        let .Some(t1) = CsgPoly.from_verts_op([bi, bj, tj], tag, 0u32) else { return .None }
+        let .Some(t2) = CsgPoly.from_verts_op([bi, tj, ti], tag, 0u32) else { return .None }
+        polys.push(move t1)
+        polys.push(move t2)
+    }
+    .Some(CsgSolid { polys })
+}
+
+/// Computes an exact miter-offset ring of `pts_ccw` by signed distance `delta` (+outward, -inward),
+/// guaranteed to keep identical vertex count `n` for smooth 1:1 frustum bevel pairing.
+priv fn miter_offset_same_len_ccw(pts_ccw: [(f64, f64)], delta: f64) -> Option<Vec<(f64, f64)>> {
+    let n = pts_ccw.len()
+    if n < 3 { return .None }
+    let out: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p_prev = pts_ccw[(i + n - 1) % n]
+        let p_cur = pts_ccw[i]
+        let p_next = pts_ccw[(i + 1) % n]
+        let d1x = p_cur.0 - p_prev.0
+        let d1y = p_cur.1 - p_prev.1
+        let l1 = (d1x * d1x + d1y * d1y).sqrt()
+        let d2x = p_next.0 - p_cur.0
+        let d2y = p_next.1 - p_cur.1
+        let l2 = (d2x * d2x + d2y * d2y).sqrt()
+        if l1 < 1e-6 || l2 < 1e-6 { return .None }
+        // Outward normals for CCW edge: (dy/l, -dx/l)
+        let n1x = d1y / l1
+        let n1y = -d1x / l1
+        let n2x = d2y / l2
+        let n2y = -d2x / l2
+        let bx = n1x + n2x
+        let by = n1y + n2y
+        let bl = (bx * bx + by * by).sqrt()
+        if bl < 1e-4 {
+            out.push((p_cur.0 + n1x * delta, p_cur.1 + n1y * delta))
+        } else {
+            let ux = bx / bl
+            let uy = by / bl
+            let denom = (ux * n1x + uy * n1y).max(0.25)
+            let m = (delta / denom).clamp(-delta.abs() * 3.0, delta.abs() * 3.0)
+            out.push((p_cur.0 + ux * m, p_cur.1 + uy * m))
+        }
+    }
+    .Some(out)
+}
+
+/// Subtracts an analytical 45-degree chamfer bevel along `raw_pts` at elevation `z_face` with
+/// width & depth `size` (`side == "inside"` for pocket/hole lips, `"outside"` for outer edges).
+pub fn subtract_chamfer_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    size: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sz = size.abs()
+    if sz < 0.02 || cur.polys.is_empty() { return cur.clone() }
+    let pts = dedup_clean_ccw_2d(raw_pts)
+    if pts.len() < 3 { return cur.clone() }
+    let eps = 0.05
+    if side == "inside" {
+        let .Some(top_ring) = miter_offset_same_len_ccw(pts.view_of(), sz) else { return cur.clone() }
+        let .Some(bot_ring) = miter_offset_same_len_ccw(pts.view_of(), -eps) else { return cur.clone() }
+        let .Some(cutter) = build_frustum_same_len_in_work_plane(
+            top_ring.view_of(),
+            bot_ring.view_of(),
+            origin,
+            u,
+            v,
+            w,
+            z_face + eps,
+            z_face - sz - eps,
+            tag,
+        ) else { return cur.clone() }
+        return cur.subtract_fast(cutter.with_op_id(op_id))
+    }
+    // Outside edge break: outer slab MINUS inner 45-deg frustum removes the outer top corner!
+    let .Some(in_top) = miter_offset_same_len_ccw(pts.view_of(), -sz) else { return cur.clone() }
+    let .Some(out_slab_ring) = miter_offset_same_len_ccw(pts.view_of(), sz + eps + 0.5) else { return cur.clone() }
+    let .Some(keep_frustum) = build_frustum_same_len_in_work_plane(
+        in_top.view_of(),
+        pts.view_of(),
+        origin,
+        u,
+        v,
+        w,
+        z_face + eps,
+        z_face - sz - eps,
+        tag,
+    ) else { return cur.clone() }
+    let outer_slab = extrude_contour_in_work_plane(
+        out_slab_ring.view_of(),
+        origin,
+        u,
+        v,
+        w,
+        z_face + eps,
+        z_face - sz - eps,
+        tag,
+    )
+    if outer_slab.polys.is_empty() { return cur.clone() }
+    let bevel_cutter = outer_slab.subtract(keep_frustum).with_op_id(op_id)
+    cur.subtract_fast(bevel_cutter)
+}
+
+/// Subtracts a multi-facet analytical circular edge fillet (corner-rounding blend) of radius `rad`
+/// along `raw_pts` at elevation `z_face` (`side == "inside"` or `"outside"`).
+pub fn subtract_fillet_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    rad: f64,
+    n_steps_in: u64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let rr = rad.abs()
+    if rr < 0.05 || cur.polys.is_empty() { return cur.clone() }
+    let pts = dedup_clean_ccw_2d(raw_pts)
+    if pts.len() < 3 { return cur.clone() }
+    let n_steps: u64 = if n_steps_in < 3 { 3 } else if n_steps_in > 12 { 12 } else { n_steps_in }
+    let eps: f64 = 0.05
+    let next_s = cur.clone()
+    if side == "inside" {
+        for k in 0..n_steps {
+            let phi0 = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+            let phi1 = ((k + 1).to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+            let z0 = z_face - rr + rr * phi0.sin()
+            let zpad: f64 = 0.002
+            if k + 1 == n_steps { zpad = eps }
+            let z1 = z_face - rr + rr * phi1.sin() + zpad
+            let off0 = rr * (1.0 - phi0.cos())
+            let off1 = rr * (1.0 - phi1.cos())
+            let .Some(r_bot) = miter_offset_same_len_ccw(pts.view_of(), -eps) else { continue }
+            let .Some(r_mid0) = miter_offset_same_len_ccw(pts.view_of(), off0) else { continue }
+            let .Some(r_top) = miter_offset_same_len_ccw(pts.view_of(), off1) else { continue }
+            let .Some(band) = build_frustum_same_len_in_work_plane(
+                r_top.view_of(), r_mid0.view_of(), origin, u, v, w, z1, z0, tag,
+            ) else { continue }
+            next_s = next_s.subtract_fast(band.with_op_id(op_id))
+            let _ = r_bot
+        }
+        return next_s
+    }
+    let .Some(out_slab_ring) = miter_offset_same_len_ccw(pts.view_of(), rr + eps + 0.5) else { return cur.clone() }
+    for k in 0..n_steps {
+        let phi0 = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let phi1 = ((k + 1).to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let z0 = z_face - rr + rr * phi0.sin()
+        let zpad: f64 = 0.0
+        if k + 1 == n_steps { zpad = eps }
+        let z1 = z_face - rr + rr * phi1.sin() + zpad
+        let off0 = -rr * (1.0 - phi0.cos())
+        let off1 = -rr * (1.0 - phi1.cos())
+        let .Some(r_bot) = miter_offset_same_len_ccw(pts.view_of(), off0) else { continue }
+        let .Some(r_top) = miter_offset_same_len_ccw(pts.view_of(), off1) else { continue }
+        let .Some(keep_band) = build_frustum_same_len_in_work_plane(
+            r_top.view_of(), r_bot.view_of(), origin, u, v, w, z1, z0, tag,
+        ) else { continue }
+        let outer_slab = extrude_contour_in_work_plane(
+            out_slab_ring.view_of(), origin, u, v, w, z1, z0, tag,
+        )
+        if outer_slab.polys.is_empty() { continue }
+        next_s = next_s.subtract_fast(outer_slab.subtract(keep_band).with_op_id(op_id))
+    }
+    next_s
+}
+
+/// Builds a closed watertight trapezoidal dovetail undercut ribbon solid in work plane
+/// `(origin, u, v, w)` centered on segment `(x0, y0) -> (x1, y1)`, with narrow top half-width
+/// `top_hw` at `z_top` and wider bottom half-width `bot_hw` at `z_bot` (`z_top > z_bot`).
+pub fn build_dovetail_ribbon_in_work_plane(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    top_hw: f64,
+    bot_hw: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+) -> CsgSolid {
+    if z_top <= z_bot + 1e-4 { return CsgSolid {} }
+    let thw = top_hw.max(0.05)
+    let bhw = bot_hw.max(thw)
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    let (tx, ty): (f64, f64) = if len > 1e-6 { (dx / len, dy / len) } else { (1.0, 0.0) }
+    let nx = -ty
+    let ny = tx
+    let p0x = x0 - tx * bhw
+    let p0y = y0 - ty * bhw
+    let p1x = x1 + tx * bhw
+    let p1y = y1 + ty * bhw
+    let top_rect: Vec<(f64, f64)> = [
+        (p0x - nx * thw, p0y - ny * thw),
+        (p1x - nx * thw, p1y - ny * thw),
+        (p1x + nx * thw, p1y + ny * thw),
+        (p0x + nx * thw, p0y + ny * thw),
+    ]
+    let bot_rect: Vec<(f64, f64)> = [
+        (p0x - nx * bhw, p0y - ny * bhw),
+        (p1x - nx * bhw, p1y - ny * bhw),
+        (p1x + nx * bhw, p1y + ny * bhw),
+        (p0x + nx * bhw, p0y + ny * bhw),
+    ]
+    match build_frustum_same_len_in_work_plane(
+        top_rect.view_of(), bot_rect.view_of(), origin, u, v, w, z_top, z_bot, tag,
+    ) {
+        .Some(s) => s,
+        .None => CsgSolid {},
+    }
+}
+
+priv fn push_oriented_hex_tris(
+    mut polys: Vec<CsgPoly>,
+    v0: Vec3, v1: Vec3, v2: Vec3, v3: Vec3,
+    v4: Vec3, v5: Vec3, v6: Vec3, v7: Vec3,
+    tag: u8,
+) {
+    let tris: [(Vec3, Vec3, Vec3); 12] = [
+        (v0, v2, v1), (v0, v3, v2), // bottom face (0,1,2,3)
+        (v4, v5, v6), (v4, v6, v7), // top face (4,5,6,7)
+        (v0, v1, v5), (v0, v5, v4), // side 0-1
+        (v1, v2, v6), (v1, v6, v5), // side 1-2
+        (v2, v3, v7), (v2, v7, v6), // side 2-3
+        (v3, v0, v4), (v3, v4, v7), // side 3-0
+    ]
+    let vol6: f64 = 0.0
+    for tr in tris {
+        vol6 += tr.0.cross(tr.1).dot(tr.2)
+    }
+    if vol6.abs() < 1e-6 { return }
+    let flip = vol6 < 0.0
+    for tr in tris {
+        let verts: Vec<Vec3> = if flip { [tr.0, tr.2, tr.1] } else { [tr.0, tr.1, tr.2] }
+        if CsgPoly.from_verts_op(verts, tag, 0u32) is .Some(p) {
+            polys.push(move p)
+        }
+    }
+}
+
+/// Builds a closed watertight ruled-sweep hexahedral cutter solid along one 5-axis `swarf`
+/// rail segment `(bot0, top0) -> (bot1, top1)` expanded by `tool_r` laterally and end-padded
+/// along the rail tangent so consecutive segments overlap cleanly with zero cracks.
+pub fn build_swarf_segment_cutter_solid(
+    top0: Vec3,
+    bot0: Vec3,
+    top1: Vec3,
+    bot1: Vec3,
+    tool_r: f64,
+    tag: u8,
+) -> CsgSolid {
+    let r = tool_r.max(0.1)
+    let mid0 = bot0.add(top0).scale(0.5)
+    let mid1 = bot1.add(top1).scale(0.5)
+    let tan_raw = mid1.sub(mid0)
+    let axis_raw = top0.sub(bot0).add(top1.sub(bot1)).scale(0.5)
+    if tan_raw.len() < 1e-5 || axis_raw.len() < 1e-5 { return CsgSolid {} }
+    let tan = tan_raw.normalize()
+    let axis = axis_raw.normalize()
+    let n_raw = tan.cross(axis)
+    let n = if n_raw.len() > 1e-4 {
+        n_raw.normalize()
+    } else {
+        let fb = if axis.x.abs() < 0.9 { Vec3.new(1.0, 0.0, 0.0) } else { Vec3.new(0.0, 1.0, 0.0) }
+        axis.cross(fb).normalize()
+    }
+    let off_l = n.scale(r)
+    let pad = tan.scale(r * 0.85)
+    let b0 = bot0.sub(pad)
+    let t0 = top0.sub(pad)
+    let b1 = bot1.add(pad)
+    let t1 = top1.add(pad)
+    let v0 = b0.sub(off_l)
+    let v1 = b1.sub(off_l)
+    let v2 = b1.add(off_l)
+    let v3 = b0.add(off_l)
+    let v4 = t0.sub(off_l)
+    let v5 = t1.sub(off_l)
+    let v6 = t1.add(off_l)
+    let v7 = t0.add(off_l)
+    let polys: Vec<CsgPoly> = Vec.with_capacity(12)
+    push_oriented_hex_tris(mut polys, v0, v1, v2, v3, v4, v5, v6, v7, tag)
+    CsgSolid { polys }
+}
+
+/// Builds a watertight sculpted 3D surface cutter solid from an ordered `nu x nv` sampled
+/// patch grid (`rows[i][j]`) extending cleanly up to flat clearance plane `z_top`.
+/// Subtracting from stock carves the exact 3D curved floor across all quad cells.
+pub fn build_surface_patch_cutter_solid(
+    rows: [Vec<Vec3>],
+    z_top: f64,
+    tag: u8,
+) -> CsgSolid {
+    let nr = rows.len()
+    if nr < 2 { return CsgSolid {} }
+    let polys: Vec<CsgPoly> = []
+    for i in 0..(nr - 1) {
+        let r0 = rows[i]
+        let r1 = rows[i + 1]
+        let nc = if r0.len() < r1.len() { r0.len() } else { r1.len() }
+        if nc < 2 { continue }
+        for j in 0..(nc - 1) {
+            let p00 = r0[j]
+            let p10 = r1[j]
+            let p11 = r1[j + 1]
+            let p01 = r0[j + 1]
+            let z_max_q = p00.z.max(p10.z).max(p11.z).max(p01.z)
+            let zc = z_top.max(z_max_q + 0.5)
+            let q00 = Vec3.new(p00.x, p00.y, zc)
+            let q10 = Vec3.new(p10.x, p10.y, zc)
+            let q11 = Vec3.new(p11.x, p11.y, zc)
+            let q01 = Vec3.new(p01.x, p01.y, zc)
+            push_oriented_hex_tris(mut polys, p00, p10, p11, p01, q00, q10, q11, q01, tag)
+        }
+    }
+    CsgSolid { polys }
+}
+
 /// Deterministic edge-plane intersection against horizontal line `y = y_cut`.
 /// Canonicalizes endpoints so adjacent triangles sharing an edge compute bit-identical cuts.
 priv fn intersect_edge_y_det(a: (f64, f64), b: (f64, f64), y_cut: f64) -> (f64, f64) {

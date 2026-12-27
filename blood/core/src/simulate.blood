@@ -2123,6 +2123,10 @@ pub fn simulate_program_with_upstream_revolved(
     let all_collisions: Vec<SimCollision> = []
     let setups: Vec<SetupSimulation> = []
     let last_lathe_carry: Option<LatheCarryover> = .None
+    let m5_grids: Vec<clearnc_core.simulate_mill5.VoxelGrid5> = []
+    let m5_mins: Vec<[f64; 3]> = []
+    let m5_maxs: Vec<[f64; 3]> = []
+    let m5_csgs: Vec<clearnc_core.cad_csg3d.CsgSolid> = []
 
     let vol_block_opt: Option<clearnc_core.volumetric_mill3.VolumetricBlock3D> = if prog.flavor == "mill_3axis" {
         if upstream_revolved is .Some(rev) {
@@ -2161,7 +2165,20 @@ pub fn simulate_program_with_upstream_revolved(
             last_lathe_carry = .Some(carry)
             setups.push(s)
         } else if prog.flavor == "mill_5axis" {
-            let m5 = clearnc_core.simulate_mill5.simulate_mill5_setup(prog, exp_setup, sm, res.as_str())
+            let (carry_from, carry_flip) = clearnc_core.exact_live_cad.resolve_setup_carry(prog.setups.view_of(), idx)
+            let carry_opt: Option<(clearnc_core.simulate_mill5.VoxelGrid5, str, [f64; 3], [f64; 3], clearnc_core.cad_csg3d.CsgSolid)> = if carry_from >= 1 && carry_from <= m5_grids.len() {
+                let psi = carry_from - 1
+                .Some((m5_grids[psi].clone(), carry_flip, m5_mins[psi], m5_maxs[psi], m5_csgs[psi].clone()))
+            } else {
+                .None
+            }
+            let (m5, m5_grid, m5_csg) = clearnc_core.simulate_mill5.simulate_mill5_setup_with_carry(
+                prog, exp_setup, sm, res.as_str(), carry_opt,
+            )
+            m5_grids.push(m5_grid)
+            m5_mins.push([m5.data.stock_min.x, m5.data.stock_min.y, m5.data.stock_min.z])
+            m5_maxs.push([m5.data.stock_max.x, m5.data.stock_max.y, m5.data.stock_max.z])
+            m5_csgs.push(m5_csg)
             for c in m5.collisions { all_collisions.push(convert_mill5_collision(c)) }
             let segs: Vec<SimSegment> = []
             for sg in m5.segments { segs.push(convert_mill5_segment(sg)) }

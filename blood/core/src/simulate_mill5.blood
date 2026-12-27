@@ -791,6 +791,41 @@ pub fn VoxelGrid5.is_point_occupied(g: VoxelGrid5, p: [f64; 3]) -> bool {
     g.get_idx(g.idx(ix.to_u64(), iy.to_u64(), iz.to_u64()))
 }
 
+/// Resamples a prior setup's voxel grid into a new setup's `[dst_min, dst_max]` local frame
+/// using `datum_frame.flip_rotation_matrix(raw_flip)` centered on the stock bounding boxes.
+pub fn VoxelGrid5.resample_from_flip(
+    dst_min: [f64; 3],
+    dst_max: [f64; 3],
+    resolution: str,
+    prev: VoxelGrid5,
+    raw_flip: str,
+) -> VoxelGrid5 {
+    let dst = VoxelGrid5.new(dst_min, dst_max, resolution)
+    let r = clearnc_core.datum_frame.flip_rotation_matrix(raw_flip)
+    let p_cx = (prev.stock_min[0] + prev.stock_max[0]) * 0.5
+    let p_cy = (prev.stock_min[1] + prev.stock_max[1]) * 0.5
+    let p_cz = (prev.stock_min[2] + prev.stock_max[2]) * 0.5
+    let d_cx = (dst_min[0] + dst_max[0]) * 0.5
+    let d_cy = (dst_min[1] + dst_max[1]) * 0.5
+    let d_cz = (dst_min[2] + dst_max[2]) * 0.5
+    for iz in 0..dst.nz {
+        let sz = dst_min[2] + (iz.to_f64() + 0.5) * dst.dz - d_cz
+        for iy in 0..dst.ny {
+            let sy = dst_min[1] + (iy.to_f64() + 0.5) * dst.dy - d_cy
+            for ix in 0..dst.nx {
+                let sx = dst_min[0] + (ix.to_f64() + 0.5) * dst.dx - d_cx
+                let px = p_cx + r[0][0].to_f64() * sx + r[0][1].to_f64() * sy + r[0][2].to_f64() * sz
+                let py = p_cy + r[1][0].to_f64() * sx + r[1][1].to_f64() * sy + r[1][2].to_f64() * sz
+                let pz = p_cz + r[2][0].to_f64() * sx + r[2][1].to_f64() * sy + r[2][2].to_f64() * sz
+                if prev.is_point_occupied([px, py, pz]) {
+                    dst.set_idx(dst.idx(ix, iy, iz))
+                }
+            }
+        }
+    }
+    dst
+}
+
 pub fn VoxelGrid5.encode_b64(g: VoxelGrid5) -> str {
     encode_voxels_bitpacked_b64(g.bits.view_of())
 }
@@ -1510,11 +1545,43 @@ pub fn simulate_mill5_setup(
     sm: clearnc_core.ir.SetupMotion,
     resolution: str,
 ) -> Mill5SetupResult {
+    let (res, _, _) = simulate_mill5_setup_with_carry(prog, exp_setup, sm, resolution, .None)
+    res
+}
+
+/// Simulates one 5-axis setup, optionally carrying and flipping stock from a prior setup
+/// `(prev_grid, flip_mode, prev_min, prev_max, prev_csg)`. Returns the setup result alongside
+/// its final voxel grid, stock bounds, and exact CSG solid for downstream setups.
+pub fn simulate_mill5_setup_with_carry(
+    prog: clearnc_core.ir.ExpandedProgram,
+    exp_setup: clearnc_core.ir.ExpandedSetup,
+    sm: clearnc_core.ir.SetupMotion,
+    resolution: str,
+    carry_opt: Option<(VoxelGrid5, str, [f64; 3], [f64; 3], clearnc_core.cad_csg3d.CsgSolid)>,
+) -> (Mill5SetupResult, VoxelGrid5, clearnc_core.cad_csg3d.CsgSolid) {
     let spec = infer_stock_spec5(prog, exp_setup, sm)
     let (kinematics, fixture) = build_fixture_info5(prog, exp_setup, spec)
 
-    let grid = VoxelGrid5.new(spec.stock_min, spec.stock_max, resolution)
-    fill_initial_stock5(mut grid, spec)
+    let (grid, carried_csg_opt): (VoxelGrid5, Option<clearnc_core.cad_csg3d.CsgSolid>) = match carry_opt {
+        .Some((prev_grid, flip_mode, prev_min, prev_max, prev_csg)) => {
+            let rg = VoxelGrid5.resample_from_flip(spec.stock_min, spec.stock_max, resolution, prev_grid, flip_mode)
+            let fc = clearnc_core.exact_live_cad.flip_carry_solid(
+                prev_csg,
+                prev_min,
+                prev_max,
+                spec.stock_min,
+                spec.stock_max,
+                flip_mode,
+            )
+            let init_opt: Option<clearnc_core.cad_csg3d.CsgSolid> = if fc.polys.is_empty() { .None } else { .Some(fc) }
+            (rg, init_opt)
+        }
+        .None => {
+            let fg = VoxelGrid5.new(spec.stock_min, spec.stock_max, resolution)
+            fill_initial_stock5(mut fg, spec)
+            (fg, .None)
+        }
+    }
     let initial_solid = grid.solid_count()
     let initial_voxels_b64 = grid.encode_b64()
 
@@ -1961,16 +2028,17 @@ pub fn simulate_mill5_setup(
     for sn in step_snapshots {
         step_after_segs.push((sn.step_index, sn.step_title.clone(), sn.after_segment))
     }
-    let cad_model = clearnc_core.step_export.build_mill5_exact_cad_model(
+    let (cad_model, final_csg) = clearnc_core.step_export.build_mill5_exact_cad_model_with_init(
         prog,
         exp_setup,
         spec.form,
         pt3(spec.stock_min),
         pt3(spec.stock_max),
         step_after_segs.view_of(),
+        carried_csg_opt,
     )
 
-    Mill5SetupResult {
+    let result = Mill5SetupResult {
         setup_index: sm.index,
         title: sm.title.clone(),
         orientation: sm.orientation.clone(),
@@ -1997,4 +2065,5 @@ pub fn simulate_mill5_setup(
             cad: .Some(cad_model),
         },
     }
+    (result, grid, final_csg)
 }

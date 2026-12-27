@@ -265,3 +265,610 @@ test "CNCE v2 preserves Last-Cutter provenance across rough, finish, groove, and
     assert groove_hits > 0
     assert drill_hits > 0
 }
+
+test "flip_carry_solid maps canonical flip modes right-handed with preserved volume" {
+    let blk = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -20.0, -20.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 20.0, 0.0),
+        0u8,
+    )
+    let hole = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(15.0, 8.0, -8.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        5.0,
+        9.0,
+        24,
+        1u8,
+    )
+    let part = blk.subtract_fast(hole)
+    let pmin: [f64; 3] = [-30.0, -20.0, -20.0]
+    let pmax: [f64; 3] = [30.0, 20.0, 0.0]
+    let expected_vol = 60.0 * 40.0 * 20.0 - std.f64.PI * 25.0 * 8.0
+
+    let modes: [str; 10] = [
+        "none",
+        "flip_front_to_back",
+        "flip_left_to_right",
+        "turn_90_cw",
+        "turn_90_ccw",
+        "turn_180",
+        "stand_right_up",
+        "stand_left_up",
+        "stand_front_up",
+        "stand_back_up",
+    ]
+    for mode in modes {
+        let rot = clearnc_core.datum_frame.flip_rotation_matrix(mode)
+        let (dx, dy, dz) = clearnc_core.datum_frame.setup_local_extents(rot, (60.0, 40.0, 20.0))
+        let cmin: [f64; 3] = [-dx * 0.5, -dy * 0.5, -dz]
+        let cmax: [f64; 3] = [dx * 0.5, dy * 0.5, 0.0]
+        let flipped = flip_carry_solid(part.clone(), pmin, pmax, cmin, cmax, mode)
+        let mm = clearnc_core.step_export.csg_solid_to_manifold(flipped)
+        let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+        assert ok && nm == 0 && fe == 0
+        assert (vol - expected_vol).abs() < 40.0
+    }
+
+    // Verify exact coordinate transform of flip_front_to_back (180 deg about X):
+    // (15, 8, -8..0) -> (15, -8, -20..-12)
+    let fx = flip_carry_solid(part.clone(), pmin, pmax, pmin, pmax, "flip_front_to_back")
+    let has_flipped_hole_vert = false
+    for p in fx.polys {
+        for v in p.verts {
+            if (v.x - 15.0).abs() < 6.0 && (v.y - (-8.0)).abs() < 6.0 && v.z < -11.5 && v.z > -12.5 {
+                has_flipped_hole_vert = true
+                break
+            }
+        }
+        if has_flipped_hole_vert { break }
+    }
+    assert has_flipped_hole_vert
+}
+
+test "mill_5axis 2-setup flipped Op 1 to Op 2 carries stock, exports watertight STEP, and round-trips ELS4" {
+    let src = """
+clearnc v1
+program "m5_flip_carry" {
+  flavor: mill_5axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+machine {
+  controller: fanuc_31i_b5
+  kinematics: trunnion_ac
+  clearance_sphere_rad: 160mm
+  a_limits: (-120deg, 30deg)
+  c_limits: (-360deg, 360deg)
+}
+stock {
+  form: block
+  size: (60mm, 40mm, 20mm)
+  allowance: 0mm
+}
+tools {
+  tool d10 { type: twist_drill, dia: 10mm, flute_len: 30mm, reach: 45mm, max_depth: 25mm, holder_dia: 20mm, holder_len: 35mm }
+  tool d12 { type: twist_drill, dia: 12mm, flute_len: 30mm, reach: 45mm, max_depth: 25mm, holder_dia: 20mm, holder_len: 35mm }
+}
+setup "Op 1 - Top Side" (axis: +Z) {
+  workholding { type: five_axis_vise, vise_top_z: -52mm, riser_height: 45mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 35mm, clearance_z: 3mm, clearance_sphere_rad: 160mm }
+  step "Op 1 Top Drill" {
+    drill { tool: d10, depth: 8mm, z_top: 0mm, at: [(15mm, 8mm)], rpm: 3000, feed: 300 mm/min, coolant: flood }
+  }
+}
+setup "Op 2 - Underside" (axis: +Z) {
+  workholding { type: soft_jaws, from_setup: 1, flip: "flip_front_to_back", vise_top_z: -52mm, riser_height: 45mm }
+  datum { work_offset: G55, z_zero: top_of_part }
+  safety { retract_z: 35mm, clearance_z: 3mm, clearance_sphere_rad: 160mm }
+  step "Op 2 Underside Drill" {
+    drill { tool: d12, depth: 8mm, z_top: 0mm, at: [(-12mm, -5mm)], rpm: 2800, feed: 280 mm/min, coolant: flood }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill5.compile_mill5(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    assert sim.setups.len() == 2
+
+    // Confirm voxel stock carried into Op 2 (initial solid < raw Op 1 initial solid)!
+    let .Some(m5_1) = sim.setups[0].mill5 else { assert false; return }
+    let .Some(m5_2) = sim.setups[1].mill5 else { assert false; return }
+    assert m5_2.initial_solid_voxels < m5_1.initial_solid_voxels
+
+    // Confirm ELS4 serialization round-trips carry_from_setup + carry_flip cleanly!
+    let sess = build_exact_live_session_data(prog, sim)
+    assert sess.setups.len() == 2
+    assert sess.setups[1].carry_from_setup == 1
+    assert sess.setups[1].carry_flip == "flip_front_to_back"
+    let enc = encode_live_session_bytes(sess)
+    let .Some(dec) = decode_live_session_bytes(enc.view_of()) else { assert false; return }
+    assert dec.setups.len() == 2
+    assert dec.setups[1].carry_from_setup == 1
+    assert dec.setups[1].carry_flip == "flip_front_to_back"
+
+    // Confirm exact CSG solid carries BOTH Op 1 and Op 2 holes with merged provenance!
+    let .Some((final_solid, prov)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let has_op1 = false
+    let has_op2 = false
+    for pe in prov {
+        if pe.step == "Op 1 Top Drill" { has_op1 = true }
+        if pe.step == "Op 2 Underside Drill" { has_op2 = true }
+    }
+    assert has_op1 && has_op2
+
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    let expected_vol = 60.0 * 40.0 * 20.0 - std.f64.PI * 25.0 * 8.0 - std.f64.PI * 36.0 * 8.0
+    assert (vol - expected_vol).abs() < 60.0
+
+    // Confirm end-to-end AP214 STEP export emits both provenance names on a watertight solid!
+    let bundle = clearnc_core.pipeline.FullCompileBundle {
+        ok: true,
+        program_name: .Some("m5_flip_carry"),
+        flavor: "mill_5axis",
+        expanded_program: .Some(prog),
+        simulation: .Some(sim),
+    }
+    let .Ok(step_sum) = clearnc_core.step_export.export_machined_step(bundle) else {
+        assert false
+        return
+    }
+    assert step_sum.ok
+    assert step_sum.representation == "MANIFOLD_SOLID_BREP"
+    assert (step_sum.volume_mm3 - expected_vol).abs() < 60.0
+    assert step_sum.step_text.contains("Op 1 Top Drill")
+    assert step_sum.step_text.contains("Op 2 Underside Drill")
+}
+
+test "mill_3axis 2-setup flip_left_to_right carries Op 1 pocket into Op 2 CNCE v2 and STEP" {
+    let src = """
+clearnc v1
+program "m3_flip_carry" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (80mm, 50mm, 24mm)
+  allowance: 0mm
+}
+tools {
+  tool em10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 20mm, reach: 30mm, shank_dia: 10mm, holder_dia: 24mm, holder_len: 35mm }
+}
+contour p1 {
+  rect center: (-15mm, 0mm), size: (20mm, 16mm), corner_rad: 0mm
+}
+contour p2 {
+  rect center: (15mm, 0mm), size: (18mm, 14mm), corner_rad: 0mm
+}
+setup "Op 1 - Top" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -18mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Op 1 Pocket" {
+    pocket { tool: em10, contour: p1, z_top: 0mm, depth: 6mm, step_down: 3mm, step_over: 50%, rpm: 8000, feed: 1200 mm/min, plunge: 300 mm/min, coolant: flood }
+  }
+}
+setup "Op 2 - Bottom" (axis: +Z) {
+  workholding { type: vise, from_setup: 1, flip: "flip_left_to_right", jaw_top_z: -18mm }
+  datum { work_offset: G55, z_zero: top_of_part }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Op 2 Pocket" {
+    pocket { tool: em10, contour: p2, z_top: 0mm, depth: 5mm, step_down: 2.5mm, step_over: 50%, rpm: 8000, feed: 1200 mm/min, plunge: 300 mm/min, coolant: flood }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    assert sim.setups.len() == 2
+
+    let sess = build_exact_live_session_data(prog, sim)
+    assert sess.setups.len() == 2
+    assert sess.setups[1].carry_from_setup == 1
+    assert sess.setups[1].carry_flip == "flip_left_to_right"
+
+    // Check CNCE v2 live frame for Op 2 includes BOTH Op 1 Pocket and Op 2 Pocket provenance!
+    let (frame, _, _, _) = eval_live_frame_cnce(sess, 1, 99999, 1.0, 999, 0, [])
+    let tri_count = read_u32_le_t(frame.view_of(), 8).to_u64()
+    let edge_count = read_u32_le_t(frame.view_of(), 12).to_u64()
+    let meta_len = read_u32_le_t(frame.view_of(), 16).to_u64()
+    let meta_off = 32 + tri_count * 108 + edge_count * 48 + tri_count * 4
+    let meta_raw: Vec<u8> = Vec.with_capacity(meta_len)
+    for i in 0..meta_len { meta_raw.push(frame[meta_off + i]) }
+    let meta_str = std.text.from_utf8_lossy(meta_raw.view_of())
+    assert meta_str.contains("\"Op 1 Pocket\"")
+    assert meta_str.contains("\"Op 2 Pocket\"")
+
+    let .Some((final_solid, _)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // After flip_left_to_right (x -> -x), Op 1 pocket (-15, 0) moves to (+15, 0) on the BOTTOM
+    // (z = -24..-18), completely disjoint from Op 2 pocket (+15, 0) on the TOP (z = -5..0)!
+    let expected_vol = 80.0 * 50.0 * 24.0 - (20.0 * 16.0 * 6.0) - (18.0 * 14.0 * 5.0)
+    assert (vol - expected_vol).abs() < 40.0
+}
+
+test "edge_break 45-degree chamfer CSG removes exact outside and inside bevel volume" {
+    let blk = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    )
+    let outer: Vec<(f64, f64)> = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+
+    // 45-deg outside bevel of size s=2mm around 40x40 square top:
+    // Removes perimeter*0.5*s^2 - corners = 4*40*2 - (8/3)*8 ≈ 320 - 21.33 = 298.67 mm^3
+    let ch_out = clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
+        blk, outer.view_of(), "outside", 0.0, 2.0, orig, u, v, w, 1u8, 1u32,
+    )
+    let mm_out = clearnc_core.step_export.csg_solid_to_manifold(ch_out)
+    let (ok_out, _, nm_out, fe_out, vol_out) = clearnc_core.step_export.check_balanced_closed(mm_out)
+    assert ok_out && nm_out == 0 && fe_out == 0
+    let removed_out = 40.0 * 40.0 * 10.0 - vol_out
+    assert removed_out > 270.0 && removed_out < 330.0
+
+    // Inside chamfer on a 12x12 through-pocket lip: watertight + removes exact lip bevel
+    let pkt = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+        [(-6.0, -6.0), (6.0, -6.0), (6.0, 6.0), (-6.0, 6.0)],
+        orig, u, v, w, 1.0, -11.0, 1u8,
+    )
+    let with_pkt = ch_out.subtract_fast(pkt)
+    let inner: Vec<(f64, f64)> = [(-6.0, -6.0), (6.0, -6.0), (6.0, 6.0), (-6.0, 6.0)]
+    let ch_in = clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
+        with_pkt, inner.view_of(), "inside", 0.0, 1.0, orig, u, v, w, 1u8, 2u32,
+    )
+    let mm_in = clearnc_core.step_export.csg_solid_to_manifold(ch_in)
+    let (ok_in, _, nm_in, fe_in, vol_in) = clearnc_core.step_export.check_balanced_closed(mm_in)
+    assert ok_in && nm_in == 0 && fe_in == 0
+    let pkt_vol = 12.0 * 12.0 * 10.0
+    assert vol_in < vol_out - pkt_vol - 15.0
+    assert vol_in > vol_out - pkt_vol - 40.0
+}
+
+test "t_slot and engrave (text + contour) produce exact watertight STEP and micro-mills keep sub-1mm stepover" {
+    let src = """
+clearnc v1
+program "specialty_ops_v47" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (80mm, 50mm, 20mm)
+  allowance: 0mm
+}
+tools {
+  tool tslot_16 { type: t_slot_cutter, dia: 16mm, neck_dia: 8mm, cutter_thickness: 5mm, flutes: 4, reach: 28mm, holder_dia: 20mm, holder_len: 35mm }
+  tool engrave_v { type: engraving_mill, dia: 0.6mm, reach: 20mm, holder_dia: 12mm, holder_len: 30mm }
+  tool em_micro { type: flat_end_mill, dia: 0.5mm, flutes: 2, flute_len: 2mm, reach: 6mm, shank_dia: 3mm, holder_dia: 12mm, holder_len: 30mm }
+}
+contour logo_box {
+  rect center: (20mm, 14mm), size: (10mm, 6mm), corner_rad: 0mm
+}
+contour micro_slot {
+  rect center: (-22mm, 14mm), size: (6mm, 1.2mm), corner_rad: 0mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -18mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Undercut T-Slot" {
+    t_slot { tool: tslot_16, from: (-40mm, 0mm), to: (40mm, 0mm), z_top: 0mm, z_bottom: -12mm, slot_width: 16mm, neck_width: 10mm, entry: open_edge, speed: 1200 rpm, feed: 180 mm/min, coolant: flood }
+  }
+  step "Text Engrave" {
+    engrave { tool: engrave_v, text: "CN", at: (-10mm, -14mm), height: 6mm, depth: 0.4mm, z_face: 0mm, align: center, speed: 10000 rpm, feed: 250 mm/min, coolant: mist }
+  }
+  step "Contour Engrave" {
+    engrave { tool: engrave_v, contour: logo_box, z_face: 0mm, depth: 0.5mm, speed: 10000 rpm, feed: 250 mm/min, coolant: mist }
+  }
+  step "Micro Pocket" {
+    pocket { tool: em_micro, boundary: micro_slot, z_top: 0mm, depth: 0.8mm, step_down: 0.4mm, step_over: 40%, rpm: 18000, feed: 120 mm/min, plunge: 40 mm/min, coolant: mist }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some((final_solid, prov)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let has_tslot = false
+    let has_txt = false
+    let has_cnt = false
+    for pe in prov {
+        if pe.step == "Undercut T-Slot" { has_tslot = true }
+        if pe.step == "Text Engrave" { has_txt = true }
+        if pe.step == "Contour Engrave" { has_cnt = true }
+    }
+    assert has_tslot && has_txt && has_cnt
+
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // Block = 80*50*20 = 80,000; T-slot = 80*(16*5 + 10*7) = 12,000; logo = 10*6*0.5 = 30; micro = 6*1.2*0.8 = 5.76
+    assert vol < 68000.0 && vol > 67800.0
+}
+
+test "edge_break corner_round fillet CSG removes exact circular blend volume outside and inside" {
+    let blk = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    )
+    let outer: Vec<(f64, f64)> = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+
+    // R=2mm outside circular fillet around 40x40 top edge:
+    // cross-section area = R^2*(1 - pi/4) ≈ 4 * 0.2146 = 0.8584; * 160mm ≈ 137 mm^3 (minus corner overlap)
+    let f_out = clearnc_core.cad_csg3d.subtract_fillet_edge_break(
+        blk, outer.view_of(), "outside", 0.0, 2.0, 6u64, orig, u, v, w, 1u8, 1u32,
+    )
+    let mm_out = clearnc_core.step_export.csg_solid_to_manifold(f_out)
+    let (ok_out, _, nm_out, fe_out, vol_out) = clearnc_core.step_export.check_balanced_closed(mm_out)
+    assert ok_out && nm_out == 0 && fe_out == 0
+    let removed_out = 40.0 * 40.0 * 10.0 - vol_out
+    assert removed_out > 100.0 && removed_out < 170.0
+
+    // R=1.5mm inside fillet on a 14x14 through-pocket lip
+    let pkt = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+        [(-7.0, -7.0), (7.0, -7.0), (7.0, 7.0), (-7.0, 7.0)],
+        orig, u, v, w, 1.0, -11.0, 1u8,
+    )
+    let with_pkt = f_out.subtract_fast(pkt)
+    let inner: Vec<(f64, f64)> = [(-7.0, -7.0), (7.0, -7.0), (7.0, 7.0), (-7.0, 7.0)]
+    let f_in = clearnc_core.cad_csg3d.subtract_fillet_edge_break(
+        with_pkt, inner.view_of(), "inside", 0.0, 1.5, 6u64, orig, u, v, w, 1u8, 2u32,
+    )
+    let mm_in = clearnc_core.step_export.csg_solid_to_manifold(f_in)
+    let (ok_in, _, nm_in, fe_in, vol_in) = clearnc_core.step_export.check_balanced_closed(mm_in)
+    assert ok_in && nm_in == 0 && fe_in == 0
+    let pkt_vol = 14.0 * 14.0 * 10.0
+    assert vol_in < vol_out - pkt_vol - 15.0
+    assert vol_in > vol_out - pkt_vol - 45.0
+}
+
+test "dovetail_mill undercut ribbon produces exact trapezoidal watertight solid with zero roof overcut" {
+    let blk = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -20.0, -16.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 20.0, 0.0),
+        0u8,
+    )
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+    // Open-edge 60mm dovetail: neck_w=8mm at z=-4, slot_w=16mm at z=-10 (h=6mm)
+    // Exact volume = 60 * 6 * (8 + 16) / 2 = 4320 mm^3; upper neck = 60 * 4 * 8 = 1920 mm^3
+    let dove = clearnc_core.cad_csg3d.build_dovetail_ribbon_in_work_plane(
+        -30.0, 0.0, 30.0, 0.0, 4.0, 8.0, orig, u, v, w, -4.0, -10.0, 1u8,
+    )
+    let neck = clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(
+        -30.0, 0.0, 30.0, 0.0, 4.0, orig, u, v, w, 0.5, -4.0, 1u8,
+    )
+    let cut = blk.subtract_fast(dove).subtract_fast(neck)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    let expected = 60.0 * 40.0 * 16.0 - 4320.0 - 1920.0
+    assert (vol - expected).abs() < 20.0
+}
+
+test "dovetail, corner_round, lollipop, and surface_finish validate and export watertight STEP" {
+    let src = """
+clearnc v1
+program "v48_pillars_test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (80mm, 60mm, 20mm)
+  allowance: 0mm
+}
+tools {
+  tool dovetail_16 { type: dovetail_mill, dia: 16mm, neck_dia: 8mm, cutter_thickness: 6mm, flutes: 4, reach: 28mm, holder_dia: 20mm, holder_len: 35mm }
+  tool cr_2 { type: corner_round, dia: 8mm, reach: 25mm, holder_dia: 18mm, holder_len: 35mm }
+  tool ball_6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 14mm, reach: 24mm, holder_dia: 18mm, holder_len: 35mm }
+  tool loll_8 { type: lollipop_mill, dia: 8mm, neck_dia: 4mm, reach: 25mm, holder_dia: 18mm, holder_len: 35mm }
+}
+contour outer_box {
+  rect center: (0mm, 0mm), size: (80mm, 60mm), corner_rad: 0mm
+}
+contour sculpt_zone {
+  rect center: (0mm, 16mm), size: (24mm, 14mm), corner_rad: 3mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -18mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Dovetail Undercut" {
+    t_slot { tool: dovetail_16, from: (-40mm, -14mm), to: (40mm, -14mm), z_top: 0mm, z_bottom: -12mm, slot_width: 16mm, neck_width: 8mm, dovetail_angle: 60deg, entry: open_edge, speed: 1500 rpm, feed: 200 mm/min, coolant: flood }
+  }
+  step "Ball-Nose Surface Finish" {
+    surface_finish { tool: ball_6, boundary: sculpt_zone, z_top: 0mm, z_bottom: -5mm, scallop: 0.05mm, speed: 12000 rpm, feed: 1000 mm/min, coolant: flood }
+  }
+  step "Edge Round R2" {
+    edge_break { tool: cr_2, contour: outer_box, side: outside, kind: fillet, z_face: 0mm, size: 2mm, speed: 6000 rpm, feed: 600 mm/min, coolant: flood }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some((final_solid, prov)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let has_dt = false
+    let has_sf = false
+    let has_cr = false
+    for pe in prov {
+        if pe.step == "Dovetail Undercut" { has_dt = true }
+        if pe.step == "Ball-Nose Surface Finish" { has_sf = true }
+        if pe.step == "Edge Round R2" { has_cr = true }
+    }
+    assert has_dt && has_sf && has_cr
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert vol > 80000.0 && vol < 90000.0
+}
+
+test "swarf ruled 5-axis side-flank cut compiles TCP moves, validates rails, and exports watertight STEP" {
+    let src = """
+clearnc v1
+program "swarf_v49" {
+  flavor: mill_5axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+machine {
+  controller: fanuc_31i_b5
+  kinematics: trunnion_ac
+  clearance_sphere_rad: 160mm
+  a_limits: (-120deg, 30deg)
+  c_limits: (-360deg, 360deg)
+}
+stock {
+  form: block
+  size: (60mm, 40mm, 20mm)
+  allowance: 0mm
+}
+tools {
+  tool em6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 20mm, reach: 30mm, holder_dia: 18mm, holder_len: 35mm }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: five_axis_vise, vise_top_z: -52mm, riser_height: 45mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 35mm, clearance_z: 3mm, clearance_sphere_rad: 160mm }
+  step "Ruled Swarf Flank" {
+    swarf {
+      tool: em6,
+      top_rail: [(-20mm, -4mm, 0mm), (0mm, -2mm, 0mm), (20mm, 0mm, 0mm)],
+      bot_rail: [(-20mm, -4mm, -12mm), (0mm, 0mm, -12mm), (20mm, 4mm, -12mm)],
+      lead_deg: 0deg,
+      side: climb,
+      speed: 10000 rpm,
+      feed: 1200 mm/min,
+      coolant: flood
+    }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    let plan = clearnc_core.compiler_mill5.compile_mill5(prog)
+    assert !plan.setups.is_empty()
+    let has_rtcp = false
+    for mv in plan.setups[0].moves {
+        if mv.kind == "rtcp_on" { has_rtcp = true }
+    }
+    assert has_rtcp
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some((final_solid, prov)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let has_swarf = false
+    for pe in prov {
+        if pe.step == "Ruled Swarf Flank" { has_swarf = true }
+    }
+    assert has_swarf
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // 60*40*20 = 48,000 mm^3 minus ~40mm * 6mm * 12mm (~2,880 mm^3) ruled flank channel
+    assert vol < 46000.0 && vol > 42000.0
+}
+
+test "surface_finish 3D patch_rows sculpts exact doubly-curved surface in watertight STEP" {
+    let src = """
+clearnc v1
+program "patch_v49" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (40mm, 40mm, 16mm)
+  allowance: 0mm
+}
+tools {
+  tool ball_6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 14mm, reach: 24mm, holder_dia: 18mm, holder_len: 35mm }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -14mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Sculpted 3D Patch" {
+    surface_finish {
+      tool: ball_6,
+      z_top: 0mm,
+      z_bottom: -8mm,
+      patch_rows: [
+        [(-10mm, -10mm, -2mm), (0mm, -10mm, -4mm), (10mm, -10mm, -2mm)],
+        [(-10mm,   0mm, -4mm), (0mm,   0mm, -7mm), (10mm,   0mm, -4mm)],
+        [(-10mm,  10mm, -2mm), (0mm,  10mm, -4mm), (10mm,  10mm, -2mm)]
+      ],
+      scallop: 0.05mm,
+      speed: 12000 rpm,
+      feed: 1000 mm/min,
+      coolant: flood
+    }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some((final_solid, prov)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let has_patch = false
+    for pe in prov {
+        if pe.step == "Sculpted 3D Patch" { has_patch = true }
+    }
+    assert has_patch
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(final_solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // 40*40*16 = 25,600 mm^3 minus curved 20x20 patch (avg depth ~3.8mm -> ~1,500 mm^3 removed)
+    assert vol < 24500.0 && vol > 23500.0
+}
