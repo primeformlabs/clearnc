@@ -306,3 +306,130 @@ test "mill_turn gouge verifier checks both M200 live-milling and turning section
     assert !r_bad.ok
     assert r_bad.findings.len() >= 2
 }
+
+test "B=180 work planes match exact (u, v, w, origin) for multi-C and multi-origin pockets" {
+    // 1. Multi-C: B=180, rotate_c = i * 30deg (12 radial pockets around rear face Z=-184.97)
+    let prog_c = clearnc_core.ir.ExpandedProgram.empty()
+    prog_c.name = "b180_multi_c"
+    prog_c.flavor = "mill_turn"
+    let tf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf.insert("type", .Str("flat_end_mill"))
+    tf.insert("dia", qty(4.0))
+    prog_c.tools.insert("em4", clearnc_core.ir.ToolDef { name: "em4", fields: tf })
+    prog_c.tools_declared.push("em4")
+    prog_c.contours.insert("tooth", make_rect_contour("tooth", 0.0, 0.0, 12.0, 8.0))
+
+    let ops_c: Vec<clearnc_core.ir.ExpandedOp> = []
+    let nc_c = "(STEP 1: Rear Teeth)\nM200\nT1 M06\n"
+    for i in 0..12u64 {
+        let c_deg = i.to_f64() * 30.0
+        let cr = c_deg * std.f64.PI / 180.0
+        let ox = 79.0 * cr.cos()
+        let oy = 79.0 * cr.sin()
+        let oz = -184.97
+        let op_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        op_f.insert("tool", .Str("em4"))
+        op_f.insert("boundary", .Str("tooth"))
+        op_f.insert("z_top", qty(0.0))
+        op_f.insert("z_bottom", qty(-10.0))
+        ops_c.push(clearnc_core.ir.ExpandedOp {
+            kind: "pocket",
+            fields: op_f,
+            step_index: 1,
+            work_plane: .Some(clearnc_core.ir.WorkPlaneSpec {
+                name: "Tooth_${i}",
+                tilt_a_deg: 0.0,
+                tilt_b_deg: 180.0,
+                rotate_c_deg: c_deg,
+                origin_mm: clearnc_core.ir.Point3.new(ox, oy, oz),
+            }),
+        })
+        let ei = c_deg + 90.0
+        let oxs = std.text.fmt_f64_fixed(ox, 4)
+        let oys = std.text.fmt_f64_fixed(oy, 4)
+        let ozs = std.text.fmt_f64_fixed(oz, 4)
+        nc_c = "${nc_c}G68.2 X${oxs} Y${oys} Z${ozs} I${ei} J180. K-90.\nG90 G00 X0. Y0. Z2.\nG01 Z-5. F300.\nG01 X3. Y1. F600.\nG01 X-3. Y-1.\nG69\n"
+    }
+    nc_c = "${nc_c}M202\nM30\n"
+    prog_c.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op2",
+        steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "Rear Teeth", ops: ops_c }],
+    })
+    let plan_c = clearnc_core.ir.MotionPlan {
+        program_name: "b180_multi_c",
+        flavor: "mill_turn",
+        tools_declared: ["em4"],
+        tools_used: ["em4"],
+    }
+    let mc: Map<str, str> = Map.new()
+    mc.insert("setup_1", nc_c)
+    let rc = verify_finished_part_gouges(prog_c, plan_c, mc, .None)
+    assert rc.ok
+    assert rc.findings.is_empty()
+
+    // 2. Multi-origin at B=180, rotate_c=0: clean NC passes with 0 false gouges, real gouge caught!
+    let prog_o = clearnc_core.ir.ExpandedProgram.empty()
+    prog_o.name = "b180_multi_orig"
+    prog_o.flavor = "mill_turn"
+    let tf2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf2.insert("type", .Str("flat_end_mill"))
+    tf2.insert("dia", qty(4.0))
+    prog_o.tools.insert("em4", clearnc_core.ir.ToolDef { name: "em4", fields: tf2 })
+    prog_o.tools_declared.push("em4")
+    prog_o.contours.insert("slot", make_rect_contour("slot", 0.0, 0.0, 12.0, 8.0))
+    let ops_o: Vec<clearnc_core.ir.ExpandedOp> = []
+    let origins: Vec<(f64, f64)> = [(7.42, 78.63), (78.09, -12.39), (-55.0, -55.0)]
+    let ok_nc = "(STEP 1: Multi Origin)\nM200\nT1 M06\n"
+    for i in 0..origins.len() {
+        let (ox, oy) = origins[i]
+        let oz = -184.97
+        let op_f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        op_f.insert("tool", .Str("em4"))
+        op_f.insert("boundary", .Str("slot"))
+        op_f.insert("z_top", qty(0.0))
+        op_f.insert("z_bottom", qty(-10.0))
+        ops_o.push(clearnc_core.ir.ExpandedOp {
+            kind: "pocket",
+            fields: op_f,
+            step_index: 1,
+            work_plane: .Some(clearnc_core.ir.WorkPlaneSpec {
+                name: "Orig_${i}",
+                tilt_a_deg: 0.0,
+                tilt_b_deg: 180.0,
+                rotate_c_deg: 0.0,
+                origin_mm: clearnc_core.ir.Point3.new(ox, oy, oz),
+            }),
+        })
+        ok_nc = "${ok_nc}G68.2 X${ox} Y${oy} Z${oz} I90. J180. K-90.\nG90 G00 X0. Y0. Z2.\nG01 Z-5. F300.\nG01 X3. Y1. F600.\nG69\n"
+    }
+    ok_nc = "${ok_nc}M202\nM30\n"
+    prog_o.setups.push(clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op2",
+        steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "Multi Origin", ops: ops_o }],
+    })
+    let plan_o = clearnc_core.ir.MotionPlan {
+        program_name: "b180_multi_orig",
+        flavor: "mill_turn",
+        tools_declared: ["em4"],
+        tools_used: ["em4"],
+    }
+    let mo_ok: Map<str, str> = Map.new()
+    mo_ok.insert("setup_1", ok_nc)
+    let ro_ok = verify_finished_part_gouges(prog_o, plan_o, mo_ok, .None)
+    assert ro_ok.ok
+    assert ro_ok.findings.is_empty()
+
+    // Real intentional wall gouge (X=7.0 -> tool edge X=9.0 vs pocket half-width 6.0 -> 3.0mm gouge) MUST be caught!
+    let bad_nc = "(STEP 1: Multi Origin)\nM200\nT1 M06\nG68.2 X78.09 Y-12.39 Z-184.97 I90. J180. K-90.\nG90 G00 X0. Y0. Z2.\nG01 Z-5. F300.\nG01 X7. Y0. F600.\nG69\nM202\nM30\n"
+    let mo_bad: Map<str, str> = Map.new()
+    mo_bad.insert("setup_1", bad_nc)
+    let ro_bad = verify_finished_part_gouges(prog_o, plan_o, mo_bad, .None)
+    assert !ro_bad.ok
+    let caught = false
+    for f in ro_bad.findings {
+        if f.rule == "mill_pocket_wall_gouge" && f.depth_mm > 2.5 { caught = true }
+    }
+    assert caught
+}

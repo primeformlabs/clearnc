@@ -1425,6 +1425,34 @@ priv fn build_concentric_pocket_paths(
 // Pocket, Open-Pocket, Adaptive/HEM, Level Rough, Surface Finish & Rest Pocket
 // ============================================================================
 
+priv fn segment_stays_inside_poly(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    poly: [clearnc_core.geom2d.Vec2],
+    tol: f64,
+) -> bool {
+    if poly.len() < 3 { return true }
+    let dist = (x1 - x0).hypot(y1 - y0)
+    if dist < 1e-4 { return true }
+    let steps_u = (dist / 1.0).ceil().to_u64()
+    let steps = if steps_u < 8u64 { 8u64 } else if steps_u > 256u64 { 256u64 } else { steps_u }
+    for i in 1..steps {
+        let t = i.to_f64() / steps.to_f64()
+        let px = x0 + (x1 - x0) * t
+        let py = y0 + (y1 - y0) * t
+        let sd = clearnc_core.geom2d.point_to_polygon_signed_dist(
+            clearnc_core.geom2d.Vec2.new(px, py),
+            poly,
+        )
+        if sd > tol {
+            return false
+        }
+    }
+    true
+}
+
 priv fn compile_pocket(
     mut moves: Vec<clearnc_core.ir.Move>,
     base: clearnc_core.ir.Move,
@@ -1596,11 +1624,20 @@ priv fn compile_pocket(
                     }
                 }
             } else {
-                if (inner_start_x - cur_x).hypot(inner_start_y - cur_y) > 1e-4 {
-                    push_linear_xyz(mut moves, base, inner_start_x, inner_start_y, z_next, feed)
+                let r0 = clearnc_core.profile_opt.rotate_closed_path_nearest(rings[0], cur_x, cur_y)
+                if (r0.start_x - cur_x).hypot(r0.start_y - cur_y) > 1e-4 {
+                    if segment_stays_inside_poly(cur_x, cur_y, r0.start_x, r0.start_y, outer_outline.view_of(), 0.005) {
+                        push_linear_xyz(mut moves, base, r0.start_x, r0.start_y, z_next, feed)
+                    } else {
+                        let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+                        push_rapid_z(mut moves, base, safe_link_z)
+                        push_rapid_xy(mut moves, base, r0.start_x, r0.start_y)
+                        push_rapid_z(mut moves, base, z_clear)
+                        push_linear_z(mut moves, base, z_next, plunge_feed)
+                    }
                 }
-                emit_contour_path_moves(mut moves, rings[0], z_next, feed, base)
-                let ep = clearnc_core.profile_opt.path_end(rings[0])
+                emit_contour_path_moves(mut moves, r0, z_next, feed, base)
+                let ep = clearnc_core.profile_opt.path_end(r0)
                 cur_x = ep.0
                 cur_y = ep.1
             }
@@ -1608,7 +1645,15 @@ priv fn compile_pocket(
             for r_idx in 1..rings.len() {
                 let ring = clearnc_core.profile_opt.rotate_closed_path_nearest(rings[r_idx], cur_x, cur_y)
                 if (ring.start_x - cur_x).hypot(ring.start_y - cur_y) > 1e-4 {
-                    push_linear_xyz(mut moves, base, ring.start_x, ring.start_y, z_next, feed)
+                    if segment_stays_inside_poly(cur_x, cur_y, ring.start_x, ring.start_y, outer_outline.view_of(), 0.005) {
+                        push_linear_xyz(mut moves, base, ring.start_x, ring.start_y, z_next, feed)
+                    } else {
+                        let z_clear = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, retract_z)
+                        push_rapid_z(mut moves, base, safe_link_z)
+                        push_rapid_xy(mut moves, base, ring.start_x, ring.start_y)
+                        push_rapid_z(mut moves, base, z_clear)
+                        push_linear_z(mut moves, base, z_next, plunge_feed)
+                    }
                 }
                 emit_contour_path_moves(mut moves, ring, z_next, feed, base)
                 let ep = clearnc_core.profile_opt.path_end(ring)
@@ -2644,6 +2689,236 @@ priv fn compile_hole_cycle(
 // Main Public Compiler Entry Points
 // ============================================================================
 
+/// Extracts sorted `(local_z, radius_mm)` stations from a declared ClearNC `profile`
+/// (expanding lines, arcs, chamfers, and fillets via `lathe_path`).
+pub fn revolved_boss_profile_rz(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    let expanded = clearnc_core.lathe_path.polyline(clearnc_core.lathe_path.explicit(prof).view_of())
+    if expanded.len() >= 2 {
+        for p in expanded {
+            pts.push((p.z, p.r.max(0.0)))
+        }
+    } else {
+        for s in prof.segments {
+            pts.push((s.z_mm, (s.dia_mm * 0.5).max(0.0)))
+        }
+    }
+    if pts.len() >= 2 && pts[0].0 > pts[pts.len() - 1].0 {
+        let rev: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
+        let k = pts.len()
+        while k > 0 {
+            k -= 1
+            rev.push(pts[k])
+        }
+        return rev
+    }
+    pts
+}
+
+/// Computes the minimum gouge-free tool center radius at axial tip height `z_lvl`
+/// for a flat (`corner_r=0`), bull (`0 < corner_r < tool_r`), or ball (`corner_r=tool_r`)
+/// end mill machining around a convex revolved boss profile `pts_rz` (`(local_z, r)`).
+priv fn revolved_boss_safe_radius(
+    pts_rz: [(f64, f64)],
+    z_lvl: f64,
+    z_max: f64,
+    tool_r: f64,
+    corner_r: f64,
+) -> f64 {
+    if z_lvl > z_max + 1e-4 {
+        return 0.0
+    }
+    let cr = corner_r.max(0.0).min(tool_r)
+    let r_flat = (tool_r - cr).max(0.0)
+    let req_r = 0.0
+    let n = pts_rz.len()
+    for i in 0..n {
+        let zp = pts_rz[i].0
+        let rp = pts_rz[i].1
+        if zp >= z_lvl - 1e-5 {
+            let dz = zp - z_lvl
+            let tr = if cr > 1e-5 && dz < cr {
+                let d = cr - dz
+                r_flat + (cr * cr - d * d).max(0.0).sqrt()
+            } else {
+                tool_r
+            }
+            if rp + tr > req_r {
+                req_r = rp + tr
+            }
+        }
+        if i + 1 < n {
+            let za = pts_rz[i].0
+            let ra = pts_rz[i].1
+            let zb = pts_rz[i + 1].0
+            let rb = pts_rz[i + 1].1
+            let zlo = za.min(zb)
+            let zhi = za.max(zb)
+            if zhi >= z_lvl - 1e-5 && (zb - za).abs() > 1e-6 {
+                let s0 = zlo.max(z_lvl)
+                let s1 = zhi
+                let ns: u64 = if cr > 1e-5 { 6 } else { 2 }
+                for si in 0..=ns {
+                    let frac = si.to_f64() / ns.to_f64()
+                    let zs = s0 + (s1 - s0) * frac
+                    let t_seg = ((zs - za) / (zb - za)).clamp(0.0, 1.0)
+                    let rs = ra + (rb - ra) * t_seg
+                    let dz = (zs - z_lvl).max(0.0)
+                    let tr = if cr > 1e-5 && dz < cr {
+                        let d = cr - dz
+                        r_flat + (cr * cr - d * d).max(0.0).sqrt()
+                    } else {
+                        tool_r
+                    }
+                    if rs + tr > req_r {
+                        req_r = rs + tr
+                    }
+                }
+            }
+        }
+    }
+    req_r
+}
+
+priv fn compile_revolved_boss(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    op: clearnc_core.ir.ExpandedOp,
+    prog: clearnc_core.ir.ExpandedProgram,
+    tool_fields: Map<str, clearnc_core.ir.EvalVal>,
+    retract_z: f64,
+    clearance_z: f64,
+    feed: f64,
+) {
+    let .Some(pname) = str_opt(op.fields, "profile") else { return }
+    let .Some(prof) = prog.profiles.get_view(pname) else { return }
+    let pts_rz = revolved_boss_profile_rz(prof)
+    if pts_rz.len() < 2 { return }
+
+    let z_min = pts_rz[0].0
+    let z_max = pts_rz[0].0
+    let max_boss_r = 0.0
+    for p in pts_rz {
+        if p.0 < z_min { z_min = p.0 }
+        if p.0 > z_max { z_max = p.0 }
+        if p.1 > max_boss_r { max_boss_r = p.1 }
+    }
+    let z_top = q_or(op.fields, "z_top", z_max).max(z_min + 0.1)
+    let tool_dia = q_or(tool_fields, "dia", 6.0).max(0.5)
+    let tool_r = tool_dia * 0.5
+    let ttype = str_opt(tool_fields, "type") ?? "flat_end_mill"
+    let corner_r = if ttype == "ball_end_mill" {
+        tool_r
+    } else if ttype == "bull_end_mill" {
+        q_or(tool_fields, "corner_rad", 0.0).max(0.0).min(tool_r)
+    } else {
+        0.0
+    }
+    let clear_dia = q_or(op.fields, "clear_dia", (max_boss_r * 2.0 + tool_dia * 2.0))
+    let clear_r = (clear_dia * 0.5).max(tool_r + 0.2)
+    let r_outer_cut = (clear_r - tool_r).max(0.0)
+
+    let default_sd = (2.0f64).min(tool_dia * 0.4).max(0.25)
+    let step_down = q_or(op.fields, "step_down", default_sd).max(0.1)
+    let so_raw = q_or(op.fields, "step_over", 40.0)
+    let so_frac = if so_raw > 1.0 { (so_raw / 100.0).clamp(0.1, 0.9) } else { so_raw.clamp(0.1, 0.9) }
+    let step_over_mm = (tool_dia * so_frac).max(0.2)
+    let z_safe = z_top + retract_z.max(5.0)
+    let z_clr = z_top + clearance_z.max(2.0)
+
+    let total_h = (z_top - z_min).max(0.1)
+    let n_levels_i = (total_h / step_down).ceil().to_i64()
+    let n_levels: u64 = if n_levels_i < 1 { 1 } else { n_levels_i.to_u64() }
+    let ring_segs: u64 = 24
+    let ramp_feed = (feed * 0.5).max(1.0)
+    let ox = op.transform.tx
+    let oy = op.transform.ty
+    let dz_off = op.transform.dz
+
+    // Safe initial rapid above outer clearing circle
+    push_rapid_z(mut moves, base, z_safe + dz_off)
+    push_rapid_xy(mut moves, base, ox + r_outer_cut, oy)
+    push_rapid_z(mut moves, base, z_clr + dz_off)
+
+    let cur_z = z_top + clearance_z.max(2.0)
+    let cur_ang = 0.0
+    for li in 1..=n_levels {
+        let z_lvl = z_top - total_h * (li.to_f64() / n_levels.to_f64())
+        let r_inner_cut = revolved_boss_safe_radius(pts_rz.view_of(), z_lvl, z_max, tool_r, corner_r)
+        if r_inner_cut > r_outer_cut + 1e-4 {
+            continue
+        }
+        // Build concentric clearing rings from outer edge inward, finishing exactly on `r_inner_cut`.
+        let radii: Vec<f64> = []
+        let r_cur = r_outer_cut
+        while r_cur > r_inner_cut + 0.05 {
+            radii.push(r_cur)
+            r_cur -= step_over_mm
+        }
+        radii.push(r_inner_cut)
+
+        // Helical ramp down along `r_outer_cut` (avoids CNC-SIM04 illegal axial plunge for flat/bull mills).
+        if z_lvl < cur_z - 1e-4 {
+            let r_ramp = r_outer_cut
+            for si in 1..=ring_segs {
+                let frac = si.to_f64() / ring_segs.to_f64()
+                let ang = cur_ang + std.f64.TAU * frac
+                let zr = cur_z + (z_lvl - cur_z) * frac
+                push_linear_xyz(
+                    mut moves,
+                    base,
+                    ox + r_ramp * ang.cos(),
+                    oy + r_ramp * ang.sin(),
+                    zr + dz_off,
+                    ramp_feed,
+                )
+            }
+            cur_z = z_lvl
+        }
+
+        // Sweep each concentric clearing ring inward (ending with smooth contour finish pass on boss).
+        for ri in 0..radii.len() {
+            let rr = radii[ri]
+            if ri > 0 {
+                push_linear_xyz(
+                    mut moves,
+                    base,
+                    ox + rr * cur_ang.cos(),
+                    oy + rr * cur_ang.sin(),
+                    z_lvl + dz_off,
+                    feed,
+                )
+            }
+            if rr > 0.05 {
+                for si in 1..=ring_segs {
+                    let frac = si.to_f64() / ring_segs.to_f64()
+                    let ang = cur_ang + std.f64.TAU * frac
+                    push_linear_xyz(
+                        mut moves,
+                        base,
+                        ox + rr * ang.cos(),
+                        oy + rr * ang.sin(),
+                        z_lvl + dz_off,
+                        feed,
+                    )
+                }
+            }
+        }
+        // Step back out radially to `r_outer_cut` along finished plane before next Z-level ramp.
+        if r_outer_cut > r_inner_cut + 0.05 {
+            push_linear_xyz(
+                mut moves,
+                base,
+                ox + r_outer_cut * cur_ang.cos(),
+                oy + r_outer_cut * cur_ang.sin(),
+                z_lvl + dz_off,
+                feed,
+            )
+        }
+    }
+    push_rapid_z(mut moves, base, z_safe + dz_off)
+}
+
 /// Compiles a validated/optimized 3-axis milling `ExpandedProgram` into a
 /// controller-neutral `MotionPlan` with full Wave 4 sub-engine integration.
 pub fn compile_mill3(prog: clearnc_core.ir.ExpandedProgram) -> clearnc_core.ir.MotionPlan {
@@ -3000,6 +3275,18 @@ pub fn compile_mill3_with_smoothing(
                             retract_z,
                             clearance_z,
                             cut_dir,
+                            feed,
+                        )
+                    }
+                    "revolved_boss" => {
+                        compile_revolved_boss(
+                            mut moves,
+                            base,
+                            op,
+                            prog,
+                            tool_fields,
+                            retract_z,
+                            clearance_z,
                             feed,
                         )
                     }

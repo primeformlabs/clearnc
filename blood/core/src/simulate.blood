@@ -1142,21 +1142,38 @@ priv fn simulate_lathe_setup(
                 let dz_span = next_z - cur_z
                 let is_arc = mv.kind == "arc_cw" || mv.kind == "arc_ccw"
                 let arc_r = (mv.r ?? 0.0).abs()
-                for i in 0..n_bins {
-                    let cz = bv.z_mm[i]
-                    if cz >= za - 0.05 && cz <= zb + 0.05 {
-                        let r_at_z = if is_arc && arc_r > 1e-4 {
-                            clearnc_core.simulate_millturn.eval_lathe_arc_radius_at_z(
-                                cz, cur_r, cur_z, next_r, next_z, arc_r, mv.kind == "arc_cw",
-                            )
-                        } else if dz_span.abs() > 1e-6 {
-                            let t = ((cz - cur_z) / dz_span).clamp(0.0, 1.0)
-                            cur_r + (next_r - cur_r) * t
-                        } else {
-                            cur_r.min(next_r)
+                let is_od_face_approach = (mv.op_kind == "turn_finish" || mv.op_kind == "turn_rough")
+                    && next_r <= 1.0
+                    && (next_z - cur_z).abs() > 0.5
+                    && cur_z > next_z
+                let is_od_face_sweep = (mv.op_kind == "turn_finish" || mv.op_kind == "turn_rough")
+                    && (next_z - cur_z).abs() < 0.05
+                    && cur_r <= 1.0
+                    && next_r > cur_r
+                if !is_od_face_approach && !is_od_face_sweep {
+                    for i in 0..n_bins {
+                        let cz = bv.z_mm[i]
+                        if cz >= za - 0.05 && cz <= zb + 0.05 {
+                            let r_at_z = if is_arc && arc_r > 1e-4 {
+                                clearnc_core.simulate_millturn.eval_lathe_arc_radius_at_z(
+                                    cz, cur_r, cur_z, next_r, next_z, arc_r, mv.kind == "arc_cw",
+                                )
+                            } else if dz_span.abs() > 1e-6 {
+                                let t = ((cz - cur_z) / dz_span).clamp(0.0, 1.0)
+                                cur_r + (next_r - cur_r) * t
+                            } else {
+                                cur_r.min(next_r)
+                            }
+                            if r_at_z < bv.od_r[i] {
+                                bv.od_r[i] = r_at_z.max(bv.id_r[i])
+                            }
                         }
-                        if r_at_z < bv.od_r[i] {
-                            bv.od_r[i] = r_at_z.max(bv.id_r[i])
+                    }
+                } else {
+                    for i in 0..n_bins {
+                        if bv.z_mm[i] > next_z + 0.05 {
+                            bv.od_r[i] = 0.0
+                            bv.id_r[i] = 0.0
                         }
                     }
                 }

@@ -1782,9 +1782,9 @@ void main() {
   vec3 V  = vec3(0.0, 0.0, 1.0);
   float d1 = max(dot(N, L1), 0.0);
   float d2 = max(dot(N, L2), 0.0);
-  float spec = pow(max(dot(N, normalize(L1 + V)), 0.0), 32.0) * 0.28;
-  float hemi = 0.36 + 0.10 * N.y;
-  vec3 lit = vColor * (hemi + d1 * 0.56 + d2 * 0.24) + vec3(spec);
+  float spec = pow(max(dot(N, normalize(L1 + V)), 0.0), 18.0) * 0.09;
+  float hemi = 0.40 + 0.08 * N.y;
+  vec3 lit = vColor * (hemi + d1 * 0.48 + d2 * 0.22) + vec3(spec);
   gl_FragColor = vec4(clamp(lit, 0.0, 1.0), 1.0);
 }
 `;
@@ -1959,8 +1959,8 @@ export class StepPreviewCanvas {
   setCadMesh(cadMesh) {
     const isLight = this.theme === 'light';
     const decoded = decodeStepCadMesh(cadMesh, {
-      faceColor: isLight ? [0.58, 0.72, 0.85] : [0.54, 0.72, 0.88],
-      edgeColor: isLight ? [0.12, 0.18, 0.24] : [0.10, 0.14, 0.18],
+      faceColor: isLight ? [0.64, 0.67, 0.71] : [0.75, 0.78, 0.82],
+      edgeColor: isLight ? [0.08, 0.10, 0.13] : [0.06, 0.07, 0.10],
     });
     this.mesh = decoded;
     if (this._gl && decoded.triVertexCount > 0) {
@@ -2006,6 +2006,8 @@ export class StepPreviewCanvas {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
     gl.disable(gl.CULL_FACE);
     gl.enable(gl.POLYGON_OFFSET_FILL);
     gl.polygonOffset(1.0, 1.0);

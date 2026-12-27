@@ -170,9 +170,13 @@ async function runEvaluate(msg) {
     const result = readResultPayload(ex);
 
     if (status !== 0) {
-      const errMsg =
+      const detail =
         (result && typeof result.error === 'string' && result.error) ||
-        `STEP provider failed with status code ${status}`;
+        (Array.isArray(result?.errors) && result.errors.length > 0 && String(result.errors[0]?.message || result.errors[0])) ||
+        (result && typeof result.message === 'string' && result.message) ||
+        (result && typeof result.stderr === 'string' && result.stderr.trim().slice(0, 240)) ||
+        '';
+      const errMsg = detail || `STEP provider failed with status code ${status} (empty diagnostic payload)`;
       return {
         ok: false,
         status,

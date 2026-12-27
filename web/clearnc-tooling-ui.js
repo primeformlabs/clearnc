@@ -20,15 +20,16 @@ import {
   createUDrillFromPreset,
   exportToolCribJson,
   importToolCribJson,
-} from './clearnc-tooling.js?v=0.29.1';
+} from './clearnc-tooling.js?v=0.29.45';
 import {
   downloadTextFile,
   DEFAULT_STEP_PROVIDER_URL,
   DESIGN2CNC_REPO_URL,
   DESIGN2CNC_SITE_URL,
-} from './clearnc-workspace.js?v=0.29.1';
-import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.29.1';
-import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.29.1';
+} from './clearnc-workspace.js?v=0.29.45';
+import { buildStepEvalRequest } from './clearnc-step-provider.js?v=0.29.45';
+import { StepPreviewCanvas } from './clearnc-step-preview.js?v=0.29.45';
+import { tessellateStepWithSolidcoreWasm, meshToPreviewCadMesh } from './clearnc-step-diff.js?v=0.29.45';
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -1717,14 +1718,51 @@ export function openStepImportModal(
           elapsedMs: Date.now() - t0,
         };
       } else {
-        previewStatus = 'unavailable';
-        previewMsg = '3D preview mesh is not returned by this provider version — click Generate to plan directly.';
+        // Fallback to Pure-Blood SolidCore WASM tessellator (with JS fallback) when provider returns no mesh
+        const localMesh = await tessellateStepWithSolidcoreWasm(file.bytes);
+        if (modalClosed) return;
+        const cadMesh = meshToPreviewCadMesh(localMesh);
+        if (cadMesh && cadMesh.triangle_count > 0) {
+          const engLabel = localMesh.engine === 'solidcore-wasm' ? 'SolidCore B-Rep WASM' : 'Local preview';
+          previewStatus = 'ready';
+          previewData = {
+            cad_mesh: cadMesh,
+            process_family: null,
+            classification_summary: null,
+            elapsedMs: Date.now() - t0,
+            localFallbackNote: `${engLabel} (provider returned no mesh)`,
+          };
+        } else {
+          previewStatus = 'unavailable';
+          previewMsg = '3D preview mesh is not returned by this provider version — click Generate to plan directly.';
+        }
       }
     } catch (err) {
       if (modalClosed) return;
       if (running) return; // User clicked Generate while preview was still running
-      previewStatus = 'error';
-      previewMsg = err?.message || '3D STEP preview failed.';
+      const provErr = err?.message || '3D STEP preview failed.';
+      try {
+        const localMesh = await tessellateStepWithSolidcoreWasm(file.bytes);
+        if (modalClosed || running) return;
+        const cadMesh = meshToPreviewCadMesh(localMesh);
+        if (cadMesh && cadMesh.triangle_count > 0) {
+          const engLabel = localMesh.engine === 'solidcore-wasm' ? 'SolidCore B-Rep WASM' : 'Local preview';
+          previewStatus = 'ready';
+          previewData = {
+            cad_mesh: cadMesh,
+            process_family: null,
+            classification_summary: null,
+            elapsedMs: Date.now() - t0,
+            localFallbackNote: `${engLabel} (provider failed: ${provErr})`,
+          };
+        } else {
+          previewStatus = 'error';
+          previewMsg = provErr;
+        }
+      } catch (_localErr) {
+        previewStatus = 'error';
+        previewMsg = provErr;
+      }
     }
     if (!modalClosed) render();
   };
@@ -1877,6 +1915,7 @@ export function openStepImportModal(
                   previewStatus === 'ready'
                     ? `
                       ${detLabel ? `<span class="step-summary-pill">${escapeHtml(detLabel)}</span>` : ''}
+                      ${previewData.localFallbackNote ? `<span class="step-summary-pill" title="${escapeHtml(previewData.localFallbackNote)}">Local Preview</span>` : ''}
                       <span class="tc-geom-cell">${escapeHtml(dimText)}</span>
                       <span class="tc-geom-cell">${triCount} tris &middot; ${(previewData.elapsedMs / 1000).toFixed(2)}s</span>
                     `

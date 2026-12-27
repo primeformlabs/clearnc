@@ -11,7 +11,7 @@
  * breaking changes to any exported function.
  */
 
-export const CLEARNC_WASM_VERSION = '0.29.1';
+export const CLEARNC_WASM_VERSION = '0.29.45';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');
@@ -56,8 +56,9 @@ let nextFallbackExactSessionId = 100000;
 
 export const DEFAULT_EXACT_WATCHDOG_TIMEOUTS = Object.freeze({
   init: 15000,
+  preview: 15000,
   exact_session_create: 30000,
-  exact_eval_frame: 10000,
+  exact_eval_frame: 30000,
   exact_step_deviation: 15000,
   exact_session_free: 5000,
 });
@@ -803,6 +804,34 @@ export async function validate(req) {
 }
 
 /**
+ * Fast Stage-1 preview (stock + toolpaths + validation only; ZERO voxel sim, ZERO CSG,
+ * ZERO G-code post/replay/verify). Dispatched on the dedicated fast `exactWorker` so a slow
+ * background `compileFull` on `compilerWorker` can NEVER block instant raw-stock display.
+ * Returns `null` gracefully if the loaded WASM binary does not export `clearnc_preview`.
+ */
+export async function preview(req) {
+  await initWasm();
+  const payload = normalizeCompilePayload(req ?? {});
+  if (activeMode === 'worker' && (await initExactWorkerBackend()) && exactWorker) {
+    const res = await sendExactWorkerRpc('preview', payload);
+    if (res?.unsupported) return null;
+    if (res?.decodedInWorker) return res.data ?? null;
+    return res?.rawBuffer ? decodeJsonBuffer(res.rawBuffer) : null;
+  }
+  if (activeMode === 'worker' && compilerWorker) {
+    const res = await sendWorkerRpc('preview', payload);
+    if (res?.unsupported) return null;
+    if (res?.decodedInWorker) return res.data ?? null;
+    return res?.rawBuffer ? decodeJsonBuffer(res.rawBuffer) : null;
+  }
+  const ex = await initDirectWasm();
+  if (typeof ex.clearnc_preview !== 'function') {
+    return null;
+  }
+  return callDirectJsonExport('clearnc_preview', payload);
+}
+
+/**
  * Compile a ClearNC program. Uses single-slot latest-wins coalescing by default so
  * rapid edits never build a worker backlog. Superseded requests resolve cleanly with
  * `{ superseded: true }`.
@@ -967,7 +996,9 @@ export async function formatProgram(source, opts = {}) {
 
 export const EXACT_FRAME_MAGIC = 0x434e4345; // "CNCE"
 export const EXACT_FRAME_VERSION = 1;
+export const EXACT_FRAME_VERSION_V2 = 2;
 export const EXACT_FRAME_HEADER_BYTES = 32;
+export const EXACT_FRAME_FLAG_PROVENANCE = 8;
 
 /** @type {{ params: any, resolve: Function, reject: Function } | null} */
 let activeExactEval = null;
@@ -1263,8 +1294,9 @@ export async function freeExactSession(sessionId) {
 }
 
 /**
- * Pure zero-copy parser for the frozen `ExactFrameBinary` v1 little-endian binary protocol.
- * Returns `{ magic, version, triCount, edgeCount, flags, volumeCm3, segIdx, triData, edgeData, features }`.
+ * Pure zero-copy parser for the frozen `ExactFrameBinary` v1 & v2 little-endian binary protocol.
+ * v2 appends `triOpIds` (`u32[triCount]`) and UTF-8 JSON `{ provenance: [...] }` after `edgeData`.
+ * Returns `{ magic, version, triCount, edgeCount, flags, volumeCm3, segIdx, triData, edgeData, triOpIds, provenance, features }`.
  */
 export function parseExactFrameBinary(arrayBuffer) {
   if (!arrayBuffer) return null;
@@ -1292,7 +1324,7 @@ export function parseExactFrameBinary(arrayBuffer) {
     throw new Error(`Invalid ExactFrameBinary magic: 0x${magic.toString(16)}`);
   }
   const version = dv.getUint32(4, true);
-  if (version !== EXACT_FRAME_VERSION) {
+  if (version !== EXACT_FRAME_VERSION && version !== EXACT_FRAME_VERSION_V2) {
     throw new Error(`Unsupported ExactFrameBinary version: ${version}`);
   }
   const triCount = dv.getUint32(8, true);
@@ -1306,25 +1338,39 @@ export function parseExactFrameBinary(arrayBuffer) {
   const triByteLen = triCount * 108;
   const edgeByteOffset = triByteOffset + triByteLen;
   const edgeByteLen = edgeCount * 48;
-  const featByteOffset = edgeByteOffset + edgeByteLen;
-  const expectedTotal = EXACT_FRAME_HEADER_BYTES + triByteLen + edgeByteLen + featureJsonLen;
+  const hasOpIds = version >= 2 && (flags & EXACT_FRAME_FLAG_PROVENANCE) !== 0;
+  const opIdByteOffset = edgeByteOffset + edgeByteLen;
+  const opIdByteLen = hasOpIds ? triCount * 4 : 0;
+  const featByteOffset = opIdByteOffset + opIdByteLen;
+  const expectedTotal = EXACT_FRAME_HEADER_BYTES + triByteLen + edgeByteLen + opIdByteLen + featureJsonLen;
 
   if (byteLength < expectedTotal) {
     throw new Error(`ExactFrameBinary truncated: got ${byteLength}, expected ${expectedTotal}`);
   }
 
-  // Zero-copy Float32Array views when 4-byte aligned (always true for ArrayBuffer from WASM/worker)
+  // Zero-copy Float32Array/Uint32Array views when 4-byte aligned (always true for ArrayBuffer from WASM/worker)
   const triData = (triByteOffset & 3) === 0
     ? new Float32Array(buf, triByteOffset, triCount * 27)
     : new Float32Array(buf.slice(triByteOffset, triByteOffset + triByteLen));
   const edgeData = (edgeByteOffset & 3) === 0
     ? new Float32Array(buf, edgeByteOffset, edgeCount * 12)
     : new Float32Array(buf.slice(edgeByteOffset, edgeByteOffset + edgeByteLen));
+  const triOpIds = hasOpIds
+    ? ((opIdByteOffset & 3) === 0
+      ? new Uint32Array(buf, opIdByteOffset, triCount)
+      : new Uint32Array(buf.slice(opIdByteOffset, opIdByteOffset + opIdByteLen)))
+    : null;
 
   let features = null;
+  let provenance = null;
   if (featureJsonLen > 0) {
     const featBytes = new Uint8Array(buf, featByteOffset, featureJsonLen);
     features = JSON.parse(textDecoder.decode(featBytes));
+    if (Array.isArray(features)) {
+      if (hasOpIds) provenance = features;
+    } else if (features && Array.isArray(features.provenance)) {
+      provenance = features.provenance;
+    }
   }
 
   return {
@@ -1337,6 +1383,8 @@ export function parseExactFrameBinary(arrayBuffer) {
     segIdx,
     triData,
     edgeData,
+    triOpIds,
+    provenance,
     features,
   };
 }
@@ -1359,6 +1407,7 @@ export const ClearNCWasmClient = {
   getExamples,
   listExamples,
   validate,
+  preview,
   compile,
   compileProgram,
   compileFull,

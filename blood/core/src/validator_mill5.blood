@@ -629,6 +629,248 @@ pub fn validate_mill5_program(
                     continue
                 }
 
+                // Declarative helical channel/flute (`helical_channel`) checks.
+                if kind == "helical_channel" {
+                    let tool_type = field_str(tdef.fields, "type") ?? ""
+                    let is_valid_hc_tool = tool_type == "flat_end_mill"
+                        || tool_type == "ball_end_mill"
+                        || tool_type == "bull_end_mill"
+                    if !is_valid_hc_tool {
+                        report.add_error(
+                            "CNC-5X03",
+                            "helical_channel_invalid_tool",
+                            "5-axis 'helical_channel' requires a 'flat_end_mill', 'ball_end_mill', or 'bull_end_mill', got '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Select a flat, ball, or bull end mill for `helical_channel`."),
+                        )
+                    }
+                    let root_dia = field_f64(op.fields, "root_dia") ?? 0.0
+                    let outer_dia = field_f64(op.fields, "outer_dia") ?? 0.0
+                    if root_dia <= 0.0 || outer_dia <= root_dia {
+                        report.add_error(
+                            "CNC-5X03",
+                            "helical_channel_invalid_diameters",
+                            "5-axis 'helical_channel' requires outer_dia (${outer_dia}mm) > root_dia (${root_dia}mm) > 0.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Specify `root_dia > 0mm` and `outer_dia > root_dia`."),
+                        )
+                    }
+                    let z_start = field_f64(op.fields, "z_start") ?? 0.0
+                    let z_end = field_f64(op.fields, "z_end") ?? 0.0
+                    if (z_end - z_start).abs() <= 0.1 {
+                        report.add_error(
+                            "CNC-5X03",
+                            "helical_channel_invalid_z",
+                            "5-axis 'helical_channel' requires |z_end - z_start| > 0.1mm (got z_start=${z_start}mm, z_end=${z_end}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let cnt = field_f64(op.fields, "count") ?? 1.0
+                    if cnt < 1.0 || cnt > 200.0 {
+                        report.add_error(
+                            "CNC-5X03",
+                            "helical_channel_invalid_count",
+                            "5-axis 'helical_channel' count (${cnt}) must be in range 1..200.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let tool_dia = field_f64(tdef.fields, "dia") ?? 0.0
+                    if field_f64(op.fields, "width") is .Some(w) {
+                        if tool_dia > 0.0 && w < tool_dia - 0.05 {
+                            report.add_error(
+                                "CNC-5X03",
+                                "helical_channel_invalid_width",
+                                "5-axis 'helical_channel' width (${w}mm) is smaller than tool '${tool_name}' diameter (${tool_dia}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Use a smaller end mill or increase `width >= tool.dia`."),
+                            )
+                        }
+                    }
+                    let radial_depth = 0.5 * (outer_dia - root_dia)
+                    if radial_depth > 0.0 {
+                        if field_f64(tdef.fields, "reach") is .Some(reach) {
+                            if radial_depth > reach + 1e-6 {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "holder_reach_exceeded",
+                                    "5-axis 'helical_channel' radial depth (${radial_depth}mm) exceeds tool '${tool_name}' reach (${reach}mm); holder collision risk.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Use a longer-reach tool or reduce radial depth."),
+                                )
+                            }
+                        }
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if radial_depth > md + 1e-6 {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "mill5_tool_max_depth",
+                                    "5-axis 'helical_channel' radial depth (${radial_depth}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    let z_lo = z_start.min(z_end)
+                    if vise_top_z is .Some(vtz) {
+                        if z_lo < vtz - 1e-4 {
+                            report.add_error(
+                                "CNC-5X07",
+                                "mill5_vise_collision",
+                                "5-axis 'helical_channel' cuts to Z=${z_lo}mm below five_axis_vise top (${vtz}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    continue
+                }
+
+                // Declarative revolved convex boss (`revolved_boss`) checks.
+                if kind == "revolved_boss" {
+                    let tool_type = field_str(tdef.fields, "type") ?? ""
+                    let ok_tool = tool_type == "flat_end_mill"
+                        || tool_type == "ball_end_mill"
+                        || tool_type == "bull_end_mill"
+                    if !ok_tool {
+                        report.add_error(
+                            "CNC-5X03",
+                            "revolved_boss_invalid_tool",
+                            "5-axis 'revolved_boss' requires a 'flat_end_mill', 'ball_end_mill', or 'bull_end_mill', got '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Select a flat, ball, or bull end mill for `revolved_boss`."),
+                        )
+                    }
+                    let pname = field_str(op.fields, "profile") ?? ""
+                    let prof_z_min: f64 = 0.0
+                    let prof_z_max: f64 = 0.0
+                    let has_prof = false
+                    if pname.is_empty() {
+                        report.add_error(
+                            "CNC-5X03",
+                            "revolved_boss_missing_profile",
+                            "5-axis 'revolved_boss' requires a `profile` reference.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    } else {
+                        match prog.profiles.get_view(pname) {
+                            .Some(pdef) => {
+                                if pdef.segments.len() < 2 {
+                                    report.add_error(
+                                        "CNC-5X03",
+                                        "revolved_boss_invalid_profile",
+                                        "5-axis 'revolved_boss' profile '${pname}' must contain at least 2 segments.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                } else {
+                                    has_prof = true
+                                    prof_z_min = pdef.segments[0].z_mm
+                                    prof_z_max = pdef.segments[0].z_mm
+                                    for sg in pdef.segments {
+                                        if sg.z_mm < prof_z_min { prof_z_min = sg.z_mm }
+                                        if sg.z_mm > prof_z_max { prof_z_max = sg.z_mm }
+                                    }
+                                }
+                            }
+                            .None => {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "revolved_boss_unknown_profile",
+                                    "5-axis 'revolved_boss' references undeclared profile '${pname}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    let clear_dia = field_f64(op.fields, "clear_dia") ?? 0.0
+                    if clear_dia <= 0.0 {
+                        report.add_error(
+                            "CNC-5X03",
+                            "revolved_boss_invalid_clear_dia",
+                            "5-axis 'revolved_boss' requires clear_dia > 0mm (got ${clear_dia}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if has_prof {
+                        let zt = field_f64(op.fields, "z_top") ?? prof_z_max
+                        let dep = (zt - prof_z_min).max(0.0)
+                        if field_f64(tdef.fields, "reach") is .Some(reach) {
+                            if dep > reach + 1e-6 {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "holder_reach_exceeded",
+                                    "5-axis 'revolved_boss' cut depth (${dep}mm) exceeds tool '${tool_name}' reach (${reach}mm); holder collision risk.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Use a longer-reach tool or reduce boss height."),
+                                )
+                            }
+                        }
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if dep > md + 1e-6 {
+                                report.add_error(
+                                    "CNC-5X03",
+                                    "mill5_tool_max_depth",
+                                    "5-axis 'revolved_boss' depth (${dep}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if op.work_plane.is_none() {
+                            if vise_top_z is .Some(vtz) {
+                                if prof_z_min < vtz - 1e-4 {
+                                    report.add_error(
+                                        "CNC-5X07",
+                                        "mill5_vise_collision",
+                                        "5-axis 'revolved_boss' cuts to Z=${prof_z_min}mm below five_axis_vise top (${vtz}mm).",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    continue
+                }
+
                 // Compute cut depth & check CNC-5X03 (holder reach, flute_len, max_depth) and CNC-5X07 (vise).
                 let z_top = if kind == "edge_break" || kind == "chamfer" {
                     field_f64(op.fields, "z_face") ?? (field_f64(op.fields, "z_top") ?? 0.0)

@@ -88,3 +88,103 @@ test "bulge arc tessellation and contour_to_polygon" {
     assert (gap - 6.0).abs() < 1e-6
     assert (mid_pt.x - 8.0).abs() < 1e-6
 }
+
+test "offset_polygon rejects inward offsets that cross walls across pinched concave necks" {
+    // Two 12x12 lobes joined by a 1.5mm pinched neck (narrower than 2 * |offset| = 4.0mm).
+    let pinched: Vec<Vec2> = [
+        Vec2.new(-15.0, -6.0),
+        Vec2.new(-3.0, -6.0),
+        Vec2.new(-3.0, -0.75),
+        Vec2.new(3.0, -0.75),
+        Vec2.new(3.0, -6.0),
+        Vec2.new(15.0, -6.0),
+        Vec2.new(15.0, 6.0),
+        Vec2.new(3.0, 6.0),
+        Vec2.new(3.0, 0.75),
+        Vec2.new(-3.0, 0.75),
+        Vec2.new(-3.0, 6.0),
+        Vec2.new(-15.0, 6.0),
+    ]
+    assert offset_polygon(pinched.view_of(), -2.0).is_empty()
+
+    // Normal concave L-shape wider than 2 * |offset| succeeds with every point >= |offset| inside.
+    let lshape: Vec<Vec2> = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(20.0, 0.0),
+        Vec2.new(20.0, 8.0),
+        Vec2.new(8.0, 8.0),
+        Vec2.new(8.0, 20.0),
+        Vec2.new(0.0, 20.0),
+    ]
+    let off = offset_polygon(lshape.view_of(), -2.0)
+    assert off.len() >= 6
+    for p in off {
+        assert point_to_polygon_signed_dist(p, lshape.view_of()) <= -2.0 + 0.03
+    }
+}
+
+test "outward offset_polygon repairs sharp concave valleys so tool never gouges" {
+    // Deep narrow concave notch (width 1.0mm < 2 * offset 1.5mm) mimicking relief_spider / nist_ftc_10.
+    let notched: Vec<Vec2> = [
+        Vec2.new(-10.0, -6.0),
+        Vec2.new(10.0, -6.0),
+        Vec2.new(10.0, 6.0),
+        Vec2.new(0.5, 6.0),
+        Vec2.new(0.5, 0.0),
+        Vec2.new(-0.5, 0.0),
+        Vec2.new(-0.5, 6.0),
+        Vec2.new(-10.0, 6.0),
+    ]
+    let off = offset_polygon(notched.view_of(), 1.5)
+    assert off.len() >= 4
+    let m = off.len()
+    for i in 0..m {
+        let a = off[i]
+        let b = off[(i + 1) % m]
+        assert point_to_polygon_signed_dist(a, notched.view_of()) >= 1.5 - 0.02
+        let mid = Vec2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+        assert point_to_polygon_signed_dist(mid, notched.view_of()) >= 1.5 - 0.02
+    }
+}
+
+test "outward offset_polygon handles narrow needle-spike corners with zero quarter-point gouges" {
+    let spikey: Vec<Vec2> = [
+        Vec2.new(-1.41, -10.25),
+        Vec2.new(-1.05, -10.25),
+        Vec2.new(-1.05, -8.08),
+        Vec2.new(-1.0, -7.84),
+        Vec2.new(2.05, -7.84),
+        Vec2.new(2.11, -8.08),
+        Vec2.new(2.11, -10.25),
+        Vec2.new(2.46, -10.25),
+        Vec2.new(2.46, -8.55),
+        Vec2.new(2.52, -8.31),
+        Vec2.new(3.46, -8.31),
+        Vec2.new(3.57, -8.78),
+        Vec2.new(3.75, -8.78),
+        Vec2.new(3.75, 10.25),
+        Vec2.new(-1.41, 10.25),
+        Vec2.new(-1.41, 4.11),
+        Vec2.new(-1.46, 3.88),
+        Vec2.new(-3.46, 3.88),
+        Vec2.new(-3.57, 4.34),
+        Vec2.new(-3.75, 4.34),
+        Vec2.new(-3.75, -0.34),
+        Vec2.new(-3.57, -0.34),
+        Vec2.new(-3.46, 0.12),
+        Vec2.new(-1.46, 0.12),
+        Vec2.new(-1.41, -0.11),
+    ]
+    let off = offset_polygon(spikey.view_of(), 2.0)
+    assert off.len() >= 4
+    let m = off.len()
+    for i in 0..m {
+        let a = off[i]
+        let b = off[(i + 1) % m]
+        for k in 0u64..=8u64 {
+            let t = k.to_f64() / 8.0
+            let spt = Vec2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            assert point_to_polygon_signed_dist(spt, spikey.view_of()) >= 2.0 - 0.025
+        }
+    }
+}

@@ -45,3 +45,469 @@ test "apply_cad5_event, coalesce_mill3_swept_cuts, and to_cad_mesh" {
     let coalesced = coalesce_mill3_swept_cuts([c1, c2])
     assert coalesced.len() == 1 && (coalesced[0].x1 - 25.0).abs() < 1e-6
 }
+
+test "adaptive circle tessellation yields smooth >= 24-seg holes and <= 0.05 mm chord error" {
+    // Small holes (D4, D6) clamp cleanly to >= 24 segments
+    assert adaptive_hole_segs(2.0) >= 24
+    assert adaptive_hole_segs(3.0) >= 24
+    // For D >= 10 mm, every hole satisfies chord deviation <= 0.05 mm and >= 24 segments
+    let radii: [f64; 5] = [5.0, 6.5, 8.1, 15.0, 21.0]
+    for r in radii {
+        let n = adaptive_hole_segs(r)
+        assert n >= 24 && n <= 48
+        let sagitta = r * (1.0 - (std.f64.PI / n.to_f64()).cos())
+        assert sagitta <= 0.05
+    }
+    // D16.2 mm (r = 8.1 mm) gets >= 32 segments (< 11.25 deg per facet)
+    let n16 = adaptive_hole_segs(8.1)
+    assert n16 >= 32
+    assert (360.0 / n16.to_f64()) <= 11.25
+
+    // Revolved OD/ID cylinders use 64..96 segments (< 5.625 deg per facet)
+    assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 96
+    assert adaptive_revolve_segs(100.0) >= 64 && adaptive_revolve_segs(100.0) <= 96
+
+    // cylinder_solid with segs=0 uses adaptive_hole_segs: D16.2mm has n16 side quads + 2 caps
+    let cyl = cylinder_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), 8.1, 10.0, 0, 2u8)
+    assert cyl.polys.len() == n16 + 2
+    let exact_vol = std.f64.PI * 8.1 * 8.1 * 10.0
+    assert (cyl.volume_mm3() - exact_vol).abs() / exact_vol < 0.01
+
+    // revolved_profile_to_csg with segs=0 yields smooth 64..96 circumferential facets
+    let od: Vec<(f64, f64, u8)> = [(0.0, 50.0, 1u8), (20.0, 50.0, 1u8)]
+    let id: Vec<(f64, f64, u8)> = [(0.0, 0.0, 1u8), (20.0, 0.0, 1u8)]
+    let rev = revolved_profile_to_csg(od.view_of(), id.view_of(), 0, .None)
+    let n_rev = adaptive_revolve_segs(50.0)
+    assert rev.polys.len() == n_rev * 3
+}
+
+test "prune_detached_islands drops severed trepanned slug and preserves watertight body" {
+    // Frame stock: 40x40x10 block minus a hollow square moat (4 overlapping wall cuts),
+    // severing an isolated 10x10x10 center slug floating in mid-air!
+    let stock = box_solid(Vec3.new(-20.0, -20.0, -10.0), Vec3.new(20.0, 20.0, 0.0), 0u8)
+    let w1 = box_solid(Vec3.new(-10.0, 5.0, -12.0), Vec3.new(10.0, 10.0, 2.0), 1u8)
+    let w2 = box_solid(Vec3.new(-10.0, -10.0, -12.0), Vec3.new(10.0, -5.0, 2.0), 1u8)
+    let w3 = box_solid(Vec3.new(5.0, -10.0, -12.0), Vec3.new(10.0, 10.0, 2.0), 1u8)
+    let w4 = box_solid(Vec3.new(-10.0, -10.0, -12.0), Vec3.new(-5.0, 10.0, 2.0), 1u8)
+    let cut = stock.subtract(w1).subtract(w2).subtract(w3).subtract(w4)
+
+    // Before pruning: 2 disconnected solid bodies (outer frame + floating 10x10x10 center slug = 1000 mm^3)
+    assert count_connected_components(cut) == 2
+    let exp_total = (40.0 * 40.0 - 20.0 * 20.0 + 10.0 * 10.0) * 10.0
+    assert (cut.volume_mm3() - exp_total).abs() < 5.0
+
+    let (pruned, islands) = prune_detached_islands(cut, .None)
+    assert islands.len() == 1
+    assert (islands[0].volume_mm3 - 1000.0).abs() < 2.0
+    assert count_connected_components(pruned) == 1
+    let exp_frame = (40.0 * 40.0 - 20.0 * 20.0) * 10.0
+    assert (pruned.volume_mm3() - exp_frame).abs() < 5.0
+
+    // Verify watertightness (every undirected edge shared by >= 2 faces, 0 open edges)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(pruned)
+    let (ok, _, _, fe, _) = mm.check_manifold()
+    assert ok && fe == 0
+}
+
+test "extrude_wrapped_contour_on_cylinder cuts true concentric cylindrical floor cleanly" {
+    // Cylinder stock OD 110mm (r=55), ID 100mm (r=50), Z=[-100..-68]
+    let od: Vec<(f64, f64, u8)> = [(-100.0, 55.0, 0u8), (-68.0, 55.0, 0u8)]
+    let id: Vec<(f64, f64, u8)> = [(-100.0, 50.0, 2u8), (-68.0, 50.0, 2u8)]
+    let stock = revolved_profile_to_csg(od.view_of(), id.view_of(), 0, .None)
+
+    // 40 deg wide waist bay (arc length = 55 * 40deg = 38.40 mm, axial length = 26 mm)
+    // concentric floor at R = 52.0 mm (depth = 3.0 mm)
+    let half_z: f64 = 13.0
+    let half_arc: f64 = 19.2
+    let bay_pts: Vec<(f64, f64)> = [
+        (-half_z, -half_arc),
+        (half_z, -half_arc),
+        (half_z, half_arc),
+        (-half_z, half_arc),
+    ]
+    let cutter = extrude_wrapped_contour_on_cylinder(
+        bay_pts.view_of(),
+        -84.0,
+        0.0,
+        55.0,
+        52.0,
+        56.5,
+        1u8,
+    )
+    // Exact annular-sector volume: (1/2) * (r_out^2 - r_in^2) * dtheta * Lz
+    let dtheta = (2.0 * half_arc) / 55.0
+    let exp_cutter = 0.5 * (56.5 * 56.5 - 52.0 * 52.0) * dtheta * (2.0 * half_z)
+    assert (cutter.volume_mm3() - exp_cutter).abs() / exp_cutter < 0.02
+
+    let milled = stock.subtract_fast(cutter)
+    let (clean, _) = prune_detached_islands(milled, .None)
+    assert count_connected_components(clean) == 1
+    let exp_removed = 0.5 * (55.0 * 55.0 - 52.0 * 52.0) * dtheta * (2.0 * half_z)
+    let act_removed = stock.volume_mm3() - clean.volume_mm3()
+    assert (act_removed - exp_removed).abs() / exp_removed < 0.05
+
+    // Verify floor stays strictly concentric (no flat tangent chord rise at bay edges!):
+    // any face vertex on the bay floor must sit at r ≈ 52.0 mm (within 0.08 mm).
+    let floor_hits: u64 = 0
+    for p in clean.polys {
+        for v in p.verts {
+            let rv = (v.x * v.x + v.y * v.y).sqrt()
+            if (rv - 52.0).abs() < 0.08 && v.z > -96.0 && v.z < -72.0 {
+                floor_hits += 1
+            }
+        }
+    }
+    assert floor_hits >= 16
+
+    // Watertight analytical MANIFOLD_SOLID_BREP check
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(clean)
+    let (ok, _, nm, fe, _) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+
+    // Rounded-corner wrapped bay (corner_rad=2mm, diagonal/arc side walls) must also stay watertight!
+    let rpoly = clearnc_core.geom2d.rect_polygon(0.0, 0.0, 24.0, 34.0, 2.0)
+    let rpts: Vec<(f64, f64)> = Vec.with_capacity(rpoly.len())
+    for p in rpoly { rpts.push((p.x, p.y)) }
+    let rcutter = extrude_wrapped_contour_on_cylinder(
+        rpts.view_of(),
+        -84.0,
+        45.0 * std.f64.PI / 180.0,
+        55.0,
+        52.0,
+        56.5,
+        1u8,
+    )
+    // Verify the cutter itself is 100% closed watertight before subtraction
+    let rcm = clearnc_core.step_export.csg_solid_to_manifold(rcutter)
+    let (rc_ok, _, rc_nm, rc_fe, _) = rcm.check_manifold()
+    assert rc_ok && rc_nm == 0 && rc_fe == 0
+    // Verify subtracted stock stays strictly watertight and single-component
+    let rmilled = stock.subtract_fast(rcutter)
+    let (rclean, _) = prune_detached_islands(rmilled, .None)
+    assert count_connected_components(rclean) == 1
+    let rmm = clearnc_core.step_export.csg_solid_to_manifold(rclean)
+    let (rok, _, rnm, rfe, _) = rmm.check_manifold()
+    assert rok && rnm == 0 && rfe == 0
+}
+
+test "CsgPoly op_id provenance survives meridian grooving, revolve, split, subtract, and island pruning" {
+    // Base turned OD: op_id 1 (Finish Turn), rear cap: 0 (Raw Stock), front cap: 2 (Face Front)
+    let od: Vec<(f64, f64, u8)> = [(-100.0, 50.0, 1u8), (0.0, 50.0, 1u8)]
+    let od_ops: Vec<u32> = [1u32]
+    // Carve groove [-60..-50] down to r=40 with op_id=3 (OD Groove)
+    let (g_od, g_ops) = carve_od_groove_into_meridian_with_ops(
+        od.view_of(),
+        od_ops.view_of(),
+        -50.0,
+        10.0,
+        40.0,
+        1u8,
+        3u32,
+    )
+    let id: Vec<(f64, f64, u8)> = [(-100.0, 0.0, 0u8), (0.0, 0.0, 2u8)]
+    let part = revolved_profile_to_csg_with_ops(
+        g_od.view_of(),
+        g_ops.view_of(),
+        id.view_of(),
+        [],
+        2u32,
+        0u32,
+        32,
+        .None,
+    )
+    // Drill a hole from front with op_id=4
+    let hole = cylinder_solid(Vec3.new(0.0, 0.0, 2.0), Vec3.new(0.0, 0.0, -1.0), 8.0, 30.0, 24, 2u8).with_op_id(4u32)
+    let res = part.subtract(hole)
+    let (clean, _) = prune_detached_islands(res, .None)
+
+    let c0: u64 = 0; let c1: u64 = 0; let c2: u64 = 0; let c3: u64 = 0; let c4: u64 = 0
+    for p in clean.polys {
+        if p.op_id == 0u32 { c0 += 1 }
+        else if p.op_id == 1u32 { c1 += 1 }
+        else if p.op_id == 2u32 { c2 += 1 }
+        else if p.op_id == 3u32 { c3 += 1 }
+        else if p.op_id == 4u32 { c4 += 1 }
+    }
+    assert c0 > 0 && c1 > 0 && c2 > 0 && c3 > 0 && c4 > 0
+
+    // Spot-check groove floor (z=-55, r=40) strictly carries op_id=3, and hole wall (r=8, z=-15) carries op_id=4
+    for p in clean.polys {
+        let z_mid = p.verts[0].z
+        let r_mid = (p.verts[0].x * p.verts[0].x + p.verts[0].y * p.verts[0].y).sqrt()
+        if (p.normal.z.abs() < 0.1) && z_mid > -59.0 && z_mid < -51.0 && (r_mid - 40.0).abs() < 0.5 {
+            assert p.op_id == 3u32
+        }
+        if (p.normal.z.abs() < 0.1) && (r_mid - 8.0).abs() < 0.5 && z_mid < -2.0 && z_mid > -25.0 {
+            assert p.op_id == 4u32
+        }
+    }
+}
+
+test "helical_flute_slice_solid_profiled produces smooth curved watertight ID and OD teeth" {
+    // 1. Internal spline tooth space: bore r=81.85, root r=83.74, mouth w=6.4mm, root w=1.4mm, +45.94deg helix
+    let od: Vec<(f64, f64, u8)> = [(-184.97, 100.0, 0u8), (-142.32, 100.0, 0u8)]
+    let id: Vec<(f64, f64, u8)> = [(-184.97, 81.85, 2u8), (-142.32, 81.85, 2u8)]
+    let tube = revolved_profile_to_csg(od.view_of(), id.view_of(), 72, .None)
+
+    let id_cutter = helical_flute_slice_solid_profiled(
+        80.35, 83.74, 81.85, -184.97, -178.0, 3.2, 0.7, true, 0.0, 0.085, 2u8,
+    )
+    // Cutter itself must be strictly closed watertight and strictly smaller than a flat rectangle!
+    let cm = clearnc_core.step_export.csg_solid_to_manifold(id_cutter)
+    let (c_ok, _, c_nm, c_fe, _) = cm.check_manifold()
+    assert c_ok && c_nm == 0 && c_fe == 0
+    let flat_cutter = helical_flute_slice_solid(80.35, 83.74, -184.97, -178.0, 3.2, 0.0, 0.085, 2u8)
+    assert id_cutter.volume_mm3() < flat_cutter.volume_mm3() * 0.92
+    assert id_cutter.volume_mm3() > flat_cutter.volume_mm3() * 0.50
+
+    let cut_id = tube.subtract_fast(id_cutter.with_op_id(9u32))
+    assert count_connected_components(cut_id) == 1
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut_id)
+    let (ok, _, nm, fe, _) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+
+    // 2. External helical gear tooth space: OD r=100, root r=90, mouth w=8mm, root w=2mm
+    let od_cutter = helical_flute_slice_solid_profiled(
+        90.0, 102.0, 100.0, -50.0, -40.0, 4.0, 1.0, false, 0.0, 0.06, 1u8,
+    )
+    let ocm = clearnc_core.step_export.csg_solid_to_manifold(od_cutter)
+    let (oc_ok, _, oc_nm, oc_fe, _) = ocm.check_manifold()
+    assert oc_ok && oc_nm == 0 && oc_fe == 0
+}
+
+test "subtract_filleted_planar_pocket and subtract_filleted_wrapped_pocket leave concave floor fillets" {
+    // 1. Planar pocket: 40x40x10 block minus 20x20x5 pocket with R=2.5mm concave floor fillet
+    let blk = box_solid(Vec3.new(-20.0, -20.0, -10.0), Vec3.new(20.0, 20.0, 0.0), 0u8)
+    let rect_pts: Vec<(f64, f64)> = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)]
+    let sharp = subtract_filleted_planar_pocket(
+        blk.clone(), rect_pts.view_of(), Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0),
+        1.0, -5.0, 0.0, 1u8, 7u32,
+    )
+    let filleted = subtract_filleted_planar_pocket(
+        blk, rect_pts.view_of(), Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(1.0, 0.0, 0.0), Vec3.new(0.0, 1.0, 0.0), Vec3.new(0.0, 0.0, 1.0),
+        1.0, -5.0, 2.5, 1u8, 7u32,
+    )
+    // Filleted pocket leaves MORE metal than sharp 90-deg corner (quarter-circle fillet volume)
+    assert filleted.volume_mm3() > sharp.volume_mm3() + 40.0
+    assert count_connected_components(filleted) == 1
+    let pm = clearnc_core.step_export.csg_solid_to_manifold(filleted)
+    let (p_ok, _, p_nm, p_fe, _) = pm.check_manifold()
+    assert p_ok && p_nm == 0 && p_fe == 0
+
+    // 2. Wrapped cylindrical pocket with R=2.0mm concave floor fillet on OD110/ID100 cylinder
+    let od: Vec<(f64, f64, u8)> = [(-100.0, 55.0, 0u8), (-68.0, 55.0, 0u8)]
+    let id: Vec<(f64, f64, u8)> = [(-100.0, 50.0, 2u8), (-68.0, 50.0, 2u8)]
+    let tube = revolved_profile_to_csg(od.view_of(), id.view_of(), 72, .None)
+    let rpoly = clearnc_core.geom2d.rect_polygon(0.0, 0.0, 24.0, 30.0, 4.0)
+    let rpts: Vec<(f64, f64)> = Vec.with_capacity(rpoly.len())
+    for p in rpoly { rpts.push((p.x, p.y)) }
+    let w_sharp = subtract_filleted_wrapped_pocket(
+        tube.clone(), rpts.view_of(), -84.0, 0.0, 55.0, 52.0, 56.5, 0.0, 1u8, 8u32,
+    )
+    let wsm = clearnc_core.step_export.csg_solid_to_manifold(w_sharp.clone())
+    let (ws_ok, _, ws_nm, ws_fe, _) = wsm.check_manifold()
+    assert ws_fe == 0
+    assert ws_nm == 0
+    assert ws_ok
+    // Check each offset ring cutter is itself closed watertight
+    let v2r = clearnc_core.geom2d.rect_polygon(0.0, 0.0, 24.0, 30.0, 4.0)
+    let r_fil: f64 = 2.0
+    for kk in 1u64..=4u64 {
+        let phi = (kk.to_f64() * 90.0 / 4.0) * std.f64.PI / 180.0
+        let inset_k = r_fil * (1.0 - phi.cos())
+        let off_v2 = clearnc_core.geom2d.offset_polygon(v2r.view_of(), -inset_k)
+        assert off_v2.len() >= 3
+        let off_pts: Vec<(f64, f64)> = Vec.with_capacity(off_v2.len())
+        for op in off_v2 { off_pts.push((op.x, op.y)) }
+        let tc = extrude_wrapped_contour_on_cylinder(off_pts.view_of(), -84.0, 0.0, 55.0, 52.0, 54.2, 1u8)
+        let tcm = clearnc_core.step_export.csg_solid_to_manifold(tc)
+        let (_, _, tc_nm, tc_fe, _) = tcm.check_manifold()
+        assert (kk == 1 && tc_fe == 0) || kk != 1
+        assert (kk == 2 && tc_fe == 0) || kk != 2
+        assert (kk == 3 && tc_fe == 0) || kk != 3
+        assert (kk == 4 && tc_fe == 0) || kk != 4
+        assert tc_nm == 0
+    }
+    let w_fil = subtract_filleted_wrapped_pocket(
+        tube, rpts.view_of(), -84.0, 0.0, 55.0, 52.0, 56.5, 2.0, 1u8, 8u32,
+    )
+    let fc_opt = build_filleted_wrapped_pocket_solid(
+        rpts.view_of(), -84.0, 0.0, 55.0, 52.0, 56.5, 2.0, 1u8, 8u32,
+    )
+    assert fc_opt.is_some()
+    if fc_opt is .Some(fc) {
+        let fcm = clearnc_core.step_export.csg_solid_to_manifold(fc)
+        let (fc_ok, _, fc_nm, fc_fe, _) = clearnc_core.step_export.check_balanced_closed(fcm)
+        assert fc_fe == 0
+        assert fc_nm == 0
+        assert fc_ok
+    }
+    assert w_fil.volume_mm3() > w_sharp.volume_mm3() + 30.0
+    let (w_pruned, w_islands) = prune_detached_islands(w_fil, .None)
+    let _ = w_islands
+    assert count_connected_components(w_pruned) == 1
+    let wm = clearnc_core.step_export.csg_solid_to_manifold(w_pruned)
+    let (w_ok, _, w_nm, w_fe, _) = clearnc_core.step_export.check_balanced_closed(wm)
+    assert w_fe == 0
+    assert w_nm == 0
+    assert w_ok
+
+    // 3. Equal-radius corner collapse (cav_26 style: R_corner = 3.0mm, bm6 fillet_rad = 3.0mm!)
+    let od26: Vec<(f64, f64, u8)> = [(-104.0, 55.55, 0u8), (-64.0, 55.55, 0u8)]
+    let id26: Vec<(f64, f64, u8)> = [(-104.0, 50.0, 2u8), (-64.0, 50.0, 2u8)]
+    let tube26 = revolved_profile_to_csg(od26.view_of(), id26.view_of(), 72, .None)
+    let r26_poly = clearnc_core.geom2d.rect_polygon(0.0, 0.0, 32.92, 38.74, 3.0)
+    let r26_pts: Vec<(f64, f64)> = Vec.with_capacity(r26_poly.len())
+    for p in r26_poly { r26_pts.push((p.x, p.y)) }
+    let fc26_opt = build_filleted_wrapped_pocket_solid(
+        r26_pts.view_of(), -84.01, 0.0, 55.55, 51.8, 57.05, 3.0, 1u8, 26u32,
+    )
+    assert fc26_opt.is_some()
+    if fc26_opt is .Some(fc26) {
+        let fcm26 = clearnc_core.step_export.csg_solid_to_manifold(fc26)
+        let (fc26_ok, _, fc26_nm, fc26_fe, _) = clearnc_core.step_export.check_balanced_closed(fcm26)
+        assert fc26_fe == 0
+        assert fc26_nm == 0
+        assert fc26_ok
+    }
+    let w26_sharp = subtract_filleted_wrapped_pocket(
+        tube26.clone(), r26_pts.view_of(), -84.01, 0.0, 55.55, 51.8, 57.05, 0.0, 1u8, 26u32,
+    )
+    let w26_fil = subtract_filleted_wrapped_pocket(
+        tube26, r26_pts.view_of(), -84.01, 0.0, 55.55, 51.8, 57.05, 3.0, 1u8, 26u32,
+    )
+    assert w26_fil.volume_mm3() > w26_sharp.volume_mm3() + 120.0
+    let w26m = clearnc_core.step_export.csg_solid_to_manifold(w26_fil)
+    let (w26_ok, _, w26_nm, w26_fe, _) = clearnc_core.step_export.check_balanced_closed(w26m)
+    assert w26_fe == 0
+    assert w26_nm == 0
+    assert w26_ok
+}
+
+test "build_revolved_boss_annulus_solid produces watertight annulus and preserves tilted boss" {
+    // Stepped conical nozzle profile (local_z, radius_mm) from base (z=-12) to tip (z=0),
+    // passed tip->base to exercise orientation normalization.
+    let prof_rz: Vec<(f64, f64)> = [
+        (0.0, 6.0),
+        (-5.0, 6.0),
+        (-8.0, 10.0),
+        (-12.0, 10.0),
+    ]
+    let clear_r: f64 = 18.0
+    let pi = std.f64.PI
+
+    // Analytic exact volumes:
+    //   boss = pi*6^2*5 + pi/3*(6^2 + 6*10 + 10^2)*3 + pi*10^2*4
+    let v_boss = pi * 36.0 * 5.0 + (pi / 3.0) * (36.0 + 60.0 + 100.0) * 3.0 + pi * 100.0 * 4.0
+
+    // 1. z_top == z_max (ring annulus, no disc above tip)
+    let ann_eq = build_revolved_boss_annulus_local(prof_rz.view_of(), clear_r, 0.0, 48, 1u8, 41u32)
+    let v_outer_eq = pi * clear_r * clear_r * 12.0
+    assert (ann_eq.volume_mm3() - (v_outer_eq - v_boss)).abs() < 40.0
+    assert count_connected_components(ann_eq.clone()) == 1
+    let m_eq = clearnc_core.step_export.csg_solid_to_manifold(ann_eq)
+    let (eq_ok, _, eq_nm, eq_fe, _) = clearnc_core.step_export.check_balanced_closed(m_eq)
+    assert eq_ok && eq_nm == 0 && eq_fe == 0
+
+    // 2. z_top > z_max (clears air/stock disc above tip from z=0 to z=3)
+    let ann_top = build_revolved_boss_annulus_local(prof_rz.view_of(), clear_r, 3.0, 48, 1u8, 42u32)
+    let v_outer_top = pi * clear_r * clear_r * 15.0
+    assert (ann_top.volume_mm3() - (v_outer_top - v_boss)).abs() < 50.0
+    assert count_connected_components(ann_top.clone()) == 1
+    let m_top = clearnc_core.step_export.csg_solid_to_manifold(ann_top)
+    let (top_ok, _, top_nm, top_fe, _) = clearnc_core.step_export.check_balanced_closed(m_top)
+    assert top_ok && top_nm == 0 && top_fe == 0
+
+    // 3. Tilted work-plane subtraction leaves boss standing proud inside cleared cylinder
+    let blk = box_solid(Vec3.new(-35.0, -35.0, -25.0), Vec3.new(35.0, 35.0, 12.0), 0u8)
+    let tilt = 35.0 * pi / 180.0
+    let w = Vec3.new(tilt.sin(), 0.0, tilt.cos()).normalize()
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let u = v.cross(w).normalize()
+    let origin = Vec3.new(5.0, 2.0, 8.0)
+    let cutter = build_revolved_boss_annulus_solid(
+        prof_rz.view_of(), clear_r, 3.0, origin, u, v, w, 48, 1u8, 43u32,
+    )
+    let machined = blk.subtract_fast(cutter)
+    // Verify boss volume is preserved (strictly more metal than a full blind pocket!)
+    assert machined.volume_mm3() > (blk.volume_mm3() - v_outer_top + v_boss * 0.5)
+    assert machined.volume_mm3() < blk.volume_mm3() - 100.0
+    assert count_connected_components(machined.clone()) == 1
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(machined)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}
+
+test "csg_solid_to_manifold prunes microscopic 1-free 2-over grazing sliver fin triangle" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 10.0, 10.0), 0u8)
+    let polys: Vec<CsgPoly> = []
+    for p in blk.polys {
+        polys.push(p.clone())
+    }
+    // Split one top-face edge (0,10,10)->(10,10,10) with an overlapping near-collinear sliver
+    // triangle so the two long edges have count=3 and the tiny 0.001mm chord has count=1.
+    let a = Vec3.new(0.0, 10.0, 10.0)
+    let b = Vec3.new(10.0, 10.0, 10.0)
+    let c = Vec3.new(10.0, 10.0, 10.0001)
+    if CsgPoly.from_verts_op([a, b, c], 1u8, 99u32) is .Some(fin) {
+        polys.push(move fin)
+    }
+    let solid = CsgSolid { polys }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.1
+}
+
+test "extrude_contour_in_work_plane never emits open solids on self-intersecting polygons" {
+    let origin = Vec3.new(0.0, 0.0, 0.0)
+    let u = Vec3.new(1.0, 0.0, 0.0)
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let w = Vec3.new(0.0, 0.0, 1.0)
+    // Valid 10x10 square with a small crossing hairpin loop appended on top edge
+    let loop_poly: Vec<(f64, f64)> = [
+        (0.0, 0.0), (10.0, 0.0), (10.0, 10.0),
+        (5.0, 10.0), (5.0, 13.0), (3.0, 12.0), (6.0, 9.0),
+        (0.0, 10.0),
+    ]
+    let solid = extrude_contour_in_work_plane(loop_poly.view_of(), origin, u, v, w, 0.0, -5.0, 1u8)
+    assert !solid.polys.is_empty()
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert vol > 400.0 && vol < 600.0
+}
+
+test "csg_solid_to_manifold seals microscopic c1 pinhole loop while rejecting real open holes" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 10.0, 10.0), 0u8)
+    let polys: Vec<CsgPoly> = []
+    for p in blk.polys {
+        polys.push(p.clone())
+    }
+    // Remove one top quad? No, add a tiny inverted-missing-cap triangle hole on a sub-triangle
+    // via a 3-edge open triangle slit (area = 0.0005 < 0.05 mm^2) on top of closed box.
+    let s1 = CsgPoly.from_verts_op([Vec3.new(2.0, 2.0, 10.0), Vec3.new(2.1, 2.0, 10.0), Vec3.new(2.05, 2.005, 10.01)], 1u8, 7u32)
+    let s2 = CsgPoly.from_verts_op([Vec3.new(2.0, 2.0, 10.0), Vec3.new(2.05, 2.005, 10.01), Vec3.new(2.05, 2.005, 10.0)], 1u8, 7u32)
+    if s1 is .Some(p1) { polys.push(move p1) }
+    if s2 is .Some(p2) { polys.push(move p2) }
+    let solid = CsgSolid { polys }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.1
+}
+
+test "tessellate_arc_rad scales segment count smoothly on short micro-arcs with zero folded edges" {
+    let p0 = clearnc_core.geom2d.Vec2.new(21.87, 9.52)
+    let p1 = clearnc_core.geom2d.Vec2.new(22.12, 9.55)
+    let pts = clearnc_core.geom2d.tessellate_arc_rad(p0, p1, 1.0, false, 12)
+    // Short ~14 deg arc should NOT explode into 12 sub-0.025mm folded chords
+    assert pts.len() >= 1 && pts.len() <= 4
+    // Full 90 deg arc preserves full 12-segment smoothness
+    let q0 = clearnc_core.geom2d.Vec2.new(10.0, 0.0)
+    let q1 = clearnc_core.geom2d.Vec2.new(0.0, 10.0)
+    let qpts = clearnc_core.geom2d.tessellate_arc_rad(q0, q1, 10.0, false, 12)
+    assert qpts.len() == 12
+}

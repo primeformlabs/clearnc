@@ -1,0 +1,267 @@
+namespace clearnc_core.exact_live_cad
+
+priv fn read_cnce_vol_cm3(frame: [u8]) -> f64 {
+    if frame.len() < 32 { return -1.0 }
+    let b0 = frame[24].to_u32()
+    let b1 = frame[25].to_u32() << 8u32
+    let b2 = frame[26].to_u32() << 16u32
+    let b3 = frame[27].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3).to_f64()
+}
+
+test "turning replay volume is strictly non-increasing across rough and finish passes" {
+    let rough_od: Vec<(f64, f64, u8)> = [
+        (-100.0, 50.0, 0u8),
+        (-60.0, 50.0, 1u8),
+        (-60.0, 35.0, 1u8),
+        (-20.0, 35.0, 1u8),
+        (-20.0, 25.0, 1u8),
+        (0.0, 25.0, 1u8),
+    ]
+    // Finish pass trims a 0.5 mm allowance off the already-rough-turned stepped profile.
+    let finish_od: Vec<(f64, f64, u8)> = [
+        (-100.0, 50.0, 0u8),
+        (-60.0, 50.0, 1u8),
+        (-60.0, 34.5, 1u8),
+        (-20.0, 34.5, 1u8),
+        (-20.0, 24.5, 1u8),
+        (0.0, 24.5, 1u8),
+    ]
+    let id_cap: Vec<(f64, f64, u8)> = [(-100.0, 0.0, 1u8), (0.0, 0.0, 1u8)]
+
+    let sess = ExactLiveSessionData {
+        flavor: "mill_turn",
+        setups: [ExactLiveSetup {
+            setup_index: 1,
+            stock_form: "mill_turn_bar",
+            stock_min: [-50.0, -50.0, -100.0],
+            stock_max: [50.0, 50.0, 0.0],
+            hex_flat_r: 0.0,
+            events: [
+                ExactLiveEvent {
+                    start_seg: 0,
+                    end_seg: 95,
+                    kind: EV_TURN_REPLACE,
+                    tag: 1u8,
+                    p0: [1.0, 25.0, 50.0],
+                    meridian_od: rough_od,
+                    meridian_id: id_cap.clone(),
+                },
+                ExactLiveEvent {
+                    start_seg: 96,
+                    end_seg: 114,
+                    kind: EV_TURN_REPLACE,
+                    tag: 1u8,
+                    p0: [0.0, 24.5, 50.0],
+                    meridian_od: finish_od,
+                    meridian_id: id_cap,
+                },
+            ],
+        }],
+    }
+
+    let ckpt_setup: u64 = 999
+    let ckpt_done: u64 = 0
+    let ckpt_bytes: Vec<u8> = []
+    let prev_vol: f64 = 1e18
+
+    // Check every move from seg=0 through Rough Turn (0..95) and Finish Turn (96..114)
+    for seg in 0u64..=114u64 {
+        let (frame, cs, cd, cb) = eval_live_frame_cnce(
+            sess,
+            0,
+            seg,
+            0.5,
+            ckpt_setup,
+            ckpt_done,
+            ckpt_bytes.view_of(),
+        )
+        ckpt_setup = cs
+        ckpt_done = cd
+        ckpt_bytes = move cb
+        let vol = read_cnce_vol_cm3(frame.view_of())
+        assert vol > 0.0
+        // Material must NEVER regrow (small 1e-1 cm3 tolerance for f32 CNCE header quantization).
+        assert vol <= prev_vol + 0.1
+        prev_vol = vol
+    }
+}
+
+test "internal 26x helical spline cuts teeth into hollow bore cleanly and stays watertight" {
+    // Hollow bore cylinder: OD 200mm (r=100), ID 163.70mm (r=81.85), Z=[-184.22..-142.32]
+    let od: Vec<(f64, f64, u8)> = [(-184.22, 100.0, 0u8), (-142.32, 100.0, 0u8)]
+    let id: Vec<(f64, f64, u8)> = [(-184.22, 81.85, 2u8), (-142.32, 81.85, 2u8)]
+    let r_inner: f64 = 81.85
+    let r_outer: f64 = 83.74
+    let width: f64 = 6.0
+    let z0: f64 = -184.22
+    let z1: f64 = -142.32
+    let helix_deg: f64 = 45.98
+    let count: u64 = 26
+    let r_mid = 0.5 * (r_inner + r_outer)
+    let total_twist = ((z1 - z0) * (helix_deg * std.f64.PI / 180.0).tan()) / r_mid
+    let segs_z_i = (total_twist.abs() / 0.06).ceil().to_i64()
+    let segs_z: f64 = if segs_z_i < 1 { 1.0 } else if segs_z_i > 12 { 12.0 } else { segs_z_i.to_f64() }
+
+    let evs: Vec<ExactLiveEvent> = []
+    for fi in 0..count {
+        let base_c = std.f64.TAU * fi.to_f64() / count.to_f64()
+        evs.push(ExactLiveEvent {
+            start_seg: fi * 10,
+            end_seg: fi * 10 + 9,
+            kind: EV_FLUTE,
+            tag: 2u8,
+            p0: [r_inner - 1.5, r_outer, width * 0.5],
+            p1: [z0, z1, total_twist],
+            p2: [base_c, segs_z, (fi + 1).to_f64()],
+        })
+    }
+
+    let solid = clearnc_core.cad_csg3d.revolved_profile_to_csg(od.view_of(), id.view_of(), 0, .None)
+    let vol_before = solid.volume_mm3()
+    for ev in evs {
+        solid = apply_event_at_progress(solid, ev, 1.0, 0.0, [], [], [])
+    }
+    let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(solid, .None)
+    let vol_after = clean.volume_mm3()
+    let removed = vol_before - vol_after
+    // Expected removed volume ≈ 26 * width * radial_depth * (z1 - z0) / cos(helix_deg) * radial projection
+    // Actual cross-section in XY is width * radial_depth (~11.34 mm^2), length along Z = 41.9 mm -> ~12,350 mm^3
+    assert removed > 8000.0 && removed < 20000.0
+    assert clearnc_core.cad_csg3d.count_connected_components(clean) == 1
+
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(clean)
+    let (ok, _, nm, fe, _) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+}
+
+priv fn read_u32_le_t(frame: [u8], off: u64) -> u32 {
+    frame[off].to_u32()
+        | (frame[off + 1].to_u32() << 8u32)
+        | (frame[off + 2].to_u32() << 16u32)
+        | (frame[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_f32_le_t(frame: [u8], off: u64) -> f64 {
+    std.f32.from_bits(read_u32_le_t(frame, off)).to_f64()
+}
+
+test "CNCE v2 preserves Last-Cutter provenance across rough, finish, groove, and drill" {
+    let raw_od: Vec<(f64, f64, u8)> = [(-100.0, 50.0, 0u8), (0.0, 50.0, 0u8)]
+    let rough_od: Vec<(f64, f64, u8)> = [
+        (-100.0, 50.0, 0u8),
+        (-50.0, 50.0, 1u8),
+        (-50.0, 26.0, 1u8),
+        (0.0, 26.0, 1u8),
+    ]
+    let finish_od: Vec<(f64, f64, u8)> = [
+        (-100.0, 50.0, 0u8),
+        (-50.0, 50.0, 1u8),
+        (-50.0, 24.5, 1u8),
+        (0.0, 24.5, 1u8),
+    ]
+    let id_cap: Vec<(f64, f64, u8)> = [(-100.0, 0.0, 1u8), (0.0, 0.0, 1u8)]
+
+    let sess = ExactLiveSessionData {
+        flavor: "mill_turn",
+        setups: [ExactLiveSetup {
+            setup_index: 1,
+            stock_form: "mill_turn_bar",
+            stock_min: [-50.0, -50.0, -100.0],
+            stock_max: [50.0, 50.0, 0.0],
+            hex_flat_r: 0.0,
+            provenance: [
+                ProvenanceEntry { id: 0u32, line: 5u32, end_line: 5u32, step: "Stock", kind: "stock", tool: "", label: "Raw Stock" },
+                ProvenanceEntry { id: 1u32, line: 20u32, end_line: 25u32, step: "Rough Turn", kind: "turn_rough", tool: "t1", label: "Rough Turn" },
+                ProvenanceEntry { id: 2u32, line: 30u32, end_line: 35u32, step: "Finish Turn", kind: "turn_finish", tool: "t2", label: "Finish Turn" },
+                ProvenanceEntry { id: 3u32, line: 40u32, end_line: 45u32, step: "OD Groove", kind: "groove", tool: "g1", label: "OD Groove" },
+                ProvenanceEntry { id: 4u32, line: 50u32, end_line: 55u32, step: "Radial Drill", kind: "drill", tool: "d8", label: "Radial Drill" },
+            ],
+            events: [
+                ExactLiveEvent {
+                    start_seg: 0, end_seg: 10, kind: EV_TURN_REPLACE, tag: 1u8, op_id: 1u32,
+                    p0: [1.0, 26.0, 50.0],
+                    meridian_od: rough_od,
+                    meridian_od_ops: [0u32, 1u32, 1u32],
+                    meridian_id: id_cap.clone(),
+                },
+                ExactLiveEvent {
+                    start_seg: 11, end_seg: 20, kind: EV_TURN_REPLACE, tag: 1u8, op_id: 2u32,
+                    p0: [0.0, 24.5, 50.0],
+                    meridian_od: finish_od.clone(),
+                    meridian_od_ops: [0u32, 2u32, 2u32],
+                    meridian_id: id_cap.clone(),
+                },
+                ExactLiveEvent {
+                    start_seg: 21, end_seg: 30, kind: EV_GROOVE, tag: 1u8, op_id: 3u32,
+                    p0: [-30.0, -25.0, 18.0],
+                    meridian_od: finish_od,
+                    meridian_od_ops: [0u32, 2u32, 2u32],
+                    meridian_id: id_cap,
+                },
+                ExactLiveEvent {
+                    start_seg: 31, end_seg: 40, kind: EV_DRILL, tag: 2u8, op_id: 4u32,
+                    p0: [0.0, 0.0, 1.0],
+                    p1: [0.0, 0.0, -1.0],
+                    p2: [4.0, 16.0, 24.0],
+                },
+            ],
+        }],
+    }
+    let _ = raw_od
+
+    let (frame, _, _, _) = eval_live_frame_cnce(sess, 0, 50, 1.0, 999, 0, [])
+    assert frame.len() >= 32
+    assert read_u32_le_t(frame.view_of(), 0) == EXACT_FRAME_MAGIC
+    assert read_u32_le_t(frame.view_of(), 4) == EXACT_FRAME_VERSION_V2
+    let tri_count = read_u32_le_t(frame.view_of(), 8).to_u64()
+    let edge_count = read_u32_le_t(frame.view_of(), 12).to_u64()
+    let meta_len = read_u32_le_t(frame.view_of(), 16).to_u64()
+    let flags = read_u32_le_t(frame.view_of(), 20)
+    assert (flags & EXACT_FRAME_FLAG_PROVENANCE) != 0u32
+    let op_ids_off = 32 + tri_count * 108 + edge_count * 48
+    let meta_off = op_ids_off + tri_count * 4
+    assert frame.len() == meta_off + meta_len
+    assert meta_len > 20
+
+    let meta_raw: Vec<u8> = Vec.with_capacity(meta_len)
+    for i in 0..meta_len { meta_raw.push(frame[meta_off + i]) }
+    let meta_str = std.text.from_utf8_lossy(meta_raw.view_of())
+    assert meta_str.contains("\"Finish Turn\"")
+    assert meta_str.contains("\"OD Groove\"")
+    assert meta_str.contains("\"Radial Drill\"")
+
+    let raw_hits: u64 = 0
+    let rough_hits: u64 = 0
+    let finish_hits: u64 = 0
+    let groove_hits: u64 = 0
+    let drill_hits: u64 = 0
+    for ti in 0..tri_count {
+        let oid = read_u32_le_t(frame.view_of(), op_ids_off + ti * 4)
+        let o = 32 + ti * 108
+        let xm = (read_f32_le_t(frame.view_of(), o) + read_f32_le_t(frame.view_of(), o + 36) + read_f32_le_t(frame.view_of(), o + 72)) / 3.0
+        let ym = (read_f32_le_t(frame.view_of(), o + 4) + read_f32_le_t(frame.view_of(), o + 40) + read_f32_le_t(frame.view_of(), o + 76)) / 3.0
+        let zm = (read_f32_le_t(frame.view_of(), o + 8) + read_f32_le_t(frame.view_of(), o + 44) + read_f32_le_t(frame.view_of(), o + 80)) / 3.0
+        let r = (xm * xm + ym * ym).sqrt()
+        if oid == 1u32 { rough_hits += 1 }
+        if (r - 50.0).abs() < 0.5 && zm < -55.0 && zm > -95.0 {
+            assert oid == 0u32
+            raw_hits += 1
+        } else if (r - 24.5).abs() < 0.5 && zm < -35.0 && zm > -45.0 {
+            assert oid == 2u32
+            finish_hits += 1
+        } else if (r - 18.0).abs() < 0.5 && zm < -25.5 && zm > -29.5 {
+            assert oid == 3u32
+            groove_hits += 1
+        } else if (r - 4.0).abs() < 0.5 && zm < -1.0 && zm > -14.0 {
+            assert oid == 4u32
+            drill_hits += 1
+        }
+    }
+    // Overwritten Rough Turn (op_id=1) must NEVER appear on the finished part!
+    assert rough_hits == 0
+    assert raw_hits > 0
+    assert finish_hits > 0
+    assert groove_hits > 0
+    assert drill_hits > 0
+}

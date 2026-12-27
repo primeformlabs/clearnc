@@ -210,6 +210,8 @@ pub struct StudioMill5SimData {
     pub fixture: StudioMill5FixtureInfo = StudioMill5FixtureInfo {},
     pub work_planes: Vec<StudioMill5WorkPlaneInfo> = [],
     pub step_snapshots: Vec<clearnc_core.simulate_mill5.Mill5StepSnapshot> = [],
+    @std.Json(omit_empty: true)
+    pub cad: Option<clearnc_core.volumetric_mill3.MillVolumetricMesh> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -438,6 +440,16 @@ pub fn project_simulation(
                     },
                     work_planes: wps,
                     step_snapshots: m5.step_snapshots.clone(),
+                    cad: match m5.cad {
+                        .Some(cm) => {
+                            if cm.final_mesh.tri_count <= 12000 && cm.step_meshes.len() <= 10 {
+                                .Some(cm.clone())
+                            } else {
+                                .None
+                            }
+                        }
+                        .None => .None,
+                    },
                 })
             }
             .None => .None,
@@ -789,7 +801,30 @@ pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) ->
         push_field(mut parts, "source_map", std.json.encode(sm))
     }
     if b.motion_plan is .Some(mp) {
-        push_field(mut parts, "motion_plan", std.json.encode(mp))
+        let total_moves: u64 = 0
+        for s in mp.setups { total_moves += s.moves.len() }
+        if total_moves > 4000 {
+            // Strip huge `moves[]` arrays on complex parts (Studio already streams toolpaths
+            // from `simulation.segments` and only reads tools/setup metadata from `motion_plan`).
+            let slim_setups: Vec<clearnc_core.ir.SetupMotion> = []
+            for s in mp.setups {
+                let sc = s.clone()
+                sc.moves = []
+                slim_setups.push(move sc)
+            }
+            let slim_mp = clearnc_core.ir.MotionPlan {
+                program_name: mp.program_name.clone(),
+                flavor: mp.flavor.clone(),
+                material: mp.material.clone(),
+                tools_used: mp.tools_used.clone(),
+                tools_declared: mp.tools_declared.clone(),
+                tool_declared_slots: mp.tool_declared_slots.clone(),
+                setups: slim_setups,
+            }
+            push_field(mut parts, "motion_plan", std.json.encode(slim_mp))
+        } else {
+            push_field(mut parts, "motion_plan", std.json.encode(mp))
+        }
     }
     if sim_proj is .Some(sp) {
         push_field(mut parts, "simulation", std.json.encode(sp))

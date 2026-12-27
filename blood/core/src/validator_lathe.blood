@@ -117,7 +117,7 @@ priv fn is_mill_only_op(kind: str) -> bool {
     match kind {
         "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
         | "slot" | "clamp_swap" | "edge_break" | "t_slot" | "engrave"
-        | "sampled_5axis" | "level_rough" | "surface_finish" => true,
+        | "sampled_5axis" | "helical_channel" | "revolved_boss" | "level_rough" | "surface_finish" => true,
         _ => false,
     }
 }

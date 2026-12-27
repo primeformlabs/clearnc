@@ -1345,7 +1345,9 @@ priv fn replay_milling_gcode(
 
         if is_cut {
             // Collect candidate ops from active step (or all steps if no step comment)
-            let matched_ops: Vec<clearnc_core.ir.ExpandedOp> = []
+            let w_candidates: Vec<clearnc_core.ir.ExpandedOp> = []
+            let u_candidates: Vec<clearnc_core.ir.ExpandedOp> = []
+            let exact_candidates: Vec<clearnc_core.ir.ExpandedOp> = []
             for st in exp_setup.steps {
                 if step_index > 0 && st.index != step_index { continue }
                 for op in st.ops {
@@ -1357,18 +1359,41 @@ priv fn replay_milling_gcode(
                         .None => true,
                     }
                     if !tool_ok { continue }
-                    // For 5-axis tilted planes, filter ops whose work_plane matches active_plane
+                    // For 5-axis / mill-turn tilted planes, match `(w, u, origin)` so multi-origin
+                    // and multi-C planes (e.g. `B = 180°` polar patterns) NEVER cross-check each other!
                     if !active_plane.is_identity {
                         if op.work_plane is .Some(wp) {
-                            let (_, _, w_op) = clearnc_core.simulate_mill5.work_plane_basis_5x(
+                            let (u_op, _, w_op) = clearnc_core.simulate_mill5.work_plane_basis_5x(
                                 wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
                             )
-                            let align = clearnc_core.simulate_mill5.v3_dot(w_op, active_plane.w)
-                            if align < 0.99 { continue }
+                            let w_align = clearnc_core.simulate_mill5.v3_dot(w_op, active_plane.w)
+                            if w_align < 0.99 { continue }
+                            let u_align = clearnc_core.simulate_mill5.v3_dot(u_op, active_plane.u)
+                            let ox_d = wp.origin_mm.x - active_plane.origin[0]
+                            let oy_d = wp.origin_mm.y - active_plane.origin[1]
+                            let oz_d = wp.origin_mm.z - active_plane.origin[2]
+                            let orig_d2 = ox_d * ox_d + oy_d * oy_d + oz_d * oz_d
+                            w_candidates.push(op.clone())
+                            if u_align >= 0.99 {
+                                u_candidates.push(op.clone())
+                                if orig_d2 <= 0.01 {
+                                    exact_candidates.push(op.clone())
+                                }
+                            }
+                        } else {
+                            w_candidates.push(op.clone())
                         }
+                    } else {
+                        w_candidates.push(op.clone())
                     }
-                    matched_ops.push(op.clone())
                 }
+            }
+            let matched_ops: Vec<clearnc_core.ir.ExpandedOp> = if !exact_candidates.is_empty() {
+                move exact_candidates
+            } else if !u_candidates.is_empty() {
+                move u_candidates
+            } else {
+                move w_candidates
             }
 
             if !matched_ops.is_empty() {
@@ -1399,18 +1424,29 @@ priv fn replay_milling_gcode(
                     // Evaluate against ALL matching ops in `(step, tool, work_plane)` together
                     // so `min_leave_wall` and best-matching contour selection mirror Rust `src/gouge_verify.rs`.
                     let (ox, oy, oz) = if matched_ops[0].work_plane is .Some(wp) {
-                        let (ou, ov, ow) = clearnc_core.simulate_mill5.work_plane_basis_5x(
-                            wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
-                        )
-                        let op_plane = ActiveGcodePlane {
-                            origin: [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
-                            u: ou,
-                            v: ov,
-                            w: ow,
-                            is_identity: false,
+                        if map_f64(matched_ops[0].fields, "wrap_dia") is .Some(wd) {
+                            let r_ref = (wd * 0.5).max(1.0)
+                            let orig_r_raw = wp.origin_mm.x.hypot(wp.origin_mm.y)
+                            let orig_r = if orig_r_raw > 1e-3 { orig_r_raw } else { r_ref }
+                            let c_rad = wp.rotate_c_deg * std.f64.PI / 180.0
+                            let r_g = gpos[0].hypot(gpos[1])
+                            let raw_dt = gpos[1].atan2(gpos[0]) - c_rad
+                            let dt = raw_dt - std.f64.TAU * ((raw_dt + std.f64.PI) / std.f64.TAU).floor()
+                            (wp.origin_mm.z - gpos[2], dt * r_ref, r_g - orig_r)
+                        } else {
+                            let (ou, ov, ow) = clearnc_core.simulate_mill5.work_plane_basis_5x(
+                                wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg,
+                            )
+                            let op_plane = ActiveGcodePlane {
+                                origin: [wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z],
+                                u: ou,
+                                v: ov,
+                                w: ow,
+                                is_identity: false,
+                            }
+                            let lp = op_plane.from_global(gpos)
+                            (lp[0], lp[1], lp[2])
                         }
-                        let lp = op_plane.from_global(gpos)
-                        (lp[0], lp[1], lp[2])
                     } else {
                         (eval_x, eval_y, pt[2])
                     }
@@ -1445,35 +1481,20 @@ priv fn eval_lathe_profile_r_at_z(prof: clearnc_core.ir.EvaluatedProfile, z: f64
     if n < 2 { return .None }
     let pts_r: Vec<f64> = []
     let pts_z: Vec<f64> = []
-    for i in 0..n {
-        let seg = prof.segments[i]
-        let r = seg.dia_mm * 0.5
-        let sz = seg.z_mm
-        let cb: f64 = match seg.chamfer_mm {
-            .Some(c) if c > 1e-4 => c,
-            _ => match seg.fillet_mm {
-                .Some(f) if f > 1e-4 => f,
-                _ => 0.0,
-            },
+    // Expand chamfers, fillets, and CW/CCW circular arcs via `lathe_path` so gouge checks
+    // match the exact geometry machined by the lathe/mill-turn compiler!
+    let expanded = clearnc_core.lathe_path.polyline(clearnc_core.lathe_path.explicit(prof.clone()).view_of())
+    if expanded.len() >= 2 {
+        for p in expanded {
+            pts_r.push(p.r.max(0.0))
+            pts_z.push(p.z)
         }
-        if cb > 1e-4 && i > 0 && i + 1 < n {
-            let pr = prof.segments[i - 1].dia_mm * 0.5
-            let pz = prof.segments[i - 1].z_mm
-            let nr = prof.segments[i + 1].dia_mm * 0.5
-            let nz = prof.segments[i + 1].z_mm
-            let d1 = (r - pr).hypot(sz - pz)
-            let d2 = (nr - r).hypot(nz - sz)
-            let c_eff = cb.min(d1 * 0.49).min(d2 * 0.49)
-            if c_eff > 1e-4 {
-                pts_r.push(r + (pr - r) * (c_eff / d1))
-                pts_z.push(sz + (pz - sz) * (c_eff / d1))
-                pts_r.push(r + (nr - r) * (c_eff / d2))
-                pts_z.push(sz + (nz - sz) * (c_eff / d2))
-                continue
-            }
+    } else {
+        for i in 0..n {
+            let seg = prof.segments[i]
+            pts_r.push(seg.dia_mm * 0.5)
+            pts_z.push(seg.z_mm)
         }
-        pts_r.push(r)
-        pts_z.push(sz)
     }
 
     let m = pts_r.len()
@@ -1626,6 +1647,34 @@ priv fn replay_lathe_gcode(
                 }
             }
 
+            // Check if the active step contains a `face` or `back_face` op sharing the tool
+            // so a pure constant-Z radial end-face cut (e.g. X=OD -> X=1.0 at Z=-61.9mm) is not
+            // falsely checked as an OD profile gouge against `rear_od`/`part_od` in the same step!
+            let step_has_face_op = for st_f in exp_setup.steps {
+                if step_index > 0 && st_f.index != step_index { continue }
+                let hit = for op_f in st_f.ops {
+                    if op_f.kind == "face" || op_f.kind == "back_face" {
+                        let tool_ok = match cur_tool {
+                            .Some(ct) => match map_str(op_f.fields, "tool") {
+                                .Some(ot) => ot == ct,
+                                .None => true,
+                            },
+                            .None => true,
+                        }
+                        if tool_ok { break true }
+                    }
+                } else {
+                    false
+                }
+                if hit { break true }
+            } else {
+                false
+            }
+            let is_pure_face_cut = step_has_face_op
+                && (next_z - cur_z).abs() < 0.05
+                && next_r < cur_r - 0.5
+                && next_r <= 2.0
+
             // Find matching turning / boring ops in active step
             for st in exp_setup.steps {
                 if step_index > 0 && st.index != step_index { continue }
@@ -1633,6 +1682,7 @@ priv fn replay_lathe_gcode(
                     let is_od_op = op.kind == "turn_rough" || op.kind == "turn_finish"
                     let is_id_op = op.kind == "bore_rough" || op.kind == "bore_finish"
                     if !is_od_op && !is_id_op { continue }
+                    if is_od_op && is_pure_face_cut { continue }
                     if cur_tool is .Some(ct) {
                         if map_str(op.fields, "tool") is .Some(ot) {
                             if ot != ct { continue }

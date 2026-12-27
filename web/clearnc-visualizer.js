@@ -7,7 +7,7 @@
  * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
 
-export const CLEARNC_VIEWER_VERSION = '0.29.1';
+export const CLEARNC_VIEWER_VERSION = '0.29.45';
 
 import {
   buildCadMillMesh,
@@ -24,7 +24,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.29.1';
+} from './clearnc-cad.js?v=0.29.45';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -41,7 +41,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.29.1';
+} from './clearnc-step-preview.js?v=0.29.45';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -49,8 +49,19 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.29.1';
-import { MeasureController } from './clearnc-measure.js?v=0.29.1';
+} from './clearnc-tools-viz.js?v=0.29.45';
+import { MeasureController } from './clearnc-measure.js?v=0.29.45';
+import {
+  parseStepToMesh,
+  tessellateStepWithSolidcoreWasm,
+  autoAlignStepMesh,
+  buildAlignedTargetBuffers,
+  computeStepDiff,
+  findNearestMachinedTri,
+  ALIGN_AXIS_IDS,
+  computeAlignedSnapOffsets,
+  flipAlignInPlace,
+} from './clearnc-step-diff.js?v=0.29.45';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 
@@ -60,6 +71,7 @@ export const EXACT_FRAME_HEADER_BYTES = 32;
 export const EXACT_FRAME_FLAG_WATERTIGHT = 1;
 export const EXACT_FRAME_FLAG_LATHE = 2;
 export const EXACT_FRAME_FLAG_STEP_DEVIATION = 4;
+export const EXACT_FRAME_FLAG_PROVENANCE = 8;
 
 const _exactTextDecoder = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
 
@@ -109,27 +121,38 @@ export function parseExactFrameBinary(arrayBuffer) {
 
   const triBytes = triCount * 27 * 4;
   const edgeBytes = edgeCount * 12 * 4;
+  const hasOpIds = version >= 2 && (flags & EXACT_FRAME_FLAG_PROVENANCE) !== 0;
+  const opIdBytes = hasOpIds ? triCount * 4 : 0;
   const triOffset = EXACT_FRAME_HEADER_BYTES;
   const edgeOffset = triOffset + triBytes;
-  const featOffset = edgeOffset + edgeBytes;
+  const opIdOffset = edgeOffset + edgeBytes;
+  const featOffset = opIdOffset + opIdBytes;
   if (featOffset + featureJsonLen > byteLength) {
     return null;
   }
 
   let triData;
   let edgeData;
+  let triOpIds = null;
   if (((byteOffset + triOffset) & 3) === 0) {
     triData = new Float32Array(buf, byteOffset + triOffset, triCount * 27);
     edgeData = new Float32Array(buf, byteOffset + edgeOffset, edgeCount * 12);
+    if (hasOpIds) {
+      triOpIds = new Uint32Array(buf, byteOffset + opIdOffset, triCount);
+    }
   } else {
-    // Unaligned view fallback (copy to aligned buffer)
     const triCopy = new Uint8Array(buf, byteOffset + triOffset, triBytes).slice();
     const edgeCopy = new Uint8Array(buf, byteOffset + edgeOffset, edgeBytes).slice();
     triData = new Float32Array(triCopy.buffer);
     edgeData = new Float32Array(edgeCopy.buffer);
+    if (hasOpIds) {
+      const opCopy = new Uint8Array(buf, byteOffset + opIdOffset, opIdBytes).slice();
+      triOpIds = new Uint32Array(opCopy.buffer);
+    }
   }
 
   let features = null;
+  let provenance = null;
   if (featureJsonLen > 0) {
     try {
       const jsonBytes = new Uint8Array(buf, byteOffset + featOffset, featureJsonLen);
@@ -137,6 +160,11 @@ export function parseExactFrameBinary(arrayBuffer) {
         ? _exactTextDecoder.decode(jsonBytes)
         : Buffer.from(jsonBytes.buffer, jsonBytes.byteOffset, jsonBytes.byteLength).toString('utf8');
       features = JSON.parse(jsonStr);
+      if (Array.isArray(features)) {
+        if (hasOpIds) provenance = features;
+      } else if (features && Array.isArray(features.provenance)) {
+        provenance = features.provenance;
+      }
     } catch (_err) {
       features = null;
     }
@@ -152,10 +180,13 @@ export function parseExactFrameBinary(arrayBuffer) {
     isWatertight: Boolean(flags & EXACT_FRAME_FLAG_WATERTIGHT),
     isLathe: Boolean(flags & EXACT_FRAME_FLAG_LATHE),
     hasStepDeviation: Boolean(flags & EXACT_FRAME_FLAG_STEP_DEVIATION),
+    hasProvenance: hasOpIds,
     volumeCm3: Number.isFinite(volumeCm3) ? volumeCm3 : 0,
     segIdx,
     triData,
     edgeData,
+    triOpIds,
+    provenance,
     features,
   };
 }
@@ -788,11 +819,11 @@ void main() {
   float diff2 = max(dot(N, L2), 0.0);
 
   vec3 H = normalize(L1 + V);
-  float spec = pow(max(dot(N, H), 0.0), 34.0) * 0.26;
+  float spec = pow(max(dot(N, H), 0.0), 18.0) * 0.09;
 
-  // Gentle hemisphere ambient + diffuse + crisp metallic specular
-  float hemi = 0.36 + 0.10 * N.y;
-  vec3 lit = vColor * (hemi + diff1 * 0.58 + diff2 * 0.24) + vec3(spec);
+  // Clean matte neutral machined-metal shading (no glossy plastic sheen)
+  float hemi = 0.40 + 0.08 * N.y;
+  vec3 lit = vColor * (hemi + diff1 * 0.48 + diff2 * 0.22) + vec3(spec);
 
   gl_FragColor = vec4(clamp(lit, 0.0, 1.0), uAlpha);
 }
@@ -829,7 +860,7 @@ void main() {
 
   float ndcX = (2.0 * (cx + x1 * sc)) / W - 1.0;
   float ndcY = 1.0 - (2.0 * (cy - y2 * sc)) / H;
-  float ndcZ = clamp(zEye / (sp * 2.6), -0.98, 0.98) - 0.00025;
+  float ndcZ = clamp(zEye / (sp * 2.6), -0.98, 0.98) - 0.00005;
 
   gl_Position = vec4(ndcX, ndcY, ndcZ, 1.0);
   vColor = aColor;
@@ -1914,6 +1945,55 @@ function buildVoxel5AxisMesh(voxelsBytes, initBytes, M5, theme) {
 }
 
 /**
+ * Build a crisp procedural raw-stock mesh (round bar / tube / hex bar / block) from
+ * stock metadata alone so Stage-1 progressive loading displays the exact pristine
+ * billet immediately (< 5 ms) — NEVER flashing a finished-part mesh before Exact 3D
+ * evaluates `seg = 0` or a requested step.
+ */
+function buildRawStockPreviewMesh(stockObj, theme) {
+  const triVerts = [];
+  const edgeVerts = [];
+  if (!stockObj || !Array.isArray(stockObj.stock_min) || !Array.isArray(stockObj.stock_max)) {
+    return { triData: new Float32Array(0), triCount: 0, edgeData: new Float32Array(0), edgeCount: 0 };
+  }
+  const [xMin, yMin, zMin] = stockObj.stock_min;
+  const [xMax, yMax, zMax] = stockObj.stock_max;
+  const isLight = theme === 'light';
+  const r = isLight ? 0.69 : 0.62;
+  const g = isLight ? 0.74 : 0.67;
+  const b = isLight ? 0.80 : 0.74;
+  const er = isLight ? 0.14 : 0.08;
+  const eg = isLight ? 0.18 : 0.11;
+  const eb = isLight ? 0.24 : 0.16;
+  const form = stockObj.stock_form || 'block';
+  const cx = (xMin + xMax) * 0.5;
+  const cy = (yMin + yMax) * 0.5;
+  const rad = Math.max(1.0, Math.max(xMax - xMin, yMax - yMin) * 0.5);
+
+  if (form === 'mill_turn_hex_bar') {
+    const af = Number(stockObj.stock_across_flats_mm) || (rad * Math.sqrt(3));
+    const hr = af / Math.sqrt(3);
+    appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, zMin, zMax, hr, hr, 6, r, g, b, er, eg, eb);
+  } else if (
+    form === 'cylinder' ||
+    form === 'tube' ||
+    form === 'mill_turn_bar' ||
+    form === 'mill_turn_tube'
+  ) {
+    appendCylinderWithEdges3D(triVerts, edgeVerts, cx, cy, zMin, zMax, rad, rad, 64, r, g, b, er, eg, eb);
+  } else {
+    appendBoxWithEdges3D(triVerts, edgeVerts, xMin, xMax, yMin, yMax, zMin, zMax, r, g, b, er, eg, eb);
+  }
+
+  return {
+    triData: new Float32Array(triVerts),
+    triCount: Math.floor(triVerts.length / 9),
+    edgeData: new Float32Array(edgeVerts),
+    edgeCount: Math.floor(edgeVerts.length / 6),
+  };
+}
+
+/**
  * Append a solid box + 12 crisp wireframe edges for 5-axis workholding & trunnion rendering.
  */
 function appendBoxWithEdges3D(triVerts, edgeVerts, x0, x1, y0, y1, z0, z1, r, g, b, er, eg, eb) {
@@ -2610,6 +2690,14 @@ const VIZ_MOBILE_CSS = `
 .viz-root[data-viz-mode="customer"] .viz-topbar {
   position: relative;
   z-index: 30;
+  flex-wrap: wrap;
+}
+.viz-topbar,
+.viz-topbar-group {
+  flex-wrap: wrap;
+}
+.viz-root[data-viz-mode="customer"] [data-action="compare-step"] {
+  display: inline-flex !important;
 }
 .viz-cust-toggles {
   display: none;
@@ -3633,6 +3721,391 @@ const VIZ_MOBILE_CSS = `
   text-align: right;
   flex-shrink: 0;
 }
+.viz-move-step-btn {
+  padding: 4px 7px;
+  min-width: 24px;
+  font-size: 13px;
+  line-height: 1;
+}
+.viz-step-zoom-btn.active {
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.55);
+  color: #38bdf8;
+}
+.viz-root[data-viz-theme="light"] .viz-step-zoom-btn.active {
+  background: rgba(2, 132, 199, 0.12);
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #0369a1;
+}
+.viz-move-counter {
+  cursor: pointer;
+  border-radius: 4px;
+  padding: 2px 5px;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+.viz-move-counter:hover {
+  background: rgba(148, 163, 184, 0.16);
+}
+.viz-move-input {
+  width: 66px;
+  padding: 2px 5px;
+  font: inherit;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  border: 1px solid rgba(56, 189, 248, 0.7);
+  background: rgba(15, 23, 42, 0.92);
+  color: #e2e8f0;
+  outline: none;
+}
+.viz-root[data-viz-theme="light"] .viz-move-input {
+  background: #ffffff;
+  color: #0f172a;
+  border-color: #0284c7;
+}
+.viz-compare-step-btn {
+  border-color: rgba(34, 211, 238, 0.45);
+  color: #67e8f9;
+  background: rgba(34, 211, 238, 0.08);
+  font-weight: 600;
+}
+.viz-root[data-viz-theme="light"] .viz-compare-step-btn {
+  border-color: rgba(2, 132, 199, 0.45);
+  color: #0369a1;
+  background: rgba(2, 132, 199, 0.08);
+}
+.viz-compare-step-btn.active {
+  background: rgba(34, 211, 238, 0.22);
+  border-color: rgba(34, 211, 238, 0.72);
+  color: #22d3ee;
+}
+.viz-udiff-panel {
+  position: absolute;
+  top: 52px;
+  right: 12px;
+  width: 298px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 76px);
+  overflow-y: auto;
+  background: rgba(11, 17, 32, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 10px;
+  padding: 10px 11px;
+  color: #e2e8f0;
+  font-size: 11.5px;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-panel {
+  background: rgba(255, 255, 255, 0.95);
+  color: #0f172a;
+  border-color: rgba(15, 23, 42, 0.16);
+}
+.viz-udiff-panel.drag-over {
+  border-color: #22d3ee;
+  box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.4);
+}
+.viz-udiff-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.viz-udiff-title {
+  font-weight: 600;
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.viz-udiff-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  cursor: pointer;
+  font-size: 14px;
+  padding: 0 3px;
+}
+.viz-udiff-close:hover { opacity: 1; }
+.viz-udiff-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.viz-udiff-seg {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+}
+.viz-udiff-btn {
+  padding: 3px 6px;
+  font-size: 10.5px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.30);
+  background: rgba(30, 41, 59, 0.55);
+  color: inherit;
+  cursor: pointer;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-btn {
+  background: rgba(241, 245, 249, 0.9);
+  border-color: rgba(15, 23, 42, 0.18);
+}
+.viz-udiff-btn.active {
+  background: rgba(34, 211, 238, 0.22);
+  border-color: rgba(34, 211, 238, 0.65);
+  color: #22d3ee;
+  font-weight: 600;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-btn.active {
+  color: #0369a1;
+  border-color: #0284c7;
+  background: rgba(2, 132, 199, 0.12);
+}
+.viz-udiff-slider-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+}
+.viz-udiff-slider-row input[type="range"] { flex: 1; min-width: 0; }
+.viz-udiff-manual {
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.viz-udiff-manual-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: rgba(30, 41, 59, 0.45);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 6px;
+  padding: 4px 7px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-manual-hdr {
+  background: rgba(241, 245, 249, 0.92);
+  border-color: rgba(15, 23, 42, 0.16);
+}
+.viz-udiff-manual-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 1px;
+}
+.viz-udiff-axes {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 3px;
+}
+.viz-udiff-rot-grid {
+  display: grid;
+  grid-template-columns: 36px auto auto 1fr;
+  gap: 3px 4px;
+  align-items: center;
+  font-size: 10px;
+}
+.viz-udiff-off-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  font-size: 10px;
+}
+.viz-udiff-off-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.viz-udiff-num {
+  width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.30);
+  background: rgba(15, 23, 42, 0.58);
+  color: inherit;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-num {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.22);
+}
+@keyframes vizUdiffPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45); }
+  50% { box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.08); }
+}
+.viz-udiff-ok-btn {
+  width: 100%;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 700;
+  border-radius: 6px;
+  border: 1px solid rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  color: #34d399;
+  cursor: pointer;
+  letter-spacing: 0.01em;
+}
+.viz-udiff-ok-btn.dirty {
+  background: rgba(16, 185, 129, 0.30);
+  border-color: #10b981;
+  color: #ecfdf5;
+  animation: vizUdiffPulse 1.8s ease-in-out infinite;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-ok-btn {
+  background: rgba(5, 150, 105, 0.10);
+  border-color: rgba(5, 150, 105, 0.55);
+  color: #047857;
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-ok-btn.dirty {
+  background: #059669;
+  border-color: #047857;
+  color: #ffffff;
+}
+.viz-udiff-metrics {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px 8px;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 6px 7px;
+  border-radius: 6px;
+  background: rgba(15, 23, 42, 0.45);
+}
+.viz-root[data-viz-theme="light"] .viz-udiff-metrics {
+  background: rgba(241, 245, 249, 0.85);
+}
+.viz-udiff-metrics .lbl { opacity: 0.72; }
+.viz-udiff-colorbar {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 9.5px;
+  opacity: 0.9;
+}
+.viz-udiff-bar {
+  height: 7px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #ef4444 0%, #f59e0b 25%, #29cc7a 50%, #22d3ee 75%, #2563eb 100%);
+}
+.viz-udiff-bar-lbls {
+  display: flex;
+  justify-content: space-between;
+}
+.viz-udiff-status {
+  font-size: 10.5px;
+  opacity: 0.85;
+  color: #38bdf8;
+}
+.viz-prov-pill {
+  position: absolute;
+  bottom: 54px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(11, 17, 32, 0.92);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fef3c7;
+  font-size: 11.5px;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4);
+  z-index: 29;
+  max-width: calc(100% - 28px);
+  white-space: nowrap;
+}
+.viz-root[data-viz-theme="light"] .viz-prov-pill {
+  background: rgba(255, 251, 235, 0.96);
+  border-color: rgba(217, 119, 6, 0.55);
+  color: #78350f;
+}
+.viz-prov-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.viz-prov-btn {
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  background: rgba(251, 191, 36, 0.14);
+  color: inherit;
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10.5px;
+  cursor: pointer;
+}
+.viz-prov-btn.active {
+  background: rgba(251, 191, 36, 0.34);
+  font-weight: 600;
+}
+.viz-prov-close {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.75;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 0 2px;
+}
+.viz-prov-close:hover { opacity: 1; }
+.viz-udiff-ops {
+  max-height: 155px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  border-top: 1px solid rgba(148, 163, 184, 0.22);
+  padding-top: 6px;
+}
+.viz-udiff-op-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.16);
+  background: rgba(15, 23, 42, 0.42);
+  color: inherit;
+  cursor: pointer;
+  font-size: 10px;
+  text-align: left;
+  width: 100%;
+}
+.viz-udiff-op-row:hover {
+  border-color: rgba(251, 191, 36, 0.65);
+  background: rgba(251, 191, 36, 0.14);
+}
+.viz-udiff-op-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1;
+}
+.viz-udiff-badge {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.viz-udiff-badge.PASS { background: rgba(34, 197, 94, 0.22); color: #4ade80; }
+.viz-udiff-badge.WARN { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+.viz-udiff-badge.ISSUE { background: rgba(239, 68, 68, 0.24); color: #f87171; }
 `;
 
 export function selectMill3RenderEngine({
@@ -3771,12 +4244,15 @@ export class ClearNCVisualizer {
     this._exactSessionId = 0;
     this._exactSessionLoading = false;
     this._exactGen = 0;
+    this._exactFrameReqId = 0;
+    this._exactAppliedReqId = 0;
     this._exactFrame = null;
     this._exactFrameSetupIdx = -1;
     this._exactFrameKey = '';
     this._exactAppliedKey = '';
     this._exactInflight = false;
     this._exactInflightKey = '';
+    this._exactInflightSince = 0;
     this._exactPendingReq = null;
     this._exactFailState = null;
     this._exactStepDevFrame = null;
@@ -3828,6 +4304,9 @@ export class ClearNCVisualizer {
     this.playing = false;
     this.speed = 1;
     this.playPos = 0;
+    this.stepZoom = false;
+    this._scrubberZoomRange = null;
+    this._editingMoveCounter = false;
     this._rafId = null;
     this._lastTs = 0;
     this._pulsePhase = 0;
@@ -3865,6 +4344,30 @@ export class ClearNCVisualizer {
     this.showTargetCad = false;  // Default OFF: show pure ClearNC machined output until user enables STEP Overlay
     this.showStepDiff = false;   // Default OFF: color-coded Green/Blue/Red STEP deviation heatmap
     this.targetCadMesh = null;
+    // Pure-client Upload Target STEP & 3D Visual Diff state (v0.29.45)
+    this._uStepMesh = null;
+    this._uStepName = '';
+    this._uStepAlign = { axisMap: '+Z', flip: false, rotXDeg: 0, rotYDeg: 0, yawDeg: 0, dxMm: 0, dyMm: 0, dzMm: 0 };
+    this._uStepManualOpen = false;
+    this._uStepAlignDirty = false;
+    this._uStepMode = 'heatmap'; // 'heatmap' | 'overlay' | 'both' | 'target'
+    this._uStepTolMm = 1.0;
+    this._uStepOpacity = 0.28;
+    this._uStepAlignedBuf = null;
+    this._uStepDiffResult = null;
+    this._uStepBusy = false;
+    this._uStepSourceKey = '';
+    this._uStepGen = 0;
+    // Bidirectional Surface <-> Code Provenance state (v0.29.45)
+    this._allowTargetStepCodeLink = false;
+    this._selectedOpId = 0;
+    this._selectedPatchMode = 'op'; // 'patch' | 'op'
+    this._selectedPatchSet = null;
+    this._selectedProvEntry = null;
+    this._pendingHighlightOpId = 0;
+    this._followCursorTimeline = false;
+    this._lastGlCam = null;
+    this.onSurfaceSelect = typeof options.onSurfaceSelect === 'function' ? options.onSurfaceSelect : null;
     this.stepDeviation = null;
     this._stepDiffCardOpen = false;
     this.autoPause = false;
@@ -4077,6 +4580,8 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-btn active" data-toggle="stock" title="Toggle raw stock wireframe">Stock</button>
             <button type="button" class="viz-btn active" data-toggle="datums" data-el="datums-toggle-btn" title="Toggle 3D/2D work-offset &amp; setup referencing overlays">Datums</button>
             <button type="button" class="viz-btn viz-measure-btn" data-toggle="measure" data-el="measure-toggle-btn" title="Interactive Measure Tool — hover for live coords, click 2 points to measure distance (Esc to clear)">Measure</button>
+            <button type="button" class="viz-btn viz-compare-step-btn" data-action="compare-step" data-el="compare-step-btn" title="Upload a target .step/.stp file to auto-align and inspect 3D signed-distance diffs">Compare STEP</button>
+            <input type="file" accept=".step,.stp" data-el="compare-step-input" style="display:none;" />
             <button type="button" class="viz-btn active" data-toggle="profiles" data-el="profiles-toggle-btn" style="display:none;" title="Toggle declared program profile and contour outlines">Profiles</button>
             <button type="button" class="viz-btn" data-toggle="targetcad" data-el="target-cad-btn" style="display:none;" title="Overlay the original imported STEP geometry over ClearNC's machined output (off by default)">STEP Overlay</button>
             <button type="button" class="viz-btn" data-toggle="stepdiff" data-el="step-diff-btn" style="display:none;" title="Highlight only mismatched STEP surfaces in red over ClearNC's machined solid">STEP Diff</button>
@@ -4150,6 +4655,8 @@ export class ClearNCVisualizer {
             <button type="button" class="viz-step-match-pill" data-el="step-match-pill" title="Click to inspect STEP vs. Machined match breakdown"></button>
             <div class="viz-step-match-card" data-el="step-match-card" style="display:none;"></div>
           </div>
+          <div class="viz-udiff-panel" data-el="udiff-panel" style="display:none;"></div>
+          <div class="viz-prov-pill" data-el="prov-pill" style="display:none;"></div>
 
           <div class="viz-handoff-card collapsed" data-el="handoff-card" style="display:none;">
             <div class="viz-handoff-hdr" data-el="handoff-hdr" role="button" tabindex="0" aria-expanded="false">
@@ -4220,7 +4727,12 @@ export class ClearNCVisualizer {
           <div class="viz-ctrl-row">
             <button type="button" class="viz-btn viz-play-btn" data-action="play" title="Play / Pause simulation">&#9654; Play</button>
             <button type="button" class="viz-btn" data-action="prev-step" title="Previous step">&laquo;<span class="viz-step-lbl"> Step</span></button>
+            <button type="button" class="viz-btn viz-move-step-btn" data-action="prev-move" title="Previous move (−1) · Left arrow">&lsaquo;</button>
+            <button type="button" class="viz-btn viz-move-step-btn" data-action="next-move" title="Next move (+1) · Right arrow">&rsaquo;</button>
             <button type="button" class="viz-btn" data-action="next-step" title="Next step"><span class="viz-step-lbl">Step </span>&raquo;</button>
+            <button type="button" class="viz-btn" data-action="jump-end" title="Jump to finished part (end)">End &#9197;</button>
+            <button type="button" class="viz-btn viz-step-zoom-btn" data-toggle="step-zoom" aria-pressed="false" title="Zoom timeline scrubber to the active step's move range">Step Zoom</button>
+            <button type="button" class="viz-btn viz-step-zoom-btn" data-toggle="follow-cursor" aria-pressed="false" title="Automatically jump timeline to an operation's end move when moving cursor in code">Follow Cursor</button>
             <button type="button" class="viz-btn viz-autopause-btn" data-toggle="autopause" aria-pressed="false" title="Automatically pause playback at operator checkpoints">Auto-Pause</button>
             <select class="viz-select" data-el="speed" title="Playback speed">
               <option value="0.5">0.5x</option>
@@ -4233,7 +4745,7 @@ export class ClearNCVisualizer {
               <input type="range" class="viz-scrubber" data-el="scrubber" min="0" max="100" step="1" value="100" aria-label="Toolpath playback position" />
               <div class="viz-scrubber-marks" data-el="scrubber-marks"></div>
             </div>
-            <span class="viz-move-counter" data-el="move-counter">0 / 0</span>
+            <span class="viz-move-counter" data-el="move-counter" title="Click to jump to an exact move number">0 / 0</span>
           </div>
         </div>
 
@@ -4475,6 +4987,12 @@ export class ClearNCVisualizer {
     this.scrubberEl = q('[data-el="scrubber"]');
     this.scrubberMarksEl = q('[data-el="scrubber-marks"]');
     this.moveCounterEl = q('[data-el="move-counter"]');
+    this.stepZoomBtnEl = q('[data-toggle="step-zoom"]');
+    this.followCursorBtnEl = q('[data-toggle="follow-cursor"]');
+    this.compareStepBtnEl = q('[data-el="compare-step-btn"]');
+    this.compareStepInputEl = q('[data-el="compare-step-input"]');
+    this.uDiffPanelEl = q('[data-el="udiff-panel"]');
+    this.provPillEl = q('[data-el="prov-pill"]');
 
     this._syncPlayBtnLabel();
     this._syncSpeedPill();
@@ -4751,6 +5269,10 @@ export class ClearNCVisualizer {
         window.removeEventListener('mouseup', this._onWindowMouseUp);
         this._onWindowMouseUp = null;
       }
+      if (this._onWindowKeyDown) {
+        window.removeEventListener('keydown', this._onWindowKeyDown);
+        this._onWindowKeyDown = null;
+      }
       if (this._onJobBadgeUpdate) {
         window.removeEventListener('clearnc-job-badge-update', this._onJobBadgeUpdate);
         this._onJobBadgeUpdate = null;
@@ -4847,7 +5369,44 @@ export class ClearNCVisualizer {
   _bindEvents() {
     this.playBtnEl.addEventListener('click', () => this.togglePlay());
     this.hostEl.querySelector('[data-action="prev-step"]').addEventListener('click', () => this.stepBy(-1));
+    this.hostEl.querySelector('[data-action="prev-move"]')?.addEventListener('click', () => this.moveBy(-1));
+    this.hostEl.querySelector('[data-action="next-move"]')?.addEventListener('click', () => this.moveBy(1));
     this.hostEl.querySelector('[data-action="next-step"]').addEventListener('click', () => this.stepBy(1));
+    this.hostEl.querySelector('[data-action="jump-end"]')?.addEventListener('click', () => this.jumpToEnd());
+    this.stepZoomBtnEl?.addEventListener('click', () => this.setStepZoom(!this.stepZoom));
+    this.followCursorBtnEl?.addEventListener('click', () => {
+      this._followCursorTimeline = !this._followCursorTimeline;
+      this.followCursorBtnEl.classList.toggle('active', this._followCursorTimeline);
+      this.followCursorBtnEl.setAttribute('aria-pressed', String(this._followCursorTimeline));
+    });
+    this.moveCounterEl?.addEventListener('click', () => this._openMoveCounterEditor());
+    this.compareStepBtnEl?.addEventListener('click', () => {
+      if (this._uStepMesh) {
+        if (this.uDiffPanelEl) {
+          this.uDiffPanelEl.style.display = this.uDiffPanelEl.style.display === 'none' ? 'flex' : 'none';
+        }
+      } else {
+        this.compareStepInputEl?.click();
+      }
+    });
+    this.compareStepInputEl?.addEventListener('change', (e) => {
+      const f = e.target?.files?.[0];
+      if (f) this.loadUploadedStepFile(f);
+      if (e.target) e.target.value = '';
+    });
+    this.uDiffPanelEl?.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      this.uDiffPanelEl.classList.add('drag-over');
+    });
+    this.uDiffPanelEl?.addEventListener('dragleave', () => {
+      this.uDiffPanelEl.classList.remove('drag-over');
+    });
+    this.uDiffPanelEl?.addEventListener('drop', (e) => {
+      e.preventDefault();
+      this.uDiffPanelEl.classList.remove('drag-over');
+      const f = e.dataTransfer?.files?.[0];
+      if (f && /\.(step|stp)$/i.test(f.name || '')) this.loadUploadedStepFile(f);
+    });
 
     this.speedEl.addEventListener('change', () => {
       this.speed = Number(this.speedEl.value) || 1;
@@ -5275,6 +5834,7 @@ export class ClearNCVisualizer {
       this._pendingNextSetupIdx = -1;
       this._dismissedCheckpointSegIdx = -1;
       this._syncCheckpointPanel();
+      this._requestExactFrame({ force: true });
       this._notifyCurrentStep();
       this.render();
     });
@@ -5772,10 +6332,39 @@ export class ClearNCVisualizer {
         const profHit = this._hitTestProfile(mx, my);
         if (profHit && profHit.profile) {
           this.onProfileClick(profHit.profile);
+          return;
         }
+      }
+      if (wasClick && clickBtn === 0 && onCanvas && !this.showMeasure) {
+        const rect = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        this._handleSurfaceClick(mx, my, { doubleClick: e.detail >= 2 });
       }
     };
     window.addEventListener('mouseup', this._onWindowMouseUp);
+
+    this._onWindowKeyDown = (e) => {
+      if (this._destroyed) return;
+      if (e.key === 'Escape' && (this._selectedOpId > 0 || this._selectedProvEntry)) {
+        this.clearSurfaceSelection();
+        return;
+      }
+      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tgt = e.target;
+      if (tgt && tgt.nodeType === 1) {
+        const tag = tgt.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tgt.isContentEditable) return;
+        if (tgt.closest?.('.clearnc-editor, .editor-textarea, .cm-editor, [contenteditable="true"]')) return;
+      }
+      const total = this._activeSetup()?.segments?.length || 0;
+      if (total <= 0) return;
+      e.preventDefault();
+      const step = e.shiftKey ? 10 : 1;
+      this.moveBy(e.key === 'ArrowRight' ? step : -step);
+    };
+    window.addEventListener('keydown', this._onWindowKeyDown);
 
     this.canvas.addEventListener('wheel', (e) => {
       e.preventDefault();
@@ -6807,6 +7396,7 @@ export class ClearNCVisualizer {
     }
 
     this._exactGen += 1;
+    this._exactAppliedReqId = 0;
     this._exactClient = wasmClient && nextId > 0 ? wasmClient : null;
     this._exactSessionId = this._exactClient ? nextId : 0;
     this._exactSessionLoading = false;
@@ -6816,6 +7406,7 @@ export class ClearNCVisualizer {
     this._exactAppliedKey = '';
     this._exactInflight = false;
     this._exactInflightKey = '';
+    this._exactInflightSince = 0;
     this._exactPendingReq = null;
     this._exactFailState = null;
     this._exactStepDevFrame = null;
@@ -6848,6 +7439,7 @@ export class ClearNCVisualizer {
     const client = this._exactClient;
     const sessionId = this._exactSessionId;
     this._exactGen += 1;
+    this._exactAppliedReqId = 0;
     this._exactClient = null;
     this._exactSessionId = 0;
     this._exactSessionLoading = false;
@@ -6857,6 +7449,7 @@ export class ClearNCVisualizer {
     this._exactAppliedKey = '';
     this._exactInflight = false;
     this._exactInflightKey = '';
+    this._exactInflightSince = 0;
     this._exactPendingReq = null;
     this._exactFailState = null;
     this._exactStepDevFrame = null;
@@ -6924,8 +7517,10 @@ export class ClearNCVisualizer {
       : (this.showMeasure ? 1 : 0);
     const setupIdx = this.setupIdx;
     const key = `${this._exactSessionId}:${setupIdx}:${segIdx}:${frac.toFixed(2)}:${wantFeatures}`;
+    const reqId = ++this._exactFrameReqId;
     return {
       gen: this._exactGen,
+      reqId,
       sessionId: this._exactSessionId,
       setupIdx,
       segIdx,
@@ -6994,6 +7589,7 @@ export class ClearNCVisualizer {
     }
     this._exactInflight = true;
     this._exactInflightKey = req.key;
+    this._exactInflightSince = Date.now();
     let p;
     try {
       p = client.evalExactFrame(req.sessionId, req.setupIdx, req.segIdx, req.frac, req.includeFeatures);
@@ -7005,6 +7601,7 @@ export class ClearNCVisualizer {
       this._exactPendingReq = null;
       this._exactInflight = false;
       this._exactInflightKey = '';
+      this._exactInflightSince = 0;
       const prevFail = this._exactFailState;
       this._exactFailState = {
         key: req.key,
@@ -7035,17 +7632,36 @@ export class ClearNCVisualizer {
         this._exactPendingReq = null;
         this._exactInflight = false;
         this._exactInflightKey = '';
+        this._exactInflightSince = 0;
 
         let applied = false;
-        if (req.setupIdx === this.setupIdx && rawBuf) {
+        const curExpected = this._buildExactFrameRequest();
+        const isStaleSeg = Boolean(
+          curExpected &&
+          !this.playing &&
+          (req.setupIdx !== curExpected.setupIdx || req.segIdx !== curExpected.segIdx)
+        );
+        const isOlderReq = req.reqId < this._exactAppliedReqId;
+        if (req.setupIdx === this.setupIdx && rawBuf && !isStaleSeg && !isOlderReq) {
           const parsed = this._parseExactBuffer(rawBuf);
           if (parsed && parsed.triCount > 0) {
             this._exactFrame = parsed;
             this._exactFrameSetupIdx = req.setupIdx;
             this._exactFrameKey = req.key;
             this._exactAppliedKey = req.key;
+            this._exactAppliedReqId = req.reqId;
             this._exactFailState = null;
             this._glMeshKey = '';
+            if (this._pendingHighlightOpId > 0) {
+              const pid = this._pendingHighlightOpId;
+              this._pendingHighlightOpId = 0;
+              const entry = this._getProvenanceEntry(pid, parsed.provenance);
+              this._selectedOpId = pid;
+              this._selectedPatchMode = 'op';
+              this._selectedPatchSet = null;
+              this._selectedProvEntry = entry || this._selectedProvEntry;
+              if (this._selectedProvEntry) this._renderProvenancePill(this._selectedProvEntry);
+            }
             applied = true;
           }
         }
@@ -7065,6 +7681,7 @@ export class ClearNCVisualizer {
         }
 
         if (applied) {
+          this._lastTs = performance.now();
           this._syncExactReadoutBadge();
           this._syncMobileEngineChip();
           this.render();
@@ -7082,6 +7699,7 @@ export class ClearNCVisualizer {
         this._exactPendingReq = null;
         this._exactInflight = false;
         this._exactInflightKey = '';
+        this._exactInflightSince = 0;
         if (this._exactAppliedKey === req.key) {
           this._exactAppliedKey = '';
         }
@@ -7339,11 +7957,16 @@ export class ClearNCVisualizer {
     if (!is3D) {
       base = 'Exact 2D · 1 µm';
     } else if (active?.frame) {
-      base = Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³` : 'Exact 3D';
-    } else if (isExactLoading) {
+      const updating = this._exactSessionId > 0 && (this._exactInflight || this._exactPendingReq);
+      if (updating) {
+        base = Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³ · updating…` : 'Exact 3D · updating…';
+      } else {
+        base = Number.isFinite(vol) && vol > 0 ? `Exact 3D · ${vol.toFixed(2)} cm³` : 'Exact 3D';
+      }
+    } else if (this._exactSessionId > 0 || isExactLoading) {
       base = 'Exact 3D · loading…';
     } else {
-      base = 'Preview 3D';
+      base = 'Raw Stock · Preview';
     }
     if (is3D && isMill5 && kinLabel) {
       return `${base} · ${kinLabel} · ${viewLabel}`;
@@ -7391,6 +8014,785 @@ export class ClearNCVisualizer {
 
   reset() {
     this.stop();
+  }
+
+  /* ===== BIDIRECTIONAL SURFACE <-> CODE PROVENANCE (v0.29.45) ===== */
+
+  setAllowTargetStepCodeLink(allowed) {
+    this._allowTargetStepCodeLink = Boolean(allowed);
+  }
+
+  clearSurfaceSelection() {
+    this._selectedOpId = 0;
+    this._selectedPatchSet = null;
+    this._selectedProvEntry = null;
+    this._glMeshKey = '';
+    if (this.provPillEl) this.provPillEl.style.display = 'none';
+    this.render();
+  }
+
+  _getProvenanceEntry(opId, provList) {
+    if (!Array.isArray(provList)) return null;
+    for (let i = 0; i < provList.length; i++) {
+      if ((provList[i]?.id >>> 0) === (opId >>> 0)) return provList[i];
+    }
+    return null;
+  }
+
+  _resolveOpEndSeg(entry) {
+    if (!entry) return -1;
+    if (Number.isFinite(Number(entry.end_seg)) && Number(entry.end_seg) >= 0) {
+      return Number(entry.end_seg);
+    }
+    // Graceful fallback if loaded CNCE frame lacks end_seg: match active setup segments by line or step title
+    const setup = this._activeSetup();
+    const segs = setup?.segments || [];
+    let last = -1;
+    for (let i = 0; i < segs.length; i++) {
+      const s = segs[i];
+      if (!s) continue;
+      if (entry.line > 0 && s.source_line >= entry.line && s.source_line <= (entry.end_line >= entry.line ? entry.end_line : entry.line)) {
+        last = i + 1;
+      } else if (last < 0 && entry.step && s.step_title === entry.step) {
+        last = i + 1;
+      }
+    }
+    return last;
+  }
+
+  _countOpTris(triOpIds, opId) {
+    if (!triOpIds || !(opId > 0)) return 0;
+    let cnt = 0;
+    for (let i = 0; i < triOpIds.length; i++) {
+      if ((triOpIds[i] >>> 0) === (opId >>> 0)) cnt++;
+    }
+    return cnt;
+  }
+
+  _renderProvenancePill(entry, customMsg = '') {
+    const el = this.provPillEl;
+    if (!el) return;
+    if (!entry && !customMsg) {
+      el.style.display = 'none';
+      return;
+    }
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    if (customMsg) {
+      el.innerHTML = `<span class="viz-prov-text">${esc(customMsg)}</span><button type="button" class="viz-prov-close" data-prov-act="clear">&times;</button>`;
+      el.style.display = 'inline-flex';
+      el.querySelector('[data-prov-act="clear"]')?.addEventListener('click', () => this.clearSurfaceSelection());
+      return;
+    }
+    const activeFrame = this._getActiveExactRenderFrame(this.setupIdx)?.frame || null;
+    const triHits = this._countOpTris(activeFrame?.triOpIds, entry.id);
+    const endSeg = this._resolveOpEndSeg(entry);
+    const totalSegs = this._activeSetup()?.segments?.length || 0;
+    const overwritten = entry.id > 0 && activeFrame?.triOpIds && triHits === 0;
+    const ln = entry.line > 0 ? `Line ${entry.line}` : 'Stock';
+    const stepPart = entry.step ? ` · ${entry.step}` : '';
+    const toolPart = entry.tool ? ` · ${entry.tool}` : '';
+    const text = overwritten
+      ? `Surfaces overwritten by later cuts (${ln}${stepPart})`
+      : `${ln}${stepPart}${toolPart}`;
+    const mode = this._selectedPatchMode;
+    const canJumpSeg = endSeg >= 0 && totalSegs > 0;
+    el.innerHTML =
+      `<span class="viz-prov-text">${esc(text)}</span>` +
+      (canJumpSeg ? `<button type="button" class="viz-prov-btn active" data-prov-act="view-step" title="Jump timeline to Move ${endSeg} right when this operation finished">View at Step (${endSeg})</button>` : '') +
+      (!overwritten ? `<button type="button" class="viz-prov-btn${mode === 'patch' ? ' active' : ''}" data-prov-act="patch" title="Highlight connected face patch">Patch</button>` : '') +
+      (!overwritten ? `<button type="button" class="viz-prov-btn${mode === 'op' ? ' active' : ''}" data-prov-act="op" title="Highlight all faces from this operation">All Op</button>` : '') +
+      `<button type="button" class="viz-prov-close" data-prov-act="clear" title="Clear selection (Esc)">&times;</button>`;
+    el.style.display = 'inline-flex';
+    el.querySelector('[data-prov-act="clear"]')?.addEventListener('click', () => this.clearSurfaceSelection());
+    el.querySelector('[data-prov-act="view-step"]')?.addEventListener('click', () => {
+      if (endSeg >= 0) {
+        this._pendingHighlightOpId = entry.id >>> 0;
+        this._selectedProvEntry = entry;
+        this.jumpToMove(endSeg);
+      }
+    });
+    el.querySelector('[data-prov-act="patch"]')?.addEventListener('click', () => {
+      this._selectedPatchMode = 'patch';
+      this._glMeshKey = '';
+      this._renderProvenancePill(entry);
+      this.render();
+    });
+    el.querySelector('[data-prov-act="op"]')?.addEventListener('click', () => {
+      this._selectedPatchMode = 'op';
+      this._glMeshKey = '';
+      this._renderProvenancePill(entry);
+      this.render();
+    });
+  }
+
+  _pickRayTriangle(triData, mx, my) {
+    const cam = this._lastGlCam;
+    if (!cam || !triData || triData.length < 27 || !cam.scale) return null;
+    const { cx, cy, cz, cosY, sinY, cosP, sinP, centerX, centerY, scale } = cam;
+    const partRot = cam.partRot || IDENTITY_MAT3;
+    const partPivot = cam.partPivot || [0, 0, 0];
+
+    const sx = (mx - centerX) / scale;
+    const sy = -(my - centerY) / scale;
+    const pickTriCount = Math.floor(triData.length / 27);
+    let bestDepth = -Infinity;
+    let bestTri = -1;
+    let bestPt = null;
+
+    for (let ti = 0; ti < pickTriCount; ti++) {
+      const b = ti * 27;
+      let p0 = [triData[b], triData[b + 1], triData[b + 2]];
+      let p1 = [triData[b + 9], triData[b + 10], triData[b + 11]];
+      let p2 = [triData[b + 18], triData[b + 19], triData[b + 20]];
+      if (partRot !== IDENTITY_MAT3) {
+        p0 = transformPointMat3(partRot, partPivot, p0[0], p0[1], p0[2]);
+        p1 = transformPointMat3(partRot, partPivot, p1[0], p1[1], p1[2]);
+        p2 = transformPointMat3(partRot, partPivot, p2[0], p2[1], p2[2]);
+      }
+      const proj = (p) => {
+        const rx = p[0] - cx, ry = p[1] - cy, rz = p[2] - cz;
+        const x1 = rx * cosY - ry * sinY;
+        const y1 = rx * sinY + ry * cosY;
+        return [x1, y1 * sinP + rz * cosP, y1 * cosP - rz * sinP];
+      };
+      const a = proj(p0), c = proj(p1), d = proj(p2);
+      if (sx < Math.min(a[0], c[0], d[0]) || sx > Math.max(a[0], c[0], d[0])) continue;
+      if (sy < Math.min(a[1], c[1], d[1]) || sy > Math.max(a[1], c[1], d[1])) continue;
+      const v0x = c[0] - a[0], v0y = c[1] - a[1];
+      const v1x = d[0] - a[0], v1y = d[1] - a[1];
+      const v2x = sx - a[0], v2y = sy - a[1];
+      const den = v0x * v1y - v1x * v0y;
+      if (Math.abs(den) < 1e-9) continue;
+      const inv = 1.0 / den;
+      const u = (v2x * v1y - v1x * v2y) * inv;
+      const v = (v0x * v2y - v2x * v0y) * inv;
+      if (u >= -1e-5 && v >= -1e-5 && u + v <= 1.00001) {
+        const w = 1 - u - v;
+        const depth = w * a[2] + u * c[2] + v * d[2];
+        if (depth > bestDepth) {
+          bestDepth = depth;
+          bestTri = ti;
+          bestPt = [
+            w * triData[b] + u * triData[b + 9] + v * triData[b + 18],
+            w * triData[b + 1] + u * triData[b + 10] + v * triData[b + 19],
+            w * triData[b + 2] + u * triData[b + 11] + v * triData[b + 20],
+          ];
+        }
+      }
+    }
+    return bestTri >= 0 ? { triIdx: bestTri, point: bestPt } : null;
+  }
+
+  _collectConnectedOpPatch(triData, triOpIds, seedTri) {
+    const targetOp = triOpIds[seedTri];
+    const triCount = Math.floor(triData.length / 27);
+    const keyOf = (x, y, z) => `${Math.round(x * 200)},${Math.round(y * 200)},${Math.round(z * 200)}`;
+    const byVert = new Map();
+    for (let ti = 0; ti < triCount; ti++) {
+      if (triOpIds[ti] !== targetOp) continue;
+      const b = ti * 27;
+      for (let v = 0; v < 3; v++) {
+        const k = keyOf(triData[b + v * 9], triData[b + v * 9 + 1], triData[b + v * 9 + 2]);
+        let list = byVert.get(k);
+        if (!list) { list = []; byVert.set(k, list); }
+        list.push(ti);
+      }
+    }
+    const visited = new Set([seedTri]);
+    const queue = [seedTri];
+    while (queue.length > 0) {
+      const cur = queue.pop();
+      const b = cur * 27;
+      for (let v = 0; v < 3; v++) {
+        const k = keyOf(triData[b + v * 9], triData[b + v * 9 + 1], triData[b + v * 9 + 2]);
+        const list = byVert.get(k);
+        if (!list) continue;
+        for (let i = 0; i < list.length; i++) {
+          const nb = list[i];
+          if (!visited.has(nb)) {
+            visited.add(nb);
+            queue.push(nb);
+          }
+        }
+      }
+    }
+    return visited;
+  }
+
+  _applySelectedTintToTriData(srcTriData, triOpIds) {
+    if (!this._selectedOpId || !triOpIds) return srcTriData;
+    const out = new Float32Array(srcTriData.length);
+    out.set(srcTriData);
+    const usePatch = this._selectedPatchMode === 'patch' && this._selectedPatchSet;
+    const triCount = Math.min(triOpIds.length, Math.floor(out.length / 27));
+    for (let ti = 0; ti < triCount; ti++) {
+      const hit = usePatch ? this._selectedPatchSet.has(ti) : (triOpIds[ti] === this._selectedOpId);
+      if (!hit) continue;
+      const b = ti * 27;
+      for (let v = 0; v < 3; v++) {
+        out[b + v * 9 + 6] = 0.98;
+        out[b + v * 9 + 7] = 0.72;
+        out[b + v * 9 + 8] = 0.14;
+      }
+    }
+    return out;
+  }
+
+  _handleSurfaceClick(mx, my, { doubleClick = false } = {}) {
+    const active = this._getActiveExactRenderFrame(this.setupIdx);
+    const machFrame = active?.frame || null;
+    const machTris = machFrame?.triData || null;
+    const triOpIds = machFrame?.triOpIds || null;
+    const provList = machFrame?.provenance || null;
+
+    // Gated Target STEP -> Code (#118: ONLY when loaded program was generated by Design2CNC!)
+    if (this._uStepAlignedBuf?.triCount > 0 && this._uStepMode === 'target') {
+      if (!this._allowTargetStepCodeLink) return;
+      const tHit = this._pickRayTriangle(this._uStepAlignedBuf.triData, mx, my);
+      if (!tHit) {
+        this.clearSurfaceSelection();
+        return;
+      }
+      if (!machTris || !triOpIds) {
+        this._renderProvenancePill(null, 'Jump to End to link Target STEP surface to code.');
+        return;
+      }
+      const near = findNearestMachinedTri(machTris, tHit.point, 2.0);
+      if (!near) {
+        const hitFaceId = this._uStepMesh?.triFaceIds?.[tHit.triIdx];
+        const faceHint = hitFaceId != null && this._uStepMesh?.engine === 'solidcore-wasm'
+          ? ` (CAD face #${hitFaceId})`
+          : '';
+        this._renderProvenancePill(null, `Uncut / missing target surface (> 2.0 mm)${faceHint}`);
+        return;
+      }
+      const opId = triOpIds[near.triIdx] >>> 0;
+      const entry = this._getProvenanceEntry(opId, provList);
+      this._selectedOpId = opId;
+      this._selectedPatchMode = 'op';
+      this._selectedPatchSet = null;
+      this._selectedProvEntry = entry;
+      this._glMeshKey = '';
+      this._renderProvenancePill(entry);
+      if (entry && this.onSurfaceSelect) this.onSurfaceSelect(entry);
+      this.render();
+      return;
+    }
+
+    if (!machTris || !triOpIds || !provList) return;
+    const hit = this._pickRayTriangle(machTris, mx, my);
+    if (!hit) {
+      if (this._selectedOpId > 0) this.clearSurfaceSelection();
+      return;
+    }
+    const opId = triOpIds[hit.triIdx] >>> 0;
+    const entry = this._getProvenanceEntry(opId, provList);
+    this._selectedOpId = opId;
+    this._selectedPatchMode = doubleClick ? 'op' : 'patch';
+    this._selectedPatchSet = doubleClick ? null : this._collectConnectedOpPatch(machTris, triOpIds, hit.triIdx);
+    this._selectedProvEntry = entry;
+    this._glMeshKey = '';
+    this._renderProvenancePill(entry);
+    if (entry && this.onSurfaceSelect) this.onSurfaceSelect(entry);
+    this.render();
+  }
+
+  /**
+   * Bidirectional Code -> 3D: highlight all surfaces created by the operation covering `lineNum`.
+   */
+  highlightOpByLine(lineNum) {
+    const active = this._getActiveExactRenderFrame(this.setupIdx);
+    const provList = active?.frame?.provenance || null;
+    if (!Array.isArray(provList) || !(lineNum > 0)) return false;
+    let best = null;
+    let bestSpan = Infinity;
+    for (let i = 0; i < provList.length; i++) {
+      const e = provList[i];
+      if (!e || !(e.id > 0) || !(e.line > 0)) continue;
+      const end = e.end_line >= e.line ? e.end_line : e.line;
+      if (lineNum >= e.line && lineNum <= end) {
+        const span = end - e.line;
+        if (span < bestSpan) { bestSpan = span; best = e; }
+      }
+    }
+    if (!best) return false;
+    const endSeg = this._resolveOpEndSeg(best);
+    if (this._followCursorTimeline && endSeg >= 0 && Math.floor(this.playPos) !== endSeg) {
+      this._pendingHighlightOpId = best.id >>> 0;
+      this._selectedProvEntry = best;
+      this.jumpToMove(endSeg);
+      return true;
+    }
+    if (this._selectedOpId === best.id && this._selectedPatchMode === 'op') return true;
+    this._selectedOpId = best.id;
+    this._selectedPatchMode = 'op';
+    this._selectedPatchSet = null;
+    this._selectedProvEntry = best;
+    this._glMeshKey = '';
+    this._renderProvenancePill(best);
+    this.render();
+    return true;
+  }
+
+  /* ===== UPLOAD TARGET STEP & 3D VISUAL DIFF (v0.29.45) ===== */
+
+  _getCurrentMachinedTriData() {
+    const active = this._getActiveExactRenderFrame(this.setupIdx);
+    if (active?.frame?.triData && active.frame.triData.length >= 27) {
+      return active.frame.triData;
+    }
+    return null;
+  }
+
+  openCompareStepPicker() {
+    if (this._uStepMesh) {
+      if (this.uDiffPanelEl) {
+        this.uDiffPanelEl.style.display = this.uDiffPanelEl.style.display === 'none' ? 'flex' : 'none';
+      }
+      return;
+    }
+    this.compareStepInputEl?.click();
+  }
+
+  async loadUploadedStepFile(file) {
+    if (!file) return;
+    const gen = ++this._uStepGen;
+    this._uStepName = file.name || 'target.step';
+    this._uStepBusy = true;
+    this.compareStepBtnEl?.classList.add('active');
+    this._renderUploadedStepDiffHud('Tessellating STEP (SolidCore B-Rep)…');
+    try {
+      await new Promise((r) => setTimeout(r, 16));
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      if (gen !== this._uStepGen) return;
+      const mesh = await tessellateStepWithSolidcoreWasm(bytes);
+      if (gen !== this._uStepGen) return;
+      if (!mesh || mesh.triCount === 0) {
+        this._uStepBusy = false;
+        this._renderUploadedStepDiffHud('No solid faces found in STEP file.');
+        return;
+      }
+      this._uStepMesh = mesh;
+      this._uStepSourceKey = '';
+      this._uStepDiffResult = null;
+      this._uStepAlignedBuf = null;
+      this._runAutoAlignPreviewOnly();
+    } catch (err) {
+      if (gen !== this._uStepGen) return;
+      this._uStepBusy = false;
+      this._renderUploadedStepDiffHud(`Error: ${err?.message || err}`);
+    }
+  }
+
+  clearUploadedStepDiff() {
+    this._uStepGen += 1;
+    this._uStepMesh = null;
+    this._uStepName = '';
+    this._uStepAlignedBuf = null;
+    this._uStepDiffResult = null;
+    this._uStepBusy = false;
+    this._uStepAlignDirty = false;
+    this._uStepSourceKey = '';
+    this._glMeshKey = '';
+    this._glOverlayKey = '';
+    this.compareStepBtnEl?.classList.remove('active');
+    if (this.uDiffPanelEl) this.uDiffPanelEl.style.display = 'none';
+    this.render();
+  }
+
+  _uStepAlignKey() {
+    const al = this._uStepAlign || {};
+    return [
+      al.axisMap || '+Z',
+      al.flip ? 1 : 0,
+      Number(al.rotXDeg || 0).toFixed(1),
+      Number(al.rotYDeg || 0).toFixed(1),
+      Number(al.yawDeg || 0).toFixed(2),
+      Number(al.dxMm || 0).toFixed(2),
+      Number(al.dyMm || 0).toFixed(2),
+      Number(al.dzMm || 0).toFixed(2),
+    ].join(':');
+  }
+
+  _runAutoAlignPreviewOnly() {
+    if (!this._uStepMesh) return;
+    const machTris = this._getCurrentMachinedTriData();
+    if (machTris && machTris.length >= 27) {
+      this._uStepAlign = autoAlignStepMesh(this._uStepMesh, machTris);
+    }
+    if (this._uStepMode === 'heatmap') this._uStepMode = 'overlay';
+    this._uStepAlignDirty = true;
+    this._uStepBusy = false;
+    this._applyManualAlignLive();
+    this._renderUploadedStepDiffHud('');
+  }
+
+  _syncDirtyIndicatorsInPlace() {
+    const el = this.uDiffPanelEl;
+    if (!el) return;
+    const okBtn = el.querySelector('[data-udiff-act="confirm-compare"]');
+    if (okBtn) {
+      okBtn.classList.toggle('dirty', Boolean(this._uStepAlignDirty));
+      okBtn.textContent = this._uStepAlignDirty ? 'OK · Compare' : 'Re-Compare';
+    }
+    const statusEl = el.querySelector('.viz-udiff-status');
+    if (statusEl && this._uStepAlignDirty && !this._uStepBusy) {
+      statusEl.textContent = 'Adjust alignment, then click OK · Compare';
+    } else if (!statusEl && this._uStepAlignDirty && !this._uStepBusy) {
+      const hdr = el.querySelector('.viz-udiff-hdr');
+      if (hdr) {
+        const div = document.createElement('div');
+        div.className = 'viz-udiff-status';
+        div.textContent = 'Adjust alignment, then click OK · Compare';
+        hdr.insertAdjacentElement('afterend', div);
+      }
+    }
+  }
+
+  _applyManualAlignLive({ recenterZMode = null, recenterXY = false } = {}) {
+    if (!this._uStepMesh) return;
+    const machTris = this._getCurrentMachinedTriData();
+    if ((recenterZMode || recenterXY) && machTris && machTris.length >= 27) {
+      const snapped = computeAlignedSnapOffsets(this._uStepMesh, machTris, this._uStepAlign, recenterZMode || 'auto');
+      if (recenterXY || recenterZMode) {
+        if (recenterXY || recenterZMode === 'auto') {
+          this._uStepAlign.dxMm = snapped.dxMm;
+          this._uStepAlign.dyMm = snapped.dyMm;
+        }
+        if (recenterZMode) {
+          this._uStepAlign.dzMm = snapped.dzMm;
+        }
+      }
+    }
+    this._uStepAlignDirty = true;
+    // Keep target ghost visible while aligning so user sees both parts moving smoothly at 60 FPS
+    if (this._uStepMode === 'heatmap') {
+      this._uStepMode = 'overlay';
+    }
+    const isDark = this.theme !== 'light';
+    this._uStepAlignedBuf = buildAlignedTargetBuffers(this._uStepMesh, this._uStepAlign, {
+      faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
+      edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
+    });
+    this._glOverlayKey = '';
+    this._glMeshKey = '';
+    this._syncDirtyIndicatorsInPlace();
+    this.render();
+  }
+
+  async _recomputeUploadedStepDiff({ autoAlign = false, gen = ++this._uStepGen } = {}) {
+    if (!this._uStepMesh) return;
+    const machTris = this._getCurrentMachinedTriData();
+    this._uStepBusy = true;
+    this._renderUploadedStepDiffHud(autoAlign ? 'Auto-aligning & comparing…' : 'Comparing…');
+    await new Promise((r) => setTimeout(r, 16));
+    if (gen !== this._uStepGen || !this._uStepMesh) return;
+
+    if (autoAlign && machTris) {
+      this._uStepAlign = autoAlignStepMesh(this._uStepMesh, machTris);
+    }
+    const isDark = this.theme !== 'light';
+    const aligned = buildAlignedTargetBuffers(this._uStepMesh, this._uStepAlign, {
+      faceColor: isDark ? [0.16, 0.80, 0.94] : [0.05, 0.54, 0.72],
+      edgeColor: isDark ? [0.22, 0.95, 0.98] : [0.02, 0.44, 0.64],
+    });
+    this._uStepAlignedBuf = aligned;
+    if (machTris && machTris.length >= 27) {
+      const activeFrame = this._getActiveExactRenderFrame(this.setupIdx)?.frame || null;
+      this._uStepDiffResult = computeStepDiff(aligned.triData, machTris, {
+        tolMm: this._uStepTolMm,
+        triOpIds: activeFrame?.triOpIds || null,
+        provenance: activeFrame?.provenance || null,
+      });
+      this._uStepSourceKey = this._exactFrameKey || 'live';
+    } else {
+      this._uStepDiffResult = null;
+    }
+    this._uStepBusy = false;
+    this._uStepAlignDirty = false;
+    if (this._uStepMode === 'overlay') this._uStepMode = 'both';
+    this._glMeshKey = '';
+    this._glOverlayKey = '';
+    this._renderUploadedStepDiffHud('');
+    this.render();
+  }
+
+  _renderUploadedStepDiffHud(statusMsg = '') {
+    const el = this.uDiffPanelEl;
+    if (!el) return;
+    el.style.display = 'flex';
+    const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const d = this._uStepDiffResult;
+    const al = this._uStepAlign || { axisMap: '+Z', flip: false, rotXDeg: 0, rotYDeg: 0, yawDeg: 0, dxMm: 0, dyMm: 0, dzMm: 0 };
+    const mode = this._uStepMode;
+    const hasMach = Boolean(this._getCurrentMachinedTriData());
+    const statusText = statusMsg || (!hasMach && this._uStepMesh
+      ? 'Jump to End or Play to diff against solid.'
+      : (this._uStepAlignDirty
+        ? 'Adjust alignment, then click OK · Compare'
+        : (al.rawStock ? 'Raw stock active — jump to End to diff cuts.' : '')));
+
+    el.innerHTML = `
+      <div class="viz-udiff-hdr">
+        <span class="viz-udiff-title" title="${esc(this._uStepName)}">STEP: ${esc(this._uStepName)}</span>
+        <button type="button" class="viz-udiff-close" data-udiff-act="clear" title="Clear uploaded STEP diff">&times;</button>
+      </div>
+      ${statusText ? `<div class="viz-udiff-status">${esc(statusText)}</div>` : ''}
+      <button type="button" class="viz-udiff-ok-btn${this._uStepAlignDirty ? ' dirty' : ''}" data-udiff-act="confirm-compare">${this._uStepAlignDirty ? 'OK · Compare' : 'Re-Compare'}</button>
+      <div class="viz-udiff-seg">
+        ${['heatmap', 'overlay', 'both', 'target'].map((m) => `<button type="button" class="viz-udiff-btn${mode === m ? ' active' : ''}" data-udiff-mode="${m}">${m[0].toUpperCase() + m.slice(1)}</button>`).join('')}
+      </div>
+      <div class="viz-udiff-row">
+        <button type="button" class="viz-udiff-btn" data-udiff-act="auto-align" title="Auto-align using 16-bin axial profile + 3D surface yaw fit">Auto-Align</button>
+        <button type="button" class="viz-udiff-btn${al.flip ? ' active' : ''}" data-udiff-act="flip" title="Flip 180° front-to-back in place">Flip 180°</button>
+        <button type="button" class="viz-udiff-btn" data-udiff-act="upload">Replace</button>
+        ${[0.5, 1.0, 2.0].map((t) => `<button type="button" class="viz-udiff-btn${this._uStepTolMm === t ? ' active' : ''}" data-udiff-tol="${t}">${t}</button>`).join('')}
+      </div>
+      <div class="viz-udiff-slider-row">
+        <span>Yaw</span>
+        <input type="range" min="0" max="360" step="0.5" value="${Number(al.yawDeg || 0).toFixed(1)}" data-udiff-yaw />
+        <input type="number" class="viz-udiff-num" style="width:54px;text-align:right;" step="0.1" value="${Number(al.yawDeg || 0).toFixed(1)}" data-udiff-yaw-num />
+      </div>
+      ${(mode === 'overlay' || mode === 'both') ? `
+      <div class="viz-udiff-slider-row">
+        <span>Ghost</span>
+        <input type="range" min="0.08" max="0.85" step="0.02" value="${this._uStepOpacity.toFixed(2)}" data-udiff-opacity />
+        <span style="min-width:38px;text-align:right;">${Math.round(this._uStepOpacity * 100)}%</span>
+      </div>` : ''}
+      <div class="viz-udiff-manual">
+        <button type="button" class="viz-udiff-manual-hdr" data-udiff-act="toggle-manual">
+          <span>Manual Align</span>
+          <span style="opacity:0.75;">${al.axisMap || '+Z'}${al.flip ? ' flip' : ''} &middot; ${this._uStepManualOpen ? '&#9662;' : '&#9656;'}</span>
+        </button>
+        ${this._uStepManualOpen ? `
+        <div class="viz-udiff-manual-body">
+          <div style="font-size:10px;opacity:0.75;">Principal Axis &rarr; Part Z</div>
+          <div class="viz-udiff-axes">
+            ${ALIGN_AXIS_IDS.map((ax) => `<button type="button" class="viz-udiff-btn${al.axisMap === ax ? ' active' : ''}" data-udiff-axis="${ax}">${ax}</button>`).join('')}
+          </div>
+          <div style="font-size:10px;opacity:0.75;">Rotate Axes (90° steps)</div>
+          <div class="viz-udiff-rot-grid">
+            <span>Rot X</span>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="x:-90">-90°</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="x:90">+90°</button>
+            <span style="text-align:right;font-variant-numeric:tabular-nums;">${Number(al.rotXDeg || 0).toFixed(0)}°</span>
+            <span>Rot Y</span>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="y:-90">-90°</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="y:90">+90°</button>
+            <span style="text-align:right;font-variant-numeric:tabular-nums;">${Number(al.rotYDeg || 0).toFixed(0)}°</span>
+            <span>Yaw Z</span>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="z:-90">-90°</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-rot="z:90">+90°</button>
+            <span style="text-align:right;font-variant-numeric:tabular-nums;">${Number(al.yawDeg || 0).toFixed(1)}°</span>
+          </div>
+          <div style="font-size:10px;opacity:0.75;">Offset (mm)</div>
+          <div class="viz-udiff-off-grid">
+            <label class="viz-udiff-off-cell"><span>&Delta;X</span><input type="number" class="viz-udiff-num" step="0.5" value="${Number(al.dxMm || 0).toFixed(2)}" data-udiff-off="dxMm" /></label>
+            <label class="viz-udiff-off-cell"><span>&Delta;Y</span><input type="number" class="viz-udiff-num" step="0.5" value="${Number(al.dyMm || 0).toFixed(2)}" data-udiff-off="dyMm" /></label>
+            <label class="viz-udiff-off-cell"><span>&Delta;Z</span><input type="number" class="viz-udiff-num" step="0.5" value="${Number(al.dzMm || 0).toFixed(2)}" data-udiff-off="dzMm" /></label>
+          </div>
+          <div class="viz-udiff-row">
+            <button type="button" class="viz-udiff-btn" data-udiff-snap="xy">Center XY</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-snap="front">Front Z</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-snap="center">Mid Z</button>
+            <button type="button" class="viz-udiff-btn" data-udiff-snap="rear">Rear Z</button>
+          </div>
+        </div>` : ''}
+      </div>
+      ${d ? `
+      <div class="viz-udiff-metrics">
+        <div><span class="lbl">@0.5mm</span> <strong>${d.match05Pct.toFixed(1)}%</strong></div>
+        <div><span class="lbl">@1.0mm</span> <strong>${d.match10Pct.toFixed(1)}%</strong></div>
+        <div><span class="lbl">@2.0mm</span> <strong>${d.match20Pct.toFixed(1)}%</strong></div>
+        <div><span class="lbl">RMS</span> <strong>${d.rmsMm.toFixed(2)} mm</strong></div>
+        <div><span class="lbl">Max Gouge</span> <strong style="color:#f87171">${d.maxGougeMm.toFixed(2)}</strong></div>
+        <div><span class="lbl">Max Left</span> <strong style="color:#38bdf8">${d.maxLeftoverMm.toFixed(2)}</strong></div>
+        <div><span class="lbl">Mach Vol</span> <strong>${d.machinedVolCm3.toFixed(1)} cm³</strong></div>
+        <div><span class="lbl">Uncovered</span> <strong>${(d.uncoveredTargetPct || 0).toFixed(1)}%</strong></div>
+      </div>
+      <div class="viz-udiff-colorbar">
+        <div class="viz-udiff-bar"></div>
+        <div class="viz-udiff-bar-lbls"><span>Gouge (&minus;)</span><span>0 (&plusmn;${this._uStepTolMm}mm)</span><span>Leftover (+)</span></div>
+      </div>
+      ${Array.isArray(d.perOp) && d.perOp.length > 0 ? `
+      <div class="viz-udiff-ops">
+        <div style="font-size:10px;opacity:0.75;font-weight:600;">Per-Op Issues (${d.perOp.length}) — click to inspect</div>
+        ${d.perOp.slice(0, 18).map((op) => `
+          <button type="button" class="viz-udiff-op-row" data-udiff-op-id="${op.id}" data-udiff-op-line="${op.line || 0}">
+            <span class="viz-udiff-badge ${op.status}">${op.status}</span>
+            <span class="viz-udiff-op-name" title="${esc(`${op.label} — G:${op.maxGougeMm.toFixed(2)} L:${op.maxLeftoverMm.toFixed(2)} @1mm:${op.matchPct10.toFixed(0)}%`)}">${esc(op.label)}</span>
+            <span style="flex-shrink:0;opacity:0.85;">${op.maxErrMm.toFixed(1)}mm</span>
+          </button>`).join('')}
+      </div>` : ''}` : ''}
+    `;
+
+    el.querySelectorAll('[data-udiff-op-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const opId = Number(btn.dataset.udiffOpId) >>> 0;
+        const activeFrame = this._getActiveExactRenderFrame(this.setupIdx)?.frame || null;
+        const entry = this._getProvenanceEntry(opId, activeFrame?.provenance);
+        this._selectedOpId = opId;
+        this._selectedPatchMode = 'op';
+        this._selectedPatchSet = null;
+        this._selectedProvEntry = entry;
+        this._glMeshKey = '';
+        this._renderProvenancePill(entry);
+        if (entry && this.onSurfaceSelect) this.onSurfaceSelect(entry);
+        this.render();
+      });
+    });
+
+    el.querySelector('[data-udiff-act="clear"]')?.addEventListener('click', () => this.clearUploadedStepDiff());
+    el.querySelector('[data-udiff-act="upload"]')?.addEventListener('click', () => this.compareStepInputEl?.click());
+    el.querySelector('[data-udiff-act="confirm-compare"]')?.addEventListener('click', () => this._recomputeUploadedStepDiff({ autoAlign: false }));
+    el.querySelector('[data-udiff-act="auto-align"]')?.addEventListener('click', () => this._runAutoAlignPreviewOnly());
+    el.querySelector('[data-udiff-act="flip"]')?.addEventListener('click', () => {
+      this._uStepAlign = flipAlignInPlace(this._uStepMesh, this._getCurrentMachinedTriData(), this._uStepAlign, 'auto');
+      this._uStepAlign.rawStock = false;
+      this._applyManualAlignLive();
+      this._renderUploadedStepDiffHud('');
+    });
+    el.querySelector('[data-udiff-act="toggle-manual"]')?.addEventListener('click', () => {
+      this._uStepManualOpen = !this._uStepManualOpen;
+      this._renderUploadedStepDiffHud('');
+    });
+    el.querySelectorAll('[data-udiff-axis]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._uStepAlign.axisMap = btn.dataset.udiffAxis;
+        this._uStepAlign.flip = false;
+        this._uStepAlign.rotXDeg = 0;
+        this._uStepAlign.rotYDeg = 0;
+        this._uStepAlign.rawStock = false;
+        this._applyManualAlignLive({ recenterXY: true, recenterZMode: 'auto' });
+        this._renderUploadedStepDiffHud('');
+      });
+    });
+    el.querySelectorAll('[data-udiff-rot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [axis, deltaStr] = String(btn.dataset.udiffRot || '').split(':');
+        const delta = Number(deltaStr) || 0;
+        if (axis === 'x') this._uStepAlign.rotXDeg = (((Number(this._uStepAlign.rotXDeg) || 0) + delta) % 360 + 360) % 360;
+        else if (axis === 'y') this._uStepAlign.rotYDeg = (((Number(this._uStepAlign.rotYDeg) || 0) + delta) % 360 + 360) % 360;
+        else if (axis === 'z') this._uStepAlign.yawDeg = (((Number(this._uStepAlign.yawDeg) || 0) + delta) % 360 + 360) % 360;
+        this._uStepAlign.rawStock = false;
+        this._applyManualAlignLive({ recenterXY: true, recenterZMode: 'auto' });
+        this._renderUploadedStepDiffHud('');
+      });
+    });
+    el.querySelectorAll('[data-udiff-off]').forEach((inp) => {
+      inp.addEventListener('input', () => {
+        const k = inp.dataset.udiffOff;
+        const v = Number(inp.value);
+        if (!Number.isFinite(v)) return;
+        this._uStepAlign[k] = v;
+        this._uStepAlign.rawStock = false;
+        this._applyManualAlignLive();
+      });
+    });
+    el.querySelectorAll('[data-udiff-snap]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const snap = btn.dataset.udiffSnap;
+        this._uStepAlign.rawStock = false;
+        if (snap === 'xy') {
+          this._applyManualAlignLive({ recenterXY: true });
+        } else {
+          this._applyManualAlignLive({ recenterZMode: snap });
+        }
+        this._renderUploadedStepDiffHud('');
+      });
+    });
+    el.querySelectorAll('[data-udiff-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._uStepMode = btn.dataset.udiffMode;
+        this._glMeshKey = '';
+        this._glOverlayKey = '';
+        this._renderUploadedStepDiffHud('');
+        this.render();
+      });
+    });
+    el.querySelectorAll('[data-udiff-tol]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this._uStepTolMm = Number(btn.dataset.udiffTol) || 1.0;
+        this._recomputeUploadedStepDiff({ autoAlign: false });
+      });
+    });
+    const yawSlider = el.querySelector('[data-udiff-yaw]');
+    const yawNum = el.querySelector('[data-udiff-yaw-num]');
+    yawSlider?.addEventListener('input', () => {
+      this._uStepAlign.yawDeg = ((Number(yawSlider.value) || 0) % 360 + 360) % 360;
+      this._uStepAlign.rawStock = false;
+      if (yawNum) yawNum.value = this._uStepAlign.yawDeg.toFixed(1);
+      this._applyManualAlignLive();
+    });
+    yawNum?.addEventListener('input', () => {
+      const v = Number(yawNum.value);
+      if (!Number.isFinite(v)) return;
+      this._uStepAlign.yawDeg = ((v % 360) + 360) % 360;
+      this._uStepAlign.rawStock = false;
+      if (yawSlider) yawSlider.value = this._uStepAlign.yawDeg.toFixed(1);
+      this._applyManualAlignLive();
+    });
+    const opSlider = el.querySelector('[data-udiff-opacity]');
+    opSlider?.addEventListener('input', () => {
+      this._uStepOpacity = Number(opSlider.value) || 0.28;
+      const lbl = opSlider.nextElementSibling;
+      if (lbl) lbl.textContent = `${Math.round(this._uStepOpacity * 100)}%`;
+      this.render();
+    });
+  }
+
+  _prepareUploadedStepOverlay() {
+    const gl = this.gl;
+    if (!gl || !this._glOverlayVbo || !this._uStepAlignedBuf) {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.28 };
+    }
+    if (this._uStepMode !== 'overlay' && this._uStepMode !== 'both') {
+      return { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.28 };
+    }
+    const buf = this._uStepAlignedBuf;
+    const key = `ustep_ov|${this._uStepName}|${this._uStepAlignKey()}|${this.theme}|${buf.triCount}`;
+    if (this._glOverlayKey !== key) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, buf.triData, gl.STATIC_DRAW);
+      this._glOverlayVertexCount = buf.triCount * 3;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this._glOverlayEdgeVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, buf.edgeData, gl.STATIC_DRAW);
+      this._glOverlayEdgeCount = buf.edgeCount * 2;
+      this._glOverlayKey = key;
+    }
+    return {
+      triVbo: this._glOverlayVertexCount > 0 ? this._glOverlayVbo : null,
+      triCount: this._glOverlayVertexCount,
+      edgeVbo: this._glOverlayEdgeCount > 0 ? this._glOverlayEdgeVbo : null,
+      edgeCount: this._glOverlayEdgeCount,
+      alpha: this._uStepOpacity,
+    };
+  }
+
+  /**
+   * Jump directly to the end of the active setup (`seg = total`) and evaluate the
+   * finished machined part on-demand (Stage 3).
+   */
+  jumpToEnd() {
+    const setup = this._activeSetup();
+    const total = setup?.segments?.length || 0;
+    this.pause({ silent: true });
+    this.playPos = total;
+    this._pendingNextSetupIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    this._scrubberZoomRange = null;
+    this._glMeshKey = '';
+    this._glFixtureKey = '';
+    if (this.scrubberEl) {
+      this.scrubberEl.max = String(Math.max(1, total));
+      this.scrubberEl.value = String(total);
+    }
+    this._syncCheckpointPanel?.();
+    this._requestExactFrame({ force: true });
+    this._updateChrome();
+    this._notifyCurrentStep?.();
+    this._syncMobileEngineChip();
+    this.render();
   }
 
   setTheme(theme) {
@@ -7741,6 +9143,8 @@ export class ClearNCVisualizer {
       preservePosition = false,
       preserveResolution = false,
       preserveExactSession = false,
+      initialPlayPos = 0,
+      jumpToFirstCollision = false,
       gouges = null,
       diagnostics = null,
       gcodeSimulation = null,
@@ -7848,12 +9252,12 @@ export class ClearNCVisualizer {
     if (activeRes && !preserveResolution) this.setResolution(activeRes);
 
     const colls = this.simulation.collisions || [];
-    if (colls.length > 0 && !preservePosition) {
+    if (jumpToFirstCollision && colls.length > 0 && !preservePosition) {
       this.pause({ silent: true });
       this.jumpToCollision(colls[0], { silent: true });
     } else if (!preservePosition) {
       this.pause({ silent: true });
-      this.playPos = total;
+      this.playPos = clamp(Number.isFinite(initialPlayPos) ? initialPlayPos : 0, 0, total);
     } else {
       this.playPos = clamp(this.playPos, 0, total);
     }
@@ -9058,6 +10462,150 @@ export class ClearNCVisualizer {
     }
   }
 
+  /**
+   * Jump cleanly to an exact integer move index (`0..total`) and evaluate Exact 3D at that move.
+   */
+  jumpToMove(targetMove) {
+    const setup = this._activeSetup();
+    const total = setup?.segments?.length || 0;
+    if (total === 0) return;
+    const parsed = Number(targetMove);
+    if (!Number.isFinite(parsed)) return;
+    this.pause({ silent: true });
+    this.clearFocusedOperation();
+    this.playPos = clamp(Math.round(parsed), 0, total);
+    if (this.playPos <= 0.01) {
+      this._confirmedCheckpoints.clear();
+    }
+    this._pendingNextSetupIdx = -1;
+    this._dismissedCheckpointSegIdx = -1;
+    this._syncCheckpointPanel?.();
+    this._requestExactFrame({ force: true });
+    this._updateChrome();
+    this._notifyCurrentStep();
+    this.render();
+  }
+
+  /**
+   * Step forward/backward by an exact number of motion segments (e.g. `±1` or `±10`).
+   */
+  moveBy(delta) {
+    const setup = this._activeSetup();
+    const total = setup?.segments?.length || 0;
+    if (total === 0) return;
+    const cur = Math.floor(this.playPos);
+    this.jumpToMove(cur + delta);
+  }
+
+  /**
+   * Return the active step's `[startSeg, endSeg]` segment span for Step-Zoom scrubbing.
+   */
+  _getActiveStepRange(setup, segPos = this.playPos) {
+    const segs = setup?.segments || [];
+    const total = segs.length;
+    if (total === 0) return { startSeg: 0, endSeg: 0, stepIndex: 0 };
+    const idx = clamp(Math.floor(segPos), 0, total - 1);
+    const stepIdx = segs[idx]?.step_index;
+    let startSeg = idx;
+    while (startSeg > 0 && segs[startSeg - 1]?.step_index === stepIdx) startSeg -= 1;
+    let endSeg = idx + 1;
+    while (endSeg < total && segs[endSeg]?.step_index === stepIdx) endSeg += 1;
+    return { startSeg, endSeg, stepIndex: stepIdx ?? 0 };
+  }
+
+  /**
+   * Toggle Step-Zoom mode on the timeline scrubber (`Full` vs active step `[startSeg..endSeg]`).
+   */
+  setStepZoom(enabled) {
+    this.stepZoom = Boolean(enabled);
+    if (!this.stepZoom) {
+      this._scrubberZoomRange = null;
+    }
+    this._updateChrome();
+  }
+
+  _syncScrubberRange(setup) {
+    if (!this.scrubberEl) return { min: 0, max: 0 };
+    const total = setup?.segments?.length || 0;
+    let min = 0;
+    let max = Math.max(0, total);
+    if (this.stepZoom && total > 0) {
+      let rng = this._scrubberZoomRange;
+      const curFloor = Math.floor(this.playPos);
+      // Keep the zoomed range pinned when the thumb reaches the exact endSeg of the zoomed step
+      // (so dragging 90 -> 114 never jumps the slider range out from under the cursor).
+      const stillInCurrentZoom = rng && curFloor >= rng.startSeg && curFloor <= rng.endSeg && rng.endSeg <= total;
+      if (!stillInCurrentZoom) {
+        rng = this._getActiveStepRange(setup, this.playPos);
+        this._scrubberZoomRange = rng;
+      }
+      min = rng.startSeg;
+      max = Math.max(rng.startSeg + 1, rng.endSeg);
+    } else {
+      this._scrubberZoomRange = null;
+    }
+    this.scrubberEl.min = String(min);
+    this.scrubberEl.max = String(max);
+    this.scrubberEl.value = String(clamp(Math.floor(this.playPos), min, max));
+    if (this.stepZoomBtnEl) {
+      this.stepZoomBtnEl.classList.toggle('active', Boolean(this.stepZoom));
+      this.stepZoomBtnEl.setAttribute('aria-pressed', String(Boolean(this.stepZoom)));
+      this.stepZoomBtnEl.textContent = this.stepZoom && total > 0
+        ? `Zoom ${min}–${max}`
+        : 'Step Zoom';
+    }
+    return { min, max };
+  }
+
+  _openMoveCounterEditor() {
+    if (this._editingMoveCounter || !this.moveCounterEl) return;
+    const setup = this._activeSetup();
+    const total = setup?.segments?.length || 0;
+    if (total === 0) return;
+    this._editingMoveCounter = true;
+    const cur = Math.floor(this.playPos);
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '0';
+    input.max = String(total);
+    input.step = '1';
+    input.value = String(cur);
+    input.className = 'viz-move-input';
+    input.setAttribute('aria-label', 'Jump to exact move number');
+
+    let finished = false;
+    const finish = (commit) => {
+      if (finished) return;
+      finished = true;
+      this._editingMoveCounter = false;
+      const val = input.value;
+      if (commit && val !== '') {
+        this.jumpToMove(Number(val));
+      } else {
+        this.moveCounterEl.textContent = this._mobileMode
+          ? `${Math.floor(this.playPos)}/${total}`
+          : `${Math.floor(this.playPos)} / ${total}`;
+      }
+    };
+
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        finish(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        finish(false);
+      }
+    });
+    input.addEventListener('blur', () => finish(true));
+
+    this.moveCounterEl.textContent = '';
+    this.moveCounterEl.appendChild(input);
+    input.focus();
+    input.select();
+  }
+
   stepBy(delta) {
     const setup = this._activeSetup();
     if (!setup || !setup.segments?.length) return;
@@ -9122,6 +10670,7 @@ export class ClearNCVisualizer {
     }
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
+    this._requestExactFrame({ force: true });
     this._updateChrome();
     this._notifyCurrentStep();
     this.render();
@@ -9172,6 +10721,19 @@ export class ClearNCVisualizer {
           const prevPos = this.playPos;
           const prevSegIdx = clamp(Math.floor(prevPos), 0, total - 1);
           const curKind = segs[prevSegIdx]?.kind;
+          // Lockstep Exact 3D pacing: hold tool playback while WASM computes the active cut frame
+          // (2.5s safety guard prevents deadlocks on very heavy cold jumps).
+          const holdForExact =
+            this._exactSessionId > 0 &&
+            !this._exactFailState &&
+            this._exactInflight &&
+            this._exactInflightSince > 0 &&
+            Date.now() - this._exactInflightSince < 2500 &&
+            (curKind !== 'rapid' || Math.abs(prevSegIdx - (this._exactFrame?.segIdx ?? -1)) >= 1);
+          if (holdForExact) {
+            this._rafId = requestAnimationFrame(tick);
+            return;
+          }
           const isTsTransition = curKind === 'tailstock_engage' || curKind === 'tailstock_retract';
           const baseRate = isTsTransition ? 1.35 : Math.max(6, Math.min(36, total / 8));
           let nextPos = prevPos + dt * baseRate * this.speed;
@@ -9491,8 +11053,8 @@ export class ClearNCVisualizer {
     }
 
     const total = setup?.segments?.length || 0;
-    this.scrubberEl.max = String(total);
-    this.scrubberEl.value = String(Math.min(total, Math.floor(this.playPos)));
+    const { min: scrubMin, max: scrubMax } = this._syncScrubberRange(setup);
+    const scrubSpan = Math.max(1, scrubMax - scrubMin);
 
     if (total > 0 && setup) {
       const marks = [];
@@ -9506,8 +11068,12 @@ export class ClearNCVisualizer {
       }
       let prevStep = null;
       for (let i = 0; i < setup.segments.length; i++) {
+        if (this.stepZoom && (i < scrubMin || i >= scrubMax)) {
+          prevStep = setup.segments[i].step_index;
+          continue;
+        }
         const seg = setup.segments[i];
-        const pct = ((i + 1) / total) * 100;
+        const pct = ((i + 1 - scrubMin) / scrubSpan) * 100;
         const tsEv = tsMarkByIdx.get(i);
         const isTsEngage = seg.kind === 'tailstock_engage' || tsEv?.action === 'engage';
         const isTsRetract = seg.kind === 'tailstock_retract' || tsEv?.action === 'retract';
@@ -10466,10 +12032,12 @@ export class ClearNCVisualizer {
 
   _updateHud(setup, seg, pos, total, extra5x = null, latheTs = null) {
     this._lastHudState = { setup, seg, pos, total, extra5x, latheTs };
-    this.moveCounterEl.textContent = this._mobileMode
-      ? `${Math.floor(this.playPos)}/${total}`
-      : `${Math.floor(this.playPos)} / ${total}`;
-    this.scrubberEl.value = String(Math.floor(this.playPos));
+    if (!this._editingMoveCounter) {
+      this.moveCounterEl.textContent = this._mobileMode
+        ? `${Math.floor(this.playPos)}/${total}`
+        : `${Math.floor(this.playPos)} / ${total}`;
+    }
+    this._syncScrubberRange(setup);
     this._syncReferencingCardState();
     this._syncMobileStepPill(setup, seg);
     this._syncMobileEngineChip();
@@ -12648,10 +14216,12 @@ export class ClearNCVisualizer {
     baseTriVbo = null, baseTriCount = 0, baseEdgeVbo = null, baseEdgeCount = 0,
     overlayTriVbo = null, overlayTriCount = 0, overlayEdgeVbo = null, overlayEdgeCount = 0,
     overlayAlpha = 0.24,
-    tool = null
+    tool = null,
+    doubleSided = false
   ) {
     const gl = this.gl;
     if (!gl) return;
+    this._lastGlCam = cam;
     const { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span } = cam;
     const partRot = cam.partRot || IDENTITY_MAT3;
     const partPivot = cam.partPivot || [0, 0, 0];
@@ -12662,9 +14232,16 @@ export class ClearNCVisualizer {
 
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
-    gl.enable(gl.CULL_FACE);
-    gl.cullFace(gl.BACK);
-    // Slight depth offset on solid faces so crisp CAD B-Rep edges render cleanly without z-fighting
+    if (doubleSided) {
+      gl.disable(gl.CULL_FACE);
+    } else {
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(gl.BACK);
+    }
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    // Slope-scaled depth offset on solid faces so crisp CAD B-Rep edges never clip or z-fight
+    // at shallow grazing angles, while hidden back-facing edges remain strictly occluded.
     gl.enable(gl.POLYGON_OFFSET_FILL);
     gl.polygonOffset(1.0, 1.0);
 
@@ -12893,9 +14470,26 @@ export class ClearNCVisualizer {
       return [centerX + x1 * scale, centerY - y2 * scale, depth];
     };
 
+    const useUStepTargetLathe = Boolean(this._uStepAlignedBuf?.triCount > 0 && this._uStepMode === 'target');
     const exactLathe = this._getActiveExactRenderFrame(this.setupIdx, { requireLathe: true });
     const useExactLathe = Boolean(exactLathe && exactLathe.frame.triCount > 0);
-    if (useExactLathe) {
+    if (useUStepTargetLathe) {
+      const meshKey = `ustep_target_lathe:${this._uStepName}:${this._uStepAlignKey()}:${this.theme}`;
+      if (this._glMeshKey !== meshKey) {
+        const solidBuf = buildAlignedTargetBuffers(this._uStepMesh, this._uStepAlign, {
+          faceColor: isDark ? [0.75, 0.78, 0.82] : [0.64, 0.67, 0.71],
+          edgeColor: isDark ? [0.06, 0.07, 0.10] : [0.08, 0.10, 0.13],
+        });
+        const gl = this.gl;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, solidBuf.triData, gl.STATIC_DRAW);
+        this._glVertexCount = solidBuf.triCount * 3;
+        gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+        gl.bufferData(gl.ARRAY_BUFFER, solidBuf.edgeData, gl.STATIC_DRAW);
+        this._glEdgeCount = solidBuf.edgeCount * 2;
+        this._glMeshKey = meshKey;
+      }
+    } else if (useExactLathe) {
       const f = exactLathe.frame;
       const meshKey = `exact_lathe3d:${exactLathe.key}:${this.theme}:${this.showFixtures ? 1 : 0}`;
       if (this._glMeshKey !== meshKey) {
@@ -13044,7 +14638,9 @@ export class ClearNCVisualizer {
         tangentialDir: [0, 1, 0],
       }));
     }
-    const ov = this._prepareTargetCadOverlay(true);
+    const ov = useUStepTargetLathe
+      ? { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.28 }
+      : this._prepareTargetCadOverlay(true);
     this._drawGlScene(
       { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
       this._glVbo, this._glVertexCount,
@@ -13054,7 +14650,8 @@ export class ClearNCVisualizer {
       showLatheJaws ? this._glBaseVbo : null, showLatheJaws ? this._glBaseVertexCount : 0,
       showLatheJaws ? this._glBaseEdgeVbo : null, showLatheJaws ? this._glBaseEdgeCount : 0,
       ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
-      latheGlTool
+      latheGlTool,
+      useUStepTargetLathe
     );
 
     // 3D Lathe Toolpath overlay in the cutaway plane (y = 0, z = +r -> upper cutaway edge!)
@@ -13266,7 +14863,8 @@ export class ClearNCVisualizer {
     }
     if (best) return { mesh: best, tag: bestTag };
     if (cad.initial_mesh) return { mesh: cad.initial_mesh, tag: 'init' };
-    return { mesh: cad.final_mesh || null, tag: 'final' };
+    // Safety invariant: NEVER flash/bleed the finished-part mesh when at an earlier segment!
+    return { mesh: null, tag: 'raw_stock' };
   }
 
   _getDecodedMill5Voxels(M5) {
@@ -13531,20 +15129,15 @@ export class ClearNCVisualizer {
       return project(mp[0], mp[1], mp[2]);
     };
 
-    const hasM5Voxels = Boolean(M5.initial_voxels_b64 && M5.nx > 0 && M5.ny > 0 && M5.nz > 0);
-    const m5CadAtStepBoundary = fullCount <= 0 || fullCount >= total || (
-      Array.isArray(M5.cad?.step_meshes) &&
-      M5.cad.step_meshes.some((sm) => (sm?.after_segment ?? -1) === fullCount)
-    );
-    const m5VoxCount = (M5.nx || 0) * (M5.ny || 0) * (M5.nz || 0);
-    const useProgressiveM5MidCut =
-      this.mill5Mode === 'cad' &&
-      hasM5Voxels &&
-      !m5CadAtStepBoundary &&
-      (!this.playing || m5VoxCount <= 360000);
+    // Always keep pristine smooth CAD solid rendering when M5.cad is present —
+    // never drop back into blocky voxels mid-cut or while paused/scrubbing.
+    const useProgressiveM5MidCut = false;
+    const exactM5Early = this._getActiveExactRenderFrame(this.setupIdx);
+    const hasVoxelBytes = Boolean(M5.initial_voxels_b64 && M5.nx > 0 && M5.ny > 0 && M5.nz > 0);
     const useMill5Cad = Boolean(M5.cad && this.mill5Mode === 'cad' && !useProgressiveM5MidCut);
-    const decoded = useMill5Cad ? null : this._getDecodedMill5Voxels(M5);
-    const curVoxels = useMill5Cad ? null : this._getMill5VoxelsAt(setup, fullCount);
+    const useRawStockM5 = Boolean(!exactM5Early && !useMill5Cad && !hasVoxelBytes);
+    const decoded = (exactM5Early || useMill5Cad || useRawStockM5) ? null : this._getDecodedMill5Voxels(M5);
+    const curVoxels = (exactM5Early || useMill5Cad || useRawStockM5) ? null : this._getMill5VoxelsAt(setup, fullCount);
 
     // Compute 5-axis / INTEGREX tool tip & orientation in machine frame upfront so WebGL renders it in the shared Z-buffer!
     let tipMachine = null;
@@ -13575,20 +15168,70 @@ export class ClearNCVisualizer {
 
     // 1. Hardware WebGL Exact Solid (+ Crisp Crease Edges) or Legacy Fallback
     //    + Rotating Platter/Vise + Stationary Cradle/Bed
-    const exactM5 = this._getActiveExactRenderFrame(this.setupIdx);
+    const exactM5 = exactM5Early || this._getActiveExactRenderFrame(this.setupIdx);
     const useExactM5 = Boolean(exactM5 && exactM5.frame.triCount > 0);
-    if (useWebGL && this.gl && (useExactM5 || useMill5Cad || curVoxels)) {
+    const useUStepTarget = Boolean(this._uStepAlignedBuf?.triCount > 0 && this._uStepMode === 'target');
+    const useUStepHeatmap = Boolean(
+      this._uStepDiffResult?.heatmapTriData &&
+      (this._uStepMode === 'heatmap' || this._uStepMode === 'both') &&
+      useExactM5
+    );
+    if (useWebGL && this.gl && (useUStepTarget || useExactM5 || useMill5Cad || curVoxels || useRawStockM5)) {
       const gl = this.gl;
-      if (useExactM5) {
+      if (useUStepTarget) {
+        const meshKey = `ustep_target_solid:${this._uStepName}:${this._uStepAlignKey()}:${this.theme}`;
+        if (this._glMeshKey !== meshKey) {
+          const solidBuf = buildAlignedTargetBuffers(this._uStepMesh, this._uStepAlign, {
+            faceColor: isDark ? [0.75, 0.78, 0.82] : [0.64, 0.67, 0.71],
+            edgeColor: isDark ? [0.06, 0.07, 0.10] : [0.08, 0.10, 0.13],
+          });
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, solidBuf.triData, gl.STATIC_DRAW);
+          this._glVertexCount = solidBuf.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, solidBuf.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = solidBuf.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useUStepHeatmap) {
         const f = exactM5.frame;
-        const meshKey = `exact_m5:${exactM5.key}:${this.theme}`;
+        const d = this._uStepDiffResult;
+        const meshKey = `ustep_hm:${exactM5.key}:${this._uStepTolMm}:${this._uStepAlignKey()}:${d.rmsMm.toFixed(3)}:${this.theme}`;
         if (this._glMeshKey !== meshKey) {
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-          gl.bufferData(gl.ARRAY_BUFFER, f.triData, gl.STATIC_DRAW);
+          gl.bufferData(gl.ARRAY_BUFFER, d.heatmapTriData, gl.STATIC_DRAW);
+          this._glVertexCount = d.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useExactM5) {
+        const f = exactM5.frame;
+        const selKey = this._selectedOpId > 0 ? `:sel${this._selectedOpId}:${this._selectedPatchMode}:${this._selectedPatchSet?.size || 0}` : '';
+        const meshKey = `exact_m5:${exactM5.key}:${this.theme}${selKey}`;
+        if (this._glMeshKey !== meshKey) {
+          const uploadTri = this._selectedOpId > 0 && f.triOpIds
+            ? this._applySelectedTintToTriData(f.triData, f.triOpIds)
+            : f.triData;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, uploadTri, gl.STATIC_DRAW);
           this._glVertexCount = f.triCount * 3;
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
           gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
           this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useRawStockM5 || (useMill5Cad && !this._selectMill5CadMesh(M5.cad, fullCount, total).mesh)) {
+        const meshKey = `raw_m5:${this.setupIdx}:${this.theme}:${M5.stock_form || 'block'}:${(M5.stock_min || []).join(',')}:${(M5.stock_max || []).join(',')}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = buildRawStockPreviewMesh(M5, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+          this._glVertexCount = built.triCount;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = built.edgeCount;
           this._glMeshKey = meshKey;
         }
       } else if (useMill5Cad) {
@@ -13673,7 +15316,8 @@ export class ClearNCVisualizer {
 
       const showM5Fx = this.showFixtures;
       const showM5Base = this.showFixtures && isMachineView;
-      const showM5Edges = useExactM5 || useMill5Cad;
+      const showM5Edges = useUStepTarget || useExactM5 || useMill5Cad;
+      const uOv = this._prepareUploadedStepOverlay();
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span, partRot, partPivot },
         this._glVbo, this._glVertexCount,
@@ -13682,8 +15326,9 @@ export class ClearNCVisualizer {
         showM5Fx ? this._glFixtureEdgeVbo : null, showM5Fx ? this._glFixtureEdgeCount : 0,
         showM5Base ? this._glBaseVbo : null, showM5Base ? this._glBaseVertexCount : 0,
         showM5Base ? this._glBaseEdgeVbo : null, showM5Base ? this._glBaseEdgeCount : 0,
-        null, 0, null, 0, 0.24,
-        m5GlTool
+        uOv.triVbo, uOv.triCount, uOv.edgeVbo, uOv.edgeCount, uOv.alpha,
+        m5GlTool,
+        useUStepTarget
       );
     }
 
@@ -14149,8 +15794,10 @@ export class ClearNCVisualizer {
       this._carveFrameSkipCounter = 0;
     }
 
+    const hasMillHeightGrid = Boolean(M && (M.initial_z_b64 || M.initial_z) && M.nx > 0 && M.ny > 0);
+    const useRawStockM3 = Boolean(!useExactM3 && !useVolumetric3D && !useCadSolid && !useAnalytical2D && !hasMillHeightGrid);
     const heights =
-      useExactM3 || useVolumetric3D || useCadSolid || useAnalytical2D
+      useExactM3 || useVolumetric3D || useCadSolid || useAnalytical2D || useRawStockM3
         ? null
         : activeCompareHeatmap
           ? activeCompareHeatmap.gcodeHeights
@@ -14170,19 +15817,72 @@ export class ClearNCVisualizer {
     const activeUnderSupports = filterActiveUnderSupports(underSupports, { fxCount, setup });
 
     // 1. Hardware-Accelerated WebGL Exact Solid Mesh + Crisp Dark CAD Edges (with graceful legacy fallback)
-    if (useWebGL && this.gl && (useExactM3 || useVolumetric3D || useCadSolid || heights)) {
+    const useUStepTargetM3 = Boolean(this._uStepAlignedBuf?.triCount > 0 && this._uStepMode === 'target');
+    const useUStepHeatmapM3 = Boolean(
+      this._uStepDiffResult?.heatmapTriData &&
+      (this._uStepMode === 'heatmap' || this._uStepMode === 'both') &&
+      useExactM3
+    );
+    if (useWebGL && this.gl && (useUStepTargetM3 || useExactM3 || useVolumetric3D || useCadSolid || heights || useRawStockM3)) {
       const gl = this.gl;
-      if (useExactM3) {
+      if (useUStepTargetM3) {
+        this._glUseTiles = false;
+        const meshKey = `ustep_target_m3_solid:${this._uStepName}:${this._uStepAlignKey()}:${this.theme}`;
+        if (this._glMeshKey !== meshKey) {
+          const solidBuf = buildAlignedTargetBuffers(this._uStepMesh, this._uStepAlign, {
+            faceColor: isDark ? [0.75, 0.78, 0.82] : [0.64, 0.67, 0.71],
+            edgeColor: isDark ? [0.06, 0.07, 0.10] : [0.08, 0.10, 0.13],
+          });
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, solidBuf.triData, gl.STATIC_DRAW);
+          this._glVertexCount = solidBuf.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, solidBuf.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = solidBuf.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useUStepHeatmapM3) {
         this._glUseTiles = false;
         const f = exactM3.frame;
-        const meshKey = `exact_m3:${exactM3.key}:${this.theme}`;
+        const d = this._uStepDiffResult;
+        const meshKey = `ustep_hm_m3:${exactM3.key}:${this._uStepTolMm}:${this._uStepAlignKey()}:${d.rmsMm.toFixed(3)}:${this.theme}`;
         if (this._glMeshKey !== meshKey) {
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
-          gl.bufferData(gl.ARRAY_BUFFER, f.triData, gl.STATIC_DRAW);
+          gl.bufferData(gl.ARRAY_BUFFER, d.heatmapTriData, gl.STATIC_DRAW);
+          this._glVertexCount = d.triCount * 3;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useExactM3) {
+        this._glUseTiles = false;
+        const f = exactM3.frame;
+        const selKey = this._selectedOpId > 0 ? `:sel${this._selectedOpId}:${this._selectedPatchMode}:${this._selectedPatchSet?.size || 0}` : '';
+        const meshKey = `exact_m3:${exactM3.key}:${this.theme}${selKey}`;
+        if (this._glMeshKey !== meshKey) {
+          const uploadTri = this._selectedOpId > 0 && f.triOpIds
+            ? this._applySelectedTintToTriData(f.triData, f.triOpIds)
+            : f.triData;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, uploadTri, gl.STATIC_DRAW);
           this._glVertexCount = f.triCount * 3;
           gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
           gl.bufferData(gl.ARRAY_BUFFER, f.edgeData, gl.STATIC_DRAW);
           this._glEdgeCount = f.edgeCount * 2;
+          this._glMeshKey = meshKey;
+        }
+      } else if (useRawStockM3 || (useVolumetric3D && !this._selectMill5CadMesh(M.volumetric_mesh, fullCount, total).mesh)) {
+        this._glUseTiles = false;
+        const meshKey = `raw_m3:${this.setupIdx}:${this.theme}:${(M.stock_min || []).join(',')}:${(M.stock_max || []).join(',')}`;
+        if (this._glMeshKey !== meshKey) {
+          const built = buildRawStockPreviewMesh(M, this.theme);
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.triData, gl.STATIC_DRAW);
+          this._glVertexCount = built.triCount;
+          gl.bindBuffer(gl.ARRAY_BUFFER, this._glEdgeVbo);
+          gl.bufferData(gl.ARRAY_BUFFER, built.edgeData, gl.STATIC_DRAW);
+          this._glEdgeCount = built.edgeCount;
           this._glMeshKey = meshKey;
         }
       } else if (useVolumetric3D) {
@@ -14280,7 +15980,10 @@ export class ClearNCVisualizer {
         }));
       }
 
-      const ov = this._prepareTargetCadOverlay(false);
+      const uOvM3 = this._prepareUploadedStepOverlay();
+      const ov = useUStepTargetM3
+        ? { triVbo: null, triCount: 0, edgeVbo: null, edgeCount: 0, alpha: 0.28 }
+        : (uOvM3.triVbo ? uOvM3 : this._prepareTargetCadOverlay(false));
       this._drawGlScene(
         { cx, cy, cz, cosY, sinY, cosP, sinP, W, H, centerX, centerY, scale, span },
         this._glUseTiles ? this._glTileVbos : this._glVbo,
@@ -14290,7 +15993,8 @@ export class ClearNCVisualizer {
         this.showFixtures ? this._glFixtureEdgeVbo : null, this.showFixtures ? this._glFixtureEdgeCount : 0,
         null, 0, null, 0,
         ov.triVbo, ov.triCount, ov.edgeVbo, ov.edgeCount, ov.alpha,
-        millGlTool
+        millGlTool,
+        useUStepTargetM3
       );
     } else if (useAnalytical2D || heights) {
       // Graceful 2D Canvas fallback when WebGL is unavailable:

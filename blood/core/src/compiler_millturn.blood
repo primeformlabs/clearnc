@@ -835,8 +835,34 @@ priv fn nose_compensated_od(segs: [ProfileSeg2], nose_r: f64) -> Option<(ZR, Vec
         return .Some((segs[0].a, mvs))
     }
 
-    let off: Vec<(ProfileSeg2, ZR)> = []
+    // Merge consecutive collinear linear segments so micro-segments shorter than `nose_r`
+    // before a 90-deg shoulder never invert backward during concave-corner trimming.
+    let merged: Vec<ProfileSeg2> = Vec.with_capacity(segs.len())
     for s in segs {
+        if s.arc.is_none() && zr_len(zr_sub(s.b, s.a)) <= 1e-7 {
+            continue
+        }
+        if !merged.is_empty() && s.arc.is_none() {
+            let last_i = merged.len() - 1
+            if merged[last_i].arc.is_none() {
+                let d0 = zr_unit(zr_sub(merged[last_i].b, merged[last_i].a))
+                let d1 = zr_unit(zr_sub(s.b, s.a))
+                if zr_cross(d0, d1).abs() < 1e-4 && zr_dot(d0, d1) > 0.0
+                    && zr_len(zr_sub(s.a, merged[last_i].b)) < 1e-4
+                {
+                    merged[last_i].b = s.b
+                    continue
+                }
+            }
+        }
+        merged.push(s.clone())
+    }
+    if merged.is_empty() {
+        return .None
+    }
+
+    let off: Vec<(ProfileSeg2, ZR)> = []
+    for s in merged {
         match s.arc {
             .None => {
                 let n = zr_mul(zr_right(zr_unit(zr_sub(s.b, s.a))), nose_r)
@@ -866,7 +892,9 @@ priv fn nose_compensated_od(segs: [ProfileSeg2], nose_r: f64) -> Option<(ZR, Vec
     let path: Vec<ProfileSeg2> = []
     for i in 0..off.len() {
         let cur = off[i].0.clone()
-        if !path.is_empty() {
+        let cur_dir = zr_unit(zr_sub(cur.b, cur.a))
+        let drop_cur = false
+        while !path.is_empty() {
             let prev_idx = path.len() - 1
             let prev = path[prev_idx].clone()
             let v = off[i].1
@@ -874,27 +902,43 @@ priv fn nose_compensated_od(segs: [ProfileSeg2], nose_r: f64) -> Option<(ZR, Vec
             let gap = zr_len(zr_sub(prev.b, cur.a))
             if gap < 1e-7 {
                 cur.a = prev.b
+                break
             } else if gap < 5e-3 && turn.abs() < 5e-3 {
                 let mid = zr_mul(zr_add(prev.b, cur.a), 0.5)
                 path[prev_idx].b = mid
                 cur.a = mid
+                break
             } else if turn > 0.0 {
                 path.push(ProfileSeg2 {
                     a: prev.b,
                     b: cur.a,
                     arc: .Some(ProfileArc { center: v, rad: nose_r, cw: false }),
                 })
+                break
             } else {
                 let mid = zr_mul(zr_add(prev.b, cur.a), 0.5)
                 let x = match intersect_seg2(prev, cur, mid) {
                     .Some(pt) => pt,
                     .None => if gap < 0.02 { mid } else { return .None },
                 }
+                if prev.arc.is_none()
+                    && zr_dot(zr_sub(x, prev.a), zr_sub(prev.b, prev.a)) <= 1e-7
+                    && path.len() > 1
+                {
+                    let _ = path.pop() ?? cur.clone()
+                    continue
+                }
                 path[prev_idx].b = x
                 cur.a = x
+                if cur.arc.is_none() && zr_dot(zr_sub(cur.b, cur.a), cur_dir) <= 1e-7 {
+                    drop_cur = true
+                }
+                break
             }
         }
-        path.push(cur)
+        if !drop_cur {
+            path.push(cur)
+        }
     }
 
     // Shift nose-centre path by Tip-3 vector (-nose_r, -nose_r) to imaginary tip path.
@@ -1772,7 +1816,7 @@ priv fn lower_single_mill_op_local(
         tools: prog.tools.clone(),
         tools_declared: prog.tools_declared.clone(),
         tool_declared_slots: prog.tool_declared_slots.clone(),
-        profiles: Map.new(),
+        profiles: prog.profiles.clone(),
         contours: prog.contours.clone(),
         points: prog.points.clone(),
         setups: [
@@ -1846,17 +1890,33 @@ pub fn compile_millturn_with_options(
     let setups: Vec<clearnc_core.ir.SetupMotion> = []
 
     for setup in prog.setups {
-        let (si_dia, si_z): (f64, f64) = if setup.safety.get_view("safe_index") is .Some(.Tuple(t)) && t.len() == 2 {
+        let (si_dia, si_z_raw): (f64, f64) = if setup.safety.get_view("safe_index") is .Some(.Tuple(t)) && t.len() == 2 {
             (t[0].as_f64() ?? (stock_dia + 80.0), t[1].as_f64() ?? 50.0)
         } else {
             (stock_dia + 80.0, 50.0)
         }
         let clr_r = map_f64_or(setup.safety, "clearance_rad", 2.0)
         let clr_z = map_f64_or(setup.safety, "clearance_z", 2.0)
-        let retract_z = map_f64_or(setup.safety, "retract_z", 30.0)
+        let retract_z_raw = map_f64_or(setup.safety, "retract_z", 30.0)
         let max_rpm = map_f64_or(setup.safety, "max_spindle", 3000.0)
         let jaw_margin = map_f64_or(setup.safety, "jaw_margin", 3.0)
         let jaw_face_z = map_f64_opt(setup.workholding, "jaw_face_z")
+        let sub_jaw_face_z = map_f64_opt(setup.workholding, "sub_jaw_face_z")
+        // Dynamically clamp main-spindle park/retract Z inside the sub-chuck jaw envelope on short parts.
+        let si_z = match sub_jaw_face_z {
+            .Some(sjfz) => {
+                let max_safe_z = sjfz - jaw_margin - 5.0
+                if si_z_raw > max_safe_z && max_safe_z > 5.0 { max_safe_z } else { si_z_raw }
+            }
+            .None => si_z_raw,
+        }
+        let retract_z = match sub_jaw_face_z {
+            .Some(sjfz) => {
+                let max_safe_z = sjfz - jaw_margin - 5.0
+                if retract_z_raw > max_safe_z && max_safe_z > 5.0 { max_safe_z } else { retract_z_raw }
+            }
+            .None => retract_z_raw,
+        }
         let work_offset = map_str_nonempty(setup.datum, "work_offset", "G54")
 
         let active_sub_work_offset = "G55"
@@ -2630,10 +2690,17 @@ pub fn compile_millturn_with_options(
                                             for pt in sampled {
                                                 if pt.0 < z_prof_min { z_prof_min = pt.0 }
                                             }
-                                            let z_back_clear = match jaw_face_z {
-                                                .Some(jfz) => z_prof_min.max(jfz + jaw_margin + 0.15),
-                                                .None => z_prof_min,
+                                            let back_to_front = prof.segments.len() >= 2
+                                                && prof.segments[0].z_mm < prof.segments[prof.segments.len() - 1].z_mm - 1e-6
+                                            let z_back_clear = if back_to_front {
+                                                z_prof_min
+                                            } else {
+                                                match jaw_face_z {
+                                                    .Some(jfz) => z_prof_min.max(jfz + jaw_margin + 0.15),
+                                                    .None => z_prof_min,
+                                                }
                                             }
+                                            let z_entry_clr = if back_to_front { z_prof_min - clr_z } else { clr_z }
                                             let cur_d = stock_dia
                                             let passes: u64 = 0
                                             while cur_d > min_d + 1e-6 && passes < 200 {
@@ -2643,6 +2710,26 @@ pub fn compile_millturn_with_options(
                                                 for idx_iv in 0..intervals.len() {
                                                     let (z_right, z_left) = intervals[idx_iv]
                                                     if z_right <= z_left + 0.05 { continue }
+                                                    if back_to_front {
+                                                        let z_stop = (z_right - 2.0 * leave_z).max(z_left)
+                                                        let is_rear_entry = z_left <= z_prof_min + leave_z + 0.5
+                                                        if is_rear_entry {
+                                                            moves.push(make_turn_move("rapid", .Some(safe_od), .Some(z_entry_clr), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            moves.push(make_turn_move("rapid", .Some(next_d), .Some(z_entry_clr), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            moves.push(make_turn_move("linear", .Some(next_d), .Some(z_stop), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            let ret_d = (next_d + 2.0 * clr_r).min(safe_od)
+                                                            let ret_z = (z_stop - clr_r).max(z_entry_clr)
+                                                            moves.push(make_turn_move("linear", .Some(ret_d), .Some(ret_z), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            moves.push(make_turn_move("rapid", .Some(ret_d), .Some(z_entry_clr), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                        } else {
+                                                            let plunge_f = r3(feed * 0.5)
+                                                            moves.push(make_turn_move("rapid", .Some(safe_od), .Some(z_left), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            moves.push(make_turn_move("linear", .Some(next_d), .Some(z_left), .None, .Some(plunge_f), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            moves.push(make_turn_move("linear", .Some(next_d), .Some(z_stop), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                            let pull_z = (z_stop - clr_r.min((z_stop - z_left) * 0.25)).max(z_left)
+                                                            moves.push(make_turn_move("linear", .Some(safe_od), .Some(pull_z), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                                        }
+                                                    } else {
                                                     let is_front = idx_iv == 0 && z_right >= sampled[0].0 - leave_z - 0.5
                                                     if is_front {
                                                         moves.push(make_turn_move("rapid", .Some(safe_od), .Some(clr_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
@@ -2660,10 +2747,11 @@ pub fn compile_millturn_with_options(
                                                         let pull_z = (z_left + clr_r.min((z_right - z_left) * 0.25)).min(z_right)
                                                         moves.push(make_turn_move("linear", .Some(safe_od), .Some(pull_z), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                                     }
+                                                    }
                                                 }
                                                 cur_d = next_d
                                             }
-                                            moves.push(make_turn_move("rapid", .Some(safe_od), .Some(clr_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                            moves.push(make_turn_move("rapid", .Some(safe_od), .Some(z_entry_clr), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                         }
                                     }
                                 }
@@ -2714,12 +2802,13 @@ pub fn compile_millturn_with_options(
                                             m_off.comp_mode = .Some("controller")
                                             m_off.extra_str.insert("tnrc", "G40")
                                             moves.push(make_turn_move("linear", .Some(2.0 * last_pt.r + 2.0 * tnrc_clr), .Some(last_pt.z), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, move m_off, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
-                                            moves.push(make_turn_move("rapid", .Some(2.0 * last_pt.r + 2.0 * tnrc_clr), .Some(last_pt.z + tnrc_z_clr), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                            let exit_z = if back_to_front { last_pt.z - tnrc_z_clr } else { last_pt.z + tnrc_z_clr }
+                                            moves.push(make_turn_move("rapid", .Some(2.0 * last_pt.r + 2.0 * tnrc_clr), .Some(exit_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                         }
                                     } else if compensated_od_finish_path(prof, nose_r, hand) is .Some((start, pmvs)) {
                                         let d0 = 2.0 * start.r
                                         let z0 = start.z
-                                        let app_z = if back_to_front { z0 } else { z0 + clr_z }
+                                        let app_z = if back_to_front { z0 - clr_z } else { z0 + clr_z }
                                         moves.push(make_turn_move("rapid", .Some(d0 + 2.0 * clr_r), .Some(app_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                         moves.push(make_turn_move("linear", .Some(d0), .Some(z0), .None, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                         let last_pt = start
@@ -2731,7 +2820,8 @@ pub fn compile_millturn_with_options(
                                             moves.push(make_turn_move(mk, .Some(2.0 * pm.to.r), .Some(pm.to.z), pm.arc_rad, .Some(feed), .Some(fmode.clone()), turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                             last_pt = pm.to
                                         }
-                                        moves.push(make_turn_move("rapid", .Some(2.0 * last_pt.r + 2.0 * clr_r), .Some(last_pt.z + clr_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
+                                        let exit_z = if back_to_front { last_pt.z - clr_z } else { last_pt.z + clr_z }
+                                        moves.push(make_turn_move("rapid", .Some(2.0 * last_pt.r + 2.0 * clr_r), .Some(exit_z), .None, .None, .None, turn_b, ttx, tty, ttz, tool_name, active_spindle, clearnc_core.ir.MoveMeta {}, st_title, step_idx, step_ttl, op_k, src_ln, t_lbl))
                                     }
                                 }
                             }
@@ -3259,6 +3349,639 @@ pub fn compile_millturn_with_options(
                 push_unique_str(mut tools_used, tool_name)
                 let rpm = op_spindle_rpm(prog, op, tool_name)
                 let cool = map_str_or(op.fields, "coolant", "flood")
+
+                // 3a. Declarative simultaneous live-tool helical_channel (OD: B=90deg, ID: axial inside bore)
+                if op.kind == "helical_channel" {
+                    let hc_tf = tool_fields_of(prog, tool_name)
+                    let tool_dia = map_f64_or(hc_tf, "dia", 8.0).max(0.5)
+                    let tool_r = tool_dia * 0.5
+                    let hc_side = map_str_or(op.fields, "side", "od")
+                    let root_dia_raw = map_f64_or(op.fields, "root_dia", (stock_dia - 10.0).max(1.0)).max(0.5)
+                    let outer_dia_raw = map_f64_or(op.fields, "outer_dia", stock_dia.max(root_dia_raw + 2.0)).max(0.5)
+                    let is_id_hc = hc_side == "id" || root_dia_raw > outer_dia_raw
+                    let r_inner = root_dia_raw.min(outer_dia_raw) * 0.5
+                    let r_outer = root_dia_raw.max(outer_dia_raw).max(root_dia_raw.min(outer_dia_raw) + 0.1) * 0.5
+                    let r_mid = (0.5 * (r_inner + r_outer)).max(1.0)
+                    let radial_depth = (r_outer - r_inner).max(0.05)
+                    let z_start = map_f64_or(op.fields, "z_start", 0.0)
+                    let z_end = map_f64_or(op.fields, "z_end", z_start - 20.0)
+                    let z_span = z_end - z_start
+                    let helix_deg = map_f64_or(op.fields, "helix_angle", 0.0)
+                    let cos_h = deg_to_rad(helix_deg).cos().abs().max(0.1)
+                    let tan_helix = deg_to_rad(helix_deg).tan()
+                    let width = map_f64_or(op.fields, "width", tool_dia).max(tool_dia)
+                    let hc_profile = map_str_or(op.fields, "profile", "straight")
+                    let raw_root_w = map_f64_or(op.fields, "root_width", width)
+                    let is_curved_hc = hc_profile == "curved" || raw_root_w < width - 1e-3
+                    let root_width = if is_curved_hc {
+                        if raw_root_w < width - 1e-3 { raw_root_w.max(0.1) } else { (width * 0.65).max(0.1) }
+                    } else {
+                        width
+                    }
+                    let count_raw = map_f64_or(op.fields, "count", 1.0).round().to_i64()
+                    let count_u: u64 = if count_raw < 1 { 1 } else if count_raw > 200 { 200 } else { count_raw.to_u64() }
+                    let start_angle_deg = map_f64_or(op.fields, "start_angle", 0.0)
+                    let default_sd = (2.0f64).min(tool_dia * 0.4).max(0.25)
+                    let step_down = map_f64_or(op.fields, "step_down", default_sd).max(0.1)
+                    let feed = map_f64_or(op.fields, "feed", 800.0).max(1.0)
+
+                    let n_passes_i = (radial_depth / step_down).ceil().to_i64()
+                    let n_passes: u64 = if n_passes_i < 1 { 1 } else { n_passes_i.to_u64() }
+                    let stock_r = stock_dia * 0.5
+                    let r_clear = if is_id_hc {
+                        (r_inner - tool_r - clr_r.min(4.0).max(1.5)).max(1.0)
+                    } else {
+                        r_outer.max(stock_r) + clr_r.max(5.0)
+                    }
+                    let id_b: f64 = if active_spindle == "sub" { 180.0 } else { 0.0 }
+                    let id_tz: f64 = if active_spindle == "sub" { -1.0 } else { 1.0 }
+
+                    // `width` / `root_width` are normal to the helix flank; project to transverse arc (`w / cos(helix)`).
+                    let extra_w = (width - tool_dia).max(0.0) / cos_h
+                    let lat_offsets: Vec<f64> = []
+                    if extra_w <= 0.05 {
+                        lat_offsets.push(0.0)
+                    } else {
+                        let lat_step = (tool_dia * 0.5).max(0.5)
+                        let n_lat_i = (extra_w / lat_step).ceil().to_i64()
+                        let n_lat: u64 = if n_lat_i < 1 { 1 } else { n_lat_i.to_u64() }
+                        for li in 0..=n_lat {
+                            let u = li.to_f64() / n_lat.to_f64()
+                            lat_offsets.push(-0.5 * extra_w + extra_w * u)
+                        }
+                    }
+
+                    let seg_raw = (z_span.abs() / 6.0).ceil().to_i64()
+                    let n_seg: u64 = if seg_raw < 8 { 8 } else if seg_raw > 12 { 12 } else { seg_raw.to_u64() }
+
+                    emit_wp_cancel(mut moves, mut active_wp, cur_global, step_idx, step_ttl, src_ln, st_title)
+                    if active_mode != .Some("mill") {
+                        if active_tool.is_some() {
+                            let c_off = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                            c_off.kind = "coolant"
+                            c_off.coolant = .Some("off")
+                            moves.push(c_off)
+                            let s_stop = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                            s_stop.kind = "spindle"
+                            s_stop.spindle_dir = .Some("stop")
+                            moves.push(s_stop)
+                        }
+                        let mm = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                        mm.kind = "mode_mill"
+                        mm.meta.extra_str.insert("spindle", active_spindle.clone())
+                        mm.meta.extra_str.insert("mt_mode", "mill")
+                        moves.push(mm)
+                        active_mode = .Some("mill")
+                        active_tool = .None
+                    }
+
+                    if active_tool != .Some(tool_name.clone()) {
+                        let tc = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                        tc.kind = "tool_change"
+                        tc.tool_name = .Some(tool_name.clone())
+                        tc.meta = build_mt_tc_meta(prog, MtTcCtx { tool_name: tool_name.clone(), mt_mode: "mill", spindle: active_spindle.clone(), cur_sub_wo: active_sub_work_offset.clone() }, uses_phase2_ref, tool_tnrc_code, tool_tnrc_tip, tool_comp_used, tool_depth_ref_used)
+                        moves.push(tc)
+                        active_tool = .Some(tool_name.clone())
+                    }
+
+                    let sp_mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    sp_mv.kind = "spindle"
+                    sp_mv.spindle_rpm = .Some(rpm)
+                    sp_mv.spindle_dir = .Some("cw")
+                    sp_mv.tool_name = .Some(tool_name.clone())
+                    sp_mv.meta.extra_str.insert("mt_mode", "mill")
+                    sp_mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(sp_mv)
+
+                    let cl_mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    cl_mv.kind = "coolant"
+                    cl_mv.coolant = .Some(cool)
+                    cl_mv.tool_name = .Some(tool_name.clone())
+                    cl_mv.meta.extra_str.insert("mt_mode", "mill")
+                    cl_mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(cl_mv)
+
+                    let rtcp_on = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    rtcp_on.kind = "rtcp_on"
+                    rtcp_on.tool_name = .Some(tool_name.clone())
+                    rtcp_on.meta.extra_bool.insert("rtcp", true)
+                    rtcp_on.meta.extra_str.insert("feed_mode", "mm_min")
+                    rtcp_on.meta.extra_str.insert("mt_mode", "mill")
+                    rtcp_on.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(rtcp_on)
+
+                    let last_c_deg = start_angle_deg
+                    let last_z = z_start
+                    let has_last_pt = false
+                    if is_id_hc {
+                        let entry_z = if active_spindle == "sub" {
+                            z_start.min(z_end) - clr_z.max(5.0)
+                        } else {
+                            z_start.max(z_end) + clr_z.max(5.0)
+                        }
+                        let e0_rad = deg_to_rad(start_angle_deg)
+                        let e0x = r4(e0_rad.cos())
+                        let e0y = r4(e0_rad.sin())
+                        let e0_wrap = r4(start_angle_deg - 360.0 * (start_angle_deg / 360.0).floor())
+                        let ent = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                        ent.kind = "rapid"
+                        ent.x = .Some(r4(r_clear * e0x))
+                        ent.y = .Some(r4(r_clear * e0y))
+                        ent.z = .Some(r4(entry_z))
+                        ent.a = .Some(0.0)
+                        ent.b = .Some(id_b)
+                        ent.c = .Some(e0_wrap)
+                        ent.tx = .Some(0.0)
+                        ent.ty = .Some(0.0)
+                        ent.tz = .Some(id_tz)
+                        ent.tool_name = .Some(tool_name.clone())
+                        ent.meta.extra_bool.insert("rtcp", true)
+                        ent.meta.extra_bool.insert("clearance_index", true)
+                        ent.meta.extra_str.insert("mt_mode", "mill")
+                        ent.meta.extra_str.insert("spindle", active_spindle.clone())
+                        moves.push(ent)
+                        last_z = entry_z
+                    }
+                    for k in 0..count_u {
+                        let c0_deg = start_angle_deg + k.to_f64() * (360.0 / count_u.to_f64())
+                        for p in 1..=n_passes {
+                            let pass_frac = p.to_f64() / n_passes.to_f64()
+                            let r_pass_surf = if is_id_hc {
+                                r_inner + radial_depth * pass_frac
+                            } else {
+                                r_outer - radial_depth * pass_frac
+                            }
+                            let r_pass = if is_id_hc {
+                                (r_pass_surf - tool_r).max(1.0)
+                            } else {
+                                r_pass_surf
+                            }
+                            let r_eff = r_pass_surf.max(1.0)
+                            // For curved tooth cross-sections, taper lateral pass width smoothly from
+                            // `width` at entry mouth down to `max(root_width, tool_dia)` at root.
+                            let pass_lats: Vec<f64> = if is_curved_hc {
+                                let ell = (1.0 - pass_frac * pass_frac).max(0.0).sqrt()
+                                let target_w = (root_width + (width - root_width) * ell).max(tool_dia)
+                                let ew = (target_w - tool_dia).max(0.0) / cos_h
+                                let po: Vec<f64> = []
+                                if ew <= 0.05 {
+                                    po.push(0.0)
+                                } else {
+                                    let ls = (tool_dia * 0.5).max(0.5)
+                                    let nli = (ew / ls).ceil().to_i64()
+                                    let nl: u64 = if nli < 1 { 1 } else { nli.to_u64() }
+                                    for li in 0..=nl {
+                                        po.push(-0.5 * ew + ew * (li.to_f64() / nl.to_f64()))
+                                    }
+                                }
+                                po
+                            } else {
+                                lat_offsets.clone()
+                            }
+                            for lat_off in pass_lats {
+                                let c_lat_deg = rad_to_deg(lat_off / r_eff)
+                                let c_start_deg = c0_deg + c_lat_deg
+                                let c_start_rad = deg_to_rad(c_start_deg)
+                                let ax0x = r4(c_start_rad.cos())
+                                let ax0y = r4(c_start_rad.sin())
+                                let b0: f64 = if is_id_hc { id_b } else { 90.0 }
+                                let tx0: f64 = if is_id_hc { 0.0 } else { ax0x }
+                                let ty0: f64 = if is_id_hc { 0.0 } else { ax0y }
+                                let tz0: f64 = if is_id_hc { id_tz } else { 0.0 }
+
+                                // Safe rapid at r_clear with angular chord steps if transitioning between flutes.
+                                if has_last_pt {
+                                    let dc_raw = c_start_deg - last_c_deg
+                                    let dc_wrap = dc_raw - 360.0 * ((dc_raw + 180.0) / 360.0).floor()
+                                    if dc_wrap.abs() > 15.0 {
+                                        let arc_steps_i = (dc_wrap.abs() / 15.0).ceil().to_i64()
+                                        let arc_steps: u64 = if arc_steps_i < 2 { 2 } else { arc_steps_i.to_u64() }
+                                        for si in 1..arc_steps {
+                                            let t = si.to_f64() / arc_steps.to_f64()
+                                            let ci = last_c_deg + dc_wrap * t
+                                            let zi = last_z + (z_start - last_z) * t
+                                            let cir = deg_to_rad(ci)
+                                            let cix = r4(cir.cos())
+                                            let ciy = r4(cir.sin())
+                                            let ci_wrap = r4(ci - 360.0 * (ci / 360.0).floor())
+                                            let mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                            mv.kind = "rapid"
+                                            mv.x = .Some(r4(r_clear * cix))
+                                            mv.y = .Some(r4(r_clear * ciy))
+                                            mv.z = .Some(r4(zi))
+                                            mv.a = .Some(0.0)
+                                            mv.b = .Some(b0)
+                                            mv.c = .Some(ci_wrap)
+                                            mv.tx = .Some(if is_id_hc { 0.0 } else { cix })
+                                            mv.ty = .Some(if is_id_hc { 0.0 } else { ciy })
+                                            mv.tz = .Some(if is_id_hc { id_tz } else { 0.0 })
+                                            mv.tool_name = .Some(tool_name.clone())
+                                            mv.meta.extra_bool.insert("rtcp", true)
+                                            mv.meta.extra_bool.insert("clearance_index", true)
+                                            mv.meta.extra_str.insert("mt_mode", "mill")
+                                            mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                                            moves.push(mv)
+                                        }
+                                    }
+                                }
+
+                                let c_start_wrap = r4(c_start_deg - 360.0 * (c_start_deg / 360.0).floor())
+                                // On the first pass of an OD helical_channel, angularly step around the
+                                // safe clearance cylinder at safe Z before sliding axially to `z_start`
+                                // (never rapid diagonally across a long bar from C=0 safe_index!).
+                                if !has_last_pt && !is_id_hc {
+                                    let r_entry = r_clear.max(stock_r + clr_r.max(8.0))
+                                    let z_entry = if active_spindle == "sub" {
+                                        z_start.min(z_end) - clr_z.max(10.0)
+                                    } else {
+                                        z_start.max(z_end) + clr_z.max(10.0)
+                                    }
+                                    let dc_entry = c_start_wrap - 360.0 * ((c_start_wrap + 180.0) / 360.0).floor()
+                                    let e_steps_i = (dc_entry.abs() / 15.0).ceil().to_i64()
+                                    let e_steps: u64 = if e_steps_i < 1 { 1 } else { e_steps_i.to_u64() }
+                                    for si in 1..=e_steps {
+                                        let te = si.to_f64() / e_steps.to_f64()
+                                        let ci = dc_entry * te
+                                        let cir = deg_to_rad(ci)
+                                        let cix = r4(cir.cos())
+                                        let ciy = r4(cir.sin())
+                                        let ci_wrap = r4(ci - 360.0 * (ci / 360.0).floor())
+                                        let em = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                        em.kind = "rapid"
+                                        em.x = .Some(r4(r_entry * cix))
+                                        em.y = .Some(r4(r_entry * ciy))
+                                        em.z = .Some(r4(z_entry))
+                                        em.a = .Some(0.0)
+                                        em.b = .Some(b0)
+                                        em.c = .Some(ci_wrap)
+                                        em.tx = .Some(cix)
+                                        em.ty = .Some(ciy)
+                                        em.tz = .Some(0.0)
+                                        em.tool_name = .Some(tool_name.clone())
+                                        em.meta.extra_bool.insert("rtcp", true)
+                                        em.meta.extra_bool.insert("clearance_index", true)
+                                        em.meta.extra_str.insert("mt_mode", "mill")
+                                        em.meta.extra_str.insert("spindle", active_spindle.clone())
+                                        moves.push(em)
+                                    }
+                                    let ax_mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                    ax_mv.kind = "rapid"
+                                    ax_mv.x = .Some(r4(r_entry * ax0x))
+                                    ax_mv.y = .Some(r4(r_entry * ax0y))
+                                    ax_mv.z = .Some(r4(z_start))
+                                    ax_mv.a = .Some(0.0)
+                                    ax_mv.b = .Some(b0)
+                                    ax_mv.c = .Some(c_start_wrap)
+                                    ax_mv.tx = .Some(ax0x)
+                                    ax_mv.ty = .Some(ax0y)
+                                    ax_mv.tz = .Some(0.0)
+                                    ax_mv.tool_name = .Some(tool_name.clone())
+                                    ax_mv.meta.extra_bool.insert("rtcp", true)
+                                    ax_mv.meta.extra_bool.insert("clearance_index", true)
+                                    ax_mv.meta.extra_str.insert("mt_mode", "mill")
+                                    ax_mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                                    moves.push(ax_mv)
+                                }
+                                let app = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                app.kind = "rapid"
+                                app.x = .Some(r4(r_clear * ax0x))
+                                app.y = .Some(r4(r_clear * ax0y))
+                                app.z = .Some(r4(z_start))
+                                app.a = .Some(0.0)
+                                app.b = .Some(b0)
+                                app.c = .Some(c_start_wrap)
+                                app.tx = .Some(tx0)
+                                app.ty = .Some(ty0)
+                                app.tz = .Some(tz0)
+                                app.tool_name = .Some(tool_name.clone())
+                                app.meta.extra_bool.insert("rtcp", true)
+                                app.meta.extra_bool.insert("clearance_index", true)
+                                app.meta.extra_str.insert("mt_mode", "mill")
+                                app.meta.extra_str.insert("spindle", active_spindle.clone())
+                                moves.push(app)
+
+                                // Radial feed-in from r_clear to r_pass
+                                let fin = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                fin.kind = "linear"
+                                fin.x = .Some(r4(r_pass * ax0x))
+                                fin.y = .Some(r4(r_pass * ax0y))
+                                fin.z = .Some(r4(z_start))
+                                fin.a = .Some(0.0)
+                                fin.b = .Some(b0)
+                                fin.c = .Some(c_start_wrap)
+                                fin.tx = .Some(tx0)
+                                fin.ty = .Some(ty0)
+                                fin.tz = .Some(tz0)
+                                fin.feed = .Some(feed)
+                                fin.feed_mode = .Some("mm_min")
+                                fin.tool_name = .Some(tool_name.clone())
+                                fin.meta.extra_bool.insert("rtcp", true)
+                                fin.meta.extra_str.insert("mt_mode", "mill")
+                                fin.meta.extra_str.insert("spindle", active_spindle.clone())
+                                moves.push(fin)
+
+                                // Smooth helical cutting pass from z_start to z_end
+                                let end_c_deg = c_start_deg
+                                for si in 1..=n_seg {
+                                    let t = si.to_f64() / n_seg.to_f64()
+                                    let z = z_start + z_span * t
+                                    let dz = z - z_start
+                                    // Use constant-lead `r_mid` so all radial passes match `exact_live_cad` & `step_export` 1:1.
+                                    let c_deg = c_start_deg + rad_to_deg((dz * tan_helix) / r_mid)
+                                    let c_rad = deg_to_rad(c_deg)
+                                    let ax = r4(c_rad.cos())
+                                    let ay = r4(c_rad.sin())
+                                    let c_wrap = r4(c_deg - 360.0 * (c_deg / 360.0).floor())
+                                    let mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                    mv.kind = "linear"
+                                    mv.x = .Some(r4(r_pass * ax))
+                                    mv.y = .Some(r4(r_pass * ay))
+                                    mv.z = .Some(r4(z))
+                                    mv.a = .Some(0.0)
+                                    mv.b = .Some(b0)
+                                    mv.c = .Some(c_wrap)
+                                    mv.tx = .Some(if is_id_hc { 0.0 } else { ax })
+                                    mv.ty = .Some(if is_id_hc { 0.0 } else { ay })
+                                    mv.tz = .Some(if is_id_hc { id_tz } else { 0.0 })
+                                    mv.feed = .Some(feed)
+                                    mv.feed_mode = .Some("mm_min")
+                                    mv.tool_name = .Some(tool_name.clone())
+                                    mv.meta.extra_bool.insert("rtcp", true)
+                                    mv.meta.extra_str.insert("mt_mode", "mill")
+                                    mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                                    moves.push(mv)
+                                    end_c_deg = c_deg
+                                }
+
+                                // Pure radial retract to r_clear along end tool axis (inside bore for ID)
+                                let end_rad = deg_to_rad(end_c_deg)
+                                let eax = r4(end_rad.cos())
+                                let eay = r4(end_rad.sin())
+                                let ec_wrap = r4(end_c_deg - 360.0 * (end_c_deg / 360.0).floor())
+                                let ret = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                                ret.kind = "rapid"
+                                ret.x = .Some(r4(r_clear * eax))
+                                ret.y = .Some(r4(r_clear * eay))
+                                ret.z = .Some(r4(z_end))
+                                ret.a = .Some(0.0)
+                                ret.b = .Some(b0)
+                                ret.c = .Some(ec_wrap)
+                                ret.tx = .Some(if is_id_hc { 0.0 } else { eax })
+                                ret.ty = .Some(if is_id_hc { 0.0 } else { eay })
+                                ret.tz = .Some(if is_id_hc { id_tz } else { 0.0 })
+                                ret.tool_name = .Some(tool_name.clone())
+                                ret.meta.extra_bool.insert("rtcp", true)
+                                ret.meta.extra_bool.insert("retract", true)
+                                ret.meta.extra_str.insert("mt_mode", "mill")
+                                ret.meta.extra_str.insert("spindle", active_spindle.clone())
+                                moves.push(ret)
+
+                                last_c_deg = end_c_deg
+                                last_z = z_end
+                                has_last_pt = true
+                            }
+                        }
+                    }
+
+                    let end_rad = deg_to_rad(last_c_deg)
+                    let r_exit = if is_id_hc { r_clear } else { r_clear.max(stock_r + clr_r.max(8.0)) }
+                    let r_x = r4(r_exit * end_rad.cos())
+                    let r_y = r4(r_exit * end_rad.sin())
+                    // Always retract axially past the workpiece end face while keeping tool axis
+                    // aligned before `rtcp_off` tilts B back to 0° (prevents OD crash before `part_off`!).
+                    let ez = if active_spindle == "sub" {
+                        z_start.min(z_end) - clr_z.max(10.0)
+                    } else {
+                        z_start.max(z_end) + clr_z.max(10.0)
+                    }
+                    let ex = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    ex.kind = "rapid"
+                    ex.x = .Some(r_x)
+                    ex.y = .Some(r_y)
+                    ex.z = .Some(r4(ez))
+                    ex.a = .Some(0.0)
+                    ex.b = .Some(if is_id_hc { id_b } else { 90.0 })
+                    ex.c = .Some(r4(last_c_deg - 360.0 * (last_c_deg / 360.0).floor()))
+                    ex.tx = .Some(if is_id_hc { 0.0 } else { r4(end_rad.cos()) })
+                    ex.ty = .Some(if is_id_hc { 0.0 } else { r4(end_rad.sin()) })
+                    ex.tz = .Some(if is_id_hc { id_tz } else { 0.0 })
+                    ex.tool_name = .Some(tool_name.clone())
+                    ex.meta.extra_bool.insert("rtcp", true)
+                    ex.meta.extra_bool.insert("retract", true)
+                    ex.meta.extra_str.insert("mt_mode", "mill")
+                    ex.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(ex)
+                    let exit_z = ez
+                    let rtcp_off = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    rtcp_off.kind = "rtcp_off"
+                    rtcp_off.x = .Some(r_x)
+                    rtcp_off.y = .Some(r_y)
+                    rtcp_off.z = .Some(r4(exit_z))
+                    rtcp_off.a = .Some(0.0)
+                    rtcp_off.b = .Some(if is_id_hc { id_b } else { 0.0 })
+                    rtcp_off.c = .Some(0.0)
+                    rtcp_off.tx = .Some(0.0)
+                    rtcp_off.ty = .Some(0.0)
+                    rtcp_off.tz = .Some(if is_id_hc { id_tz } else { 1.0 })
+                    rtcp_off.tool_name = .Some(tool_name.clone())
+                    rtcp_off.meta.extra_bool.insert("rtcp", false)
+                    rtcp_off.meta.extra_str.insert("feed_mode", "mm_min")
+                    rtcp_off.meta.extra_str.insert("mt_mode", "mill")
+                    rtcp_off.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(rtcp_off)
+
+                    cur_global = clearnc_core.ir.Point3.new(r_x, r_y, r4(exit_z))
+                    continue
+                }
+
+                // 3b. 4-Axis Cylindrical Wrap Pocket (`wrap_dia` -> simultaneous C/Z/X RTCP, B=90deg)
+                if (op_k == "pocket" || op_k == "slot" || op_k == "profile_inside") && map_f64_opt(op.fields, "wrap_dia") is .Some(wrap_dia) {
+                    let wp = match op.work_plane {
+                        .Some(wsp) => wsp.clone(),
+                        .None => clearnc_core.ir.WorkPlaneSpec {
+                            name: "Wrap_B90",
+                            tilt_a_deg: 0.0,
+                            tilt_b_deg: 90.0,
+                            rotate_c_deg: 0.0,
+                            origin_mm: clearnc_core.ir.Point3.new(wrap_dia * 0.5, 0.0, 0.0),
+                            span: op.span,
+                        },
+                    }
+                    let r_ref = (wrap_dia * 0.5).max(1.0)
+                    let orig_r_raw = wp.origin_mm.x.hypot(wp.origin_mm.y)
+                    let orig_r = if orig_r_raw > 1e-3 { orig_r_raw } else { r_ref }
+                    let z_bot_local = map_f64_or(op.fields, "z_bottom", -(map_f64_or(op.fields, "depth", 5.0).abs())) + op.transform.dz
+                    let r_floor = match map_f64_opt(op.fields, "floor_dia") {
+                        .Some(fd) => (fd * 0.5).max(0.5),
+                        .None => (orig_r + z_bot_local).max(0.5),
+                    }
+                    let c_base_rad = deg_to_rad(wp.rotate_c_deg)
+
+                    emit_wp_cancel(mut moves, mut active_wp, cur_global, step_idx, step_ttl, src_ln, st_title)
+                    if active_mode != .Some("mill") {
+                        if active_tool.is_some() {
+                            let c_off = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                            c_off.kind = "coolant"
+                            c_off.coolant = .Some("off")
+                            moves.push(c_off)
+                            let s_stop = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                            s_stop.kind = "spindle"
+                            s_stop.spindle_dir = .Some("stop")
+                            moves.push(s_stop)
+                        }
+                        let mm = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                        mm.kind = "mode_mill"
+                        mm.meta.extra_str.insert("spindle", active_spindle.clone())
+                        mm.meta.extra_str.insert("mt_mode", "mill")
+                        moves.push(mm)
+                        active_mode = .Some("mill")
+                        active_tool = .None
+                    }
+                    if active_tool != .Some(tool_name.clone()) {
+                        let tc = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                        tc.kind = "tool_change"
+                        tc.tool_name = .Some(tool_name.clone())
+                        tc.meta = build_mt_tc_meta(prog, MtTcCtx { tool_name: tool_name.clone(), mt_mode: "mill", spindle: active_spindle.clone(), cur_sub_wo: active_sub_work_offset.clone() }, uses_phase2_ref, tool_tnrc_code, tool_tnrc_tip, tool_comp_used, tool_depth_ref_used)
+                        moves.push(tc)
+                        active_tool = .Some(tool_name.clone())
+                    }
+
+                    let sp_mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    sp_mv.kind = "spindle"
+                    sp_mv.spindle_rpm = .Some(rpm)
+                    sp_mv.spindle_dir = .Some("cw")
+                    sp_mv.tool_name = .Some(tool_name.clone())
+                    sp_mv.meta.extra_str.insert("mt_mode", "mill")
+                    sp_mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(sp_mv)
+
+                    let cl_mv = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    cl_mv.kind = "coolant"
+                    cl_mv.coolant = .Some(cool)
+                    cl_mv.tool_name = .Some(tool_name.clone())
+                    cl_mv.meta.extra_str.insert("mt_mode", "mill")
+                    cl_mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(cl_mv)
+
+                    let rtcp_on = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    rtcp_on.kind = "rtcp_on"
+                    rtcp_on.tool_name = .Some(tool_name.clone())
+                    rtcp_on.meta.extra_bool.insert("rtcp", true)
+                    rtcp_on.meta.extra_str.insert("feed_mode", "mm_min")
+                    rtcp_on.meta.extra_str.insert("mt_mode", "mill")
+                    rtcp_on.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(rtcp_on)
+
+                    let local_moves = lower_single_mill_op_local(prog, setup, step, op, stock_dia)
+                    let lx: f64 = 0.0
+                    let ly: f64 = 0.0
+                    let lz: f64 = retract_z
+                    let has_prev = false
+                    for lm_raw in local_moves {
+                        if lm_raw.kind == "tool_change"
+                            || lm_raw.kind == "spindle"
+                            || lm_raw.kind == "coolant"
+                            || lm_raw.op_kind == "setup_end"
+                        {
+                            continue
+                        }
+                        let nlx = lm_raw.x ?? lx
+                        let nly = lm_raw.y ?? ly
+                        let nlz = lm_raw.z ?? lz
+                        let is_arc = lm_raw.kind == "arc_cw" || lm_raw.kind == "arc_ccw"
+                        let arc_pts: Vec<(f64, f64, f64)> = []
+                        if is_arc {
+                            let cx_l = lx + (lm_raw.i ?? 0.0)
+                            let cy_l = ly + (lm_raw.j ?? 0.0)
+                            let rad_l = (lx - cx_l).hypot(ly - cy_l).max(1e-4)
+                            let a0 = (ly - cy_l).atan2(lx - cx_l)
+                            let a1 = (nly - cy_l).atan2(nlx - cx_l)
+                            let da = a1 - a0
+                            if lm_raw.kind == "arc_ccw" {
+                                if da <= 1e-6 { da += std.f64.TAU }
+                            } else {
+                                if da >= -1e-6 { da -= std.f64.TAU }
+                            }
+                            let nseg_i = (da.abs() / deg_to_rad(8.0)).ceil().to_i64()
+                            let nseg: u64 = if nseg_i < 2 { 2 } else if nseg_i > 48 { 48 } else { nseg_i.to_u64() }
+                            for si in 1..=nseg {
+                                let t = si.to_f64() / nseg.to_f64()
+                                let aa = a0 + da * t
+                                arc_pts.push((cx_l + rad_l * aa.cos(), cy_l + rad_l * aa.sin(), lz + (nlz - lz) * t))
+                            }
+                        } else if has_prev {
+                            let d_theta = (nly - ly).abs() / r_ref
+                            let nseg_i = (d_theta / deg_to_rad(6.0)).ceil().to_i64()
+                            let nseg: u64 = if nseg_i < 1 { 1 } else if nseg_i > 32 { 32 } else { nseg_i.to_u64() }
+                            for si in 1..=nseg {
+                                let t = si.to_f64() / nseg.to_f64()
+                                arc_pts.push((lx + (nlx - lx) * t, ly + (nly - ly) * t, lz + (nlz - lz) * t))
+                            }
+                        } else {
+                            arc_pts.push((nlx, nly, nlz))
+                        }
+
+                        for pt in arc_pts {
+                            let r_here = (orig_r + pt.2).max(r_floor)
+                            let th = c_base_rad + pt.1 / r_ref
+                            let ax = r4(th.cos())
+                            let ay = r4(th.sin())
+                            let c_deg_w = rad_to_deg(th)
+                            let c_wrap = r4(c_deg_w - 360.0 * (c_deg_w / 360.0).floor())
+                            let mv = lm_raw.clone()
+                            if is_arc { mv.kind = "linear" }
+                            mv.i = .None
+                            mv.j = .None
+                            mv.r = .None
+                            mv.x = .Some(r4(r_here * ax))
+                            mv.y = .Some(r4(r_here * ay))
+                            mv.z = .Some(r4(wp.origin_mm.z - pt.0))
+                            mv.a = .Some(0.0)
+                            mv.b = .Some(90.0)
+                            mv.c = .Some(c_wrap)
+                            mv.tx = .Some(ax)
+                            mv.ty = .Some(ay)
+                            mv.tz = .Some(0.0)
+                            mv.work_plane = .Some(wp.name.clone())
+                            mv.tool_name = .Some(tool_name.clone())
+                            mv.step_index = step_idx
+                            mv.step_title = step_ttl.clone()
+                            mv.setup_title = st_title.clone()
+                            mv.meta.extra_bool.insert("rtcp", true)
+                            mv.meta.extra_num.insert("wrap_dia_mm", r4(wrap_dia))
+                            mv.meta.extra_str.insert("mt_mode", "mill")
+                            mv.meta.extra_str.insert("spindle", active_spindle.clone())
+                            if mv.kind == "rapid" && r_here >= stock_dia * 0.5 + 1.0 {
+                                mv.meta.extra_bool.insert("clearance_index", true)
+                            }
+                            moves.push(mv)
+                            cur_global = clearnc_core.ir.Point3.new(r4(r_here * ax), r4(r_here * ay), r4(wp.origin_mm.z - pt.0))
+                        }
+                        lx = nlx
+                        ly = nly
+                        lz = nlz
+                        has_prev = true
+                    }
+
+                    let rtcp_off = make_base_move(st_title, step_idx, step_ttl, op_k, src_ln, t_lbl)
+                    rtcp_off.kind = "rtcp_off"
+                    rtcp_off.x = .Some(cur_global.x)
+                    rtcp_off.y = .Some(cur_global.y)
+                    rtcp_off.z = .Some(cur_global.z)
+                    rtcp_off.a = .Some(0.0)
+                    rtcp_off.b = .Some(90.0)
+                    rtcp_off.c = .Some(r4(wp.rotate_c_deg))
+                    rtcp_off.tx = .Some(r4(c_base_rad.cos()))
+                    rtcp_off.ty = .Some(r4(c_base_rad.sin()))
+                    rtcp_off.tz = .Some(0.0)
+                    rtcp_off.tool_name = .Some(tool_name.clone())
+                    rtcp_off.meta.extra_bool.insert("rtcp", false)
+                    rtcp_off.meta.extra_str.insert("feed_mode", "mm_min")
+                    rtcp_off.meta.extra_str.insert("mt_mode", "mill")
+                    rtcp_off.meta.extra_str.insert("spindle", active_spindle.clone())
+                    moves.push(rtcp_off)
+                    continue
+                }
 
                 let op_wp = match op.work_plane {
                     .Some(wp) => wp.clone(),

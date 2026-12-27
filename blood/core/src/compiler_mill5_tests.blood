@@ -695,3 +695,63 @@ test "compile_mill5 aerospace_rib_head_table compiles B-tilt planes and short-li
     assert saw_short_link
     clearnc_core.ir.UnverifiedPlan.discard(move unverified)
 }
+
+test "compile_mill5 helical_channel 15-flute gear simulates and verifies with zero collisions" {
+    let src = """
+    clearnc v1
+    program "HelicalGear5X" { flavor: mill_5axis, units: metric, material: "4140", author: engineer }
+    machine { kinematics: trunnion_ac, a_limits: -110deg..110deg, c_limits: -360deg..360deg, clearance_sphere_rad: 160mm }
+    stock { form: cylinder, dia: 199mm, height: 90mm }
+    tools {
+      tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 22mm, reach: 38mm, center_cutting: true }
+    }
+    setup "S1" {
+      workholding { type: five_axis_vise, vise_top_z: -80mm }
+      datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+      safety { retract_z: 30mm, clearance_z: 2mm, clearance_sphere_rad: 160mm, clearance_rad: 6mm }
+      step "HelicalTeeth" {
+        helical_channel {
+          tool: bm6, root_dia: 171.5mm, outer_dia: 199mm, z_start: -25mm, z_end: -68mm,
+          helix_angle: 22.5deg, count: 15, start_angle: 0deg, step_down: 5mm,
+          speed: 9000 rpm, feed: 1100 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let prog = expand_src(src)
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+
+    let unverified = compile_mill5_unverified(prog)
+    let plan = unverified.plan_view()
+    let sim = clearnc_core.simulate_mill5.simulate_mill5_setup(prog, prog.setups[0], plan.setups[0], "standard")
+    assert sim.collisions.is_empty()
+
+    let nc_opt: Option<Map<str, str>> = provide { clearnc_core.machines.BuiltinMachines } {
+        try {
+            let (m, _) = clearnc_core.post_mill5.post_mill5(plan, "fanuc_5axis", .None, 1001)?
+            .Some(m)
+        } catch {
+            clearnc_core.post_mill5.Mill5PostError { .. } => .None
+        }
+    }
+    let .Some(nc_map) = nc_opt else {
+        clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+        assert false
+        return
+    }
+    let gc_rep = clearnc_core.gcode_verify_mill5.verify_mill5_gcode(
+        plan,
+        nc_map,
+        clearnc_core.gcode_verify_mill5.VerifyMill5Config.for_controller("fanuc_5axis"),
+    )
+    assert gc_rep.ok()
+    let .Some(nc) = nc_map.get_view("setup_1") else {
+        clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+        assert false
+        return
+    }
+    assert nc.contains("G43.4")
+    assert nc.contains("G49")
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+}

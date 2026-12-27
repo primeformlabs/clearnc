@@ -306,9 +306,33 @@ pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
         return .Some((segs[0].a, moves))
     }
 
+    // Merge consecutive collinear line segments before offsetting so short collinear
+    // splits (e.g. from STEP import) cannot fold backwards during concave corner trimming.
+    let merged_segs: Vec<Seg> = []
+    for s in segs {
+        if s.b.sub(s.a).len() <= 1e-7 {
+            continue
+        }
+        if s.arc.is_none() && merged_segs.len() > 0 {
+            let li = merged_segs.len() - 1
+            if merged_segs[li].arc.is_none() {
+                let t_prev = merged_segs[li].b.sub(merged_segs[li].a).unit()
+                let t_cur = s.b.sub(s.a).unit()
+                if t_prev.dot(t_cur) > 1.0 - 1e-6 && s.a.sub(merged_segs[li].b).len() < 1e-4 {
+                    merged_segs[li].b = s.b
+                    continue
+                }
+            }
+        }
+        merged_segs.push(s.clone())
+    }
+    if merged_segs.is_empty() {
+        return .None
+    }
+
     let off_segs: Vec<Seg> = []
     let off_orig: Vec<P> = []
-    for s in segs {
+    for s in merged_segs {
         match s.arc {
             .None => {
                 let n = s.b.sub(s.a).unit().right().mul(nose_r)
@@ -336,7 +360,7 @@ pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
     let path: Vec<Seg> = []
     for i in 0..off_segs.len() {
         let cur = off_segs[i].clone()
-        if path.len() > 0 {
+        while path.len() > 0 {
             let last_idx = path.len() - 1
             let prev = path[last_idx].clone()
             let v = off_orig[i]
@@ -344,10 +368,12 @@ pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
             let gap = prev.b.sub(cur.a).len()
             if gap < 1e-7 {
                 cur.a = prev.b
+                break
             } else if gap < 5e-3 && turn.abs() < 5e-3 {
                 let mid = prev.b.add(cur.a).mul(0.5)
                 path[last_idx].b = mid
                 cur.a = mid
+                break
             } else if turn > 0.0 {
                 // Convex corner: nose rolls around vertex `v`.
                 path.push(Seg {
@@ -355,8 +381,11 @@ pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
                     b: cur.a,
                     arc: .Some(SegArc { center: v, radius: nose_r, cw: false }),
                 })
+                break
             } else {
                 // Concave corner: offsets cross; both end at intersection.
+                // If trimming reverses a short prior line segment (< nose_r), pop it and
+                // re-intersect against the preceding segment so toolpath never backs up past a shoulder!
                 let mid = prev.b.add(cur.a).mul(0.5)
                 let x = match intersect(prev, cur, mid) {
                     .Some(pt) => pt,
@@ -368,8 +397,16 @@ pub fn nose_compensated(segs: [Seg], nose_r: f64) -> Option<(P, Vec<Move2>)> {
                         }
                     }
                 }
+                if prev.arc.is_none() && path.len() > 1 {
+                    let fwd = x.sub(prev.a).dot(prev.tangent_at(prev.a))
+                    if fwd <= 1e-6 {
+                        let _ = path.pop() ?? cur.clone()
+                        continue
+                    }
+                }
                 path[last_idx].b = x
                 cur.a = x
+                break
             }
         }
         path.push(cur)

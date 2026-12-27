@@ -995,7 +995,61 @@ priv fn profile_okuma_mu5000v() -> MachineProfile {
     }
 }
 
-/// Returns all 18 built-in `mill5` machine profiles.
+priv fn profile_dmg_mori_dmu200_gantry() -> MachineProfile {
+    MachineProfile {
+        id: "dmg_mori_dmu200_gantry",
+        name: "DMG MORI DMU 200 Gantry (SINUMERIK 840D)",
+        manufacturer: "DMG MORI",
+        model: "DMU 200 Gantry",
+        controller_display: "Siemens SINUMERIK 840D sl / ONE",
+        flavor: "mill_5axis",
+        default: false,
+        dialect: ControllerDialect.Siemens840d,
+        file_extension: ControllerDialect.Siemens840d.file_extension(),
+        certification: CertificationTier.SpecVerified,
+        certification_label: CertificationTier.SpecVerified.label(),
+        summary: "Large-envelope 5-axis gantry machining center (2000×1500×1000 mm) for oversized aerospace, mold, and die parts with SINUMERIK 840D sl, CYCLE800, and TRAORI.",
+        kinematics: MachineKinematics {
+            archetype: "trunnion_ac",
+            x_travel_mm: 2000.0,
+            y_travel_mm: 1500.0,
+            z_travel_mm: 1000.0,
+            a_limits_deg: .Some(AxisLimits { min_deg: -120.0, max_deg: 120.0 }),
+            b_limits_deg: .None,
+            c_limits_deg: .Some(AxisLimits { min_deg: -360.0, max_deg: 360.0 }),
+            max_spindle_rpm: 15000,
+            taper: "HSK-A63",
+            has_sub_spindle: false,
+            clearance_sphere_rad_mm: .Some(500.0),
+            tool_capacity: .Some(60),
+            chuck_size_mm: .None,
+            rapid_xyz_m_min: .Some(RapidRates { x: 40.0, y: 40.0, z: 36.0 }),
+        },
+        options: MachineOptions {
+            emit_g52_reset: false,
+            prestage_next_tool: true,
+            smoothing_on: .None,
+            smoothing_off: .None,
+            tsc_on_mcode: .Some("M07"),
+            tsc_off_mcode: .Some("M09"),
+            rigid_tap_style: RigidTapStyle.FanucM29,
+            rotary_unclamp_mcode: .None,
+            rotary_clamp_mcode: .None,
+            c_axis_unclamp_mcode: .None,
+            c_axis_clamp_mcode: .None,
+            work_plane_code: .Some("CYCLE800"),
+            rtcp_code: .Some("TRAORI"),
+            header_controller_label: .Some("DMG MORI DMU 200 GANTRY SINUMERIK 840D"),
+            emit_siemens_native_cycles: true,
+            remap_rotary_to_limits: false,
+            safe_home_style: SafeHomeStyle.SiemensSupaZ0,
+            use_concurrent_atc: false,
+        },
+        hooks: CustomMachineHooks {},
+    }
+}
+
+/// Returns all 19 built-in `mill5` machine profiles.
 pub fn mill5_machines() -> Vec<MachineProfile> {
     [
         profile_fanuc_5axis(),
@@ -1016,5 +1070,6 @@ pub fn mill5_machines() -> Vec<MachineProfile> {
         profile_dn_solutions_dvf5000(),
         profile_makino_d200z(),
         profile_okuma_mu5000v(),
+        profile_dmg_mori_dmu200_gantry(),
     ]
 }

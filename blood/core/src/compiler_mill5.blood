@@ -316,6 +316,7 @@ priv fn is_standard_3plus2_op(op: clearnc_core.ir.ExpandedOp) -> bool {
         "check_tool"
         | "locate_datum"
         | "sampled_5axis"
+        | "helical_channel"
         | "clamp_swap"
         | "reclamp"
         | "datum_pickup"
@@ -900,7 +901,7 @@ priv fn lower_single_op_local(
         tools: prog.tools.clone(),
         tools_declared: prog.tools_declared.clone(),
         tool_declared_slots: prog.tool_declared_slots.clone(),
-        profiles: Map.new(),
+        profiles: prog.profiles.clone(),
         contours: prog.contours.clone(),
         points: prog.points.clone(),
         setups: [
@@ -1828,6 +1829,429 @@ pub fn compile_mill5_with_pickup_mode(
                 })
 
                 st.cur_global = ret_pt
+                st.cur_rotary = [0.0, 0.0, 0.0]
+                st.cur_axis = [0.0, 0.0, 1.0]
+                continue
+            }
+
+            // ----------------------------------------------------------------
+            // 3b. helical_channel (declarative simultaneous 5-axis RTCP flute)
+            // ----------------------------------------------------------------
+            if op.kind == "helical_channel" {
+                prev_short_link = .None
+                let .Some(tname) = op_tool_name(op) else { continue }
+                let rpm = op_spindle_rpm(prog, op, tname)
+                let cool = op_coolant(op)
+                ensure_tool(
+                    mut st,
+                    mut tools_used,
+                    tname,
+                    rpm,
+                    cool,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.kind,
+                    op.span.line,
+                    setup.title,
+                )
+                emit_wp_cancel(
+                    mut st,
+                    retract_z,
+                    clr_sphere,
+                    step.index,
+                    step.title,
+                    op.span.line,
+                    setup.title,
+                )
+
+                let tool_dia: f64 = match prog.tools.get_view(tname) {
+                    .Some(tdef) => q_or(tdef.fields, "dia", 8.0),
+                    .None => 8.0,
+                }.max(0.5)
+                let (stock_r, stock_top_z): (f64, f64) = match extract_stock_aabb_3d(prog) {
+                    .Some(bb) => {
+                        let rx = bb.min[0].abs().max(bb.max[0].abs())
+                        let ry = bb.min[1].abs().max(bb.max[1].abs())
+                        let form = str_opt(prog.stock, "form") ?? "block"
+                        let sr = if form == "cylinder" || form == "tube" || form == "round_blank" {
+                            rx.max(ry)
+                        } else {
+                            (rx * rx + ry * ry).sqrt()
+                        }
+                        (sr, bb.max[2])
+                    }
+                    .None => (50.0, 0.0),
+                }
+
+                let root_dia = q_or(op.fields, "root_dia", (stock_r * 2.0 - 10.0).max(1.0)).max(0.5)
+                let outer_dia = q_or(op.fields, "outer_dia", (stock_r * 2.0).max(root_dia + 2.0))
+                let root_r = root_dia * 0.5
+                let outer_r = outer_dia.max(root_dia + 0.1) * 0.5
+                let r_mid = (0.5 * (root_r + outer_r)).max(1.0)
+                let radial_depth = (outer_r - root_r).max(0.05)
+                let z_start = q_or(op.fields, "z_start", 0.0)
+                let z_end = q_or(op.fields, "z_end", z_start - 20.0)
+                let z_span = z_end - z_start
+                let helix_deg = q_or(op.fields, "helix_angle", 0.0)
+                let cos_h = deg_to_rad(helix_deg).cos().abs().max(0.1)
+                let tan_helix = deg_to_rad(helix_deg).tan()
+                let width = q_or(op.fields, "width", tool_dia).max(tool_dia)
+                let count_raw = q_or(op.fields, "count", 1.0).round().to_i64()
+                let count_u: u64 = if count_raw < 1 { 1 } else if count_raw > 200 { 200 } else { count_raw.to_u64() }
+                let start_angle_deg = q_or(op.fields, "start_angle", 0.0)
+                let default_sd = (2.0f64).min(tool_dia * 0.4).max(0.25)
+                let step_down = q_or(op.fields, "step_down", default_sd).max(0.1)
+                let feed = q_or(op.fields, "feed", 800.0).max(1.0)
+                let clr_rad = q_or(setup.safety, "clearance_rad", 6.0).max(6.0)
+
+                let n_passes_i = (radial_depth / step_down).ceil().to_i64()
+                let n_passes: u64 = if n_passes_i < 1 { 1 } else { n_passes_i.to_u64() }
+                let r_clear = outer_r.max(stock_r) + clr_rad
+                let z_above = stock_top_z + retract_z.max(10.0)
+
+                // `width` is normal to the helix flank; project to transverse arc width (`w / cos(helix)`).
+                let extra_w = (width - tool_dia).max(0.0) / cos_h
+                let lat_offsets: Vec<f64> = []
+                if extra_w <= 0.05 {
+                    lat_offsets.push(0.0)
+                } else {
+                    let lat_step = (tool_dia * 0.5).max(0.5)
+                    let n_lat_i = (extra_w / lat_step).ceil().to_i64()
+                    let n_lat: u64 = if n_lat_i < 1 { 1 } else { n_lat_i.to_u64() }
+                    for li in 0..=n_lat {
+                        let u = li.to_f64() / n_lat.to_f64()
+                        lat_offsets.push(-0.5 * extra_w + extra_w * u)
+                    }
+                }
+
+                let seg_raw = (z_span.abs() / 6.0).ceil().to_i64()
+                let n_seg: u64 = if seg_raw < 8 { 8 } else if seg_raw > 12 { 12 } else { seg_raw.to_u64() }
+
+                let hc_kin = str_opt(prog.machine, "kinematics") ?? "trunnion_ac"
+                let hc_is_bc = hc_kin == "trunnion_bc" || hc_kin == "head_table_bc"
+                let hc_use_neg_a = match prog.machine.get_view("a_limits") {
+                    .Some(.Range { start, end }) => {
+                        let lo = start.view().as_f64() ?? -120.0
+                        let hi = end.view().as_f64() ?? 120.0
+                        lo <= -89.9 && hi < 89.9
+                    }
+                    _ => false,
+                }
+                let hc_a_deg: f64 = if hc_is_bc {
+                    0.0
+                } else if hc_use_neg_a {
+                    -90.0
+                } else {
+                    90.0
+                }
+                let hc_b_deg: f64 = if hc_is_bc { 90.0 } else { 0.0 }
+                let hc_c_shift: f64 = if hc_is_bc {
+                    0.0
+                } else if hc_use_neg_a {
+                    -90.0
+                } else {
+                    90.0
+                }
+
+                let ball_center_shift: f64 = match prog.tools.get_view(tname) {
+                    .Some(tdef) => {
+                        let lref = str_opt(tdef.fields, "length_ref") ?? "tip"
+                        if lref == "ball_center" {
+                            let tt = str_opt(tdef.fields, "type") ?? ""
+                            if tt == "ball_end_mill" {
+                                q_or(tdef.fields, "dia", 10.0) * 0.5
+                            } else if tt == "bull_nose_end_mill" {
+                                q_or(tdef.fields, "tip_rad", 0.0)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    }
+                    .None => 0.0,
+                }
+
+                let rtcp_meta = clearnc_core.ir.MoveMeta {}
+                rtcp_meta.extra_bool.insert("rtcp", true)
+                rtcp_meta.extra_str.insert("feed_mode", "mm_min")
+                if prog_c_limits is .Some(cl) {
+                    rtcp_meta.extra_num.insert("c_limit_lo", r4(cl[0]))
+                    rtcp_meta.extra_num.insert("c_limit_hi", r4(cl[1]))
+                }
+                if ball_center_shift > 1e-6 {
+                    rtcp_meta.extra_str.insert("length_ref", "ball_center")
+                    rtcp_meta.extra_num.insert("ball_center_shift_mm", ball_center_shift)
+                }
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rtcp_on",
+                    tool_name: .Some(tname.clone()),
+                    meta: rtcp_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                // Safe entry above stock then down to flute 0 start at r_clear.
+                let init_rad = deg_to_rad(start_angle_deg)
+                let iax = r4(init_rad.cos())
+                let iay = r4(init_rad.sin())
+                let init_wrap = r4((start_angle_deg + hc_c_shift) - 360.0 * ((start_angle_deg + hc_c_shift) / 360.0).floor())
+                let top_meta = clearnc_core.ir.MoveMeta {}
+                top_meta.extra_bool.insert("rtcp", true)
+                top_meta.extra_bool.insert("clearance_index", true)
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rapid",
+                    x: .Some(r4((r_clear + ball_center_shift) * iax)),
+                    y: .Some(r4((r_clear + ball_center_shift) * iay)),
+                    z: .Some(r4(z_above)),
+                    a: .Some(hc_a_deg),
+                    b: .Some(hc_b_deg),
+                    c: .Some(init_wrap),
+                    tx: .Some(iax),
+                    ty: .Some(iay),
+                    tz: .Some(0.0),
+                    tool_name: .Some(tname.clone()),
+                    meta: top_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                let last_c_deg = start_angle_deg
+                let last_z = z_above
+                for k in 0..count_u {
+                    let c0_deg = start_angle_deg + k.to_f64() * (360.0 / count_u.to_f64())
+                    for p in 1..=n_passes {
+                        let r_pass = outer_r - radial_depth * (p.to_f64() / n_passes.to_f64())
+                        let r_eff = r_pass.max(1.0)
+                        for lat_off in lat_offsets {
+                            let c_lat_deg = rad_to_deg(lat_off / r_eff)
+                            let c_start_deg = c0_deg + c_lat_deg
+                            let c_start_rad = deg_to_rad(c_start_deg)
+                            let ax0x = r4(c_start_rad.cos())
+                            let ax0y = r4(c_start_rad.sin())
+
+                            // Chord-stepped rapid at r_clear so tool always clears cylinder stock.
+                            let dc_raw = c_start_deg - last_c_deg
+                            let dc_wrap = dc_raw - 360.0 * ((dc_raw + 180.0) / 360.0).floor()
+                            if dc_wrap.abs() > 15.0 {
+                                let arc_steps_i = (dc_wrap.abs() / 15.0).ceil().to_i64()
+                                let arc_steps: u64 = if arc_steps_i < 2 { 2 } else { arc_steps_i.to_u64() }
+                                for si in 1..arc_steps {
+                                    let t = si.to_f64() / arc_steps.to_f64()
+                                    let ci = last_c_deg + dc_wrap * t
+                                    let zi = last_z + (z_start - last_z) * t
+                                    let cir = deg_to_rad(ci)
+                                    let cix = r4(cir.cos())
+                                    let ciy = r4(cir.sin())
+                                    let ci_wrap = r4((ci + hc_c_shift) - 360.0 * ((ci + hc_c_shift) / 360.0).floor())
+                                    let mv_meta = clearnc_core.ir.MoveMeta {}
+                                    mv_meta.extra_bool.insert("rtcp", true)
+                                    mv_meta.extra_bool.insert("clearance_index", true)
+                                    st.moves.push(clearnc_core.ir.Move {
+                                        kind: "rapid",
+                                        x: .Some(r4((r_clear + ball_center_shift) * cix)),
+                                        y: .Some(r4((r_clear + ball_center_shift) * ciy)),
+                                        z: .Some(r4(zi)),
+                                        a: .Some(hc_a_deg),
+                                        b: .Some(hc_b_deg),
+                                        c: .Some(ci_wrap),
+                                        tx: .Some(cix),
+                                        ty: .Some(ciy),
+                                        tz: .Some(0.0),
+                                        tool_name: .Some(tname.clone()),
+                                        meta: mv_meta,
+                                        setup_title: setup.title.clone(),
+                                        step_index: step.index,
+                                        step_title: step.title.clone(),
+                                        op_kind: op.kind.clone(),
+                                        source_line: op.span.line,
+                                    })
+                                }
+                            }
+
+                            let c_start_wrap = r4((c_start_deg + hc_c_shift) - 360.0 * ((c_start_deg + hc_c_shift) / 360.0).floor())
+                            let app_meta = clearnc_core.ir.MoveMeta {}
+                            app_meta.extra_bool.insert("rtcp", true)
+                            app_meta.extra_bool.insert("clearance_index", true)
+                            st.moves.push(clearnc_core.ir.Move {
+                                kind: "rapid",
+                                x: .Some(r4((r_clear + ball_center_shift) * ax0x)),
+                                y: .Some(r4((r_clear + ball_center_shift) * ax0y)),
+                                z: .Some(r4(z_start)),
+                                a: .Some(hc_a_deg),
+                                b: .Some(hc_b_deg),
+                                c: .Some(c_start_wrap),
+                                tx: .Some(ax0x),
+                                ty: .Some(ax0y),
+                                tz: .Some(0.0),
+                                tool_name: .Some(tname.clone()),
+                                meta: app_meta,
+                                setup_title: setup.title.clone(),
+                                step_index: step.index,
+                                step_title: step.title.clone(),
+                                op_kind: op.kind.clone(),
+                                source_line: op.span.line,
+                            })
+
+                            // Radial feed-in from r_clear to r_pass
+                            let fin_meta = clearnc_core.ir.MoveMeta {}
+                            fin_meta.extra_bool.insert("rtcp", true)
+                            st.moves.push(clearnc_core.ir.Move {
+                                kind: "linear",
+                                x: .Some(r4((r_pass + ball_center_shift) * ax0x)),
+                                y: .Some(r4((r_pass + ball_center_shift) * ax0y)),
+                                z: .Some(r4(z_start)),
+                                a: .Some(hc_a_deg),
+                                b: .Some(hc_b_deg),
+                                c: .Some(c_start_wrap),
+                                tx: .Some(ax0x),
+                                ty: .Some(ax0y),
+                                tz: .Some(0.0),
+                                feed: .Some(feed),
+                                feed_mode: .Some("mm_min"),
+                                tool_name: .Some(tname.clone()),
+                                meta: fin_meta,
+                                setup_title: setup.title.clone(),
+                                step_index: step.index,
+                                step_title: step.title.clone(),
+                                op_kind: op.kind.clone(),
+                                source_line: op.span.line,
+                            })
+
+                            // Smooth helical cutting pass from z_start to z_end
+                            let end_c_deg = c_start_deg
+                            for si in 1..=n_seg {
+                                let t = si.to_f64() / n_seg.to_f64()
+                                let z = z_start + z_span * t
+                                let dz = z - z_start
+                                // Use constant-lead `r_mid` so all radial passes match `exact_live_cad` & `step_export` 1:1.
+                                let c_deg = c_start_deg + rad_to_deg((dz * tan_helix) / r_mid)
+                                let c_rad = deg_to_rad(c_deg)
+                                let ax = r4(c_rad.cos())
+                                let ay = r4(c_rad.sin())
+                                let c_wrap = r4((c_deg + hc_c_shift) - 360.0 * ((c_deg + hc_c_shift) / 360.0).floor())
+                                let mv_meta = clearnc_core.ir.MoveMeta {}
+                                mv_meta.extra_bool.insert("rtcp", true)
+                                st.moves.push(clearnc_core.ir.Move {
+                                    kind: "linear",
+                                    x: .Some(r4((r_pass + ball_center_shift) * ax)),
+                                    y: .Some(r4((r_pass + ball_center_shift) * ay)),
+                                    z: .Some(r4(z)),
+                                    a: .Some(hc_a_deg),
+                                    b: .Some(hc_b_deg),
+                                    c: .Some(c_wrap),
+                                    tx: .Some(ax),
+                                    ty: .Some(ay),
+                                    tz: .Some(0.0),
+                                    feed: .Some(feed),
+                                    feed_mode: .Some("mm_min"),
+                                    tool_name: .Some(tname.clone()),
+                                    meta: mv_meta,
+                                    setup_title: setup.title.clone(),
+                                    step_index: step.index,
+                                    step_title: step.title.clone(),
+                                    op_kind: op.kind.clone(),
+                                    source_line: op.span.line,
+                                })
+                                end_c_deg = c_deg
+                            }
+
+                            // Pure radial retract out to r_clear along end tool axis
+                            let end_rad = deg_to_rad(end_c_deg)
+                            let eax = r4(end_rad.cos())
+                            let eay = r4(end_rad.sin())
+                            let ec_wrap = r4((end_c_deg + hc_c_shift) - 360.0 * ((end_c_deg + hc_c_shift) / 360.0).floor())
+                            let ret_meta = clearnc_core.ir.MoveMeta {}
+                            ret_meta.extra_bool.insert("rtcp", true)
+                            ret_meta.extra_bool.insert("retract", true)
+                            st.moves.push(clearnc_core.ir.Move {
+                                kind: "rapid",
+                                x: .Some(r4((r_clear + ball_center_shift) * eax)),
+                                y: .Some(r4((r_clear + ball_center_shift) * eay)),
+                                z: .Some(r4(z_end)),
+                                a: .Some(hc_a_deg),
+                                b: .Some(hc_b_deg),
+                                c: .Some(ec_wrap),
+                                tx: .Some(eax),
+                                ty: .Some(eay),
+                                tz: .Some(0.0),
+                                tool_name: .Some(tname.clone()),
+                                meta: ret_meta,
+                                setup_title: setup.title.clone(),
+                                step_index: step.index,
+                                step_title: step.title.clone(),
+                                op_kind: op.kind.clone(),
+                                source_line: op.span.line,
+                            })
+
+                            last_c_deg = end_c_deg
+                            last_z = z_end
+                        }
+                    }
+                }
+
+                // Exit straight up at r_clear above stock before cancelling RTCP.
+                let exit_rad = deg_to_rad(last_c_deg)
+                let ex_ax = r4(exit_rad.cos())
+                let ex_ay = r4(exit_rad.sin())
+                let ex_x = r4((r_clear + ball_center_shift) * ex_ax)
+                let ex_y = r4((r_clear + ball_center_shift) * ex_ay)
+                let ex_c = r4((last_c_deg + hc_c_shift) - 360.0 * ((last_c_deg + hc_c_shift) / 360.0).floor())
+                let up_meta = clearnc_core.ir.MoveMeta {}
+                up_meta.extra_bool.insert("rtcp", true)
+                up_meta.extra_bool.insert("retract", true)
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rapid",
+                    x: .Some(ex_x),
+                    y: .Some(ex_y),
+                    z: .Some(r4(z_above)),
+                    a: .Some(hc_a_deg),
+                    b: .Some(hc_b_deg),
+                    c: .Some(ex_c),
+                    tx: .Some(ex_ax),
+                    ty: .Some(ex_ay),
+                    tz: .Some(0.0),
+                    tool_name: .Some(tname.clone()),
+                    meta: up_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                let rtcp_off_meta = clearnc_core.ir.MoveMeta {}
+                rtcp_off_meta.extra_bool.insert("rtcp", false)
+                rtcp_off_meta.extra_str.insert("feed_mode", "mm_min")
+                st.moves.push(clearnc_core.ir.Move {
+                    kind: "rtcp_off",
+                    x: .Some(ex_x),
+                    y: .Some(ex_y),
+                    z: .Some(r4(z_above)),
+                    a: .Some(0.0),
+                    b: .Some(0.0),
+                    c: .Some(0.0),
+                    tx: .Some(0.0),
+                    ty: .Some(0.0),
+                    tz: .Some(1.0),
+                    tool_name: .Some(tname),
+                    meta: rtcp_off_meta,
+                    setup_title: setup.title.clone(),
+                    step_index: step.index,
+                    step_title: step.title.clone(),
+                    op_kind: op.kind.clone(),
+                    source_line: op.span.line,
+                })
+
+                st.cur_global = [ex_x, ex_y, r4(z_above)]
                 st.cur_rotary = [0.0, 0.0, 0.0]
                 st.cur_axis = [0.0, 0.0, 1.0]
                 continue

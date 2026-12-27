@@ -575,3 +575,74 @@ contour bad_c {
     assert !r_bad.ok()
     assert r_bad.diagnostics[0].code == "CNC-G01"
 }
+
+test "bolt_circle validates start_angle unit and preserves work_plane inside repeat" {
+    let bad_bc = """
+clearnc v1
+program "BadBC" { flavor: mill_3axis }
+tools { tool d4 { type: twist_drill, dia: 4mm, max_depth: 20mm } }
+setup "S1" (axis: +Z) {
+  step "Bad" {
+    apply bolt_circle(center: (0mm, 0mm), dia: 40mm, count: 4, start_angle: 30mm) {
+      drill { tool: d4, at: [(0mm, 0mm)], z_top: 0mm, depth: 5mm }
+    }
+  }
+}
+"""
+    let (_, r_bad) = parse_and_expand(bad_bc)
+    assert !r_bad.ok()
+    assert r_bad.diagnostics[0].code == "CNC-U01"
+
+    let repeat_wp = """
+clearnc v1
+program "RepeatWP" { flavor: mill_turn }
+tools { tool d16 { type: twist_drill, dia: 16.2mm, max_depth: 30mm } }
+setup "Op1" {
+  work_plane "Rear_Face_BCD_1" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, -184.97mm)) {
+    apply bolt_circle(center: (0mm, 0mm), dia: 187mm, count: 6, start_angle: 30deg) {
+      drill { tool: d16, at: [(0mm, 0mm)], z_top: 0mm, depth: 8mm }
+    }
+  }
+  step "Radial_C8x2" {
+    repeat 8 as i {
+      work_plane (tilt_b: 90deg, rotate_c: i * 45deg + 10.29deg, origin: (0mm, 0mm, -84.01mm)) {
+        drill { tool: d16, at: [(0mm, 0mm)], z_top: 0mm, depth: 7.5mm }
+      }
+      work_plane (tilt_b: 90deg, rotate_c: i * 45deg + 34.68deg, origin: (0mm, 0mm, -84.01mm)) {
+        drill { tool: d16, at: [(0mm, 0mm)], z_top: 0mm, depth: 7.5mm }
+      }
+    }
+  }
+}
+"""
+    let (p_opt, r_ok) = parse_and_expand(repeat_wp)
+    assert r_ok.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    assert prog.setups[0].steps.len() == 2
+    let bc_ops = prog.setups[0].steps[0].ops
+    assert bc_ops.len() == 6
+    for idx in 0..6u64 {
+        let .Some(wp) = bc_ops[idx].work_plane else { assert false; return }
+        assert wp.name == "Rear_Face_BCD_1"
+        assert (wp.tilt_b_deg - 180.0).abs() < 1e-6
+        assert (wp.origin_mm.z - (-184.97)).abs() < 1e-6
+        let ang = (30.0 + idx.to_f64() * 60.0) * std.f64.PI / 180.0
+        let (tx, ty) = bc_ops[idx].transform.apply_xy(0.0, 0.0)
+        assert (tx - 93.5 * ang.cos()).abs() < 1e-6
+        assert (ty - 93.5 * ang.sin()).abs() < 1e-6
+    }
+    let rad_ops = prog.setups[0].steps[1].ops
+    assert rad_ops.len() == 16
+    let seen: Set<str> = Set.new()
+    for i in 0..8u64 {
+        let .Some(wa) = rad_ops[i * 2].work_plane else { assert false; return }
+        let .Some(wb) = rad_ops[i * 2 + 1].work_plane else { assert false; return }
+        assert (wa.tilt_b_deg - 90.0).abs() < 1e-6
+        assert (wb.tilt_b_deg - 90.0).abs() < 1e-6
+        assert (wa.rotate_c_deg - (i.to_f64() * 45.0 + 10.29)).abs() < 1e-6
+        assert (wb.rotate_c_deg - (i.to_f64() * 45.0 + 34.68)).abs() < 1e-6
+        assert seen.insert(wa.name.clone())
+        assert seen.insert(wb.name.clone())
+    }
+    assert seen.len() == 16
+}

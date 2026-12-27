@@ -185,3 +185,26 @@ test "curve fitting converts sampled quarter arc and spline into compact segment
     let ell_opt = sample_ellipse_zr(P { z: 0.0, r: 10.0 }, P { z: -15.0, r: 20.0 }, 10.0, 15.0, true, 0.02)
     assert ell_opt.is_some()
 }
+
+test "nose compensation merges collinear shoulder splits and never reverses Z past a shoulder" {
+    // Matches ak80_64 / ring_housing geometry: short collinear step (< nose_r = 0.4mm) before 90deg shoulder.
+    let p = mk_prof([
+        mk_seg("start", 0.0, 0.0),
+        mk_seg("line", 71.0, 0.0),
+        mk_seg("line", 71.0, -10.8),
+        mk_seg("line", 71.0, -11.12),
+        mk_seg("line", 97.0, -11.12),
+        mk_seg("line", 97.0, -25.0),
+    ])
+    let e = explicit(p)
+    let .Some(res) = nose_compensated(e.view_of(), 0.4) else {
+        assert false
+        return
+    }
+    let prev_z = res.0.z
+    for m in res.1 {
+        // Z must be strictly non-increasing along the entire OD profile (never overshoot past -11.12 and back up!).
+        assert m.to.z <= prev_z + 1e-6
+        prev_z = m.to.z
+    }
+}

@@ -11,7 +11,8 @@ pub fn usage_text() -> str {
 ClearNC Blood CLI (0.2.0)
 Usage:
   clearnc-blood validate <file> [--controller <id>] [--json]
-  clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--json] [--no-optimize]
+  clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--emit-step <path.step>] [--emit-ipw-dir <dir>] [--resolution <res>] [--json] [--no-optimize]
+  clearnc-blood export-step <file> [--controller <id>] [--resolution <res>] [-o <out.step>] [--json]
   clearnc-blood simulate <file> [--controller <id>] [--resolution low|standard|high|ultra] [--json]
   clearnc-blood certify <file> [--controller <id>] [--json]
   clearnc-blood certify --gcode <nc_file> [--flavor <f>] [--controller <id>] [--json]
@@ -33,6 +34,8 @@ priv struct ParsedFlags {
     controller: str = "",
     flavor: str = "",
     out_dir: str = "",
+    emit_step: str = "",
+    emit_ipw_dir: str = "",
     gcode_file: str = "",
     format: str = "md",
     resolution: str = "high",
@@ -74,6 +77,14 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
         } else if a == "--out" || a == "-o" {
             if i + 1 >= args.len() { return .Err("--out requires a directory path") }
             f.out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--emit-step" {
+            if i + 1 >= args.len() { return .Err("--emit-step requires a .step output path") }
+            f.emit_step = args[i + 1].clone()
+            i += 2
+        } else if a == "--emit-ipw-dir" {
+            if i + 1 >= args.len() { return .Err("--emit-ipw-dir requires an output directory path") }
+            f.emit_ipw_dir = args[i + 1].clone()
             i += 2
         } else if a == "--gcode" {
             if i + 1 >= args.len() { return .Err("--gcode requires an NC file path") }
@@ -185,7 +196,96 @@ priv fn cmd_compile(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio,
             return 1
         }
     }
-    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+    let bundle = clearnc_core.pipeline.compile_program_bundle(
+        src,
+        ctrl_opt(flags.controller),
+        !flags.no_optimize,
+        sim_res,
+        1000u32,
+        clearnc_core.ir.Mill3PostOptions {},
+        clearnc_core.ir.LathePostOptions {},
+        clearnc_core.ir.Mill5PostOptions {},
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+    let res = clearnc_core.pipeline.CompileResult {
+        ok: bundle.ok,
+        flavor: bundle.flavor.clone(),
+        controller: bundle.controller.clone(),
+        machine_name: bundle.machine_name.clone(),
+        validation: bundle.validation.clone(),
+        gcode_verification: bundle.gcode_verification.clone(),
+        certify_verdicts: bundle.certify_verdicts.clone(),
+        setup_nc: bundle.setup_nc.clone(),
+        source_map: bundle.source_map.clone(),
+        setup_card: bundle.setup_card.clone(),
+        optimization: bundle.optimization.clone(),
+        simulation_collisions: match bundle.simulation {
+            .Some(s) => s.collision_count,
+            .None => 0,
+        },
+        gouge_count: bundle.gouge_findings.len(),
+        process_health_summary: bundle.process_health_summary.clone(),
+    }
+    if !flags.emit_step.is_empty() && res.ok {
+        match clearnc_core.step_export.export_machined_step(bundle) {
+            .Ok(step_sum) => {
+                try {
+                    std.sys.write_text(flags.emit_step, step_sum.step_text)?
+                    if !flags.json {
+                        let _ = write_stdout("STEP: exported ${step_sum.faces} faces, ${step_sum.edges} edges, ${step_sum.vertices} verts, vol=${step_sum.volume_mm3} mm3 -> ${flags.emit_step}\n")
+                        if step_sum.faces > 50000 {
+                            let _ = write_stdout("STEP_DIAG: ${clearnc_core.step_export.diagnose_bundle_csg_manifold(bundle)}\n")
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { path: p, kind } => {
+                        std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                        return 1
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    if !flags.emit_ipw_dir.is_empty() && res.ok {
+        match clearnc_core.step_export.export_ipw_stages(bundle) {
+            .Ok(stages) => {
+                try {
+                    std.sys.Fs.make_dir_all(flags.emit_ipw_dir)?
+                    let jb = std.bytes.Bytes.with_capacity(512)
+                    jb.push_str("[")
+                    for si in 0..stages.len() {
+                        let st = stages[si]
+                        let out_path = std.path.join(flags.emit_ipw_dir, st.file)
+                        std.sys.write_text(out_path, st.step_text)?
+                        if si > 0 { jb.push_str(",") }
+                        jb.push_str("{\"stage\":${std.json.encode(st.stage)},\"seg\":${st.seg},\"step_title\":${std.json.encode(st.step_title)},\"step_line\":${st.step_line},\"file\":${std.json.encode(st.file)}}")
+                    }
+                    jb.push_str("]\n")
+                    let meta_text = jb.to_str() catch {
+                        std.Malformed { .. } => "[]\n"
+                    }
+                    std.sys.write_text(std.path.join(flags.emit_ipw_dir, "stages.json"), meta_text)?
+                    if !flags.json {
+                        let _ = write_stdout("IPW: exported ${stages.len()} stage(s) -> ${flags.emit_ipw_dir}\n")
+                    }
+                } catch {
+                    std.sys.IoError { path: p, kind } => {
+                        std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                        return 1
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: IPW stage export failed: ${msg}")
+                return 1
+            }
+        }
+    }
     if !flags.out_dir.is_empty() && !res.setup_nc.is_empty() {
         let ext = match clearnc_core.machines.MachineRegistry.resolve(res.controller) {
             .Some(m) => m.resolved_file_extension(),
@@ -241,6 +341,64 @@ priv fn cmd_compile(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         }
     }
     if res.ok { 0 } else { 1 }
+}
+
+priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: export-step requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+    let bundle = clearnc_core.pipeline.compile_program_bundle(
+        src,
+        ctrl_opt(flags.controller),
+        !flags.no_optimize,
+        sim_res,
+        1000u32,
+        clearnc_core.ir.Mill3PostOptions {},
+        clearnc_core.ir.LathePostOptions {},
+        clearnc_core.ir.Mill5PostOptions {},
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+    let step_sum = match clearnc_core.step_export.export_machined_step(bundle) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+            return 1
+        }
+    }
+    let out_path = if !flags.emit_step.is_empty() {
+        flags.emit_step.clone()
+    } else if !flags.out_dir.is_empty() {
+        flags.out_dir.clone()
+    } else {
+        ""
+    }
+    if !out_path.is_empty() {
+        try {
+            std.sys.write_text(out_path, step_sum.step_text)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                return 1
+            }
+        }
+    }
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(step_sum)}\n")
+    } else if !out_path.is_empty() {
+        let _ = write_stdout("STEP OK: flavor=${step_sum.flavor}, faces=${step_sum.faces}, edges=${step_sum.edges}, vertices=${step_sum.vertices}, vol=${step_sum.volume_mm3} mm3 -> ${out_path}\n")
+    } else {
+        let _ = write_stdout(step_sum.step_text)
+    }
+    0
 }
 
 priv fn cmd_simulate(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -608,6 +766,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_cor
     match cmd {
         "validate" => cmd_validate(flags),
         "compile" => cmd_compile(flags),
+        "export-step" => cmd_export_step(flags),
         "simulate" => cmd_simulate(flags),
         "certify" => cmd_certify(flags),
         "inspect" => cmd_inspect(flags),

@@ -550,6 +550,24 @@ self.addEventListener('message', async (event) => {
       return;
     }
 
+    if (type === 'preview') {
+      const t0 = performance.now();
+      const ex = await ensureExports(msg.wasmUrl);
+      if (typeof ex.clearnc_preview !== 'function') {
+        self.postMessage({ type: 'result', id, unsupported: true, elapsedMs: performance.now() - t0 });
+        return;
+      }
+      const bytes = callJsonExport(ex, 'clearnc_preview', normalizeCompilePayload(msg.payload));
+      const transferSet = new Set();
+      const data = parseAndDecodeCompilePayload(bytes, transferSet);
+      const transfers = Array.from(transferSet);
+      self.postMessage(
+        { type: 'result', id, data, decodedInWorker: true, elapsedMs: performance.now() - t0 },
+        transfers
+      );
+      return;
+    }
+
     if (type === 'compile') {
       const t0 = performance.now();
       const ex = await ensureExports(msg.wasmUrl);

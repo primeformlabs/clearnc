@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.29.1';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.29.45';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.29.1';
+} from './clearnc-schema.js?v=0.29.45';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.29.1';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.29.1';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.29.1';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.29.1';
+} from './clearnc-highlighter.js?v=0.29.45';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.29.45';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.29.45';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.29.45';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
@@ -33,24 +33,24 @@ import {
   saveFilesPanelWidth,
   clearSavedFilesPanelWidth,
   resolveEffectiveFilesPanelWidth,
-} from './clearnc-workspace.js?v=0.29.1';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.29.1';
+} from './clearnc-workspace.js?v=0.29.45';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.29.45';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.29.1';
+} from './clearnc-certify.js?v=0.29.45';
 import {
   buildToolOffsetsMap,
   buildToolReferencedOverrides,
   extractDeclaredToolReferencedMap,
-} from './clearnc-tooling.js?v=0.29.1';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.29.1';
+} from './clearnc-tooling.js?v=0.29.45';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.29.45';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.29.1';
+} from './clearnc-tooling-ui.js?v=0.29.45';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
@@ -65,7 +65,7 @@ import {
   extractMultiToolPlans,
   matchMultiToolPlansForStep,
   renderTimelineMultiToolChipHtml,
-} from './clearnc-health.js?v=0.29.1';
+} from './clearnc-health.js?v=0.29.45';
 import {
   stripRedundantSetupPrefix,
   formatSetupHeaderTitle,
@@ -81,12 +81,12 @@ import {
   sortDiagnosticsBySetup,
   normalizeVizHudStepText,
   formatVizSetupButton,
-} from './clearnc-hierarchy.js?v=0.29.1';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.29.1';
+} from './clearnc-hierarchy.js?v=0.29.45';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.29.45';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.29.1';
+} from './clearnc-orienter.js?v=0.29.45';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -101,8 +101,8 @@ import {
   resolveTeamDropTarget,
   computeLineDiff,
   decideRemoteFileUpdateAction,
-} from './clearnc-team.js?v=0.29.1';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.29.1';
+} from './clearnc-team.js?v=0.29.45';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.29.45';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -112,7 +112,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.29.1';
+} from './clearnc-mobile.js?v=0.29.45';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -665,9 +665,9 @@ export function resolveUnifiedStatusState(opts = {}) {
   let icon = '◆';
   let clickAction = 'cert-modal';
 
-  if (compileState === 'compiling' || compileState === 'pending') {
+  if (compileState === 'compiling' || compileState === 'pending' || compileState === 'verifying') {
     kind = 'busy';
-    label = 'Compiling…';
+    label = safeStatusText !== 'Ready' ? safeStatusText : (compileState === 'verifying' ? 'Verifying…' : 'Compiling…');
     icon = '';
     clickAction = 'diagnostics';
   } else if (statusCls === 'is-error') {
@@ -1545,6 +1545,11 @@ export class ClearNCStudioElement extends HTMLElement {
     this.setAttribute('theme', val === 'light' ? 'light' : 'dark');
   }
 
+  _isDesign2CncSource(text) {
+    const head = String(text || '').split('\n').slice(0, 30).join('\n');
+    return /generated\s+by\s+design2cnc|\bdesign2cnc\b/i.test(head);
+  }
+
   setSource(text, { compile = true, keepHistory = false, preserveToolRefOverrides = false } = {}) {
     if (!this.editor) return;
     if (!preserveToolRefOverrides && this._jobToolRefOverrides) {
@@ -1554,6 +1559,8 @@ export class ClearNCStudioElement extends HTMLElement {
     this.programCtx = extractProgramContext(text);
     this.selectedTrace = null;
     this.editor.setHighlightRange(null);
+    this.visualizer?.setAllowTargetStepCodeLink?.(this._isDesign2CncSource(text));
+    this.visualizer?.clearSurfaceSelection?.();
     this._updateProgramHeader();
     this._syncControllerDropdown();
     this._updateTimelineBadge();
@@ -2006,6 +2013,69 @@ export class ClearNCStudioElement extends HTMLElement {
     }
   }
 
+  _applyPreviewResult(
+    seq,
+    source,
+    previewJson,
+    {
+      controller = null,
+      toolOffsets = null,
+      toolSetup = null,
+      mill3Post = null,
+    } = {}
+  ) {
+    if (seq !== this._compileSeq) return false;
+    const sim = previewJson?.simulation || null;
+    const diags = previewJson?.validation?.diagnostics || [];
+    const errCount = diags.filter((d) => d.severity === 'error').length;
+    this.online = true;
+    this._lastCompileError = null;
+    this._lastCompiledSource = source;
+    this.lastValidate = previewJson;
+    this.lastSimulation = sim;
+    this._lastDiagnostics = diags;
+    this._lastGouges = [];
+    this.lastCertification = null;
+    this._certifying = false;
+    this._lastAppliedCompileSeq = seq;
+    this.editor?.setDiagnostics(diags);
+
+    if (errCount > 0 || !sim) {
+      this._setCompileState('idle');
+      this._setStatus(`${errCount} error${errCount === 1 ? '' : 's'}`, 'is-error');
+      this._updateProgramHeader();
+      this._updateAllTabBadges(sim, 0, diags, null);
+      this._markAllPanelsDirty();
+      if (this._isRightPaneVisible()) this._flushActivePanel();
+      return false;
+    }
+
+    // Stage 1: immediately render pristine raw stock at seg = 0 + toolpath preview + step timeline!
+    this._setCompileState('verifying');
+    this._setStatus('Verifying…', 'is-compiling');
+    this._updateProgramHeader();
+    this._updateAllTabBadges(sim, 0, diags, null);
+    this._preserveVizPosOnNextFlush = false;
+    this._markAllPanelsDirty();
+    if (this._isRightPaneVisible()) {
+      this._flushActivePanel();
+    }
+
+    // Start fast Exact 3D session immediately (now uses preview_program_bundle, < 300ms, evaluates seg = 0!).
+    const exactReq = this._buildExactSessionRequest({
+      source,
+      controller,
+      toolOffsets,
+      toolSetup,
+      mill3Post,
+      compJson: null,
+    });
+    this._lastExactSessionReq = { seq, req: exactReq };
+    const exactMode = this.visualizer?.simSource === 'gcode' ? 'gcode' : 'plan';
+    this._startExactSession(seq, exactReq, exactMode);
+    return true;
+  }
+
   async compileNow({ interactive = false } = {}) {
     if (this._debounceTimer) {
       clearTimeout(this._debounceTimer);
@@ -2041,21 +2111,73 @@ export class ClearNCStudioElement extends HTMLElement {
       this._syncStageExportSelector(source);
       const mill3Post = this._buildMill3PostOptions();
 
-      const res = await this._executeCompileRequest(
-        seq,
-        source,
-        controller,
-        toolOffsets,
-        mill3Post,
-        firstResolution,
-        toolSetup
-      );
+      // Stage 1 — Instant Raw Stock (< 300 ms): fetch stock + toolpaths ONLY (zero voxel sim,
+      // zero G-code replay, zero CSG) on the dedicated fast worker lane, show pristine stock at seg = 0,
+      // then run full safety verification non-blockingly in Stage 2!
+      let showedInstantPreview = false;
+      if (
+        this._backend === 'wasm' &&
+        source.trim() &&
+        typeof ClearNCWasm.preview === 'function'
+      ) {
+        this._setStatus('Parsing…', 'is-compiling');
+        try {
+          const previewJson = await ClearNCWasm.preview({
+            source,
+            controller: controller || null,
+            tool_offsets: toolOffsets,
+            tool_setup: toolSetup,
+            optimize_tool_changes: this._optimizeToolChanges,
+          });
+          if (seq !== this._compileSeq) return;
+          if (previewJson && previewJson.simulation) {
+            showedInstantPreview = this._applyPreviewResult(seq, source, previewJson, {
+              controller,
+              toolOffsets,
+              toolSetup,
+              mill3Post,
+            });
+          } else if (previewJson && !previewJson.ok) {
+            // Syntax/validation error caught immediately in Stage 1 — display right away.
+            this._applyPreviewResult(seq, source, previewJson, {
+              controller,
+              toolOffsets,
+              toolSetup,
+              mill3Post,
+            });
+          }
+        } catch (_prevErr) {
+          // Gracefully fall back to full compile pipeline if preview export is unavailable.
+        }
+      }
+
+      // Stage 2 — Non-Blocking Background Safety Verification (voxel sim + G-code replay + gouge verify).
+      // Guard with a 60s watchdog so a slow or stalled worker can NEVER freeze the pill on "Compiling…" forever.
+      const res = await Promise.race([
+        this._executeCompileRequest(
+          seq,
+          source,
+          controller,
+          toolOffsets,
+          mill3Post,
+          firstResolution,
+          toolSetup
+        ),
+        new Promise((_, reject) =>
+          setTimeout(() => {
+            const te = new Error('Background verification timed out after 60s');
+            te.code = 'COMPILE_WATCHDOG_TIMEOUT';
+            reject(te);
+          }, 60000)
+        ),
+      ]);
       if (res.superseded || seq !== this._compileSeq) return;
 
       const shouldUpgrade = Boolean(useTwoTier && (res.sim || res.compJson?.gcode));
       this._applyCompileResult(seq, source, res.valJson, res.compJson, res.sim, res.opt, {
         isPreviewTier: shouldUpgrade,
-        preservePosition: false,
+        // Preserve user's playhead/scrub position & active Exact 3D session when Stage 2 finishes!
+        preservePosition: showedInstantPreview,
         controller,
         toolOffsets,
         toolSetup,
@@ -2078,6 +2200,11 @@ export class ClearNCStudioElement extends HTMLElement {
     } catch (err) {
       if (seq !== this._compileSeq) return;
       this._setCompileState('idle');
+      if (err?.code === 'COMPILE_WATCHDOG_TIMEOUT' && this.lastSimulation) {
+        this._setStatus('Preview Ready (verify timed out)', 'is-warn');
+        this._updateCertificationBadge();
+        return;
+      }
       this._teardownExactSession();
       // Safety: immediately clear all stale compiled NC, verification state, and 3D simulation so
       // an operator can never view a stale green "Verified" badge or download stale NC after a failure.
@@ -2158,7 +2285,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.29.1 Release Notes">v0.29.1</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.29.45 Release Notes">v0.29.45</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -2197,6 +2324,7 @@ export class ClearNCStudioElement extends HTMLElement {
 
             <button type="button" class="btn btn-ide" data-action="open-tools-setup" title="Manage Tool Crib (T/H/D offsets), Material/Stock/Workholding &amp; STEP Provider">Tools &amp; Setup</button>
             <button type="button" class="btn btn-ide" data-action="open-verify-nc" title="Verify external .nc/.tap/.mpf G-code against stock and tool offsets">Verify NC</button>
+            <button type="button" class="btn btn-ide" data-action="open-compare-step" title="Upload a target .step/.stp file to auto-align and inspect 3D signed-distance diffs" style="border-color:rgba(34,211,238,0.45);color:#67e8f9;">Compare STEP</button>
           </div>
 
           <div class="toolbar-group toolbar-group-right">
@@ -2600,7 +2728,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-drawer-head">
                 <div class="m-drawer-brand">
                   <span class="m-drawer-title">ClearNC Studio</span>
-                  <span class="m-drawer-ver">v0.29.1</span>
+                  <span class="m-drawer-ver">v0.29.45</span>
                 </div>
                 <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
               </div>
@@ -3089,6 +3217,16 @@ export class ClearNCStudioElement extends HTMLElement {
     });
     sr.querySelector('[data-action="open-verify-nc"]')?.addEventListener('click', () => {
       this._openVerifyNcModal();
+    });
+    sr.querySelector('[data-action="open-compare-step"]')?.addEventListener('click', () => {
+      if (this._layout === 'code') {
+        this._layout = 'both';
+        this._applyLayout({ save: true });
+      }
+      if (this._activeTab !== 'visualize') {
+        this._setActiveTab('visualize');
+      }
+      this.visualizer?.openCompareStepPicker?.();
     });
     sr.querySelector('[data-action="close-verify-nc"]')?.addEventListener('click', () => {
       this._closeVerifyNcModal();
@@ -3949,7 +4087,16 @@ export class ClearNCStudioElement extends HTMLElement {
         if (ln > 0 && ln !== this._lastCursorFocusLine) {
           this._lastCursorFocusLine = ln;
           this._syncVisualizerFocusedLine(ln);
+          this.visualizer?.highlightOpByLine?.(ln);
         }
+      }
+    });
+    this.editor?.textareaEl?.addEventListener('mouseup', () => {
+      const ln = Number(this.editor?.activeLine || 0);
+      if (ln > 0 && ln !== this._lastCursorFocusLine) {
+        this._lastCursorFocusLine = ln;
+        this._syncVisualizerFocusedLine(ln);
+        this.visualizer?.highlightOpByLine?.(ln);
       }
     });
   }
@@ -3958,6 +4105,17 @@ export class ClearNCStudioElement extends HTMLElement {
     this.visualizer = new ClearNCVisualizer(this.vizMountEl, {
       theme: this._theme,
       resolution: this._resolution,
+      onSurfaceSelect: (entry) => {
+        if (!entry || !(entry.line > 0) || !this.editor) return;
+        if (this._layout === 'visual') {
+          this._layout = 'both';
+          this._applyLayout({ save: true });
+        }
+        const start = entry.line;
+        const end = entry.end_line >= start ? entry.end_line : start;
+        this.editor.setHighlightRange({ start, end });
+        this.editor.scrollToLine(start, { focus: false, col: 1 });
+      },
       onSimSourceChange: (nextSource) => {
         this._onVisualizerSimSourceChange(nextSource);
       },
@@ -9063,7 +9221,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.29.1';
+      : 'v0.29.45';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {
