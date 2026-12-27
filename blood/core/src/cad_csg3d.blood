@@ -1648,7 +1648,9 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
             a_far.push(p.clone())
         }
     }
-    if a_near.is_empty() { return a.clone() }
+    // Note: do NOT bail when `a_near` is empty — `b` may be strictly enclosed inside `a`
+    // (e.g., an axial blind/through drill beneath a turned shoulder later opened by `part_off`).
+    // Loop 1 becomes a no-op and Loop 2 tests `b` against `a` via `point_in_solid_exact_indexed`.
 
     let b_bbs: Vec<BBox3> = Vec.with_capacity(b.polys.len())
     let b_near: Vec<CsgPoly> = []
