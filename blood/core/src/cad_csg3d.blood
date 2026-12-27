@@ -2398,6 +2398,192 @@ pub fn extrude_contour_in_work_plane(
     CsgSolid {}
 }
 
+priv fn dedup_no_rev_2d(raw_pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    for p in raw_pts {
+        if !pts.is_empty() {
+            let last = pts[pts.len() - 1]
+            if (p.0 - last.0).abs() <= 1e-4 && (p.1 - last.1).abs() <= 1e-4 { continue }
+        }
+        pts.push(p)
+    }
+    while pts.len() > 1 {
+        let first = pts[0]
+        let last = pts[pts.len() - 1]
+        if (first.0 - last.0).abs() <= 1e-4 && (first.1 - last.1).abs() <= 1e-4 {
+            let _ = pts.pop() ?? (0.0, 0.0)
+        } else {
+            break
+        }
+    }
+    pts
+}
+
+priv fn has_pinch_vertex_2d(pts: [(f64, f64)], tol: f64) -> bool {
+    let n = pts.len()
+    if n < 4 { return false }
+    for i in 0..n {
+        let pi = pts[i]
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 { continue }
+            let pj = pts[j]
+            if (pi.0 - pj.0).abs() <= tol && (pi.1 - pj.1).abs() <= tol {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn pt_in_poly_2d(p: (f64, f64), poly: [(f64, f64)]) -> bool {
+    let n = poly.len()
+    if n < 3 { return false }
+    let inside = false
+    for i in 0..n {
+        let a = poly[i]
+        let b = poly[(i + 1) % n]
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let xc = a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1)
+            if p.0 < xc { inside = !inside }
+        }
+    }
+    inside
+}
+
+priv fn poly_mostly_inside_2d(inner: [(f64, f64)], outer: [(f64, f64)]) -> bool {
+    let n = inner.len()
+    if n < 3 || outer.len() < 3 { return false }
+    let inside_cnt: u64 = 0
+    for i in 0..n {
+        if pt_in_poly_2d(inner[i], outer) {
+            inside_cnt += 1
+        }
+    }
+    inside_cnt * 2 > n
+}
+
+/// Subtracts a pocket keep-out island contour (including pinch-touching multi-lobe islands
+/// and interior holes pinched against the island boundary) from `cutter` inside work plane
+/// `(origin, u, v, w)`. Zero-overhead fast path for normal simple island polygons.
+pub fn subtract_island_in_work_plane(
+    cutter: CsgSolid,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    if raw_pts.len() < 3 { return cutter.clone() }
+    let d0 = dedup_no_rev_2d(raw_pts)
+    if d0.len() < 3 { return cutter.clone() }
+    let pinch_tol: f64 = 1e-4
+    if !has_pinch_vertex_2d(d0.view_of(), pinch_tol) {
+        let isl = extrude_contour_in_work_plane(
+            raw_pts,
+            origin,
+            u,
+            v,
+            w,
+            z_top,
+            z_bot,
+            tag,
+        ).with_op_id(op_id)
+        if !isl.polys.is_empty() {
+            return subtract_exact(cutter, isl)
+        }
+        return cutter.clone()
+    }
+    // Orient overall contour CCW so positive sub-loops are solid keep-out lobes
+    // and negative sub-loops are cuttable interior holes or exterior courtyards.
+    if poly2d_signed_area(d0.view_of()) < 0.0 {
+        d0.reverse()
+    }
+    let stack: Vec<Vec<(f64, f64)>> = [move d0]
+    let pos_lobes: Vec<Vec<(f64, f64)>> = []
+    let neg_holes: Vec<Vec<(f64, f64)>> = []
+    let splits: u64 = 0
+    while !stack.is_empty() {
+        let cur = stack.pop() ?? []
+        let n = cur.len()
+        if n < 3 { continue }
+        let found = false
+        let fi: u64 = 0
+        let fj: u64 = 0
+        if splits < 128u64 {
+            for i in 0..n {
+                let pi = cur[i]
+                for j in (i + 2)..n {
+                    if i == 0 && j == n - 1 { continue }
+                    let pj = cur[j]
+                    if (pi.0 - pj.0).abs() <= pinch_tol && (pi.1 - pj.1).abs() <= pinch_tol {
+                        fi = i
+                        fj = j
+                        found = true
+                        break
+                    }
+                }
+                if found { break }
+            }
+        }
+        if found {
+            splits += 1
+            let la: Vec<(f64, f64)> = Vec.with_capacity(fj - fi)
+            for k in fi..fj { la.push(cur[k]) }
+            let lb: Vec<(f64, f64)> = Vec.with_capacity(n - (fj - fi))
+            for k in fj..n { lb.push(cur[k]) }
+            for k in 0..fi { lb.push(cur[k]) }
+            let da = dedup_no_rev_2d(la.view_of())
+            if da.len() >= 3 { stack.push(move da) }
+            let db = dedup_no_rev_2d(lb.view_of())
+            if db.len() >= 3 { stack.push(move db) }
+        } else {
+            let sa = poly2d_signed_area(cur.view_of())
+            if sa > 1e-3 {
+                pos_lobes.push(move cur)
+            } else if sa < -1e-3 {
+                neg_holes.push(move cur)
+            }
+        }
+    }
+    let cur_cutter = cutter.clone()
+    for pi in 0..pos_lobes.len() {
+        let isl_lobe = extrude_contour_in_work_plane(
+            pos_lobes[pi].view_of(),
+            origin,
+            u,
+            v,
+            w,
+            z_top,
+            z_bot,
+            tag,
+        ).with_op_id(op_id)
+        if isl_lobe.polys.is_empty() { continue }
+        for ni in 0..neg_holes.len() {
+            if poly_mostly_inside_2d(neg_holes[ni].view_of(), pos_lobes[pi].view_of()) {
+                let hole_solid = extrude_contour_in_work_plane(
+                    neg_holes[ni].view_of(),
+                    origin,
+                    u,
+                    v,
+                    w,
+                    z_top + 0.5,
+                    z_bot - 0.5,
+                    tag,
+                ).with_op_id(op_id)
+                if !hole_solid.polys.is_empty() {
+                    isl_lobe = subtract_exact(isl_lobe, hole_solid)
+                }
+            }
+        }
+        cur_cutter = subtract_exact(cur_cutter, isl_lobe)
+    }
+    cur_cutter
+}
+
 /// Builds a closed rectangular stroke ribbon solid inside work plane `(origin, u, v, w)`
 /// centered on segment `(x0, y0) -> (x1, y1)` with half-width `half_w`, spanning `[z_bot, z_top]`.
 /// Used by both `t_slot` (neck + undercut) and `engrave` stroke carving.

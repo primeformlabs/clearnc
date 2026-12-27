@@ -2419,7 +2419,8 @@ priv fn apply_event_at_progress(
             ).with_op_id(ev.op_id)
             for isl_pts in ev.islands2d {
                 if isl_pts.len() >= 3 {
-                    let isl = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
+                        cutter,
                         isl_pts.view_of(),
                         orig,
                         u,
@@ -2428,8 +2429,8 @@ priv fn apply_event_at_progress(
                         z_top + z_pad + 0.5,
                         live_bot - 0.5,
                         ev.tag,
-                    ).with_op_id(ev.op_id)
-                    cutter = clearnc_core.cad_csg3d.subtract_exact(cutter, isl)
+                        ev.op_id,
+                    )
                 }
             }
             return cur.subtract_fast(cutter)

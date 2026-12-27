@@ -869,3 +869,71 @@ test "voxelize_csg_solid_to_mt6 preserves islands and closed manifold volume" {
     assert ok && nm == 0 && fe == 0
     assert (vol - 17472.0).abs() / 17472.0 < 0.05
 }
+
+
+test "subtract_island_in_work_plane preserves both lobes of pinch-touching figure-8 island" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -30.0, -20.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 30.0, 0.0),
+        0u8,
+    )
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+    let outer: Vec<(f64, f64)> = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+    // Two 10x10 lobes meeting at shared vertex (0, 0) (total keep-out area = 200 mm^2).
+    let fig8: Vec<(f64, f64)> = [
+        (0.0, 0.0), (0.0, 10.0), (-10.0, 10.0), (-10.0, 0.0),
+        (0.0, 0.0), (0.0, -10.0), (10.0, -10.0), (10.0, 0.0),
+    ]
+    let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+        outer.view_of(), orig, u, v, w, 1.5, -10.0, 1u8,
+    )
+    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
+        cutter, fig8.view_of(), orig, u, v, w, 2.0, -10.5, 1u8, 0u32,
+    )
+    let cut = stock.subtract_fast(cutter)
+    // Stock = 72000; cut = (1600 - 200) * 10 = 14000; expected = 58000 mm^3.
+    assert (cut.volume_mm3() - 58000.0).abs() < 1.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let (ok, _, nm, fe, mvol) = mm.check_manifold()
+    assert (mvol - 58000.0).abs() < 1.0
+    assert fe == 0
+    assert ok || nm > 0
+}
+
+test "subtract_island_in_work_plane carves interior CW hole pinched to island wall" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -30.0, -20.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 30.0, 0.0),
+        0u8,
+    )
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+    let outer: Vec<(f64, f64)> = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+    // 16x16 CCW island (area 256) with a 6x6 CW hole (area -36) pinched at (0, -8).
+    // Effective keep-out area = 220 mm^2; expected vol = 72000 - (1600 - 220)*10 = 58200 mm^3.
+    let isl_with_hole: Vec<(f64, f64)> = [
+        (0.0, -8.0), (8.0, -8.0), (8.0, 8.0), (-8.0, 8.0), (-8.0, -8.0),
+        (0.0, -8.0), (-3.0, -2.0), (3.0, -2.0),
+    ]
+    let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+        outer.view_of(), orig, u, v, w, 1.5, -10.0, 1u8,
+    )
+    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
+        cutter, isl_with_hole.view_of(), orig, u, v, w, 2.0, -10.5, 1u8, 0u32,
+    )
+    let cut = stock.subtract_fast(cutter)
+    // Hole is triangle (0,-8)-(-3,-2)-(3,-2): base 6, height 6 -> area 18 mm^2!
+    // Effective keep-out = 256 - 18 = 238 mm^2; expected = 72000 - (1600 - 238)*10 = 58380 mm^3.
+    let expected = 58380.0
+    assert (cut.volume_mm3() - expected).abs() < 1.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let (ok, _, nm, fe, mvol) = mm.check_manifold()
+    assert (mvol - expected).abs() < 1.0
+    assert fe == 0
+    assert ok || nm > 0
+}
