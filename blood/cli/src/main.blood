@@ -525,7 +525,7 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
         let _ = write_stdout("${std.json.encode(resp)}\n")
     } else {
         let pct = if resp.total_count > 0 { (resp.exact_count.to_f64() * 100.0) / resp.total_count.to_f64() } else { 0.0 }
-        let _ = write_stdout("AUDIT: ${resp.exact_count} / ${resp.total_count} (${pct}%) exact (${resp.gouged_count} gouged, ${resp.missed_count} uncut) maxG=${resp.max_gouge_mm}mm maxL=${resp.max_leftover_mm}mm vol=${resp.volume_mm3}mm3\n")
+        let _ = write_stdout("AUDIT: ${resp.exact_count} / ${resp.total_count} (${pct}%) exact (${resp.gouged_count} gouged, ${resp.missed_count} uncut, ${resp.phantom_cuts_count} phantom) maxG=${resp.max_gouge_mm}mm maxL=${resp.max_leftover_mm}mm vol=${resp.volume_mm3}mm3\n")
     }
     0
 }

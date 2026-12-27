@@ -22,12 +22,30 @@ pub struct FaceAuditFaceInput {
 pub struct FaceAuditRequest {
     pub stock_frame_to_cnc: Vec<f64> = [],
     pub only_face_ids: Vec<u32> = [],
+    /// Optional flat target triangles `[ax,ay,az, bx,by,bz, cx,cy,cz]` for true two-sided
+    /// reverse verification: flags any machined cut polygon lying strictly inside the target
+    /// solid (`> strict_gouge_tol_mm`), catching phantom drills/notches even between sparse
+    /// target sample points. Backward-compatible when omitted/empty.
+    pub target_tris: Vec<Vec<f64>> = [],
     pub strict_gouge_tol_mm: f64 = 0.02,
     pub strict_leftover_tol_mm: f64 = 0.05,
     pub fine_gouge_tol_mm: f64 = 0.05,
     pub fine_leftover_tol_mm: f64 = 0.10,
     pub search_radius_mm: f64 = 25.0,
     pub faces: Vec<FaceAuditFaceInput> = [],
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct PhantomCutFinding {
+    pub offending_op_idx: i64 = -1i64,
+    pub offending_line: u32 = 0u32,
+    pub offending_end_line: u32 = 0u32,
+    pub offending_step: str = "",
+    pub offending_tool: str = "",
+    pub offending_kind: str = "",
+    pub max_gouge_mm: f64 = 0.0,
+    pub worst_pt_xyz: Vec<f64> = [],
+    pub poly_count: u64 = 0,
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -60,9 +78,11 @@ pub struct FaceAuditResponse {
     pub exact_count: u64 = 0,
     pub gouged_count: u64 = 0,
     pub missed_count: u64 = 0,
+    pub phantom_cuts_count: u64 = 0,
     pub max_gouge_mm: f64 = 0.0,
     pub max_leftover_mm: f64 = 0.0,
     pub faces: Vec<FaceAuditFaceResult> = [],
+    pub phantom_cuts: Vec<PhantomCutFinding> = [],
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -496,6 +516,158 @@ priv fn lookup_prov_by_id(prov: [AuditProvEntry], oid: u32) -> Option<AuditProvE
     .None
 }
 
+/// Builds an `AuditSolidIndex` from flat target triangle arrays (`[ax,ay,az,bx,by,bz,cx,cy,cz]`),
+/// applying optional `stock_frame_to_cnc` transform.
+priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolidIndex {
+    let nt_in = raw_tris.len()
+    if nt_in == 0 { return AuditSolidIndex {} }
+    let tris: Vec<AuditTri> = Vec.with_capacity(nt_in)
+    let has_bb = false
+    let bb_mn_x: f64 = 0.0; let bb_mn_y: f64 = 0.0; let bb_mn_z: f64 = 0.0
+    let bb_mx_x: f64 = 0.0; let bb_mx_y: f64 = 0.0; let bb_mx_z: f64 = 0.0
+    for r in raw_tris {
+        if r.len() < 9 { continue }
+        let (ax, ay, az) = transform_pt_4x4(xform, r[0], r[1], r[2])
+        let (bx, by, bz) = transform_pt_4x4(xform, r[3], r[4], r[5])
+        let (cx, cy, cz) = transform_pt_4x4(xform, r[6], r[7], r[8])
+        let mn_x = ax.min(bx).min(cx)
+        let mn_y = ay.min(by).min(cy)
+        let mn_z = az.min(bz).min(cz)
+        let mx_x = ax.max(bx).max(cx)
+        let mx_y = ay.max(by).max(cy)
+        let mx_z = az.max(bz).max(cz)
+        if !has_bb {
+            bb_mn_x = mn_x; bb_mn_y = mn_y; bb_mn_z = mn_z
+            bb_mx_x = mx_x; bb_mx_y = mx_y; bb_mx_z = mx_z
+            has_bb = true
+        } else {
+            if mn_x < bb_mn_x { bb_mn_x = mn_x }
+            if mn_y < bb_mn_y { bb_mn_y = mn_y }
+            if mn_z < bb_mn_z { bb_mn_z = mn_z }
+            if mx_x > bb_mx_x { bb_mx_x = mx_x }
+            if mx_y > bb_mx_y { bb_mx_y = mx_y }
+            if mx_z > bb_mx_z { bb_mx_z = mx_z }
+        }
+        tris.push(AuditTri {
+            ax, ay, az, bx, by, bz, cx, cy, cz,
+            mn_x, mn_y, mn_z, mx_x, mx_y, mx_z,
+            op_id: 0u32,
+        })
+    }
+    let nt = tris.len()
+    let slabs: Vec<Vec<u64>> = Vec.with_capacity(AUDIT_SLABS)
+    for _ in 0..AUDIT_SLABS { slabs.push([]) }
+    let z_pad: f64 = 1e-3
+    let z_min = bb_mn_z - z_pad
+    let z_max = bb_mx_z + z_pad
+    let span = (z_max - z_min).max(1e-6)
+    let inv_dz = AUDIT_SLABS.to_f64() / span
+    for ti in 0..nt {
+        let s0 = slab_idx_clamped(z_min, inv_dz, tris[ti].mn_z)
+        let s1 = slab_idx_clamped(z_min, inv_dz, tris[ti].mx_z)
+        for s in s0..=s1 { slabs[s].push(ti) }
+    }
+    AuditSolidIndex {
+        tris, slabs, z_min, z_max, inv_dz,
+        bb_mn_x, bb_mn_y, bb_mn_z, bb_mx_x, bb_mx_y, bb_mx_z,
+        solid_polys: nt,
+        volume_mm3: 0.0,
+    }
+}
+
+/// Reverse-side check: detects any machined triangle centroid lying strictly inside the target
+/// solid beyond `strict_gouge_tol_mm` (phantom drills, 180-deg antipode bugs, stray wall bites).
+priv fn detect_phantom_cuts(
+    mach_idx: AuditSolidIndex,
+    prov: [AuditProvEntry],
+    raw_target_tris: [Vec<f64>],
+    xform: [f64],
+    strict_g: f64,
+    search_r: f64,
+) -> Vec<PhantomCutFinding> {
+    if raw_target_tris.is_empty() { return [] }
+    let tidx = build_target_tri_index(raw_target_tris, xform)
+    let ntt = tidx.tris.len()
+    if ntt == 0 { return [] }
+    let seen: Vec<u64> = Vec.with_capacity(ntt)
+    for _ in 0..ntt { seen.push(0u64) }
+    let stamp: u64 = 0
+
+    let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
+    let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
+    let d2 = clearnc_core.cad_csg3d.Vec3.new(-0.37146, -0.92829, 0.01193).normalize()
+    let inv0x = 1.0 / d0.x; let inv0y = 1.0 / d0.y; let inv0z = 1.0 / d0.z
+    let inv1x = 1.0 / d1.x; let inv1y = 1.0 / d1.y; let inv1z = 1.0 / d1.z
+    let inv2x = 1.0 / d2.x; let inv2y = 1.0 / d2.y; let inv2z = 1.0 / d2.z
+
+    let op_max_g: Map<u64, f64> = Map.new()
+    let op_cnt: Map<u64, u64> = Map.new()
+    let op_pt: Map<u64, Vec<f64>> = Map.new()
+
+    for t in mach_idx.tris {
+        if t.op_id == 0u32 { continue }
+        let px = (t.ax + t.bx + t.cx) / 3.0
+        let py = (t.ay + t.by + t.cy) / 3.0
+        let pz = (t.az + t.bz + t.cz) / 3.0
+        if px < tidx.bb_mn_x || px > tidx.bb_mx_x
+            || py < tidx.bb_mn_y || py > tidx.bb_mx_y
+            || pz < tidx.bb_mn_z || pz > tidx.bb_mx_z
+        {
+            continue
+        }
+        let (d, _) = closest_tri_to_point(tidx, px, py, pz, search_r, mut seen, stamp)
+        stamp += 5
+        if d <= strict_g { continue }
+        let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z, mut seen, stamp + 1)
+        let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z, mut seen, stamp + 2)
+        let inside = if r0 == r1 {
+            r0
+        } else {
+            ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z, mut seen, stamp + 3)
+        }
+        stamp += 4
+        if !inside { continue }
+        let key = t.op_id.to_u64()
+        let prev_g = op_max_g.lookup(key) ?? 0.0
+        if d > prev_g {
+            op_max_g.insert(key, d)
+            op_pt.insert(key, [px, py, pz])
+        }
+        op_cnt.insert(key, (op_cnt.lookup(key) ?? 0u64) + 1)
+    }
+
+    let out: Vec<PhantomCutFinding> = []
+    let ks = op_max_g.keys_view()
+    for i in 0..ks.len() {
+        let key = ks[i]
+        let oid = key.to_u32()
+        let off_line: u32 = 0u32
+        let off_end_line: u32 = 0u32
+        let off_step: str = ""
+        let off_tool: str = ""
+        let off_kind: str = ""
+        if lookup_prov_by_id(prov, oid) is .Some(pe) {
+            off_line = pe.line
+            off_end_line = pe.end_line
+            off_step = pe.step
+            off_tool = pe.tool
+            off_kind = pe.kind
+        }
+        out.push(PhantomCutFinding {
+            offending_op_idx: key.to_i64(),
+            offending_line: off_line,
+            offending_end_line: off_end_line,
+            offending_step: off_step,
+            offending_tool: off_tool,
+            offending_kind: off_kind,
+            max_gouge_mm: op_max_g.lookup(key) ?? 0.0,
+            worst_pt_xyz: op_pt.lookup(key) ?? [],
+            poly_count: op_cnt.lookup(key) ?? 0u64,
+        })
+    }
+    out
+}
+
 /// Evaluates all requested target CAD faces against a pre-indexed `AuditSolidIndex`.
 pub fn audit_faces_with_index(
     idx: AuditSolidIndex,
@@ -640,6 +812,20 @@ pub fn audit_faces_with_index(
         })
     }
 
+    let phantom_cuts = detect_phantom_cuts(
+        idx,
+        prov,
+        req.target_tris.view_of(),
+        req.stock_frame_to_cnc.view_of(),
+        strict_g,
+        search_r,
+    )
+    let phantom_cnt = phantom_cuts.len()
+    for pc in phantom_cuts {
+        if pc.max_gouge_mm > global_max_g { global_max_g = pc.max_gouge_mm }
+        if pc.max_gouge_mm > fine_g { all_fine_ok = false }
+    }
+
     let total = out_faces.len()
     FaceAuditResponse {
         ok: true,
@@ -647,15 +833,17 @@ pub fn audit_faces_with_index(
         solid_polys: idx.solid_polys,
         solid_tris: idx.tris.len(),
         volume_mm3: idx.volume_mm3,
-        strict_prod_pass: total > 0 && gouged_cnt == 0 && missed_cnt == 0,
-        fine_prod_pass: total > 0 && all_fine_ok,
+        strict_prod_pass: total > 0 && gouged_cnt == 0 && missed_cnt == 0 && phantom_cnt == 0,
+        fine_prod_pass: total > 0 && all_fine_ok && phantom_cnt == 0,
         total_count: total,
         exact_count: exact_cnt,
         gouged_count: gouged_cnt,
         missed_count: missed_cnt,
+        phantom_cuts_count: phantom_cnt,
         max_gouge_mm: global_max_g,
         max_leftover_mm: global_max_l,
         faces: out_faces,
+        phantom_cuts,
     }
 }
 
