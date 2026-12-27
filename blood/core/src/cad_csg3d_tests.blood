@@ -50,20 +50,29 @@ test "adaptive circle tessellation yields smooth >= 24-seg holes and <= 0.05 mm 
     // Small holes (D4, D6) clamp cleanly to >= 24 segments
     assert adaptive_hole_segs(2.0) >= 24
     assert adaptive_hole_segs(3.0) >= 24
-    // For D >= 10 mm, every hole satisfies chord deviation <= 0.05 mm and >= 24 segments
+    // For D >= 10 mm, every hole satisfies chord deviation <= 0.03 mm (and < 0.02 mm for D <= 32 mm)
     let radii: [f64; 5] = [5.0, 6.5, 8.1, 15.0, 21.0]
     for r in radii {
         let n = adaptive_hole_segs(r)
-        assert n >= 24 && n <= 48
+        assert n >= 24 && n <= 64
         let sagitta = r * (1.0 - (std.f64.PI / n.to_f64()).cos())
-        assert sagitta <= 0.05
+        assert sagitta <= 0.03
+        if r <= 16.0 {
+            assert sagitta < 0.02
+        }
     }
+    // D24 mm (r = 12.0 mm) satisfies strict < 0.020 mm chord sagitta
+    let n24 = adaptive_hole_segs(12.0)
+    assert 12.0 * (1.0 - (std.f64.PI / n24.to_f64()).cos()) < 0.02
     // D16.2 mm (r = 8.1 mm) gets >= 32 segments (< 11.25 deg per facet)
     let n16 = adaptive_hole_segs(8.1)
     assert n16 >= 32
     assert (360.0 / n16.to_f64()) <= 11.25
 
-    // Revolved OD/ID cylinders use 64..96 segments (< 5.625 deg per facet)
+    // Revolved OD/ID cylinders use 64..96 segments (< 5.625 deg per facet) and < 0.020 mm up to D74 mm
+    let n_rev27 = adaptive_revolve_segs(27.45)
+    assert n_rev27 >= 64 && n_rev27 <= 96
+    assert 27.45 * (1.0 - (std.f64.PI / n_rev27.to_f64()).cos()) < 0.02
     assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 96
     assert adaptive_revolve_segs(100.0) >= 64 && adaptive_revolve_segs(100.0) <= 96
 

@@ -512,18 +512,19 @@ pub fn adaptive_circle_segs(
     if aligned < lo { lo } else if aligned > hi { hi } else { aligned }
 }
 
-/// Adaptive segment count for drilled holes, bores, and circular pockets (`tol = 0.035 mm`,
-/// clamped to `24..=48`). Guarantees `<= 0.05 mm` chord deviation for all `D >= 10 mm` and
-/// `<= 15 deg` per facet (`<= 10 deg` for `D16.2 mm` -> 36 segments).
+/// Adaptive segment count for drilled holes, bores, and circular pockets (`tol = 0.015 mm`,
+/// clamped to `24..=64`). Guarantees `< 0.020 mm` chord deviation for all `D <= 32 mm` (matching
+/// strict gouge tolerance) and `<= 15 deg` per facet (`<= 7.5 deg` for `D16.2 mm` -> 52 segments).
 pub fn adaptive_hole_segs(radius_mm: f64) -> u64 {
-    adaptive_circle_segs(radius_mm, 0.035, 24, 48)
+    adaptive_circle_segs(radius_mm, 0.015, 24, 64)
 }
 
-/// Adaptive segment count for revolved turned OD/ID cylinders (`tol = 0.045 mm`,
-/// clamped to `64..=72`). Guarantees `<= 5.625 deg` per facet for silky-smooth shading
-/// while keeping boolean intersections robustly watertight and STEP exports compact (~50 MB).
+/// Adaptive segment count for revolved turned OD/ID cylinders (`tol = 0.015 mm`,
+/// clamped to `64..=96`). Guarantees `< 0.020 mm` chord sagitta for all `D <= 74 mm` (matching
+/// strict gouge tolerance) and `<= 5.625 deg` per facet while keeping boolean intersections
+/// robustly watertight and STEP exports compact.
 pub fn adaptive_revolve_segs(radius_mm: f64) -> u64 {
-    adaptive_circle_segs(radius_mm, 0.045, 64, 72)
+    adaptive_circle_segs(radius_mm, 0.015, 64, 96)
 }
 
 /// Creates a CSG cylinder along `axis` starting at `start` with length `height` and `radius`.

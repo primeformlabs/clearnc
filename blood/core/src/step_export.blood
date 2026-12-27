@@ -3490,14 +3490,14 @@ priv fn cancel_opposite_faces_se(
 }
 
 /// Converts a `CsgSolid` to a welded `ManifoldMesh` with:
-/// - 27-neighbor spatial-hash radius vertex welding (`tol = 5e-4 mm`, zero grid-boundary cracks!),
+/// - 27-neighbor spatial-hash radius vertex welding (`tol = 1e-4 mm`, zero grid-boundary cracks!),
 /// - zero-area / collinear polygon filtering (`area < 1e-10`),
 /// - exact opposite-winding duplicate coplanar polygon cancellation (before AND after splitting),
 /// - Z-bucketed T-junction edge splitting across adjacent polygons,
 /// - clean fan-triangulation of >4-vertex polygons skipping degenerate slivers,
 /// - per-face `op_id` provenance preservation.
 pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> ManifoldMesh {
-    let weld_tol: f64 = 5e-4
+    let weld_tol: f64 = 1e-4
     let weld_tol2: f64 = weld_tol * weld_tol
     let inv_cell: f64 = 1.0 / weld_tol
     let cell_map: Map<str, Vec<u64>> = Map.new()
@@ -3602,7 +3602,7 @@ pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> Manifold
             zb[bi].push(vi)
         }
 
-        let tj_tol: f64 = 5e-4
+        let tj_tol: f64 = 1e-4
         let tj_tol2: f64 = tj_tol * tj_tol
         for fi in 0..faces.len() {
             let f = faces[fi]
