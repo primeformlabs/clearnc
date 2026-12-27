@@ -1606,12 +1606,16 @@ pub fn build_exact_live_session_data(
                     }
                     if p_nr >= 2 && p_nc >= 2 && patch_xy.len() >= p_nr * p_nc {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                        let (orig, u, v, _) = op_wp_basis_lc(op)
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         step_evs.push(ExactLiveEvent {
                             kind: EV_PATCH_GRID,
                             tag: 1u8,
                             op_id,
                             p0: [p_nr.to_f64(), p_nc.to_f64(), z_top],
+                            p1: orig,
+                            p2: u,
+                            p3: v,
                             pts2d: patch_xy,
                             meridian_od: patch_z,
                         })
@@ -2357,9 +2361,21 @@ priv fn apply_event_at_progress(
             }
             rows.push(move row)
         }
-        let cutter = clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
-            rows.view_of(), z_top + 1.0, ev.tag,
-        ).with_op_id(ev.op_id)
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let cutter = if u_len > 0.5 && v_len > 0.5 {
+            let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+            let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+            let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+            let w = u.cross(v).normalize()
+            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
+                rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
+                rows.view_of(), z_top + 1.0, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
         return cur.subtract_fast(cutter)
     }
     if ev.kind == EV_DOVETAIL {

@@ -2668,7 +2668,12 @@ priv fn apply_live_mill_op_to_csg_ex(
             }
             if rows.len() >= 2 {
                 let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
-                let cutter = clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                let cutter = if op.work_plane.is_some() {
+                    let (orig, u, v, w) = op_work_plane_basis(op)
+                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
+                } else {
+                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                }
                 return (cur.subtract_fast(cutter), true)
             }
         }
