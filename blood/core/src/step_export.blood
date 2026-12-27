@@ -2688,12 +2688,12 @@ priv fn apply_live_mill_op_to_csg_ex(
         let segs: u64 = if rad >= 10.0 { 16 } else { 12 }
         let next_s = cur.clone()
         for xy in pts {
-            let p_top = orig.add(u.scale(xy.0)).add(v.scale(xy.1)).add(w.scale(z_top + 1.0))
+            let p_top = orig.add(u.scale(xy.0)).add(v.scale(xy.1)).add(w.scale(z_top + 0.005))
             let cutter = clearnc_core.cad_csg3d.cylinder_solid(
                 p_top,
                 w.scale(-1.0),
                 rad,
-                depth + 1.0,
+                depth + 0.005,
                 segs,
                 2u8,
             )
@@ -2889,10 +2889,10 @@ pub fn build_millturn_exact_cad_model(
                     } else {
                         let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let cutter = clearnc_core.cad_csg3d.cylinder_solid(
-                            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, z_top + 1.0),
+                            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, z_top + 0.005),
                             clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
                             dia * 0.5,
-                            depth + 1.0,
+                            depth + 0.005,
                             24,
                             2u8,
                         )

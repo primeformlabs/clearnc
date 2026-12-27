@@ -1063,9 +1063,9 @@ pub fn build_exact_live_session_data(
                             kind: EV_DRILL,
                             tag: 2u8,
                             op_id,
-                            p0: [0.0, 0.0, (map_f64_lc(op.fields, "z_top") ?? 0.0) + 1.0],
+                            p0: [0.0, 0.0, (map_f64_lc(op.fields, "z_top") ?? 0.0) + 0.005],
                             p1: [0.0, 0.0, -1.0],
-                            p2: [dia * 0.5, depth + 1.0, clearnc_core.cad_csg3d.adaptive_hole_segs(dia * 0.5).to_f64()],
+                            p2: [dia * 0.5, depth + 0.005, clearnc_core.cad_csg3d.adaptive_hole_segs(dia * 0.5).to_f64()],
                         })
                     } else if op.kind == "face" {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
@@ -1705,9 +1705,9 @@ pub fn build_exact_live_session_data(
                         let pts = eval_drill_pts_lc(prog, op)
                         for xy in pts {
                             let pt_top: [f64; 3] = [
-                                orig[0] + u[0] * xy.0 + v[0] * xy.1 + w[0] * (z_top + 1.0),
-                                orig[1] + u[1] * xy.0 + v[1] * xy.1 + w[1] * (z_top + 1.0),
-                                orig[2] + u[2] * xy.0 + v[2] * xy.1 + w[2] * (z_top + 1.0),
+                                orig[0] + u[0] * xy.0 + v[0] * xy.1 + w[0] * (z_top + 0.005),
+                                orig[1] + u[1] * xy.0 + v[1] * xy.1 + w[1] * (z_top + 0.005),
+                                orig[2] + u[2] * xy.0 + v[2] * xy.1 + w[2] * (z_top + 0.005),
                             ]
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_DRILL,
@@ -1715,7 +1715,7 @@ pub fn build_exact_live_session_data(
                                 op_id,
                                 p0: pt_top,
                                 p1: [-w[0], -w[1], -w[2]],
-                                p2: [rad, depth + 1.0, segs],
+                                p2: [rad, depth + 0.005, segs],
                             })
                         }
                     }
@@ -2264,7 +2264,7 @@ priv fn apply_event_at_progress(
         let rad = ev.p2[0]
         let full_d = ev.p2[1]
         let segs = if ev.p2[2] < 8.0 { clearnc_core.cad_csg3d.adaptive_hole_segs(rad) } else { ev.p2[2].round().to_u64() }
-        let live_d = (1.0 + (full_d - 1.0) * t).max(0.2)
+        let live_d = if t >= 0.999 { full_d } else { (0.005 + (full_d - 0.005) * t).max(0.05) }
         let cutter = clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, live_d, segs, ev.tag).with_op_id(ev.op_id)
         return cur.subtract_fast(cutter)
     }
