@@ -4113,7 +4113,7 @@ priv fn seal_deficit_micro_cycle(
         while qi < q_node.len() && q_node.len() < 128 {
             let cur = q_node[qi]
             let dep = q_depth[qi]
-            if dep < 10 {
+            if dep < 16 {
                 if def_adj.lookup(cur) is .Some(nbrs) {
                     for ni in 0..nbrs.len() {
                         let nx = nbrs[ni]
@@ -4147,7 +4147,7 @@ priv fn seal_deficit_micro_cycle(
                 k -= 1
                 cyc.push(rev_path[k])
             }
-            if cyc.len() >= 3 && cyc.len() <= 10 {
+            if cyc.len() >= 3 && cyc.len() <= 16 {
                 let total_area: f64 = 0.0
                 let p0 = verts[cyc[0]]
                 for i in 1..(cyc.len() - 1) {
