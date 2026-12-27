@@ -583,3 +583,20 @@ test "csg_solid_to_manifold prevents self-pinch T-junctions and welds 0.001mm ro
     assert ok && nm == 0 && fe == 0
     assert (vol - 1000.0).abs() < 0.1
 }
+
+test "csg_solid_to_manifold seals single c1 edge closed by two odd c3 bridge edges (fe==1 cliff)" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 10.0, 10.0), 0u8)
+    let polys: Vec<CsgPoly> = []
+    for p in blk.polys {
+        polys.push(p.clone())
+    }
+    // Add one single microscopic triangle (`area < 0.05`) sharing two edges with an opposite-wound
+    // folded copy so the mesh leaves 1 c1 edge closed by 2 odd c3 edges (`fe == 1`).
+    if CsgPoly.from_verts_op([Vec3.new(4.0, 4.0, 10.0), Vec3.new(4.086, 4.0, 10.0), Vec3.new(4.043, 4.005, 10.0)], 1u8, 8u32) is .Some(t1) {
+        polys.push(move t1)
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(CsgSolid { polys })
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.1
+}

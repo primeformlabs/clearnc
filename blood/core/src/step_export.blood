@@ -3808,7 +3808,7 @@ priv fn seal_micro_free_loops(
             }
         }
     }
-    if free_edges.len() < 2 || free_edges.len() > 256 {
+    if free_edges.is_empty() || free_edges.len() > 256 {
         return false
     }
     // Also seal microscopic 2-edge open V-notches `(a -> b), (b -> c)` where `(a, c)` is an
@@ -3893,6 +3893,7 @@ priv fn seal_micro_free_loops(
         }
     }
     if sealed_bridge { return true }
+    if free_edges.len() < 2 { return false }
     if free_edges.len() == 3 {
         let uniq: Vec<u64> = []
         for fe in free_edges {
