@@ -3820,7 +3820,7 @@ pub fn csg_solid_to_manifold_with_tol(
     let pf = pruned.faces
     let pt = pruned.tags
     let po = pruned.op_ids
-    for _sp in 0..3u64 {
+    for _sp in 0..8u64 {
         if !seal_micro_free_loops(mut pv, mut pf, mut pt, mut po) { break }
     }
     let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: pruned.face_names }
@@ -3995,6 +3995,138 @@ priv fn find_odd_bridge_vertex(edge_cnt: Map<u64, u32>, a: u64, b: u64, c: u64) 
     .None
 }
 
+priv fn seal_deficit_micro_cycle(
+    verts: [[f64; 3]],
+    mut faces: Vec<Vec<u64>>,
+    mut tags: Vec<u8>,
+    mut op_ids: Vec<u32>,
+) -> bool {
+    let edge_fwd: Map<u64, u32> = Map.new()
+    let edge_rev: Map<u64, u32> = Map.new()
+    for f in faces {
+        let flen = f.len()
+        if flen < 3 { continue }
+        for i in 0..flen {
+            let u = f[i]
+            let v = f[(i + 1) % flen]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            if u < v {
+                edge_fwd.insert(k, (edge_fwd.lookup(k) ?? 0u32) + 1u32)
+            } else {
+                edge_rev.insert(k, (edge_rev.lookup(k) ?? 0u32) + 1u32)
+            }
+        }
+    }
+    let def_adj: Map<u64, Vec<u64>> = Map.new()
+    let c1_starts: Vec<(u64, u64)> = []
+    let n_unbal: u64 = 0
+    let all_k = edge_fwd.keys_view()
+    for ki in 0..all_k.len() {
+        let k = all_k[ki]
+        let f_c = edge_fwd.lookup(k) ?? 0u32
+        let r_c = edge_rev.lookup(k) ?? 0u32
+        if f_c == r_c { continue }
+        n_unbal += 1
+        if n_unbal > 512 { return false }
+        let lo = k >> 32u64
+        let hi = k & 0xFFFFFFFFu64
+        let (src, dst, diff): (u64, u64, u32) = if f_c < r_c {
+            (lo, hi, r_c - f_c)
+        } else {
+            (hi, lo, f_c - r_c)
+        }
+        let lst: Vec<u64> = match def_adj.lookup(src) { .Some(x) => x, .None => [] }
+        for _ in 0..diff { lst.push(dst) }
+        def_adj.insert(src, move lst)
+        if f_c + r_c == 1u32 { c1_starts.push((src, dst)) }
+    }
+    let all_r = edge_rev.keys_view()
+    for ki in 0..all_r.len() {
+        let k = all_r[ki]
+        if (edge_fwd.lookup(k) ?? 0u32) > 0u32 { continue }
+        let r_c = edge_rev.lookup(k) ?? 0u32
+        if r_c == 0u32 { continue }
+        n_unbal += 1
+        if n_unbal > 512 { return false }
+        let lo = k >> 32u64
+        let hi = k & 0xFFFFFFFFu64
+        let lst: Vec<u64> = match def_adj.lookup(lo) { .Some(x) => x, .None => [] }
+        for _ in 0..r_c { lst.push(hi) }
+        def_adj.insert(lo, move lst)
+        if r_c == 1u32 { c1_starts.push((lo, hi)) }
+    }
+    if c1_starts.is_empty() { return false }
+
+    // Bounded BFS from `dst` back to `src` in the minority-direction deficit graph.
+    for si in 0..c1_starts.len() {
+        let (start, first) = c1_starts[si]
+        let q_node: Vec<u64> = [first]
+        let q_parent: Vec<i64> = [-1]
+        let q_depth: Vec<u64> = [1]
+        let visited: Map<u64, bool> = Map.new()
+        visited.insert(first, true)
+        let qi: u64 = 0
+        let found_idx: i64 = -1
+        while qi < q_node.len() && q_node.len() < 128 {
+            let cur = q_node[qi]
+            let dep = q_depth[qi]
+            if dep < 10 {
+                if def_adj.lookup(cur) is .Some(nbrs) {
+                    for ni in 0..nbrs.len() {
+                        let nx = nbrs[ni]
+                        if nx == start && dep >= 2 {
+                            found_idx = qi.to_i64()
+                            break
+                        }
+                        if nx == start { continue }
+                        if visited.lookup(nx) is .Some(_) { continue }
+                        visited.insert(nx, true)
+                        q_node.push(nx)
+                        q_parent.push(qi.to_i64())
+                        q_depth.push(dep + 1)
+                    }
+                }
+            }
+            if found_idx >= 0 { break }
+            qi += 1
+        }
+        if found_idx >= 0 {
+            let rev_path: Vec<u64> = []
+            let pi = found_idx
+            while pi >= 0 {
+                let idx = pi.to_u64()
+                rev_path.push(q_node[idx])
+                pi = q_parent[idx]
+            }
+            let cyc: Vec<u64> = [start]
+            let k = rev_path.len()
+            while k > 0 {
+                k -= 1
+                cyc.push(rev_path[k])
+            }
+            if cyc.len() >= 3 && cyc.len() <= 10 {
+                let total_area: f64 = 0.0
+                let p0 = verts[cyc[0]]
+                for i in 1..(cyc.len() - 1) {
+                    let pa = verts[cyc[i]]
+                    let pb = verts[cyc[i + 1]]
+                    total_area += v_len(v_cross(v_sub(pa, p0), v_sub(pb, p0))) * 0.5
+                }
+                if total_area < 0.05 {
+                    for i in 1..(cyc.len() - 1) {
+                        faces.push([cyc[0], cyc[i], cyc[i + 1]])
+                        tags.push(1u8)
+                        op_ids.push(0u32)
+                    }
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
 priv fn seal_micro_free_loops(
     mut verts: Vec<[f64; 3]>,
     mut faces: Vec<Vec<u64>>,
@@ -4088,7 +4220,7 @@ priv fn seal_micro_free_loops(
                 }
             }
         }
-        return false
+        return seal_deficit_micro_cycle(verts.view_of(), mut faces, mut tags, mut op_ids)
     }
     // General odd-bridge micro-triangle seal: for any free edge `(u -> v)` (`c1` reversed)
     // whose endpoints share a vertex `m` connected to BOTH `u` and `v` by odd (`c >= 3`) edges,
@@ -4244,7 +4376,10 @@ priv fn seal_micro_free_loops(
         }
     }
     }
-    faces.len() > orig_len
+    if faces.len() > orig_len { return true }
+    // Final fallback: Eulerian deficit-cycle micro-slit seal for remaining `c1 + c3` grazing slits
+    // (`3..=10` edges, total fan area `< 0.05 mm^2`) restoring exact `fwd == rev`.
+    seal_deficit_micro_cycle(verts.view_of(), mut faces, mut tags, mut op_ids)
 }
 
 /// Iteratively removes microscopic dangling CSG grazing fin triangles (`area < 1e-3 mm^2`,
