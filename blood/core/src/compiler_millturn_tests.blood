@@ -1410,3 +1410,70 @@ test "compile_millturn Op 2 sub_spindle back_to_front rear OD turn_rough and tur
     let .Some(gv) = bundle.gcode_verification else { assert false; return }
     assert gv.ok()
 }
+
+test "mill_turn compiles work_plane surface_finish patch_rows to B-axis G-code and exact watertight CSG" {
+    let src = """
+clearnc v1
+program "mt_sf_patch_test" {
+  flavor: mill_turn
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+machine {
+  kinematics: integrex_mill_turn_bc
+  b_limits: -30deg..210deg
+  c_limits: -360deg..360deg
+  has_sub_spindle: false
+  clearance_sphere_rad: 150mm
+}
+stock {
+  form: round_bar
+  dia: 60mm
+  stick_out: 40mm
+}
+tools {
+  tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 18mm, reach: 30mm, shank_dia: 6mm, holder_dia: 16mm, holder_len: 35mm, gauge_len: 80mm, center_cutting: true }
+}
+setup "Op 1" {
+  workholding { main_chuck: hard_3jaw, grip_len: 12mm, jaw_face_z: -28mm }
+  datum { work_offset: G54 }
+  safety { safe_index: (dia 120mm, z 60mm), clearance_rad: 2mm, clearance_z: 3mm, retract_z: 25mm, max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Radial Ball Patch" {
+    work_plane "Rad_SF_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (30mm, 0mm, -15mm)) {
+      surface_finish {
+        tool: bm6
+        z_top: 0.5mm
+        step_over: 2mm
+        speed: 10000 rpm
+        feed: 1200 mm/min
+        coolant: flood
+        patch_rows: [
+          [(-4mm, -3mm, -2mm), (0mm, -3mm, -2.5mm), (4mm, -3mm, -2mm)],
+          [(-4mm, 0mm, -2.5mm), (0mm, 0mm, -3mm), (4mm, 0mm, -2.5mm)],
+          [(-4mm, 3mm, -2mm), (0mm, 3mm, -2.5mm), (4mm, 3mm, -2mm)]
+        ]
+      }
+    }
+  }
+}
+"""
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = compile_millturn(prog)
+    assert !plan.setups.is_empty()
+    let cut_cnt: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "surface_finish" && mv.kind == "linear" {
+            cut_cnt += 1
+        }
+    }
+    assert cut_cnt >= 9
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some(solid) = clearnc_core.exact_live_cad.eval_final_csg_solid(prog, sim) else { assert false; return }
+    let full_bar_vol = std.f64.PI * 30.0 * 30.0 * 40.0
+    assert solid.volume_mm3() < full_bar_vol - 50.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, _) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+}

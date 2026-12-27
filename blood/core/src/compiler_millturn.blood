@@ -1776,6 +1776,96 @@ priv fn emit_wp_cancel(
     }
 }
 
+priv fn lower_surface_finish_patch_rows_local(
+    setup: clearnc_core.ir.ExpandedSetup,
+    step: clearnc_core.ir.ExpandedStep,
+    op: clearnc_core.ir.ExpandedOp,
+) -> Vec<clearnc_core.ir.Move> {
+    let rows: Vec<Vec<(f64, f64, f64)>> = []
+    if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) && rows_v.len() >= 2 {
+        for rv in rows_v {
+            if rv is .List(cols_v) && cols_v.len() >= 2 {
+                let row: Vec<(f64, f64, f64)> = []
+                for cv in cols_v {
+                    if cv is .Tuple(pt) && pt.len() >= 3 {
+                        row.push((
+                            pt[0].as_f64() ?? 0.0,
+                            pt[1].as_f64() ?? 0.0,
+                            pt[2].as_f64() ?? 0.0,
+                        ))
+                    }
+                }
+                if row.len() >= 2 { rows.push(move row) }
+            }
+        }
+    }
+    if rows.len() < 2 { return [] }
+    let z_max = rows[0][0].2
+    for row in rows {
+        for pt in row {
+            if pt.2 > z_max { z_max = pt.2 }
+        }
+    }
+    let z_top = (map_f64_or(op.fields, "z_top", z_max)) + op.transform.dz
+    let clr_z = map_f64_or(setup.safety, "clearance_z", 2.0).max(0.5)
+    let z_safe = z_top.max(z_max) + clr_z
+    let (feed, fmode) = feed_args(op)
+    let plunge_feed = (feed * 0.4).max(50.0)
+    let tool_name = map_str_or(op.fields, "tool", "")
+    let src_ln = op.span.line
+    let t_lbl = op.transform.label.clone()
+    let out: Vec<clearnc_core.ir.Move> = []
+
+    let p0 = rows[0][0]
+    let r_entry = make_base_move(setup.title, step.index, step.title, "surface_finish", src_ln, t_lbl)
+    r_entry.kind = "rapid"
+    r_entry.x = .Some(r4(p0.0))
+    r_entry.y = .Some(r4(p0.1))
+    r_entry.z = .Some(r4(z_safe))
+    r_entry.tool_name = .Some(tool_name.clone())
+    out.push(r_entry)
+
+    let r_plunge = make_base_move(setup.title, step.index, step.title, "surface_finish", src_ln, t_lbl)
+    r_plunge.kind = "linear"
+    r_plunge.x = .Some(r4(p0.0))
+    r_plunge.y = .Some(r4(p0.1))
+    r_plunge.z = .Some(r4(p0.2))
+    r_plunge.feed = .Some(plunge_feed)
+    r_plunge.feed_mode = .Some(fmode.clone())
+    r_plunge.tool_name = .Some(tool_name.clone())
+    out.push(r_plunge)
+
+    for ri in 0..rows.len() {
+        let row = rows[ri]
+        let n = row.len()
+        let fwd = (ri % 2) == 0
+        for ci in 0..n {
+            let idx = if fwd { ci } else { n - 1 - ci }
+            let pt = row[idx]
+            let mv = make_base_move(setup.title, step.index, step.title, "surface_finish", src_ln, t_lbl)
+            mv.kind = "linear"
+            mv.x = .Some(r4(pt.0))
+            mv.y = .Some(r4(pt.1))
+            mv.z = .Some(r4(pt.2))
+            mv.feed = .Some(feed)
+            mv.feed_mode = .Some(fmode.clone())
+            mv.tool_name = .Some(tool_name.clone())
+            out.push(mv)
+        }
+    }
+
+    let last_row = rows[rows.len() - 1]
+    let last_pt = if (rows.len() % 2) == 1 { last_row[last_row.len() - 1] } else { last_row[0] }
+    let r_exit = make_base_move(setup.title, step.index, step.title, "surface_finish", src_ln, t_lbl)
+    r_exit.kind = "rapid"
+    r_exit.x = .Some(r4(last_pt.0))
+    r_exit.y = .Some(r4(last_pt.1))
+    r_exit.z = .Some(r4(z_safe))
+    r_exit.tool_name = .Some(tool_name.clone())
+    out.push(r_exit)
+    out
+}
+
 priv fn lower_single_mill_op_local(
     prog: clearnc_core.ir.ExpandedProgram,
     setup: clearnc_core.ir.ExpandedSetup,
@@ -1783,6 +1873,12 @@ priv fn lower_single_mill_op_local(
     op: clearnc_core.ir.ExpandedOp,
     stock_dia: f64,
 ) -> Vec<clearnc_core.ir.Move> {
+    if op.kind == "surface_finish" {
+        let patch_moves = lower_surface_finish_patch_rows_local(setup, step, op)
+        if !patch_moves.is_empty() {
+            return patch_moves
+        }
+    }
     let sub_stock = prog.stock.clone()
     if !sub_stock.contains("size") {
         let len = match map_f64_opt(sub_stock, "stick_out") {
