@@ -99,7 +99,40 @@ priv fn face_normal_newell(verts: [[f64; 3]], f: [u64]) -> [f64; 3] {
         ny += (a[2] - b[2]) * (a[0] + b[0])
         nz += (a[0] - b[0]) * (a[1] + b[1])
     }
-    v_norm([nx, ny, nz])
+    let nl = v_len([nx, ny, nz])
+    if nl > 1e-12 {
+        return [nx / nl, ny / nl, nz / nl]
+    }
+    // Degenerate zero-area / folded / sliver loop: recover exact containing plane normal
+    // from longest span vector `e1` and vertex with maximal perpendicular cross product
+    // (or any unit normal orthogonal to `e1` if strictly collinear) so `plane_d == 0`.
+    let p0 = verts[f[0]]
+    let best_e1: [f64; 3] = [0.0, 0.0, 0.0]
+    let best_e1_len: f64 = 0.0
+    for i in 1..n {
+        let e = v_sub(verts[f[i]], p0)
+        let el = v_len(e)
+        if el > best_e1_len {
+            best_e1_len = el
+            best_e1 = e
+        }
+    }
+    if best_e1_len <= 1e-12 { return [0.0, 0.0, 1.0] }
+    let best_c: [f64; 3] = [0.0, 0.0, 0.0]
+    let best_c_len: f64 = 0.0
+    for i in 1..n {
+        let e = v_sub(verts[f[i]], p0)
+        let c = v_cross(best_e1, e)
+        let cl = v_len(c)
+        if cl > best_c_len {
+            best_c_len = cl
+            best_c = c
+        }
+    }
+    if best_c_len > 1e-18 {
+        return [best_c[0] / best_c_len, best_c[1] / best_c_len, best_c[2] / best_c_len]
+    }
+    v_ortho_x([best_e1[0] / best_e1_len, best_e1[1] / best_e1_len, best_e1[2] / best_e1_len])
 }
 
 priv fn push_f32_le(mut b: std.bytes.Bytes, v: f64) {
