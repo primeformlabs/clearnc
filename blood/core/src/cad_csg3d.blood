@@ -3242,16 +3242,16 @@ pub fn build_surface_patch_cutter_solid_in_work_plane(
             if l1 > 1e-12 && l2 > 1e-12 {
                 let n1 = n1_raw.scale(1.0 / l1)
                 let n2 = n2_raw.scale(1.0 / l2)
-                if n1.dot(n2) > 0.999999 {
+                if n1.dot(n2) > 0.999999999999 {
                     cell_planar = true
                     n_cell = n1
                 }
             }
             if cell_planar {
                 let can_extend = has_run
-                    && run_n.dot(n_cell) > 0.999999
-                    && run_n.dot(p01.sub(run_p0)).abs() < 1e-4
-                    && run_n.dot(p11.sub(run_p0)).abs() < 1e-4
+                    && run_n.dot(n_cell) > 0.999999999999
+                    && run_n.dot(p01.sub(run_p0)).abs() < 1e-9
+                    && run_n.dot(p11.sub(run_p0)).abs() < 1e-9
                 if can_extend {
                     continue
                 }
