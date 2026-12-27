@@ -765,3 +765,57 @@ test "step_export preserves op_id provenance and writes ADVANCED_FACE labels" {
     assert summary.step_text.contains("ADVANCED_FACE('L1:Raw Stock|',")
     assert summary.step_text.contains("ADVANCED_FACE('L42:CenterDrill|d10',")
 }
+
+test "exact_live_cad and step_export pocket islands preserve watertight raised island pillar" {
+    let src = "clearnc v1
+program \"island_pocket_test\" {
+  flavor: mill_3axis
+  units: metric
+  material: \"6061-T6\" (95 HB)
+}
+stock {
+  form: block
+  size: (60mm, 60mm, 20mm)
+}
+tools {
+  tool em6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 24mm, shank_dia: 6mm, holder_dia: 16mm, holder_len: 35mm, gauge_len: 80mm, center_cutting: true }
+}
+contour outer_pkt {
+  rect center: (0mm, 0mm), size: (40mm, 40mm), corner_rad: 0mm
+}
+contour center_isl {
+  rect center: (0mm, 0mm), size: (16mm, 16mm), corner_rad: 0mm
+}
+setup \"Op 1\" {
+  workholding { type: vise, grip_z: -15mm }
+  datum { work_offset: \"G54\", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm, cut_direction: climb }
+  step \"Pocket With Island\" {
+    pocket {
+      tool: em6
+      boundary: outer_pkt
+      islands: [center_isl]
+      z_top: 0mm
+      z_bottom: -10mm
+      step_down: 5mm
+      step_over: 50%
+      speed: 8000 rpm
+      feed: 1200 mm/min
+      coolant: flood
+    }
+  }
+}
+"
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some(solid) = clearnc_core.exact_live_cad.eval_final_csg_solid(prog, sim) else { assert false; return }
+    // Stock = 60*60*20 = 72000; cut = (40*40 - 16*16)*10 = 13440; expected = 58560 mm^3.
+    assert (solid.volume_mm3() - 58560.0).abs() < 1.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, mvol) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+    assert (mvol - 58560.0).abs() < 1.0
+}

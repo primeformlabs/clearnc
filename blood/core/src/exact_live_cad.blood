@@ -73,6 +73,7 @@ pub struct ExactLiveEvent {
     pub p2: [f64; 3] = [0.0, 0.0, 0.0],
     pub p3: [f64; 3] = [0.0, 0.0, 0.0],
     pub pts2d: Vec<(f64, f64)> = [],
+    pub islands2d: Vec<Vec<(f64, f64)>> = [],
     pub meridian_od: Vec<(f64, f64, u8)> = [],
     pub meridian_od_ops: Vec<u32> = [],
     pub meridian_id: Vec<(f64, f64, u8)> = [],
@@ -525,6 +526,35 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
         if !names.is_empty() { break }
     }
     let out: Vec<Vec<(f64, f64)>> = []
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                if pts.len() >= 3 { out.push(move pts) }
+            }
+        }
+    }
+    out
+}
+
+priv fn eval_island_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let .Some(isl_val) = op.fields.get_view("islands") else { return out }
+    let names: Vec<str> = []
+    match isl_val {
+        .Str(s) | .Ident(s) => {
+            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+        }
+        .List(items) => {
+            for it in items {
+                if it.as_str() is .Some(s) {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+            }
+        }
+        _ => {}
+    }
     for cname in names {
         if prog.contours.get_view(cname) is .Some(cont) {
             if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
@@ -1401,6 +1431,7 @@ pub fn build_exact_live_session_data(
                                 p2: u,
                                 p3: v,
                                 pts2d,
+                                islands2d: eval_island_pts_lc(prog, op),
                                 meridian_od: pocket_meta,
                             })
                         }
@@ -2359,6 +2390,34 @@ priv fn apply_event_at_progress(
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
+        if !ev.islands2d.is_empty() {
+            let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                ev.pts2d.view_of(),
+                orig,
+                u,
+                v,
+                w,
+                z_top + z_pad,
+                live_bot,
+                ev.tag,
+            ).with_op_id(ev.op_id)
+            for isl_pts in ev.islands2d {
+                if isl_pts.len() >= 3 {
+                    let isl = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                        isl_pts.view_of(),
+                        orig,
+                        u,
+                        v,
+                        w,
+                        z_top + z_pad + 0.5,
+                        live_bot - 0.5,
+                        ev.tag,
+                    ).with_op_id(ev.op_id)
+                    cutter = clearnc_core.cad_csg3d.subtract_exact(cutter, isl)
+                }
+            }
+            return cur.subtract_fast(cutter)
+        }
         if fillet_rad >= 0.15 {
             return clearnc_core.cad_csg3d.subtract_filleted_planar_pocket(
                 cur,
