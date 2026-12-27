@@ -3723,24 +3723,58 @@ pub fn csg_solid_to_manifold(solid: clearnc_core.cad_csg3d.CsgSolid) -> Manifold
 
     let (final_faces, final_tags, final_op_ids) = cancel_opposite_faces_se(verts.view_of(), split_faces.view_of(), split_tags.view_of(), split_op_ids.view_of())
     let (clean_faces, clean_tags, clean_op_ids) = prune_dangling_fin_tris(verts.view_of(), final_faces.view_of(), final_tags.view_of(), final_op_ids.view_of())
-    seal_micro_free_loops(mut verts, mut clean_faces, mut clean_tags, mut clean_op_ids)
-    let mm = ManifoldMesh { verts, faces: clean_faces, tags: clean_tags, op_ids: clean_op_ids, face_names: [] }
-    mm.ensure_outward_winding()
-    let (pruned, _) = keep_largest_component(mm)
-    pruned
+    let mm0 = ManifoldMesh { verts, faces: clean_faces, tags: clean_tags, op_ids: clean_op_ids, face_names: [] }
+    mm0.ensure_outward_winding()
+    let (pruned, _) = keep_largest_component(mm0)
+    let pv = pruned.verts
+    let pf = pruned.faces
+    let pt = pruned.tags
+    let po = pruned.op_ids
+    for _sp in 0..3u64 {
+        if !seal_micro_free_loops(mut pv, mut pf, mut pt, mut po) { break }
+    }
+    let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: pruned.face_names }
+    out.ensure_outward_winding()
+    out
 }
 
 /// Seals microscopic unpaired `c1` boundary loops (`|area| < 0.05 mm^2`, `3..=16` edges)
 /// left behind by sub-micron CSG grazing slits (`weld_tol`/`tj_tol` hairline gaps on coplanar
 /// pocket/drill intersections) using opposite winding so `fwd == rev` is restored with zero
 /// measurable geometry change. Real open holes (`>= 0.05 mm^2`) are NEVER capped.
+priv fn find_odd_bridge_vertex(edge_cnt: Map<u64, u32>, a: u64, b: u64, c: u64) -> Option<u64> {
+    let c_nbrs: Vec<u64> = []
+    let a_nbrs: Vec<u64> = []
+    let ks = edge_cnt.keys_view()
+    for i in 0..ks.len() {
+        let ek = ks[i]
+        let cnt = match edge_cnt.lookup(ek) { .Some(x) => x, .None => 0u32 }
+        if cnt >= 3u32 && (cnt % 2u32) == 1u32 {
+            let u = ek >> 32u64
+            let v = ek & 0xFFFFFFFFu64
+            if u == c && v != a && v != b { c_nbrs.push(v) }
+            else if v == c && u != a && u != b { c_nbrs.push(u) }
+            if u == a && v != c && v != b { a_nbrs.push(v) }
+            else if v == a && u != c && u != b { a_nbrs.push(u) }
+        }
+    }
+    for i in 0..c_nbrs.len() {
+        let mc = c_nbrs[i]
+        for j in 0..a_nbrs.len() {
+            if a_nbrs[j] == mc { return .Some(mc) }
+        }
+    }
+    .None
+}
+
 priv fn seal_micro_free_loops(
     mut verts: Vec<[f64; 3]>,
     mut faces: Vec<Vec<u64>>,
     mut tags: Vec<u8>,
     mut op_ids: Vec<u32>,
-) {
-    if faces.is_empty() { return }
+) -> bool {
+    if faces.is_empty() { return false }
+    let orig_len = faces.len()
     let edge_cnt: Map<u64, u32> = Map.new()
     let edge_dir: Map<u64, (u64, u64)> = Map.new()
     for f in faces {
@@ -3761,7 +3795,10 @@ priv fn seal_micro_free_loops(
     // Collect reversed free half-edges `(v -> u)` so sealing faces balance the existing `(u -> v)`.
     let out_adj: Map<u64, Vec<u64>> = Map.new()
     let free_edges: Vec<(u64, u64)> = []
-    edge_cnt.for_each { k, c =>
+    let all_ek = edge_cnt.keys_view()
+    for ki in 0..all_ek.len() {
+        let k = all_ek[ki]
+        let c = edge_cnt.lookup(k) ?? 0u32
         if c == 1u32 {
             if edge_dir.lookup(k) is .Some((u, v)) {
                 free_edges.push((v, u))
@@ -3772,7 +3809,7 @@ priv fn seal_micro_free_loops(
         }
     }
     if free_edges.len() < 2 || free_edges.len() > 256 {
-        return
+        return false
     }
     // Also seal microscopic 2-edge open V-notches `(a -> b), (b -> c)` where `(a, c)` is an
     // existing odd (`c >= 3`) edge (sub-micron grazing corner split across two different ops).
@@ -3783,6 +3820,10 @@ priv fn seal_micro_free_loops(
             (u0, v0, v1, true)
         } else if v1 == u0 {
             (u1, v1, v0, true)
+        } else if u0 == u1 {
+            (v0, u0, v1, true)
+        } else if v0 == v1 {
+            (u0, v0, u1, true)
         } else {
             (0, 0, 0, false)
         }
@@ -3795,10 +3836,87 @@ priv fn seal_micro_free_loops(
                     faces.push([a, b, c])
                     tags.push(1u8)
                     op_ids.push(0u32)
+                    return true
+                }
+            } else {
+                // Also seal a microscopic 2-edge V-notch `(a -> b -> c)` closed by a 2-edge
+                // odd (`c >= 3`) unbalanced bridge `(c -> m -> a)` (e.g. a folded self-pinch
+                // quad `[c, m, a, m]` on a 0.001mm sliver in `prusa_extruder_body`).
+                match find_odd_bridge_vertex(edge_cnt, a, b, c) {
+                    .Some(bridge_m) => {
+                        let area_1 = v_len(v_cross(v_sub(verts[b], verts[a]), v_sub(verts[c], verts[a]))) * 0.5
+                        let area_2 = v_len(v_cross(v_sub(verts[c], verts[a]), v_sub(verts[bridge_m], verts[a]))) * 0.5
+                        if area_1 + area_2 < 0.05 {
+                            faces.push([a, b, c])
+                            tags.push(1u8)
+                            op_ids.push(0u32)
+                            faces.push([a, c, bridge_m])
+                            tags.push(1u8)
+                            op_ids.push(0u32)
+                            return true
+                        }
+                    }
+                    .None => {}
                 }
             }
         }
-        return
+        return false
+    }
+    // General odd-bridge micro-triangle seal: for any free edge `(u -> v)` (`c1` reversed)
+    // whose endpoints share a vertex `m` connected to BOTH `u` and `v` by odd (`c >= 3`) edges,
+    // seal `[u, v, m]` if `area < 0.05 mm^2` (fixes sub-micron grazing slits like
+    // `iqdd_3x_carrier_spacer` where multiple independent `1 c1 + 2 c3` triangles coexist).
+    let sealed_bridge = false
+    for fe in free_edges {
+        let u = fe.0
+        let v = fe.1
+        let k_uv = pack_edge_key(u, v)
+        if (edge_cnt.lookup(k_uv) ?? 0u32) != 1u32 { continue }
+        match find_odd_bridge_vertex(edge_cnt, v, u, u) {
+            .Some(m) => {
+                if m != u && m != v {
+                    let area_b = v_len(v_cross(v_sub(verts[v], verts[u]), v_sub(verts[m], verts[u]))) * 0.5
+                    if area_b < 0.05 {
+                        faces.push([u, v, m])
+                        tags.push(1u8)
+                        op_ids.push(0u32)
+                        edge_cnt.insert(k_uv, 2u32)
+                        let kum = pack_edge_key(u, m)
+                        edge_cnt.insert(kum, (edge_cnt.lookup(kum) ?? 0u32) + 1u32)
+                        let kvm = pack_edge_key(v, m)
+                        edge_cnt.insert(kvm, (edge_cnt.lookup(kvm) ?? 0u32) + 1u32)
+                        sealed_bridge = true
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if sealed_bridge { return true }
+    if free_edges.len() == 3 {
+        let uniq: Vec<u64> = []
+        for fe in free_edges {
+            if !uniq.contains(fe.0) { uniq.push(fe.0) }
+            if !uniq.contains(fe.1) { uniq.push(fe.1) }
+        }
+        if uniq.len() == 3 {
+            let a = uniq[0]
+            let b = uniq[1]
+            let c = uniq[2]
+            let area_t = v_len(v_cross(v_sub(verts[b], verts[a]), v_sub(verts[c], verts[a]))) * 0.5
+            if area_t < 0.05 {
+                let (u0, v0) = free_edges[0]
+                let tri: Vec<u64> = if (u0 == a && v0 == b) || (u0 == b && v0 == c) || (u0 == c && v0 == a) {
+                    [a, b, c]
+                } else {
+                    [a, c, b]
+                }
+                faces.push(move tri)
+                tags.push(1u8)
+                op_ids.push(0u32)
+                return true
+            }
+        }
     }
     let start_in: Map<u64, u32> = Map.new()
     for fe in free_edges {
@@ -3857,7 +3975,25 @@ priv fn seal_micro_free_loops(
             area_acc = v_add(area_acc, c)
         }
         let area_mm2 = v_len(area_acc) * 0.5
-        if area_mm2 >= 0.05 { continue }
+        let is_flat_window = false
+        if closed && area_mm2 >= 0.05 && area_mm2 < 5.0 && lp.len() >= 3 && lp.len() <= 12 {
+            // Also restore a single strictly closed, sub-0.1um-coplanar flat wall window
+            // (e.g. a 1.26x1.30mm face dropped when two overlapping contour walls lie < BSP_EPS
+            // apart, as in `so100_so_arm100_08k`). Never caps real 3D open holes or >= 5mm^2 faces.
+            let n_len = v_len(area_acc)
+            if n_len > 1e-9 {
+                let n_unit: [f64; 3] = [area_acc[0] / n_len, area_acc[1] / n_len, area_acc[2] / n_len]
+                let max_d: f64 = 0.0
+                for vi in lp {
+                    let d = v_dot(v_sub(verts[vi], pa), n_unit).abs()
+                    if d > max_d { max_d = d }
+                }
+                if max_d < 1e-4 {
+                    is_flat_window = true
+                }
+            }
+        }
+        if area_mm2 >= 0.05 && !is_flat_window { continue }
         if lp.len() == 3 {
             faces.push([lp[0], lp[1], lp[2]])
             tags.push(1u8)
@@ -3879,6 +4015,7 @@ priv fn seal_micro_free_loops(
         }
     }
     }
+    faces.len() > orig_len
 }
 
 /// Iteratively removes microscopic dangling CSG grazing fin triangles (`area < 1e-3 mm^2`,

@@ -511,3 +511,75 @@ test "tessellate_arc_rad scales segment count smoothly on short micro-arcs with 
     let qpts = clearnc_core.geom2d.tessellate_arc_rad(q0, q1, 10.0, false, 12)
     assert qpts.len() == 12
 }
+
+test "csg_solid_to_manifold seals undirected 3-edge micro pinhole triangle (0.001mm precision)" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 10.0, 10.0), 0u8)
+    let polys: Vec<CsgPoly> = []
+    for p in blk.polys {
+        polys.push(p.clone())
+    }
+    // Add a microscopic 0.0008mm x 0.43mm sliver triangle with opposite winding so its 3 edges
+    // form an undirected triangle pinhole (area ~ 0.00017 mm^2 << 0.05 mm^2).
+    if CsgPoly.from_verts_op([Vec3.new(3.0, 3.0, 10.0), Vec3.new(3.43, 3.0, 10.0), Vec3.new(3.0, 3.0008, 10.0)], 1u8, 10u32) is .Some(t1) {
+        polys.push(move t1)
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(CsgSolid { polys })
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.1
+}
+
+test "extrude_contour_in_work_plane strips 180-deg collinear hairpin spikes (simjeb_92 cav_6 class)" {
+    let pts: Vec<(f64, f64)> = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (5.0, 10.0002),
+        (2.0, 10.0003),
+        (12.0, 10.0),
+        (0.0, 10.0),
+    ]
+    let solid = extrude_contour_in_work_plane(
+        pts.view_of(),
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(1.0, 0.0, 0.0),
+        Vec3.new(0.0, 1.0, 0.0),
+        Vec3.new(0.0, 0.0, 1.0),
+        5.0,
+        0.0,
+        1u8,
+    )
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.5
+}
+
+test "csg_solid_to_manifold prevents self-pinch T-junctions and welds 0.001mm rounding diagonals" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(10.0, 10.0, 10.0), 0u8)
+    let polys: Vec<CsgPoly> = []
+    for p in blk.polys {
+        polys.push(p.clone())
+    }
+    // Add a thin sliver triangle whose intermediate vertex sits < tj_tol from the opposite edge
+    // and two vertices within sqrt(2)*0.0005 ~= 0.000707mm (0.001mm decimal rounding diagonal).
+    if CsgPoly.from_verts_op([Vec3.new(2.0, 2.0, 10.0), Vec3.new(2.00045, 2.00256, 10.0), Vec3.new(2.0, 2.00285, 10.0)], 1u8, 25u32) is .Some(t1) {
+        polys.push(move t1)
+    }
+    if CsgPoly.from_verts_op([Vec3.new(2.00045, 2.00256, 10.0), Vec3.new(2.0, 2.0031, 10.0), Vec3.new(2.0, 2.00285, 10.0)], 1u8, 25u32) is .Some(t2) {
+        polys.push(move t2)
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(CsgSolid { polys })
+    // Verify NO face ever repeats a vertex index after T-junction splitting.
+    for f in mm.faces {
+        for i in 0..f.len() {
+            for j in (i + 1)..f.len() {
+                assert f[i] != f[j]
+            }
+        }
+    }
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    assert (vol - 1000.0).abs() < 0.1
+}

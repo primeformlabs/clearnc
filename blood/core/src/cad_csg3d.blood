@@ -2235,24 +2235,46 @@ priv fn dedup_clean_ccw_2d(raw_pts: [(f64, f64)]) -> Vec<(f64, f64)> {
     if poly2d_signed_area(pts.view_of()) < 0.0 {
         pts.reverse()
     }
-    // Strip strictly collinear intermediate vertices so ear-clipping never emits zero-area cap tris.
-    let clean: Vec<(f64, f64)> = Vec.with_capacity(pts.len())
-    let m = pts.len()
-    for i in 0..m {
-        let prev = pts[(i + m - 1) % m]
-        let cur = pts[i]
-        let next = pts[(i + 1) % m]
-        let ax = cur.0 - prev.0; let ay = cur.1 - prev.1
-        let bx = next.0 - cur.0; let by = next.1 - cur.1
-        let la = (ax * ax + ay * ay).sqrt()
-        let lb = (bx * bx + by * by).sqrt()
-        if la > 1e-9 && lb > 1e-9 && ((ax * by - ay * bx) / (la * lb)).abs() < 1e-5 && (ax * bx + ay * by) > 0.0 {
-            continue
+    // Strip strictly forward-collinear vertices AND 180-deg zero-thickness hairpin spikes.
+    // Remove at most one hairpin spike tip per pass so adjacent real corners are never collapsed.
+    let cur_ring = pts
+    for _pass in 0..64u64 {
+        let m = cur_ring.len()
+        if m < 3 { return [] }
+        let next_ring: Vec<(f64, f64)> = Vec.with_capacity(m)
+        let removed_any = false
+        let removed_hairpin = false
+        for i in 0..m {
+            let prev = cur_ring[(i + m - 1) % m]
+            let cur = cur_ring[i]
+            let next = cur_ring[(i + 1) % m]
+            let ax = cur.0 - prev.0; let ay = cur.1 - prev.1
+            let bx = next.0 - cur.0; let by = next.1 - cur.1
+            let la = (ax * ax + ay * ay).sqrt()
+            let lb = (bx * bx + by * by).sqrt()
+            if la <= 1e-9 || lb <= 1e-9 {
+                removed_any = true
+                continue
+            }
+            let cross = ax * by - ay * bx
+            let dot = ax * bx + ay * by
+            let sin_ang = (cross / (la * lb)).abs()
+            if sin_ang < 1e-5 && dot > 0.0 {
+                removed_any = true
+                continue
+            }
+            if !removed_hairpin && dot < 0.0 && sin_ang < 1e-3 && (cross.abs() / la.max(lb)) < 0.002 {
+                removed_any = true
+                removed_hairpin = true
+                continue
+            }
+            next_ring.push(cur)
         }
-        clean.push(cur)
+        cur_ring = next_ring
+        if !removed_any { break }
     }
-    if clean.len() < 3 { return [] }
-    clean
+    if cur_ring.len() < 3 { return [] }
+    cur_ring
 }
 
 /// Removes non-adjacent self-intersection loops (e.g. hairpin reversal lobes on arc contours)
