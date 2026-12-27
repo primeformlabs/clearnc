@@ -520,11 +520,20 @@ test "tessellate_arc_rad scales segment count smoothly on short micro-arcs with 
     let pts = clearnc_core.geom2d.tessellate_arc_rad(p0, p1, 1.0, false, 12)
     // Short ~14 deg arc should NOT explode into 12 sub-0.025mm folded chords
     assert pts.len() >= 1 && pts.len() <= 4
-    // Full 90 deg arc preserves full 12-segment smoothness
+    // Full 90 deg arc preserves >= 12-segment smoothness and stays within 0.020mm sagitta
     let q0 = clearnc_core.geom2d.Vec2.new(10.0, 0.0)
     let q1 = clearnc_core.geom2d.Vec2.new(0.0, 10.0)
     let qpts = clearnc_core.geom2d.tessellate_arc_rad(q0, q1, 10.0, false, 12)
-    assert qpts.len() == 12
+    assert qpts.len() >= 12
+    let q_sag = 10.0 * (1.0 - (std.f64.HALF_PI / (2.0 * qpts.len().to_f64())).cos())
+    assert q_sag < 0.02
+    // Large R=48mm ~165 deg arc keeps chord sagitta strictly < 0.020mm (not 0.10mm!)
+    let b0 = clearnc_core.geom2d.Vec2.new(47.481, 7.042)
+    let b1 = clearnc_core.geom2d.Vec2.new(-47.481, 7.042)
+    let bpts = clearnc_core.geom2d.tessellate_arc_rad(b0, b1, 48.0, false, 12)
+    let b_sweep = 2.0 * (47.481_f64 / 48.0_f64).asin()
+    let b_sag = 48.0 * (1.0 - (b_sweep / (2.0 * bpts.len().to_f64())).cos())
+    assert bpts.len() >= 50 && b_sag < 0.02
 }
 
 test "csg_solid_to_manifold seals undirected 3-edge micro pinhole triangle (0.001mm precision)" {

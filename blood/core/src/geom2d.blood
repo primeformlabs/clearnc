@@ -297,6 +297,19 @@ pub fn slot_polygon_center(
     slot_polygon_endpoints(Vec2.new(cx - dx, cy - dy), Vec2.new(cx + dx, cy + dy), w)
 }
 
+/// Computes the minimum segment count so an arc of `radius` and angular span `sweep_abs`
+/// stays within `chord_tol_mm` sagitta (`r * (1 - cos(dtheta / 2)) <= chord_tol_mm`).
+priv fn arc_sagitta_segs(radius: f64, sweep_abs: f64, chord_tol_mm: f64) -> u64 {
+    let r = radius.abs()
+    if r <= 1e-4 || sweep_abs <= 1e-6 { return 1u64 }
+    let tol = chord_tol_mm.max(1e-4).min(r * 0.5)
+    let half_step = (1.0 - tol / r).clamp(-1.0, 1.0).acos()
+    if half_step <= 1e-6 { return 96u64 }
+    let raw = (sweep_abs / (2.0 * half_step)).ceil().to_u64()
+    let n = ((raw + 1u64) / 2u64) * 2u64
+    if n < 2u64 { 2u64 } else if n > 96u64 { 96u64 } else { n }
+}
+
 /// Tessellates a single bulge arc from `p0` to `p1` (excluding `p1` so loops stitch cleanly).
 pub fn tessellate_arc_bulge(p0: Vec2, p1: Vec2, bulge: f64, arc_segs: u64) -> Vec<Vec2> {
     if bulge.abs() < 1e-6 {
@@ -325,7 +338,9 @@ pub fn tessellate_arc_bulge(p0: Vec2, p1: Vec2, bulge: f64, arc_segs: u64) -> Ve
     let a0 = (p0.y - cy).atan2(p0.x - cx)
     let base_segs = if arc_segs > 4 { arc_segs } else { 4 }
     let raw_segs = (theta.abs() / std.f64.HALF_PI).ceil().to_u64() * base_segs
-    let segs = if raw_segs < 4 { 4 } else if raw_segs > 64 { 64 } else { raw_segs }
+    let sag_segs = if chord >= 0.05 { arc_sagitta_segs(radius, theta.abs(), 0.015) } else { 1u64 }
+    let want_segs = if sag_segs > raw_segs { sag_segs } else { raw_segs }
+    let segs = if want_segs < 4 { 4 } else if want_segs > 96 { 96 } else { want_segs }
     let out: Vec<Vec2> = Vec.with_capacity(segs)
     for k in 0..segs {
         let frac = k.to_f64() / segs.to_f64()
@@ -366,7 +381,9 @@ pub fn tessellate_arc_rad(p0: Vec2, p1: Vec2, radius: f64, cw: bool, arc_segs: u
     }
     let base_segs = if arc_segs > 4 { arc_segs } else { 4 }
     let raw_segs = (sweep.abs() * base_segs.to_f64() / std.f64.HALF_PI).ceil().to_u64()
-    let segs = if chord < 0.05 { 1u64 } else if raw_segs < 2 { 2u64 } else if raw_segs > 64 { 64u64 } else { raw_segs }
+    let sag_segs = if chord >= 0.05 { arc_sagitta_segs(r_eff, sweep.abs(), 0.015) } else { 1u64 }
+    let want_segs = if sag_segs > raw_segs { sag_segs } else { raw_segs }
+    let segs = if chord < 0.05 { 1u64 } else if want_segs < 2 { 2u64 } else if want_segs > 96 { 96u64 } else { want_segs }
     let out: Vec<Vec2> = Vec.with_capacity(segs)
     for k in 0..segs {
         let frac = k.to_f64() / segs.to_f64()
