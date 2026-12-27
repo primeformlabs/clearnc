@@ -4053,6 +4053,7 @@ priv fn seal_deficit_micro_cycle(
     }
     let def_adj: Map<u64, Vec<u64>> = Map.new()
     let c1_starts: Vec<(u64, u64)> = []
+    let ub_starts: Vec<(u64, u64)> = []
     let n_unbal: u64 = 0
     let all_k = edge_fwd.keys_view()
     for ki in 0..all_k.len() {
@@ -4073,6 +4074,7 @@ priv fn seal_deficit_micro_cycle(
         for _ in 0..diff { lst.push(dst) }
         def_adj.insert(src, move lst)
         if f_c + r_c == 1u32 { c1_starts.push((src, dst)) }
+        else { ub_starts.push((src, dst)) }
     }
     let all_r = edge_rev.keys_view()
     for ki in 0..all_r.len() {
@@ -4088,12 +4090,19 @@ priv fn seal_deficit_micro_cycle(
         for _ in 0..r_c { lst.push(hi) }
         def_adj.insert(lo, move lst)
         if r_c == 1u32 { c1_starts.push((lo, hi)) }
+        else { ub_starts.push((lo, hi)) }
     }
-    if c1_starts.is_empty() { return false }
+    // When `c1_starts` is empty (`fe == 0`), fall back to pure odd/over-shared (`c >= 3`)
+    // unbalanced deficit cycles with a tighter `0.01 mm^2` area ceiling so sub-micron
+    // weld-mismatch needle slivers seal without ever bridging real features.
+    let pure_ub_mode = c1_starts.is_empty()
+    let starts: Vec<(u64, u64)> = if pure_ub_mode { ub_starts } else { c1_starts }
+    let max_area: f64 = if pure_ub_mode { 0.01 } else { 0.05 }
+    if starts.is_empty() { return false }
 
     // Bounded BFS from `dst` back to `src` in the minority-direction deficit graph.
-    for si in 0..c1_starts.len() {
-        let (start, first) = c1_starts[si]
+    for si in 0..starts.len() {
+        let (start, first) = starts[si]
         let q_node: Vec<u64> = [first]
         let q_parent: Vec<i64> = [-1]
         let q_depth: Vec<u64> = [1]
@@ -4146,7 +4155,7 @@ priv fn seal_deficit_micro_cycle(
                     let pb = verts[cyc[i + 1]]
                     total_area += v_len(v_cross(v_sub(pa, p0), v_sub(pb, p0))) * 0.5
                 }
-                if total_area < 0.05 {
+                if total_area < max_area {
                     for i in 1..(cyc.len() - 1) {
                         faces.push([cyc[0], cyc[i], cyc[i + 1]])
                         tags.push(1u8)
@@ -4201,7 +4210,12 @@ priv fn seal_micro_free_loops(
             }
         }
     }
-    if free_edges.is_empty() || free_edges.len() > 512 {
+    if free_edges.is_empty() {
+        // Even with zero `c1` free edges, sub-micron weld mismatches can leave closed
+        // pure-`c3` unbalanced deficit needle cycles; seal them via the strict `< 0.01 mm^2` sealer.
+        return seal_deficit_micro_cycle(verts.view_of(), mut faces, mut tags, mut op_ids)
+    }
+    if free_edges.len() > 512 {
         return false
     }
     // Also seal microscopic 2-edge open V-notches `(a -> b), (b -> c)` where `(a, c)` is an

@@ -937,3 +937,41 @@ test "subtract_island_in_work_plane carves interior CW hole pinched to island wa
     assert fe == 0
     assert ok || nm > 0
 }
+
+test "csg_solid_to_manifold_with_tol seals closed pure-c3 unbalanced needle cycle" {
+    let box = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 20.0),
+        0u8,
+    )
+    let polys = box.polys
+    // Anchor at box corner `a` so `keep_largest_component` retains the micro-bipyramid,
+    // with `b` and `c` strictly off box edges so only `(a,b),(b,c),(c,a)` are odd (`c=3`).
+    let a = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 20.0)
+    let b = clearnc_core.cad_csg3d.Vec3.new(0.05, 0.01, 20.0)
+    let c = clearnc_core.cad_csg3d.Vec3.new(0.01, 0.03, 20.0)
+    let d1 = clearnc_core.cad_csg3d.Vec3.new(0.02, 0.01, 20.005)
+    let d2 = clearnc_core.cad_csg3d.Vec3.new(0.02, 0.01, 19.995)
+    // Two opposing micro-pyramids sharing (a,b,c) (all c=2 balanced) plus one extra
+    // micro-triangle [a,b,c] (area 0.0005 mm^2) creating pure c=3 unbalanced edges (fe=0, unbal=3).
+    let tris: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = [
+        [a, b, d1], [b, c, d1], [c, a, d1],
+        [b, a, d2], [c, b, d2], [a, c, d2],
+        [a, b, c],
+    ]
+    let added: u64 = 0
+    for tri in tris {
+        if clearnc_core.cad_csg3d.CsgPoly.from_verts_op(tri.clone(), 1u8, 0u32) is .Some(p) {
+            polys.push(move p)
+            added += 1
+        }
+    }
+    assert added == 7
+    let solid = clearnc_core.cad_csg3d.CsgSolid { polys }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold_with_tol(solid, 5e-4, 5e-4)
+    let (ok, _, unbal, fe, mvol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok
+    assert unbal == 0
+    assert fe == 0
+    assert (mvol - 8000.0).abs() < 1.0
+}
