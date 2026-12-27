@@ -1316,8 +1316,8 @@ priv fn build_z_slab_index(bbs: [BBox3], solid_bb: BBox3) -> ZSlabIndex {
     idx
 }
 
-priv const YZ_Y_COUNT: u64 = 16
-priv const YZ_Z_COUNT: u64 = 16
+priv const YZ_Y_COUNT: u64 = 32
+priv const YZ_Z_COUNT: u64 = 32
 
 priv struct YZGridIndex {
     min_y: f64,
@@ -1834,7 +1834,11 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     let a_stamp: u64 = 0
 
     let use_b_idx = b.polys.len() > 64
-    let b_zidx = if use_b_idx { build_z_slab_index(b_bbs.view_of(), b_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
+    let b_yzidx = if use_b_idx {
+        build_yz_grid_index_band(b_bbs.view_of(), b_bb_pad.min.y, b_bb_pad.max.y, b_bb_pad.min.z, b_bb_pad.max.z)
+    } else {
+        YZGridIndex { min_y: 0.0, inv_dy: 1.0, min_z: 0.0, inv_dz: 1.0, cells: [] }
+    }
     let b_seen: Vec<u64> = if use_b_idx {
         let v: Vec<u64> = Vec.with_capacity(b.polys.len())
         for _ in 0..b.polys.len() { v.push(0u64) }
@@ -1844,10 +1848,14 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     }
     let b_stamp: u64 = 0
 
-    // Build compact Z-slab indices over `a_near` and `b_near` so each face only splits against
-    // the tiny subset of cutters whose Z-slabs and padded AABB actually overlap it!
+    // Build compact Z-slab indices over `a_near` and `b_near` using the tight overlap Z-band
+    // so localized cuts spread across all 64 slabs instead of crowding into 1-2 slabs!
+    let an_bb = BBox3 {
+        min: Vec3.new(a_bb.min.x, a_bb.min.y, a_bb.min.z.max(b_bb_pad.min.z)),
+        max: Vec3.new(a_bb.max.x, a_bb.max.y, a_bb.max.z.min(b_bb_pad.max.z)),
+    }
     let use_an_idx = a_near.len() > 24
-    let an_zidx = if use_an_idx { build_z_slab_index(a_near_bbs.view_of(), a_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
+    let an_zidx = if use_an_idx { build_z_slab_index(a_near_bbs.view_of(), an_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
     let an_seen: Vec<u64> = if use_an_idx {
         let v: Vec<u64> = Vec.with_capacity(a_near.len())
         for _ in 0..a_near.len() { v.push(0u64) }
@@ -1909,8 +1917,8 @@ pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
             let inside_b = if use_b_idx {
                 let sb = b_stamp
                 b_stamp += 3
-                point_in_solid_exact_indexed(
-                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_zidx,
+                point_in_solid_exact_yz(
+                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_yzidx,
                     p_in, d0, inv0, d1, inv1, d2, inv2, mut b_seen, sb,
                 )
             } else {
