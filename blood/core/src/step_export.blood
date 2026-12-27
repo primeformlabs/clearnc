@@ -3853,7 +3853,7 @@ pub fn csg_solid_to_manifold_with_tol(
     let pf = pruned.faces
     let pt = pruned.tags
     let po = pruned.op_ids
-    for _sp in 0..8u64 {
+    for _sp in 0..64u64 {
         if !seal_micro_free_loops(mut pv, mut pf, mut pt, mut po) { break }
     }
     let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: pruned.face_names }
@@ -4201,7 +4201,7 @@ priv fn seal_micro_free_loops(
             }
         }
     }
-    if free_edges.is_empty() || free_edges.len() > 256 {
+    if free_edges.is_empty() || free_edges.len() > 512 {
         return false
     }
     // Also seal microscopic 2-edge open V-notches `(a -> b), (b -> c)` where `(a, c)` is an
