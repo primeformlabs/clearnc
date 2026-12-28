@@ -678,6 +678,96 @@ priv fn pick_next_left_interior_edge(
     best
 }
 
+/// Iteratively prunes degree-1 dangling spurs (open cutter tails/antennas) from an undirected
+/// planar arrangement so they can never be traced as zero-area backtracks.
+priv fn prune_dangling_edges(
+    n_verts: u64,
+    edges: [CanonicalEdge2D],
+) -> Vec<CanonicalEdge2D> {
+    let ne = edges.len()
+    if ne == 0 { return [] }
+    let deg: Vec<u64> = Vec.with_capacity(n_verts)
+    for _ in 0..n_verts { deg.push(0u64) }
+    let alive: Vec<bool> = Vec.with_capacity(ne)
+    for i in 0..ne {
+        alive.push(true)
+        deg[edges[i].v_lo.to_u64()] += 1u64
+        deg[edges[i].v_hi.to_u64()] += 1u64
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..ne {
+            if !alive[i] { continue }
+            let a = edges[i].v_lo.to_u64()
+            let b = edges[i].v_hi.to_u64()
+            if deg[a] <= 1u64 || deg[b] <= 1u64 {
+                alive[i] = false
+                if deg[a] > 0u64 { deg[a] -= 1u64 }
+                if deg[b] > 0u64 { deg[b] -= 1u64 }
+                changed = true
+            }
+        }
+    }
+    let out: Vec<CanonicalEdge2D> = []
+    for i in 0..ne {
+        if alive[i] { out.push(edges[i]) }
+    }
+    out
+}
+
+/// Decomposes any cycle containing opposite-direction bridge/slit edges `(u->v, v->u)` into
+/// clean simple cycles with zero repeated undirected edges (eliminating single-face `ef=T+ef=F`!).
+priv fn split_slit_vertex_cycles(
+    move raw_cycle: Vec<u32>,
+) -> Vec<Vec<u32>> {
+    let work: Vec<Vec<u32>> = [raw_cycle]
+    let out: Vec<Vec<u32>> = []
+    while !work.is_empty() {
+        let cyc = work.pop() ?? []
+        let n = cyc.len()
+        if n < 3 { continue }
+        let split_found = false
+        let si: u64 = 0u64
+        let sj: u64 = 0u64
+        for i in 0..n {
+            let u = cyc[i]
+            let v = cyc[(i + 1) % n]
+            for j in (i + 1)..n {
+                let a = cyc[j]
+                let b = cyc[(j + 1) % n]
+                if a == v && b == u {
+                    si = i
+                    sj = j
+                    split_found = true
+                    break
+                }
+            }
+            if split_found { break }
+        }
+        if !split_found {
+            out.push(cyc)
+        } else {
+            // Edge si is (u->v) where cyc[si]=u, cyc[si+1]=v;
+            // Edge sj is (v->u) where cyc[sj]=v, cyc[(sj+1)%n]=u.
+            // Sub-cycle 1: cyc[si+1 .. sj] (starts at v, loops back to v without duplicating v).
+            let c1: Vec<u32> = []
+            for k in (si + 1)..sj { c1.push(cyc[k]) }
+            if c1.len() >= 3 { work.push(c1) }
+            // Sub-cycle 2: outside u..u without duplicating u.
+            let c2: Vec<u32> = []
+            if sj + 1 == n {
+                for k in 1..=si { c2.push(cyc[k]) }
+            } else {
+                for k in 0..=si { c2.push(cyc[k]) }
+                for k in (sj + 2)..n { c2.push(cyc[k]) }
+            }
+            if c2.len() >= 3 { work.push(c2) }
+        }
+    }
+    out
+}
+
 /// Extracts all closed simple cycles from a set of directed half-edges whose interior lies on the LEFT.
 priv fn trace_directed_cycles(
     verts: [clearnc_brep.geom.Pt2],
@@ -698,7 +788,7 @@ priv fn trace_directed_cycles(
         if used[start] {
             continue
         }
-        let pts: Vec<clearnc_brep.geom.Pt2> = []
+        let vids: Vec<u32> = []
         let cur = start
         let closed = false
         for _ in 0..(ne + 1) {
@@ -710,7 +800,7 @@ priv fn trace_directed_cycles(
             }
             used[cur] = true
             let e = dir_edges[cur]
-            pts.push(verts[e.from_v.to_u64()])
+            vids.push(e.from_v)
             let .Some(nxt) = pick_next_left_interior_edge(
                 verts,
                 dir_edges,
@@ -731,8 +821,13 @@ priv fn trace_directed_cycles(
                 break
             }
         }
-        if closed && pts.len() >= 3 {
-            cycles.push(pts)
+        if closed && vids.len() >= 3 {
+            let simple_list = split_slit_vertex_cycles(move vids)
+            for sc in simple_list {
+                let pts: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(sc.len())
+                for vid in sc { pts.push(verts[vid.to_u64()]) }
+                cycles.push(pts)
+            }
         }
     }
     cycles
@@ -1079,7 +1174,8 @@ pub fn split_uv_face_by_polylines(
         }
     }
 
-    let (verts, edges) = build_split_arrangement(raw_segs.view_of(), snap_eps)
+    let (verts, raw_edges) = build_split_arrangement(raw_segs.view_of(), snap_eps)
+    let edges = prune_dangling_edges(verts.len(), raw_edges.view_of())
     let dir_edges: Vec<DirectedEdge2D> = Vec.with_capacity(edges.len() * 2)
     for ei in 0..edges.len() {
         let e = edges[ei]
