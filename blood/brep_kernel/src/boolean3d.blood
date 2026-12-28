@@ -1229,7 +1229,13 @@ priv fn make_uv_curve_edge(
                     let u_lo = std.f64.min(u0, u1)
                     let u_hi = std.f64.max(u0, u1)
                     let fwd_eff = if u1 >= u0 { forward } else { !forward }
-                    if make_iso_v_circle_arc_edge(surf, 0.5 * (uv_pts[0].y + uv_pts[1].y), u_lo, u_hi, fwd_eff) is .Some(ae) {
+                    let v_mid = 0.5 * (uv_pts[0].y + uv_pts[1].y)
+                    if (u_hi - u_lo - std.f64.TAU).abs() <= 1e-4 {
+                        if make_iso_v_circle_edge(surf, v_mid, fwd_eff) is .Some(ce) {
+                            return .Ok(ce)
+                        }
+                    }
+                    if make_iso_v_circle_arc_edge(surf, v_mid, u_lo, u_hi, fwd_eff) is .Some(ae) {
                         return .Ok(ae)
                     }
                     make_nurbs3_polyline(pts3.view_of(), false)
@@ -1711,10 +1717,14 @@ priv fn simplify_iso_uv_loop(pts: [clearnc_brep.geom.Pt2]) -> Vec<clearnc_brep.g
         let prev = pts[if i == 0 { n - 1 } else { i - 1 }]
         let cur = pts[i]
         let next = pts[(i + 1) % n]
-        let same_u = (prev.x - cur.x).abs() <= 1e-6 && (cur.x - next.x).abs() <= 1e-6
-            && (cur.y - prev.y) * (next.y - cur.y) >= 0.0
-        let same_v = (prev.y - cur.y).abs() <= 1e-6 && (cur.y - next.y).abs() <= 1e-6
-            && (cur.x - prev.x) * (next.x - cur.x) >= 0.0
+        let du0 = cur.x - prev.x; let du1 = next.x - cur.x
+        let dv0 = cur.y - prev.y; let dv1 = next.y - cur.y
+        // Only remove `cur` when BOTH incident edges are genuinely aligned along the same
+        // iso-u or iso-v axis (never delete a 90-degree corner with a short adjacent stub!).
+        let same_u = du0.abs() <= 1e-7 && du1.abs() <= 1e-7
+            && dv0.abs() > 1e-6 && dv1.abs() > 1e-6 && dv0 * dv1 > 0.0
+        let same_v = dv0.abs() <= 1e-7 && dv1.abs() <= 1e-7
+            && du0.abs() > 1e-6 && du1.abs() > 1e-6 && du0 * du1 > 0.0
         if same_u || same_v { continue }
         out.push(cur)
     }
@@ -1893,6 +1903,7 @@ priv fn collapse_short_uv_loop(
     if n < 3 { return clone_pt2_vec(pts) }
     let out: Vec<clearnc_brep.geom.Pt2> = []
     let prev3 = clearnc_brep.geom.Pt3.origin()
+    let prev_uv = clearnc_brep.geom.Pt2.origin()
     let has_prev = false
     for i in 0..n {
         let p = pts[i]
@@ -1900,21 +1911,25 @@ priv fn collapse_short_uv_loop(
             out.push(p)
             continue
         }
-        if has_prev && p3.distance(prev3) <= min_dist_3d {
+        // Require small UV distance too so a full 2*pi periodic wrap `(0, v) -> (TAU, v)` is NEVER collapsed!
+        if has_prev && p3.distance(prev3) <= min_dist_3d && p.distance(prev_uv) <= 0.05 {
             continue
         }
         out.push(p)
         prev3 = p3
+        prev_uv = p
         has_prev = true
     }
     while out.len() >= 3 {
         let a = out[out.len() - 1]
         let b = out[0]
-        if clearnc_brep.curves_surfs.eval_surface_point(surf, a.x, a.y, []) is .Ok(pa) {
-            if clearnc_brep.curves_surfs.eval_surface_point(surf, b.x, b.y, []) is .Ok(pb) {
-                if pa.distance(pb) <= min_dist_3d {
-                    let _ = out.pop() ?? a
-                    continue
+        if a.distance(b) <= 0.05 {
+            if clearnc_brep.curves_surfs.eval_surface_point(surf, a.x, a.y, []) is .Ok(pa) {
+                if clearnc_brep.curves_surfs.eval_surface_point(surf, b.x, b.y, []) is .Ok(pb) {
+                    if pa.distance(pb) <= min_dist_3d {
+                        let _ = out.pop() ?? a
+                        continue
+                    }
                 }
             }
         }
@@ -1935,8 +1950,8 @@ priv fn build_face_piece_from_poly_region(
     let v_max = std.f64.NEG_INFINITY
 
     let is_cyl_cone = match orig.surf { .Cylinder { .. } | .Cone { .. } => true, _ => false }
-    let outer_raw = if is_cyl_cone { simplify_iso_uv_loop(reg.outer.view_of()) } else { clone_pt2_vec(reg.outer.view_of()) }
-    let outer_pts = collapse_short_uv_loop(orig.surf, outer_raw.view_of(), SEW_TOL_MM * 0.25)
+    let outer_dedup = collapse_short_uv_loop(orig.surf, reg.outer.view_of(), SEW_TOL_MM * 0.25)
+    let outer_pts = if is_cyl_cone { simplify_iso_uv_loop(outer_dedup.view_of()) } else { outer_dedup }
     for p in outer_pts {
         if p.x < u_min { u_min = p.x }
         if p.x > u_max { u_max = p.x }
@@ -1960,12 +1975,12 @@ priv fn build_face_piece_from_poly_region(
     loops.push(PieceLoop { edges: outer_edges, is_outer: true })
 
     for hi in 0..reg.holes.len() {
-        let h_raw = if is_cyl_cone {
-            simplify_iso_uv_loop(reg.holes[hi].view_of())
+        let h_dedup = collapse_short_uv_loop(orig.surf, reg.holes[hi].view_of(), SEW_TOL_MM * 0.25)
+        let h_pts = if is_cyl_cone {
+            simplify_iso_uv_loop(h_dedup.view_of())
         } else {
-            clone_pt2_vec(reg.holes[hi].view_of())
+            h_dedup
         }
-        let h_pts = collapse_short_uv_loop(orig.surf, h_raw.view_of(), SEW_TOL_MM * 0.25)
         let h_edges = match orig.surf {
             .Plane { frame } => build_plane_loop_edges_exact(orig, frame, h_pts.view_of(), plane_circles)?
             _ => {

@@ -293,3 +293,71 @@ test "boolean3d_union_all_u_channel" {
     }
     assert approx(mp.volume_mm3, 3000.0, 1e-6)
 }
+
+// ---------------------------------------------------------------------------
+// 8. Phase C1.3 Hardening: Intersecting Parallel Bores, Sliced Horizontal Bore,
+//    and Coaxial Tangent Stepped Boss + Stadium
+// ---------------------------------------------------------------------------
+
+test "boolean3d_intersecting_parallel_bores" {
+    let blk = make_box_at(-50.0, -50.0, 0.0, 100.0, 100.0, 20.0)
+    let big = make_cyl_z(0.0, 0.0, 12.0, 34.5, 10.0)
+    let (s1, _) = run_bool_and_validate(blk, big, .Cut)
+    let small = make_cyl_z(0.0, 31.5, 5.0, 3.1, 17.0)
+    let (s2, mp) = run_bool_and_validate(s1, small, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 100000.0 && mp.volume_mm3 < 200000.0
+}
+
+test "boolean3d_horizontal_bore_sliced_by_slot" {
+    let blk = make_box_at(-20.0, -10.0, -10.0, 40.0, 20.0, 10.0)
+    let fy = clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(0.0, -12.0, -5.25),
+        x_dir: clearnc_brep.geom.Vec3.unit_x(),
+        y_dir: clearnc_brep.geom.Vec3.unit_z().neg(),
+        z_dir: clearnc_brep.geom.Vec3.unit_y(),
+    }
+    let .Ok(rc) = clearnc_brep.build.make_cylinder(fy, 2.85, 24.0, std.f64.TAU) else { assert false; return }
+    let cyl = validate_closed_full(move rc)
+    let (s1, _) = run_bool_and_validate(blk, cyl, .Cut)
+    let slot = make_box_at(-25.0, -12.0, -3.5, 50.0, 24.0, 5.0)
+    let (s2, mp) = run_bool_and_validate(s1, slot, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 3000.0 && mp.volume_mm3 < 6000.0
+}
+
+test "boolean3d_coaxial_tangent_boss_and_stadium" {
+    let blk = make_box_at(-7.0, -25.0, -6.5, 14.0, 50.0, 5.5)
+    let f1 = clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(0.0, 0.0, -2.0),
+        x_dir: clearnc_brep.geom.Vec3.unit_x(),
+        y_dir: clearnc_brep.geom.Vec3.unit_y(),
+        z_dir: clearnc_brep.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad1) = clearnc_brep.build.ProfileWire2.rectangle(-19.0, -37.0, 38.0, 74.0) else { assert false; return }
+    let .Ok(boss1) = clearnc_brep.build.ProfileWire2.circle(clearnc_brep.geom.Pt2.new(0.0, -18.0), 5.0) else { assert false; return }
+    let .Ok(rp1) = clearnc_brep.build.make_prism(f1, pad1, [boss1], clearnc_brep.geom.Vec3.new(0.0, 0.0, 2.5)) else { assert false; return }
+    let cut1 = validate_closed_full(move rp1)
+    let (s1, _) = run_bool_and_validate(blk, cut1, .Cut)
+
+    // Stadium island tangent to boss1 on the lower R=5 semicircle around (0, -18)!
+    let f2 = clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(0.0, 0.0, -4.5),
+        x_dir: clearnc_brep.geom.Vec3.unit_x(),
+        y_dir: clearnc_brep.geom.Vec3.unit_y(),
+        z_dir: clearnc_brep.geom.Vec3.unit_z(),
+    }
+    let .Ok(pad2) = clearnc_brep.build.ProfileWire2.rectangle(-19.0, -37.0, 38.0, 74.0) else { assert false; return }
+    let stad_segs: Vec<clearnc_brep.build.ProfileSeg2> = [
+        .LineSeg2 { p0: clearnc_brep.geom.Pt2.new(5.0, -18.0), p1: clearnc_brep.geom.Pt2.new(5.0, 18.0) },
+        .ArcSeg2 { center: clearnc_brep.geom.Pt2.new(0.0, 18.0), radius: 5.0, a0: 0.0, a1: std.f64.PI },
+        .LineSeg2 { p0: clearnc_brep.geom.Pt2.new(-5.0, 18.0), p1: clearnc_brep.geom.Pt2.new(-5.0, -18.0) },
+        .ArcSeg2 { center: clearnc_brep.geom.Pt2.new(0.0, -18.0), radius: 5.0, a0: std.f64.PI, a1: std.f64.TAU },
+    ]
+    let stad = clearnc_brep.build.ProfileWire2 { segments: stad_segs, closed: true }
+    let .Ok(rp2) = clearnc_brep.build.make_prism(f2, pad2, [stad], clearnc_brep.geom.Vec3.new(0.0, 0.0, 5.0)) else { assert false; return }
+    let cut2 = validate_closed_full(move rp2)
+    let (s2, mp) = run_bool_and_validate(s1, cut2, .Cut)
+    assert s2.is_manifold_closed
+    assert mp.volume_mm3 > 1000.0 && mp.volume_mm3 < 4000.0
+}
