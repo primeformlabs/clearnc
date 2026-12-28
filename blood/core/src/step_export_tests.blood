@@ -1151,3 +1151,70 @@ test "write_manifold_mesh_to_step merges coplanar planar faces while preserving 
     assert orig_f > 40
     assert sum.faces == 8
 }
+
+test "write_manifold_mesh_to_step merges countersink bevel into CONICAL_SURFACE sharing CIRCLE rim with hole" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -30.0, -12.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 30.0, 0.0),
+        0u8,
+    )
+    let hole_od: Vec<(f64, f64, u8)> = [
+        (-14.0, 6.0, 2u8),
+        (-3.0, 6.0, 2u8),
+        (0.0, 9.0, 3u8),
+        (1.0, 9.0, 3u8),
+    ]
+    let hole_id: Vec<(f64, f64, u8)> = [
+        (-14.0, 0.0, 2u8),
+        (1.0, 0.0, 2u8),
+    ]
+    let cutter = clearnc_core.cad_csg3d.revolved_profile_to_csg(hole_od.view_of(), hole_id.view_of(), 32, .None)
+    let cut = stock.subtract_fast(cutter)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "csink_test", "csink_test.step") else {
+        assert false
+        return
+    }
+    let cyl_n = sum.step_text.split("CYLINDRICAL_SURFACE(").len() - 1
+    let cone_n = sum.step_text.split("CONICAL_SURFACE(").len() - 1
+    let circ_n = sum.step_text.split("CIRCLE(").len() - 1
+    assert cyl_n == 1
+    assert cone_n == 1
+    // Exactly 3 analytical circles: bottom R=6, shared R=6 throat, top R=9!
+    assert circ_n == 3
+    // 4 walls + 1 top deck + 1 bottom deck + 2 cyl half-faces + 2 cone half-faces = 10!
+    assert sum.faces == 10
+    assert sum.step_text.contains("FACE_BOUND(")
+}
+
+test "write_manifold_mesh_to_step collapses collinear boundary vertices on merged planar box" {
+    let verts: Vec<[f64; 3]> = [
+        [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [40.0, 0.0, 0.0],
+        [0.0, 40.0, 0.0], [10.0, 40.0, 0.0], [20.0, 40.0, 0.0], [40.0, 40.0, 0.0],
+        [0.0, 0.0, 10.0], [10.0, 0.0, 10.0], [20.0, 0.0, 10.0], [40.0, 0.0, 10.0],
+        [0.0, 40.0, 10.0], [10.0, 40.0, 10.0], [20.0, 40.0, 10.0], [40.0, 40.0, 10.0],
+    ]
+    let faces: Vec<Vec<u64>> = [
+        // Bottom (-Z) split into 3 quads
+        [0, 4, 5, 1], [1, 5, 6, 2], [2, 6, 7, 3],
+        // Top (+Z) split into 3 quads
+        [8, 9, 13, 12], [9, 10, 14, 13], [10, 11, 15, 14],
+        // Front (-Y) split into 3 quads
+        [0, 1, 9, 8], [1, 2, 10, 9], [2, 3, 11, 10],
+        // Back (+Y) split into 3 quads
+        [7, 6, 14, 15], [6, 5, 13, 14], [5, 4, 12, 13],
+        // Left (-X) and Right (+X)
+        [4, 0, 8, 12], [3, 7, 15, 11],
+    ]
+    let tags: Vec<u8> = []
+    for _ in 0..faces.len() { tags.push(0u8) }
+    let mm = clearnc_core.step_export.ManifoldMesh { verts, faces, tags }
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "collinear_box", "collinear_box.step") else {
+        assert false
+        return
+    }
+    assert sum.faces == 6
+    assert sum.edges == 12
+    assert sum.vertices == 8
+    assert (sum.volume_mm3 - 16000.0).abs() < 1e-2
+}

@@ -1699,6 +1699,9 @@ priv struct MergedCylBand {
     radius: f64,
     same_sense: bool,
     face_name: str,
+    is_cone: bool,
+    top_radius: f64,
+    semi_angle: f64,
 }
 
 priv fn canon_axis_se(a: [f64; 3]) -> [f64; 3] {
@@ -2002,10 +2005,309 @@ priv fn detect_cylindrical_bands(m: ManifoldMesh) -> (Vec<MergedCylBand>, Vec<bo
                 radius,
                 same_sense,
                 face_name: fname,
+                is_cone: false,
+                top_radius: radius,
+                semi_angle: 0.0,
             })
         }
     }
     (bands, skip_face, hidden_internal_edges, rim_edge_band)
+}
+
+priv struct ConeStripInfo {
+    bl: u64,
+    br: u64,
+    tr: u64,
+    tl: u64,
+    normal: [f64; 3],
+    bot_dir: [f64; 3],
+    bot_len: f64,
+    top_len: f64,
+    slant_len: f64,
+}
+
+priv fn try_parse_trapezoid_strip_mode(verts: [[f64; 3]], f: [u64], use_pairing_b: bool) -> Option<ConeStripInfo> {
+    if f.len() != 4 { return .None }
+    let v0 = f[0]; let v1 = f[1]; let v2 = f[2]; let v3 = f[3]
+    if v0 == v1 || v1 == v2 || v2 == v3 || v3 == v0 || v0 == v2 || v1 == v3 { return .None }
+    let p0 = verts[v0]; let p1 = verts[v1]; let p2 = verts[v2]; let p3 = verts[v3]
+    let e01 = v_sub(p1, p0); let e12 = v_sub(p2, p1); let e23 = v_sub(p3, p2); let e30 = v_sub(p0, p3)
+    let l01 = v_len(e01); let l12 = v_len(e12); let l23 = v_len(e23); let l30 = v_len(e30)
+    if l01 < 0.01 || l12 < 0.01 || l23 < 0.01 || l30 < 0.01 { return .None }
+    let n = face_normal_newell(verts, f)
+    if v_len(n) < 0.5 { return .None }
+    if !use_pairing_b {
+        // Pairing A: parallel chords (0->1, 2->3), equal-length slants (1->2, 3->0).
+        if (l01 - l23).abs() <= 1e-4 { return .None }
+        if (l12 - l30).abs() > 2e-3 { return .None }
+        let c1 = v_scale(e01, 1.0 / l01)
+        let c2 = v_scale(e23, -1.0 / l23)
+        if v_dot(c1, c2) < 0.999 { return .None }
+        if l01 < l23 {
+            .Some(ConeStripInfo { bl: v0, br: v1, tr: v2, tl: v3, normal: n, bot_dir: c1, bot_len: l01, top_len: l23, slant_len: 0.5 * (l12 + l30) })
+        } else {
+            .Some(ConeStripInfo { bl: v2, br: v3, tr: v0, tl: v1, normal: n, bot_dir: v_scale(e23, 1.0 / l23), bot_len: l23, top_len: l01, slant_len: 0.5 * (l12 + l30) })
+        }
+    } else {
+        // Pairing B: parallel chords (1->2, 3->0), equal-length slants (0->1, 2->3).
+        if (l12 - l30).abs() <= 1e-4 { return .None }
+        if (l01 - l23).abs() > 2e-3 { return .None }
+        let c1 = v_scale(e12, 1.0 / l12)
+        let c2 = v_scale(e30, -1.0 / l30)
+        if v_dot(c1, c2) < 0.999 { return .None }
+        if l12 < l30 {
+            .Some(ConeStripInfo { bl: v1, br: v2, tr: v3, tl: v0, normal: n, bot_dir: c1, bot_len: l12, top_len: l30, slant_len: 0.5 * (l01 + l23) })
+        } else {
+            .Some(ConeStripInfo { bl: v3, br: v0, tr: v1, tl: v2, normal: n, bot_dir: v_scale(e30, 1.0 / l30), bot_len: l30, top_len: l12, slant_len: 0.5 * (l01 + l23) })
+        }
+    }
+}
+
+priv fn match_trapezoid_strip(verts: [[f64; 3]], f: [u64], bl_req: u64, tl_req: u64) -> Option<ConeStripInfo> {
+    if try_parse_trapezoid_strip_mode(verts, f, false) is .Some(sa) {
+        if sa.bl == bl_req && sa.tl == tl_req { return .Some(sa) }
+    }
+    if try_parse_trapezoid_strip_mode(verts, f, true) is .Some(sb) {
+        if sb.bl == bl_req && sb.tl == tl_req { return .Some(sb) }
+    }
+    .None
+}
+
+priv fn band_rim_matches_circle(
+    cb: MergedCylBand,
+    is_top: bool,
+    center: [f64; 3],
+    radius: f64,
+    axis: [f64; 3],
+) -> bool {
+    let ec = if is_top { cb.top_center } else { cb.bot_center }
+    let er = if is_top { cb.top_radius } else { cb.radius }
+    if v_dot(cb.axis, axis).abs() < 0.9999 { return false }
+    if v_len(v_sub(ec, center)) > 0.005 { return false }
+    if (er - radius).abs() > 0.005 { return false }
+    true
+}
+
+/// Detects clean closed 360-degree conical frustum bands (countersinks, hole chamfers,
+/// boss bevels, tapered bores) and appends them to `bands` as analytical `CONICAL_SURFACE`
+/// half-faces sharing `CIRCLE` rim `EDGE_CURVE`s with adjacent cylinders and merged planes.
+priv fn detect_conical_bands(
+    m: ManifoldMesh,
+    mut bands: Vec<MergedCylBand>,
+    mut skip_face: Vec<bool>,
+    mut hidden_internal_edges: Set<u64>,
+    mut rim_edge_band: Map<u64, u64>,
+) {
+    let nf = m.faces.len()
+    if nf < 8 { return }
+
+    let e_faces: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fl = f.len()
+        if fl < 3 { continue }
+        for i in 0..fl {
+            let u = f[i]; let v = f[(i + 1) % fl]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let lst: Vec<u64> = match e_faces.lookup(k) { .Some(l) => l, .None => [] }
+            lst.push(fi)
+            e_faces.insert(k, move lst)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf { visited.push(skip_face[fi]) }
+
+    let cos_min_dih = (32.0 * std.f64.PI / 180.0).cos()
+    let cos_max_dih = (2.0 * std.f64.PI / 180.0).cos()
+    let min_sa = 2.0 * std.f64.PI / 180.0
+    let max_sa = 85.0 * std.f64.PI / 180.0
+
+    for start_fi in 0..nf {
+        if m.faces[start_fi].len() != 4 || visited[start_fi] { continue }
+        for mode in 0..2u64 {
+            if visited[start_fi] { break }
+            let .Some(s0) = try_parse_trapezoid_strip_mode(m.verts.view_of(), m.faces[start_fi].view_of(), mode == 1u64) else { continue }
+            let chain_f: Vec<u64> = [start_fi]
+            let chain_bot: Vec<u64> = [s0.bl, s0.br]
+            let chain_top: Vec<u64> = [s0.tl, s0.tr]
+            let chain_n: Vec<[f64; 3]> = [s0.normal]
+            let ax_sum: [f64; 3] = [0.0, 0.0, 0.0]
+            let prev_fi = start_fi
+            let prev_s = s0
+            let closed = false
+            let valid = true
+
+            for _step in 0..512u64 {
+                let ek = pack_edge_key(prev_s.br, prev_s.tr)
+                let .Some(inc) = e_faces.lookup(ek) else { valid = false; break }
+                if inc.len() != 2 { valid = false; break }
+                let next_fi = if inc[0] == prev_fi { inc[1] } else { inc[0] }
+                if next_fi == start_fi {
+                    ax_sum = v_add(ax_sum, v_cross(prev_s.bot_dir, s0.bot_dir))
+                    closed = true
+                    break
+                }
+                if m.faces[next_fi].len() != 4 || visited[next_fi] { valid = false; break }
+                let .Some(ns) = match_trapezoid_strip(m.verts.view_of(), m.faces[next_fi].view_of(), prev_s.br, prev_s.tr) else {
+                    valid = false; break
+                }
+                if (ns.slant_len - prev_s.slant_len).abs() > 2e-3 { valid = false; break }
+                if (ns.bot_len - prev_s.bot_len).abs() > prev_s.bot_len * 0.05 + 1e-3 { valid = false; break }
+                if (ns.top_len - prev_s.top_len).abs() > prev_s.top_len * 0.05 + 1e-3 { valid = false; break }
+                let d_dih = v_dot(prev_s.normal, ns.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { valid = false; break }
+                ax_sum = v_add(ax_sum, v_cross(prev_s.bot_dir, ns.bot_dir))
+                chain_f.push(next_fi)
+                chain_n.push(ns.normal)
+                if ns.br != chain_bot[0] {
+                    chain_bot.push(ns.br)
+                    chain_top.push(ns.tr)
+                }
+                prev_fi = next_fi
+                prev_s = ns
+            }
+            if !valid || !closed || chain_f.len() < 8 { continue }
+            let n_st = chain_f.len()
+            if chain_bot.len() != n_st || chain_top.len() != n_st { continue }
+            let ax_l = v_len(ax_sum)
+            if ax_l < 1e-6 { continue }
+            let ax = v_scale(ax_sum, 1.0 / ax_l)
+
+            // Require consistent turning direction around `ax`.
+            let turn_sign: f64 = 0.0
+            let turn_ok = true
+            for k in 0..n_st {
+                let sgn = v_dot(v_cross(chain_n[k], chain_n[(k + 1) % n_st]), ax)
+                if sgn.abs() < 1e-4 { turn_ok = false; break }
+                if turn_sign == 0.0 {
+                    turn_sign = sgn
+                } else if sgn * turn_sign < 0.0 {
+                    turn_ok = false; break
+                }
+            }
+            if !turn_ok { continue }
+
+            // Orient `ax` strictly from smaller-radius `bot` plane toward larger-radius `top` plane
+            // (preserving original CCW winding without reversing vertex arrays!).
+            let inv_nst = 1.0 / n_st.to_f64()
+            let zb_raw: f64 = 0.0; let zt_raw: f64 = 0.0
+            for k in 0..n_st {
+                zb_raw += v_dot(m.verts[chain_bot[k]], ax)
+                zt_raw += v_dot(m.verts[chain_top[k]], ax)
+            }
+            if zt_raw < zb_raw { ax = v_scale(ax, -1.0) }
+
+            let u_ref = v_ortho_x(ax)
+            let v_ref = v_norm(v_cross(ax, u_ref))
+            let bot_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let top_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let z_bot_sum: f64 = 0.0; let z_top_sum: f64 = 0.0
+            for k in 0..n_st {
+                let pb = m.verts[chain_bot[k]]
+                let pt = m.verts[chain_top[k]]
+                bot_2d.push((v_dot(pb, u_ref), v_dot(pb, v_ref)))
+                top_2d.push((v_dot(pt, u_ref), v_dot(pt, v_ref)))
+                z_bot_sum += v_dot(pb, ax)
+                z_top_sum += v_dot(pt, ax)
+            }
+            let z_bot = z_bot_sum * inv_nst
+            let z_top = z_top_sum * inv_nst
+            let height = z_top - z_bot
+            if height < 0.02 { continue }
+            let plane_ok = true
+            for k in 0..n_st {
+                if (v_dot(m.verts[chain_bot[k]], ax) - z_bot).abs() > 1e-3 { plane_ok = false; break }
+                if (v_dot(m.verts[chain_top[k]], ax) - z_top).abs() > 1e-3 { plane_ok = false; break }
+            }
+            if !plane_ok { continue }
+
+            let .Some((bcx, bcy, br, b_err)) = fit_circle_2d_kasa(bot_2d.view_of()) else { continue }
+            let .Some((tcx, tcy, tr, t_err)) = fit_circle_2d_kasa(top_2d.view_of()) else { continue }
+            if b_err > 0.02 || t_err > 0.02 { continue }
+            if (bcx - tcx).hypot(bcy - tcy) > 0.005 { continue }
+            if br < 0.05 || tr <= br + 0.005 { continue }
+            let semi_angle = (tr - br).atan2(height)
+            if semi_angle < min_sa || semi_angle > max_sa { continue }
+            let cx = 0.5 * (bcx + tcx)
+            let cy = 0.5 * (bcy + tcy)
+            let bot_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_bot))
+            let top_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_top))
+
+            // Verify 2-manifold rims; allow reusing an existing band's identical analytical CIRCLE!
+            let rim_ok = true
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                let inc_b = match e_faces.lookup(kb) { .Some(l) => l.len(), .None => 0u64 }
+                let inc_t = match e_faces.lookup(kt) { .Some(l) => l.len(), .None => 0u64 }
+                if inc_b != 2 || inc_t != 2 { rim_ok = false; break }
+                if rim_edge_band.lookup(kb) is .Some(enc) {
+                    if !band_rim_matches_circle(bands[enc / 2], (enc % 2) == 1, bot_center, br, ax) {
+                        rim_ok = false; break
+                    }
+                }
+                if rim_edge_band.lookup(kt) is .Some(enc) {
+                    if !band_rim_matches_circle(bands[enc / 2], (enc % 2) == 1, top_center, tr, ax) {
+                        rim_ok = false; break
+                    }
+                }
+            }
+            if !rim_ok { continue }
+
+            // Check natural CONICAL_SURFACE normal sense (`cos(sa)*r_hat - sin(sa)*ax`).
+            let cs = semi_angle.cos()
+            let sn = semi_angle.sin()
+            let pos_cnt: u64 = 0; let neg_cnt: u64 = 0
+            for k in 0..n_st {
+                let p_mid = v_scale(v_add(m.verts[chain_bot[k]], m.verts[chain_bot[(k + 1) % n_st]]), 0.5)
+                let rv = v_sub(p_mid, bot_center)
+                let r_perp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
+                let r_len = v_len(r_perp)
+                if r_len < 1e-4 { pos_cnt = 1; neg_cnt = 1; break }
+                let n_nat = v_sub(v_scale(r_perp, cs / r_len), v_scale(ax, sn))
+                let d = v_dot(chain_n[k], n_nat)
+                if d > 0.0 { pos_cnt += 1 } else { neg_cnt += 1 }
+            }
+            if pos_cnt > 0 && neg_cnt > 0 { continue }
+            let same_sense = pos_cnt == n_st
+
+            let band_idx = bands.len()
+            let half_m = n_st / 2
+            let fname = if chain_f[0] < m.face_names.len() { m.face_names[chain_f[0]].clone() } else { "" }
+            for k in 0..n_st {
+                let fi = chain_f[k]
+                visited[fi] = true
+                skip_face[fi] = true
+                if k != 0 && k != half_m {
+                    hidden_internal_edges.insert(pack_edge_key(chain_bot[k], chain_top[k]))
+                }
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                if rim_edge_band.lookup(kb).is_none() { rim_edge_band.insert(kb, band_idx * 2) }
+                if rim_edge_band.lookup(kt).is_none() { rim_edge_band.insert(kt, band_idx * 2 + 1) }
+            }
+            bands.push(MergedCylBand {
+                strip_faces: chain_f,
+                bot_verts: chain_bot,
+                top_verts: chain_top,
+                axis: ax,
+                bot_center,
+                top_center,
+                u_ref,
+                v_ref,
+                radius: br,
+                same_sense,
+                face_name: fname,
+                is_cone: true,
+                top_radius: tr,
+                semi_angle,
+            })
+        }
+    }
 }
 
 priv struct MergedPlaneFace {
@@ -2240,13 +2542,200 @@ priv fn detect_coplanar_planar_merges(
     out
 }
 
+priv fn point_to_seg_perp_dist(p: [f64; 3], a: [f64; 3], b: [f64; 3]) -> (bool, f64) {
+    let ab = v_sub(b, a)
+    let len = v_len(ab)
+    if len < 1e-6 { return (false, 1e9) }
+    let d = v_scale(ab, 1.0 / len)
+    let ap = v_sub(p, a)
+    let t = v_dot(ap, d)
+    if t <= 1e-6 || t >= len - 1e-6 { return (false, 1e9) }
+    let proj = v_add(a, v_scale(d, t))
+    (true, v_len(v_sub(p, proj)))
+}
+
+priv fn add_unique_nbr(mut nbrs: Map<u64, Vec<u64>>, u: u64, v: u64) {
+    let lst: Vec<u64> = match nbrs.lookup(u) { .Some(l) => l, .None => [] }
+    let found = false
+    for x in lst { if x == v { found = true; break } }
+    if !found { lst.push(v) }
+    nbrs.insert(u, move lst)
+}
+
+priv fn filter_loop_drop_verts(lp: [u64], drop_v: Set<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(lp.len())
+    for v in lp {
+        if !drop_v.contains(v) { out.push(v) }
+    }
+    out
+}
+
+/// Globally collapses strictly collinear degree-2 intermediate `LINE` vertices shared by
+/// clean 2-manifold planar edges (e.g., depth-sliced perimeter edges along merged side walls
+/// and decks), protecting all analytical cylinder/cone vertices and guaranteeing `>= 3` verts
+/// per loop with exact `<= 1e-4 mm` geometric fidelity and zero duplicate edges.
+priv fn simplify_collinear_plane_edges(
+    verts: [[f64; 3]],
+    cyl_bands: [MergedCylBand],
+    mut all_planes: Vec<MergedPlaneFace>,
+) {
+    let protected: Set<u64> = Set.new()
+    for cb in cyl_bands {
+        for v in cb.bot_verts { protected.insert(v) }
+        for v in cb.top_verts { protected.insert(v) }
+    }
+
+    let fwd_c: Map<u64, u32> = Map.new()
+    let rev_c: Map<u64, u32> = Map.new()
+    let existing_e: Set<u64> = Set.new()
+    let nbrs: Map<u64, Vec<u64>> = Map.new()
+    let all_v_seen: Set<u64> = Set.new()
+    let all_v: Vec<u64> = []
+
+    for pf in all_planes {
+        let m_outer = pf.outer_loop.len()
+        for i in 0..m_outer {
+            let u = pf.outer_loop[i]
+            let v = pf.outer_loop[(i + 1) % m_outer]
+            if u == v { continue }
+            if !all_v_seen.contains(u) { all_v_seen.insert(u); all_v.push(u) }
+            let k = pack_edge_key(u, v)
+            existing_e.insert(k)
+            if u < v { fwd_c.insert(k, (fwd_c.lookup(k) ?? 0u32) + 1u32) }
+            else { rev_c.insert(k, (rev_c.lookup(k) ?? 0u32) + 1u32) }
+            add_unique_nbr(mut nbrs, u, v)
+            add_unique_nbr(mut nbrs, v, u)
+        }
+        for hl in pf.hole_loops {
+            let mh = hl.len()
+            for i in 0..mh {
+                let u = hl[i]
+                let v = hl[(i + 1) % mh]
+                if u == v { continue }
+                if !all_v_seen.contains(u) { all_v_seen.insert(u); all_v.push(u) }
+                let k = pack_edge_key(u, v)
+                existing_e.insert(k)
+                if u < v { fwd_c.insert(k, (fwd_c.lookup(k) ?? 0u32) + 1u32) }
+                else { rev_c.insert(k, (rev_c.lookup(k) ?? 0u32) + 1u32) }
+                add_unique_nbr(mut nbrs, u, v)
+                add_unique_nbr(mut nbrs, v, u)
+            }
+        }
+    }
+
+    let is_cand: Set<u64> = Set.new()
+    for v in all_v {
+        if protected.contains(v) { continue }
+        let .Some(nv) = nbrs.lookup(v) else { continue }
+        if nv.len() != 2 { continue }
+        let a = nv[0]; let b = nv[1]
+        if a == b || a == v || b == v { continue }
+        let ka = pack_edge_key(v, a)
+        let kb = pack_edge_key(v, b)
+        if (fwd_c.lookup(ka) ?? 0u32) != 1u32 || (rev_c.lookup(ka) ?? 0u32) != 1u32 { continue }
+        if (fwd_c.lookup(kb) ?? 0u32) != 1u32 || (rev_c.lookup(kb) ?? 0u32) != 1u32 { continue }
+        let d1 = v_sub(verts[v], verts[a])
+        let d2 = v_sub(verts[b], verts[v])
+        let l1 = v_len(d1); let l2 = v_len(d2)
+        if l1 < 1e-6 || l2 < 1e-6 { continue }
+        if v_dot(d1, d2) / (l1 * l2) < 0.999999 { continue }
+        is_cand.insert(v)
+    }
+    if is_cand.is_empty() { return }
+
+    // Trace maximal collinear chains strictly from non-candidate endpoints to avoid drift.
+    let drop_v: Set<u64> = Set.new()
+    let seen_new_e: Set<u64> = Set.new()
+    for s in all_v {
+        if is_cand.contains(s) { continue }
+        let .Some(sn) = nbrs.lookup(s) else { continue }
+        for first in sn {
+            if !is_cand.contains(first) || drop_v.contains(first) { continue }
+            let chain: Vec<u64> = []
+            let prev = s
+            let cur = first
+            let ended_ok = false
+            let end_v = s
+            for _step in 0..4096u64 {
+                if !is_cand.contains(cur) {
+                    ended_ok = true
+                    end_v = cur
+                    break
+                }
+                chain.push(cur)
+                let .Some(cn) = nbrs.lookup(cur) else { break }
+                if cn.len() != 2 { break }
+                let nxt = if cn[0] == prev { cn[1] } else { cn[0] }
+                if nxt == s || nxt == cur { break }
+                prev = cur
+                cur = nxt
+            }
+            if !ended_ok || chain.is_empty() || end_v == s { continue }
+            let ek_new = pack_edge_key(s, end_v)
+            if existing_e.contains(ek_new) || seen_new_e.contains(ek_new) { continue }
+            let line_ok = true
+            for cv in chain {
+                let (strict_in, dist) = point_to_seg_perp_dist(verts[cv], verts[s], verts[end_v])
+                if !strict_in || dist > 1e-4 { line_ok = false; break }
+            }
+            if !line_ok { continue }
+            seen_new_e.insert(ek_new)
+            for cv in chain { drop_v.insert(cv) }
+        }
+    }
+    if drop_v.is_empty() { return }
+
+    // Fixed-point guard: never allow any face outer or hole loop to shrink below 3 vertices.
+    let changed = true
+    while changed {
+        changed = false
+        for pf in all_planes {
+            let kept: u64 = 0
+            for v in pf.outer_loop { if !drop_v.contains(v) { kept += 1 } }
+            if kept < 3 {
+                for v in pf.outer_loop {
+                    if drop_v.contains(v) {
+                        drop_v.remove(v)
+                        kept += 1
+                        changed = true
+                        if kept >= 3 { break }
+                    }
+                }
+            }
+            for hl in pf.hole_loops {
+                let hkept: u64 = 0
+                for v in hl { if !drop_v.contains(v) { hkept += 1 } }
+                if hkept < 3 {
+                    for v in hl {
+                        if drop_v.contains(v) {
+                            drop_v.remove(v)
+                            hkept += 1
+                            changed = true
+                            if hkept >= 3 { break }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if drop_v.is_empty() { return }
+
+    for pi in 0..all_planes.len() {
+        all_planes[pi].outer_loop = filter_loop_drop_verts(all_planes[pi].outer_loop.view_of(), drop_v)
+        for hi in 0..all_planes[pi].hole_loops.len() {
+            all_planes[pi].hole_loops[hi] = filter_loop_drop_verts(all_planes[pi].hole_loops[hi].view_of(), drop_v)
+        }
+    }
+}
+
 /// Fails closed if any edge is free (`count == 1`) or sense-unbalanced (`fwd != rev`),
 /// or if signed volume is non-positive. Balanced pinch edges (`fwd == rev >= 2`) are emitted
 /// as cleanly paired distinct `EDGE_CURVE` entities (`1 x .T.` + `1 x .F.` each).
 /// Enforces single connected shell (drops any detached floating metal islands).
-/// Clean closed 360-degree planar-capped axial cylindrical bands are merged into analytical
-/// `CYLINDRICAL_SURFACE` half-faces with exact `CIRCLE` rim edges and 2 seam `LINE`s.
-/// Coplanar adjacent `PLANE` faces are merged into single `ADVANCED_FACE`s preserving hole wires.
+/// Clean closed 360-degree planar-capped axial cylindrical and conical frustum bands are merged
+/// into analytical `CYLINDRICAL_SURFACE`/`CONICAL_SURFACE` half-faces with exact `CIRCLE` rims.
+/// Coplanar adjacent `PLANE` faces are merged into single `ADVANCED_FACE`s preserving hole wires,
+/// and strictly collinear degree-2 boundary vertices are collapsed globally.
 pub fn write_manifold_mesh_to_step(
     mesh: ManifoldMesh,
     flavor: str,
@@ -2271,11 +2760,64 @@ pub fn write_manifold_mesh_to_step(
     let esc_file = escape_step_str(file_name)
 
     let (cyl_bands, skip_face, hidden_edges, rim_edge_band) = detect_cylindrical_bands(m)
+    detect_conical_bands(m, mut cyl_bands, mut skip_face, mut hidden_edges, mut rim_edge_band)
     let merged_planes = detect_coplanar_planar_merges(m, mut skip_face, mut hidden_edges)
+
+    // Unify unmerged + merged PLANE faces and globally collapse strictly collinear boundary chains.
+    let all_planes: Vec<MergedPlaneFace> = Vec.with_capacity(m.faces.len())
+    for fi in 0..m.faces.len() {
+        if skip_face[fi] { continue }
+        let f = m.faces[fi]
+        if f.len() < 3 { continue }
+        let n = face_normal_newell(m.verts.view_of(), f.view_of())
+        let fname = if fi < m.face_names.len() { m.face_names[fi].clone() } else { "" }
+        all_planes.push(MergedPlaneFace {
+            outer_loop: f.clone(),
+            hole_loops: [],
+            normal: n,
+            origin: m.verts[f[0]],
+            face_name: fname,
+        })
+    }
+    for mp in merged_planes {
+        all_planes.push(mp.clone())
+    }
+    simplify_collinear_plane_edges(m.verts.view_of(), cyl_bands.view_of(), mut all_planes)
+
+    // Build exact directed face loops for both analytical cylinder/cone half-faces.
+    let cyl_half_loops: Vec<Vec<u64>> = Vec.with_capacity(cyl_bands.len() * 2)
+    for cb in cyl_bands {
+        let n_st = cb.bot_verts.len()
+        let half_m = n_st / 2
+        for half in 0..2u64 {
+            let k_start = if half == 0u64 { 0u64 } else { half_m }
+            let k_end = if half == 0u64 { half_m } else { n_st }
+            let lp: Vec<u64> = Vec.with_capacity((k_end - k_start) * 2 + 2)
+            for k in k_start..k_end { lp.push(cb.bot_verts[k]) }
+            lp.push(cb.bot_verts[k_end % n_st])
+            let kt = k_end
+            while kt > k_start {
+                lp.push(cb.top_verts[kt % n_st])
+                kt -= 1
+            }
+            lp.push(cb.top_verts[k_start])
+            cyl_half_loops.push(move lp)
+        }
+    }
+
+    // Collect every loop edge so VERTEX_POINT + EDGE_CURVE are emitted strictly for live topology.
+    let live_loops: Vec<Vec<u64>> = []
+    for pf in all_planes {
+        live_loops.push(pf.outer_loop.clone())
+        for hl in pf.hole_loops { live_loops.push(hl.clone()) }
+    }
+    for clp in cyl_half_loops {
+        live_loops.push(clp.clone())
+    }
 
     let w = Part21Emitter {
         next_id: 1,
-        buf: std.bytes.Bytes.with_capacity(m.faces.len() * 256 + 1024),
+        buf: std.bytes.Bytes.with_capacity(all_planes.len() * 384 + cyl_bands.len() * 1024 + 1024),
     }
     w.buf.push_str("ISO-10303-21;\n")
     w.buf.push_str("HEADER;\n")
@@ -2301,40 +2843,66 @@ pub fn write_manifold_mesh_to_step(
     let pds_id = w.emit("PRODUCT_DEFINITION_SHAPE('','',#$pd_id)")
     let origin_ax = emit_axis2(mut w, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
 
-    // 1. VERTEX_POINT for every mesh vertex
+    // 1. VERTEX_POINT strictly for vertices referenced by surviving live loops.
     let v_ids: Vec<u64> = Vec.with_capacity(m.verts.len())
-    for p in m.verts {
-        let cp = emit_pt(mut w, p)
-        v_ids.push(w.emit("VERTEX_POINT('',#$cp)"))
+    for _ in 0..m.verts.len() { v_ids.push(0u64) }
+    let live_v_count: u64 = 0
+    for lp in live_loops {
+        for vi in lp {
+            if v_ids[vi] == 0u64 {
+                let cp = emit_pt(mut w, m.verts[vi])
+                v_ids[vi] = w.emit("VERTEX_POINT('',#$cp)")
+                live_v_count += 1
+            }
+        }
     }
 
-    // 1b. Pre-emit analytical AXIS2_PLACEMENT_3D, CIRCLE rims, and CYLINDRICAL_SURFACEs for merged bands.
+    // 1b. Pre-emit analytical AXIS2_PLACEMENT_3D, CIRCLE rims, and CYLINDRICAL/CONICAL surfaces.
     let band_bot_circ: Vec<u64> = Vec.with_capacity(cyl_bands.len())
     let band_top_circ: Vec<u64> = Vec.with_capacity(cyl_bands.len())
     let band_cyl_surf: Vec<u64> = Vec.with_capacity(cyl_bands.len())
-    for cb in cyl_bands {
+    for bidx in 0..cyl_bands.len() {
+        let cb = cyl_bands[bidx]
         let b_ax = emit_axis2(mut w, cb.bot_center, cb.axis, cb.u_ref)
-        let t_ax = emit_axis2(mut w, cb.top_center, cb.axis, cb.u_ref)
-        let r_s = format_step_real(cb.radius)
-        band_bot_circ.push(w.emit("CIRCLE('',#$b_ax,$r_s)"))
-        band_top_circ.push(w.emit("CIRCLE('',#$t_ax,$r_s)"))
-        band_cyl_surf.push(w.emit("CYLINDRICAL_SURFACE('',#$b_ax,$r_s)"))
+        let rb_s = format_step_real(cb.radius)
+        let owns_bot = match rim_edge_band.lookup(pack_edge_key(cb.bot_verts[0], cb.bot_verts[1])) {
+            .Some(enc) => enc == bidx * 2,
+            .None => false,
+        }
+        let owns_top = match rim_edge_band.lookup(pack_edge_key(cb.top_verts[0], cb.top_verts[1])) {
+            .Some(enc) => enc == bidx * 2 + 1,
+            .None => false,
+        }
+        let bc_id = if owns_bot { w.emit("CIRCLE('',#$b_ax,$rb_s)") } else { 0u64 }
+        let tc_id = if owns_top {
+            let t_ax = emit_axis2(mut w, cb.top_center, cb.axis, cb.u_ref)
+            let rt_s = format_step_real(cb.top_radius)
+            w.emit("CIRCLE('',#$t_ax,$rt_s)")
+        } else {
+            0u64
+        }
+        band_bot_circ.push(bc_id)
+        band_top_circ.push(tc_id)
+        if cb.is_cone {
+            let sa_s = format_step_real(cb.semi_angle)
+            band_cyl_surf.push(w.emit("CONICAL_SURFACE('',#$b_ax,$rb_s,$sa_s)"))
+        } else {
+            band_cyl_surf.push(w.emit("CYLINDRICAL_SURFACE('',#$b_ax,$rb_s)"))
+        }
     }
 
-    // 2. Paired EDGE_CURVE entities (skip removed internal cylinder seams; upgrade rim edges to CIRCLE).
+    // 2. Paired EDGE_CURVE entities strictly from surviving live loops (upgrade rim edges to CIRCLE).
     let edge_lists: Map<u64, Vec<u64>> = Map.new()
     let fwd_seen: Map<u64, u64> = Map.new()
     let rev_seen: Map<u64, u64> = Map.new()
     let e_ids: Vec<u64> = Vec.with_capacity(edge_count)
-    for fi in 0..m.faces.len() {
-        let f = m.faces[fi]
-        let flen = f.len()
+    for lp in live_loops {
+        let flen = lp.len()
         for i in 0..flen {
-            let u = f[i]
-            let v = f[(i + 1) % flen]
+            let u = lp[i]
+            let v = lp[(i + 1) % flen]
             if u == v { continue }
             let key = pack_edge_key(u, v)
-            if hidden_edges.contains(key) { continue }
             let is_fwd = u < v
             let seen_idx = if is_fwd {
                 let s = match fwd_seen.lookup(key) { .Some(c) => c, .None => 0u64 }
@@ -2382,141 +2950,11 @@ pub fn write_manifold_mesh_to_step(
         }
     }
 
-    // 3. ADVANCED_FACE entities: unmerged PLANE faces + merged CYLINDRICAL_SURFACE half-faces.
+    // 3. ADVANCED_FACE entities: all PLANE faces (with holes + simplified edges) + analytical cyl/cone bands.
     let fwd_use: Map<u64, u64> = Map.new()
     let rev_use: Map<u64, u64> = Map.new()
-    let f_ids: Vec<u64> = Vec.with_capacity(m.faces.len())
-    for fi in 0..m.faces.len() {
-        if skip_face[fi] { continue }
-        let f = m.faces[fi]
-        let flen = f.len()
-        if flen < 3 { continue }
-        let oe_ids: Vec<u64> = Vec.with_capacity(flen)
-        for i in 0..flen {
-            let u = f[i]
-            let v = f[(i + 1) % flen]
-            if u == v { continue }
-            let key = pack_edge_key(u, v)
-            let is_fwd = u < v
-            let use_idx = if is_fwd {
-                let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                fwd_use.insert(key, s + 1)
-                s
-            } else {
-                let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                rev_use.insert(key, s + 1)
-                s
-            }
-            let .Some(list) = edge_lists.lookup(key) else {
-                return .Err("internal error: missing edge curve list")
-            }
-            if use_idx >= list.len() {
-                return .Err("internal error: missing paired edge curve")
-            }
-            let ec_id = list[use_idx]
-            let ori = if is_fwd { ".T." } else { ".F." }
-            oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#$ec_id,$ori)"))
-        }
-        let el_id = w.emit("EDGE_LOOP('',${fmt_ref_list(oe_ids.view_of())})")
-        let fob_id = w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
-        let n = face_normal_newell(m.verts.view_of(), f.view_of())
-        let ux = v_ortho_x(n)
-        let ax_id = emit_axis2(mut w, m.verts[f[0]], n, ux)
-        let pl_id = w.emit("PLANE('',#$ax_id)")
-        let esc_fname = if fi < m.face_names.len() { escape_step_str(m.face_names[fi]) } else { "" }
-        f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$pl_id,.T.)"))
-    }
-
-    // 3b. Emit 2 analytical CYLINDRICAL_SURFACE half-faces per merged 360-deg band!
-    for bidx in 0..cyl_bands.len() {
-        let cb = cyl_bands[bidx]
-        let n_st = cb.bot_verts.len()
-        let half_m = n_st / 2
-        let cyl_id = band_cyl_surf[bidx]
-        let ss_str = if cb.same_sense { ".T." } else { ".F." }
-        let esc_fname = escape_step_str(cb.face_name)
-        for half in 0..2u64 {
-            let k_start = if half == 0u64 { 0u64 } else { half_m }
-            let k_end = if half == 0u64 { half_m } else { n_st }
-            let oe_ids: Vec<u64> = Vec.with_capacity((k_end - k_start) * 2 + 2)
-            // Bottom rim forward: bot[k_start] -> ... -> bot[k_end % n_st]
-            for k in k_start..k_end {
-                let u = cb.bot_verts[k]
-                let v = cb.bot_verts[(k + 1) % n_st]
-                let key = pack_edge_key(u, v)
-                let is_fwd = u < v
-                let use_idx = if is_fwd {
-                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    fwd_use.insert(key, s + 1); s
-                } else {
-                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    rev_use.insert(key, s + 1); s
-                }
-                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl bot edge") }
-                let ori = if is_fwd { ".T." } else { ".F." }
-                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
-            }
-            // Right seam upward: bot[k_end % n_st] -> top[k_end % n_st]
-            {
-                let u = cb.bot_verts[k_end % n_st]
-                let v = cb.top_verts[k_end % n_st]
-                let key = pack_edge_key(u, v)
-                let is_fwd = u < v
-                let use_idx = if is_fwd {
-                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    fwd_use.insert(key, s + 1); s
-                } else {
-                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    rev_use.insert(key, s + 1); s
-                }
-                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl seam edge") }
-                let ori = if is_fwd { ".T." } else { ".F." }
-                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
-            }
-            // Top rim reverse: top[k_end % n_st] -> ... -> top[k_start]
-            let kt = k_end
-            while kt > k_start {
-                kt -= 1
-                let u = cb.top_verts[(kt + 1) % n_st]
-                let v = cb.top_verts[kt]
-                let key = pack_edge_key(u, v)
-                let is_fwd = u < v
-                let use_idx = if is_fwd {
-                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    fwd_use.insert(key, s + 1); s
-                } else {
-                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    rev_use.insert(key, s + 1); s
-                }
-                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl top edge") }
-                let ori = if is_fwd { ".T." } else { ".F." }
-                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
-            }
-            // Left seam downward: top[k_start] -> bot[k_start]
-            {
-                let u = cb.top_verts[k_start]
-                let v = cb.bot_verts[k_start]
-                let key = pack_edge_key(u, v)
-                let is_fwd = u < v
-                let use_idx = if is_fwd {
-                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    fwd_use.insert(key, s + 1); s
-                } else {
-                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
-                    rev_use.insert(key, s + 1); s
-                }
-                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl seam edge") }
-                let ori = if is_fwd { ".T." } else { ".F." }
-                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
-            }
-            let el_id = w.emit("EDGE_LOOP('',${fmt_ref_list(oe_ids.view_of())})")
-            let fob_id = w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
-            f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$cyl_id,$ss_str)"))
-        }
-    }
-
-    // 3c. Emit merged coplanar PLANE faces preserving outer CCW bound + all CW interior hole bounds!
-    for mp in merged_planes {
+    let f_ids: Vec<u64> = Vec.with_capacity(all_planes.len() + cyl_half_loops.len())
+    for mp in all_planes {
         let bound_ids: Vec<u64> = Vec.with_capacity(1 + mp.hole_loops.len())
         let outer_oe: Vec<u64> = Vec.with_capacity(mp.outer_loop.len())
         let om = mp.outer_loop.len()
@@ -2532,7 +2970,8 @@ pub fn write_manifold_mesh_to_step(
                 let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
                 rev_use.insert(key, s + 1); s
             }
-            let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing merged plane outer edge") }
+            let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing plane outer edge") }
+            if use_idx >= list.len() { return .Err("internal error: missing paired plane outer edge") }
             let ori = if is_fwd { ".T." } else { ".F." }
             outer_oe.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
         }
@@ -2554,7 +2993,8 @@ pub fn write_manifold_mesh_to_step(
                     let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
                     rev_use.insert(key, s + 1); s
                 }
-                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing merged plane hole edge") }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing plane hole edge") }
+                if use_idx >= list.len() { return .Err("internal error: missing paired plane hole edge") }
                 let ori = if is_fwd { ".T." } else { ".F." }
                 hole_oe.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
             }
@@ -2567,6 +3007,39 @@ pub fn write_manifold_mesh_to_step(
         let pl_id = w.emit("PLANE('',#$ax_id)")
         let esc_fname = escape_step_str(mp.face_name)
         f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',${fmt_ref_list(bound_ids.view_of())},#$pl_id,.T.)"))
+    }
+
+    // 3b. Emit 2 analytical CYLINDRICAL_SURFACE / CONICAL_SURFACE half-faces per merged band!
+    for bidx in 0..cyl_bands.len() {
+        let cb = cyl_bands[bidx]
+        let surf_id = band_cyl_surf[bidx]
+        let ss_str = if cb.same_sense { ".T." } else { ".F." }
+        let esc_fname = escape_step_str(cb.face_name)
+        for half in 0..2u64 {
+            let lp = cyl_half_loops[bidx * 2 + half]
+            let lm = lp.len()
+            let oe_ids: Vec<u64> = Vec.with_capacity(lm)
+            for i in 0..lm {
+                let u = lp[i]
+                let v = lp[(i + 1) % lm]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing band edge") }
+                if use_idx >= list.len() { return .Err("internal error: missing paired band edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            let el_id = w.emit("EDGE_LOOP('',${fmt_ref_list(oe_ids.view_of())})")
+            let fob_id = w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
+            f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$surf_id,$ss_str)"))
+        }
     }
 
     let cs_id = w.emit("CLOSED_SHELL('',${fmt_ref_list(f_ids.view_of())})")
@@ -2585,7 +3058,7 @@ pub fn write_manifold_mesh_to_step(
         flavor: flavor.clone(),
         faces: f_ids.len(),
         edges: e_ids.len(),
-        vertices: v_ids.len(),
+        vertices: live_v_count,
         volume_mm3: (vol * 100.0).round() / 100.0,
         bbox_min_mm: [bmin[0], bmin[1], bmin[2]],
         bbox_max_mm: [bmax[0], bmax[1], bmax[2]],
