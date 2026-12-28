@@ -1488,6 +1488,30 @@ priv fn fmt_ref_list(ids: [u64]) -> str {
     bytes_to_ascii_str(move b)
 }
 
+priv fn fmt_u64_list(vals: [u64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 4 + 2)
+    b.push_byte('(')
+    for i in 0..vals.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_u64(vals[i])
+    }
+    b.push_byte(')')
+    bytes_to_ascii_str(move b)
+}
+
+priv fn fmt_real_list(vals: [f64]) -> str {
+    let b = std.bytes.Bytes.with_capacity(vals.len() * 12 + 2)
+    b.push_byte('(')
+    for i in 0..vals.len() {
+        if i > 0 { b.push_byte(',') }
+        let s = format_step_real(vals[i])
+        let sb = std.bytes.of_str(s)
+        for j in 0..sb.len() { b.push_byte(sb[j]) }
+    }
+    b.push_byte(')')
+    bytes_to_ascii_str(move b)
+}
+
 /// Serializes a closed 2-manifold `ManifoldMesh` to deterministic ISO 10303-21 AP214 ASCII STEP.
 /// Checks whether `m` is closed (`free_edges == 0`) and every undirected edge has balanced
 /// opposite-sense incidence (`fwd == rev >= 1`), allowing even-degree pinch edges (`c = 4, 6...`)
@@ -1844,6 +1868,163 @@ priv struct GeneralCylFace {
     same_sense: bool,
     face_name: str,
     surf_group: u64,
+}
+
+priv struct BsplineEdgeSpec {
+    ctrl: Vec<[f64; 3]>,
+    uknots: Vec<f64>,
+    mults: Vec<u64>,
+}
+
+/// Evaluates all `n_ctrl` clamped cubic B-spline basis functions `N_{j,3}(u)` at parameter `u` in `[0, 1]`.
+priv fn eval_cubic_bspline_basis(knots: [f64], n_ctrl: u64, u: f64) -> Vec<f64> {
+    let row: Vec<f64> = Vec.with_capacity(n_ctrl)
+    for _ in 0..n_ctrl { row.push(0.0) }
+    if n_ctrl < 4 { return row }
+    if u <= knots[3] {
+        row[0] = 1.0
+        return row
+    }
+    if u >= knots[n_ctrl] {
+        row[n_ctrl - 1] = 1.0
+        return row
+    }
+    let span: u64 = 3
+    for i in 3..n_ctrl {
+        if u >= knots[i] && u < knots[i + 1] {
+            span = i
+            break
+        }
+    }
+    let b: Vec<f64> = [1.0, 0.0, 0.0, 0.0]
+    let left: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    let right: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+    for j in 1..4u64 {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved: f64 = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if denom.abs() > 1e-15 { b[r] / denom } else { 0.0 }
+            b[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        b[j] = saved
+    }
+    for j in 0..4u64 {
+        row[span - 3 + j] = b[j]
+    }
+    row
+}
+
+/// Global C2 clamped degree-3 B-spline interpolation through `pts` (`4..=64` points) using
+/// chord-length parameterization and averaged interior knots (Piegl & Tiller Eq. 9.8).
+/// Pins `ctrl[0] == pts[0]` and `ctrl[n] == pts[n]` exactly for watertight STEP endpoints.
+priv fn fit_clamped_cubic_bspline_3d(pts: [[f64; 3]]) -> Option<BsplineEdgeSpec> {
+    let m_pts = pts.len()
+    if m_pts < 4 || m_pts > 64 { return .None }
+    let n = m_pts - 1
+    let t: Vec<f64> = Vec.with_capacity(m_pts)
+    t.push(0.0)
+    let total: f64 = 0.0
+    for i in 1..m_pts {
+        let dl = v_len(v_sub(pts[i], pts[i - 1]))
+        if !dl.is_finite() || dl < 1e-7 { return .None }
+        total += dl
+        t.push(total)
+    }
+    if total < 1e-6 { return .None }
+    for i in 1..n { t[i] = t[i] / total }
+    t[n] = 1.0
+
+    let n_knots = m_pts + 4
+    let knots: Vec<f64> = Vec.with_capacity(n_knots)
+    for _ in 0..4u64 { knots.push(0.0) }
+    for j in 1..(m_pts - 3) {
+        let uk = (t[j] + t[j + 1] + t[j + 2]) / 3.0
+        if uk <= knots[knots.len() - 1] + 1e-9 || uk >= 1.0 - 1e-9 { return .None }
+        knots.push(uk)
+    }
+    for _ in 0..4u64 { knots.push(1.0) }
+
+    // Dense partial-pivot Gaussian elimination on the (m_pts x m_pts) basis matrix.
+    let mat: Vec<f64> = Vec.with_capacity(m_pts * m_pts)
+    let rhs_x: Vec<f64> = Vec.with_capacity(m_pts)
+    let rhs_y: Vec<f64> = Vec.with_capacity(m_pts)
+    let rhs_z: Vec<f64> = Vec.with_capacity(m_pts)
+    for i in 0..m_pts {
+        let row = eval_cubic_bspline_basis(knots.view_of(), m_pts, t[i])
+        for c in 0..m_pts { mat.push(row[c]) }
+        rhs_x.push(pts[i][0])
+        rhs_y.push(pts[i][1])
+        rhs_z.push(pts[i][2])
+    }
+    for col in 0..m_pts {
+        let piv_r = col
+        let piv_v = mat[col * m_pts + col].abs()
+        for r in (col + 1)..m_pts {
+            let av = mat[r * m_pts + col].abs()
+            if av > piv_v { piv_v = av; piv_r = r }
+        }
+        if !piv_v.is_finite() || piv_v < 1e-12 { return .None }
+        if piv_r != col {
+            for c in col..m_pts {
+                let tmp = mat[col * m_pts + c]
+                mat[col * m_pts + c] = mat[piv_r * m_pts + c]
+                mat[piv_r * m_pts + c] = tmp
+            }
+            let tx = rhs_x[col]; rhs_x[col] = rhs_x[piv_r]; rhs_x[piv_r] = tx
+            let ty = rhs_y[col]; rhs_y[col] = rhs_y[piv_r]; rhs_y[piv_r] = ty
+            let tz = rhs_z[col]; rhs_z[col] = rhs_z[piv_r]; rhs_z[piv_r] = tz
+        }
+        let diag = mat[col * m_pts + col]
+        for r in (col + 1)..m_pts {
+            let fac = mat[r * m_pts + col] / diag
+            if fac == 0.0 { continue }
+            mat[r * m_pts + col] = 0.0
+            for c in (col + 1)..m_pts {
+                mat[r * m_pts + c] = mat[r * m_pts + c] - fac * mat[col * m_pts + c]
+            }
+            rhs_x[r] = rhs_x[r] - fac * rhs_x[col]
+            rhs_y[r] = rhs_y[r] - fac * rhs_y[col]
+            rhs_z[r] = rhs_z[r] - fac * rhs_z[col]
+        }
+    }
+    let ctrl: Vec<[f64; 3]> = Vec.with_capacity(m_pts)
+    for _ in 0..m_pts { ctrl.push([0.0, 0.0, 0.0]) }
+    let ri = m_pts
+    while ri > 0 {
+        ri -= 1
+        let sx = rhs_x[ri]
+        let sy = rhs_y[ri]
+        let sz = rhs_z[ri]
+        for c in (ri + 1)..m_pts {
+            let a = mat[ri * m_pts + c]
+            sx -= a * ctrl[c][0]
+            sy -= a * ctrl[c][1]
+            sz -= a * ctrl[c][2]
+        }
+        let d = mat[ri * m_pts + ri]
+        let qx = sx / d
+        let qy = sy / d
+        let qz = sz / d
+        if !qx.is_finite() || !qy.is_finite() || !qz.is_finite() { return .None }
+        ctrl[ri] = [qx, qy, qz]
+    }
+    ctrl[0] = pts[0]
+    ctrl[n] = pts[n]
+
+    let uknots: Vec<f64> = Vec.with_capacity(m_pts - 2)
+    let mults: Vec<u64> = Vec.with_capacity(m_pts - 2)
+    uknots.push(0.0)
+    mults.push(4u64)
+    for j in 4..m_pts {
+        uknots.push(knots[j])
+        mults.push(1u64)
+    }
+    uknots.push(1.0)
+    mults.push(4u64)
+    .Some(BsplineEdgeSpec { ctrl, uknots, mults })
 }
 
 /// Splits a subset of face indices into edge-connected components within `sub`.
@@ -2442,6 +2623,42 @@ priv fn detect_provenance_cylindrical_bands(
                 let all_parts: Vec<Vec<u64>> = []
                 for pa in parts_a { all_parts.push(pa.clone()) }
                 for pb in parts_b { all_parts.push(pb.clone()) }
+                // If a 2-hemisphere split of a dense cylinder still exceeds 178° (e.g. a 64-seg
+                // saddle/keyhole bore spanning 180°..185.6°), fall back to 3 equal 120° sectors so
+                // every sector sits strictly under 178° with zero `wrap_pi_se` ambiguity.
+                let need_trisect = false
+                for pt in all_parts {
+                    if pt.len() >= 2 && cyl_subset_angular_span(m, pt.view_of(), c0, ax, u_ref, v_ref) > max_span_rad {
+                        need_trisect = true
+                        break
+                    }
+                }
+                if need_trisect {
+                    let s0: Vec<u64> = []
+                    let s1: Vec<u64> = []
+                    let s2: Vec<u64> = []
+                    for fi in comp {
+                        let f = m.faces[fi]
+                        let cx: f64 = 0.0; let cy: f64 = 0.0; let cz: f64 = 0.0
+                        for vi in f { cx += m.verts[vi][0]; cy += m.verts[vi][1]; cz += m.verts[vi][2] }
+                        let il = 1.0 / f.len().to_f64()
+                        let rv = v_sub([cx * il, cy * il, cz * il], c0)
+                        let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
+                        let ang = v_dot(rp, v_ref).atan2(v_dot(rp, u_ref))
+                        if ang < -std.f64.PI / 3.0 {
+                            s0.push(fi)
+                        } else if ang < std.f64.PI / 3.0 {
+                            s1.push(fi)
+                        } else {
+                            s2.push(fi)
+                        }
+                    }
+                    let tri_parts: Vec<Vec<u64>> = []
+                    for sp in split_face_subset_connected(m, s0.view_of()) { tri_parts.push(sp.clone()) }
+                    for sp in split_face_subset_connected(m, s1.view_of()) { tri_parts.push(sp.clone()) }
+                    for sp in split_face_subset_connected(m, s2.view_of()) { tri_parts.push(sp.clone()) }
+                    all_parts = move tri_parts
+                }
                 for part in all_parts {
                     if part.len() < 2 { continue }
                     if cyl_subset_angular_span(m, part.view_of(), c0, ax, u_ref, v_ref) > max_span_rad { continue }
@@ -4793,7 +5010,6 @@ pub fn write_manifold_mesh_to_step(
     let ec_circ_v: Map<u64, [f64; 3]> = Map.new()
     let ec_use_cnt: Map<u64, u64> = Map.new()
     let v_adj: Map<u64, Vec<u64>> = Map.new()
-    let v_loop_cnt: Map<u64, u64> = Map.new()
     for lp in live_loops {
         let lm = lp.len()
         for i in 0..lm {
@@ -4808,7 +5024,6 @@ pub fn write_manifold_mesh_to_step(
             let va: Vec<u64> = match v_adj.lookup(v) { .Some(l) => l, .None => [] }
             if !va.contains(u) { va.push(u) }
             v_adj.insert(v, move va)
-            v_loop_cnt.insert(u, (v_loop_cnt.lookup(u) ?? 0u64) + 1)
             if ec_tag.lookup(k).is_none() {
                 let lo = min_u64(u, v)
                 let hi = max_u64(u, v)
@@ -5062,6 +5277,321 @@ pub fn write_manifold_mesh_to_step(
         live_loops = move new_live
     }
 
+    // 1e. Collapse non-parallel cylinder-cylinder 3D saddle intersection chains into exact
+    //     C2 clamped cubic `B_SPLINE_CURVE_WITH_KNOTS` EDGE_CURVEs so cross-drilled bores exiting
+    //     curved outer walls export smooth native CAD rims instead of faceted LINE chords.
+    let bsplines: Vec<BsplineEdgeSpec> = []
+    let bspline_edge_idx: Map<u64, u64> = Map.new()
+    {
+        let surf_axes: Vec<[f64; 3]> = [[0.0, 0.0, 0.0]]
+        let s_edge_surfs: Map<u64, Vec<u64>> = Map.new()
+        for bidx in 0..cyl_bands.len() {
+            let cb = cyl_bands[bidx]
+            let is_cyl = (cb.top_radius - cb.radius).abs() <= 1e-5
+            let sid = surf_axes.len()
+            surf_axes.push(cb.axis)
+            if !is_cyl { continue }
+            let lstart = cyl_band_loop_start[bidx]
+            let lcnt = cyl_band_loop_count[bidx]
+            for li in lstart..(lstart + lcnt) {
+                let lp = cyl_half_loops[li]
+                let lm = lp.len()
+                for i in 0..lm {
+                    let u = lp[i]; let v = lp[(i + 1) % lm]
+                    if u == v { continue }
+                    let k = pack_edge_key(u, v)
+                    let sl: Vec<u64> = match s_edge_surfs.lookup(k) { .Some(l) => l, .None => [] }
+                    if !sl.contains(sid) { sl.push(sid) }
+                    s_edge_surfs.insert(k, move sl)
+                }
+            }
+        }
+        let gc_sid_map: Map<u64, u64> = Map.new()
+        for gc in gen_cyls {
+            let sid = match gc_sid_map.lookup(gc.surf_group) {
+                .Some(id) => id,
+                .None => {
+                    let id = surf_axes.len()
+                    surf_axes.push(gc.axis)
+                    gc_sid_map.insert(gc.surf_group, id)
+                    id
+                }
+            }
+            let gls: Vec<Vec<u64>> = [gc.outer_loop.clone()]
+            for hl in gc.hole_loops { gls.push(hl.clone()) }
+            for lp in gls {
+                let lm = lp.len()
+                for i in 0..lm {
+                    let u = lp[i]; let v = lp[(i + 1) % lm]
+                    if u == v { continue }
+                    let k = pack_edge_key(u, v)
+                    let sl: Vec<u64> = match s_edge_surfs.lookup(k) { .Some(l) => l, .None => [] }
+                    if !sl.contains(sid) { sl.push(sid) }
+                    s_edge_surfs.insert(k, move sl)
+                }
+            }
+        }
+
+        let s_use_cnt: Map<u64, u64> = Map.new()
+        let s_v_adj: Map<u64, Vec<u64>> = Map.new()
+        for lp in live_loops {
+            let lm = lp.len()
+            for i in 0..lm {
+                let u = lp[i]; let v = lp[(i + 1) % lm]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                s_use_cnt.insert(k, (s_use_cnt.lookup(k) ?? 0u64) + 1)
+                let ua: Vec<u64> = match s_v_adj.lookup(u) { .Some(l) => l, .None => [] }
+                if !ua.contains(v) { ua.push(v) }
+                s_v_adj.insert(u, move ua)
+                let va: Vec<u64> = match s_v_adj.lookup(v) { .Some(l) => l, .None => [] }
+                if !va.contains(u) { va.push(u) }
+                s_v_adj.insert(v, move va)
+            }
+        }
+
+        // Collect undirected saddle edges grouped by canonical cylinder-pair key.
+        let pair_edges: Map<u64, Vec<(u64, u64)>> = Map.new()
+        let pair_keys: Vec<u64> = []
+        let seen_se: Set<u64> = Set.new()
+        for lp in live_loops {
+            let lm = lp.len()
+            for i in 0..lm {
+                let u = lp[i]; let v = lp[(i + 1) % lm]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                if seen_se.contains(k) { continue }
+                seen_se.insert(k)
+                if (s_use_cnt.lookup(k) ?? 0u64) != 2 { continue }
+                if rim_edge_band.lookup(k) is .Some(_) || gc_rim_circ.lookup(k) is .Some(_) { continue }
+                let .Some(sl) = s_edge_surfs.lookup(k) else { continue }
+                if sl.len() != 2 { continue }
+                let s1 = sl[0]; let s2 = sl[1]
+                if s1 == s2 || s1 == 0 || s2 == 0 { continue }
+                if v_dot(surf_axes[s1], surf_axes[s2]).abs() >= 0.999 { continue }
+                let pkey = pack_edge_key(s1, s2)
+                let lst: Vec<(u64, u64)> = match pair_edges.lookup(pkey) {
+                    .Some(l) => l,
+                    .None => { pair_keys.push(pkey); [] }
+                }
+                lst.push((min_u64(u, v), max_u64(u, v)))
+                pair_edges.insert(pkey, move lst)
+            }
+        }
+
+        let drop_bs: Vec<bool> = Vec.with_capacity(m.verts.len())
+        for _ in 0..m.verts.len() { drop_bs.push(false) }
+        let bs_dropped_any = false
+        let cos_smooth_min = 0.85
+
+        for pkey in pair_keys {
+            let .Some(edges_p) = pair_edges.lookup(pkey) else { continue }
+            if edges_p.len() < 3 { continue }
+            let local_adj: Map<u64, Vec<u64>> = Map.new()
+            let local_verts: Vec<u64> = []
+            let lv_seen: Set<u64> = Set.new()
+            for e in edges_p {
+                if !lv_seen.contains(e.0) { lv_seen.insert(e.0); local_verts.push(e.0) }
+                if !lv_seen.contains(e.1) { lv_seen.insert(e.1); local_verts.push(e.1) }
+                let a0: Vec<u64> = match local_adj.lookup(e.0) { .Some(l) => l, .None => [] }
+                if !a0.contains(e.1) { a0.push(e.1) }
+                local_adj.insert(e.0, move a0)
+                let a1: Vec<u64> = match local_adj.lookup(e.1) { .Some(l) => l, .None => [] }
+                if !a1.contains(e.0) { a1.push(e.0) }
+                local_adj.insert(e.1, move a1)
+            }
+            let used_edge: Set<u64> = Set.new()
+            let chains: Vec<Vec<u64>> = []
+            // Pass 1: trace open chains starting from non-smooth / junction endpoints.
+            for sv in local_verts {
+                let .Some(nbrs) = local_adj.lookup(sv) else { continue }
+                let full_deg = match s_v_adj.lookup(sv) { .Some(l) => l.len(), .None => 0u64 }
+                if nbrs.len() == 2 && full_deg == 2 { continue }
+                for nv in nbrs {
+                    let ek0 = pack_edge_key(sv, nv)
+                    if used_edge.contains(ek0) { continue }
+                    let ch: Vec<u64> = [sv, nv]
+                    used_edge.insert(ek0)
+                    let prev_v = sv
+                    let cur_v = nv
+                    while true {
+                        let cur_full = match s_v_adj.lookup(cur_v) { .Some(l) => l.len(), .None => 0u64 }
+                        if cur_full != 2 { break }
+                        let .Some(cn) = local_adj.lookup(cur_v) else { break }
+                        if cn.len() != 2 { break }
+                        let next_v = if cn[0] == prev_v { cn[1] } else { cn[0] }
+                        let ekn = pack_edge_key(cur_v, next_v)
+                        if used_edge.contains(ekn) { break }
+                        let d1 = v_sub(m.verts[cur_v], m.verts[prev_v])
+                        let d2 = v_sub(m.verts[next_v], m.verts[cur_v])
+                        let l1 = v_len(d1); let l2 = v_len(d2)
+                        if l1 < 1e-7 || l2 < 1e-7 || v_dot(d1, d2) / (l1 * l2) < cos_smooth_min { break }
+                        used_edge.insert(ekn)
+                        ch.push(next_v)
+                        prev_v = cur_v
+                        cur_v = next_v
+                    }
+                    if ch.len() >= 4 { chains.push(move ch) }
+                }
+            }
+            // Pass 2: trace closed smooth saddle loops and split into 2 open B-spline arcs.
+            for sv in local_verts {
+                let .Some(nbrs) = local_adj.lookup(sv) else { continue }
+                if nbrs.len() != 2 { continue }
+                let nv = nbrs[0]
+                let ek0 = pack_edge_key(sv, nv)
+                if used_edge.contains(ek0) { continue }
+                let ch: Vec<u64> = [sv, nv]
+                used_edge.insert(ek0)
+                let prev_v = sv
+                let cur_v = nv
+                while true {
+                    let cur_full = match s_v_adj.lookup(cur_v) { .Some(l) => l.len(), .None => 0u64 }
+                    if cur_full != 2 { break }
+                    let .Some(cn) = local_adj.lookup(cur_v) else { break }
+                    if cn.len() != 2 { break }
+                    let next_v = if cn[0] == prev_v { cn[1] } else { cn[0] }
+                    let ekn = pack_edge_key(cur_v, next_v)
+                    if used_edge.contains(ekn) { break }
+                    let d1 = v_sub(m.verts[cur_v], m.verts[prev_v])
+                    let d2 = v_sub(m.verts[next_v], m.verts[cur_v])
+                    let l1 = v_len(d1); let l2 = v_len(d2)
+                    if l1 < 1e-7 || l2 < 1e-7 || v_dot(d1, d2) / (l1 * l2) < cos_smooth_min { break }
+                    used_edge.insert(ekn)
+                    ch.push(next_v)
+                    prev_v = cur_v
+                    cur_v = next_v
+                }
+                if ch.len() >= 7 && ch[ch.len() - 1] == ch[0] {
+                    let m_c = ch.len() - 1
+                    let mid = m_c / 2
+                    let c1: Vec<u64> = []
+                    for i in 0..(mid + 1) { c1.push(ch[i]) }
+                    let c2: Vec<u64> = []
+                    for i in mid..(m_c + 1) { c2.push(ch[i]) }
+                    if c1.len() >= 4 { chains.push(move c1) }
+                    if c2.len() >= 4 { chains.push(move c2) }
+                } else if ch.len() >= 4 && ch[ch.len() - 1] != ch[0] {
+                    chains.push(move ch)
+                }
+            }
+
+            for ch in chains {
+                let cl = ch.len()
+                if cl < 4 { continue }
+                let va = ch[0]
+                let vb = ch[cl - 1]
+                if va == vb || drop_bs[va] || drop_bs[vb] { continue }
+                let k_new = pack_edge_key(va, vb)
+                if (s_use_cnt.lookup(k_new) ?? 0u64) != 0 || bspline_edge_idx.lookup(k_new) is .Some(_) { continue }
+                let mid_ok = true
+                for i in 1..(cl - 1) {
+                    if drop_bs[ch[i]] { mid_ok = false; break }
+                }
+                if !mid_ok { continue }
+
+                // Temporarily test that every incident loop still keeps >= 3 live vertices.
+                let mid_set: Set<u64> = Set.new()
+                for i in 1..(cl - 1) { mid_set.insert(ch[i]) }
+                let loop_ok = true
+                for lp in live_loops {
+                    let hit = false
+                    for x in lp { if mid_set.contains(x) { hit = true; break } }
+                    if hit {
+                        let live_n: u64 = 0
+                        for x in lp { if !drop_bs[x] && !mid_set.contains(x) { live_n += 1 } }
+                        if live_n < 3 { loop_ok = false; break }
+                    }
+                }
+                if !loop_ok { continue }
+
+                // Orient sample points canonically from `min(va, vb)` to `max(va, vb)`.
+                let pts: Vec<[f64; 3]> = Vec.with_capacity(cl)
+                if va < vb {
+                    for i in 0..cl { pts.push(m.verts[ch[i]]) }
+                } else {
+                    let ri = cl
+                    while ri > 0 { ri -= 1; pts.push(m.verts[ch[ri]]) }
+                }
+                let .Some(spec) = fit_clamped_cubic_bspline_3d(pts.view_of()) else { continue }
+                let bsi = bsplines.len()
+                bsplines.push(move spec)
+                bspline_edge_idx.insert(k_new, bsi)
+                s_use_cnt.insert(k_new, 2u64)
+                for i in 1..(cl - 1) {
+                    drop_bs[ch[i]] = true
+                }
+                bs_dropped_any = true
+            }
+        }
+
+        if bs_dropped_any {
+            let new_planes_b: Vec<MergedPlaneFace> = Vec.with_capacity(all_planes.len())
+            for mp in all_planes {
+                let no: Vec<u64> = Vec.with_capacity(mp.outer_loop.len())
+                for x in mp.outer_loop { if !drop_bs[x] { no.push(x) } }
+                let nhs: Vec<Vec<u64>> = Vec.with_capacity(mp.hole_loops.len())
+                for hl in mp.hole_loops {
+                    let nh: Vec<u64> = Vec.with_capacity(hl.len())
+                    for x in hl { if !drop_bs[x] { nh.push(x) } }
+                    nhs.push(move nh)
+                }
+                new_planes_b.push(MergedPlaneFace {
+                    outer_loop: move no,
+                    hole_loops: move nhs,
+                    normal: mp.normal,
+                    origin: mp.origin,
+                    face_name: mp.face_name.clone(),
+                })
+            }
+            all_planes = move new_planes_b
+
+            let new_chl_b: Vec<Vec<u64>> = Vec.with_capacity(cyl_half_loops.len())
+            for lp in cyl_half_loops {
+                let nl: Vec<u64> = Vec.with_capacity(lp.len())
+                for x in lp { if !drop_bs[x] { nl.push(x) } }
+                new_chl_b.push(move nl)
+            }
+            cyl_half_loops = move new_chl_b
+
+            let new_gc_b: Vec<GeneralCylFace> = Vec.with_capacity(gen_cyls.len())
+            for gc in gen_cyls {
+                let no: Vec<u64> = Vec.with_capacity(gc.outer_loop.len())
+                for x in gc.outer_loop { if !drop_bs[x] { no.push(x) } }
+                let nhs: Vec<Vec<u64>> = Vec.with_capacity(gc.hole_loops.len())
+                for hl in gc.hole_loops {
+                    let nh: Vec<u64> = Vec.with_capacity(hl.len())
+                    for x in hl { if !drop_bs[x] { nh.push(x) } }
+                    nhs.push(move nh)
+                }
+                new_gc_b.push(GeneralCylFace {
+                    outer_loop: move no,
+                    hole_loops: move nhs,
+                    axis: gc.axis,
+                    center: gc.center,
+                    u_ref: gc.u_ref,
+                    radius: gc.radius,
+                    same_sense: gc.same_sense,
+                    face_name: gc.face_name.clone(),
+                    surf_group: gc.surf_group,
+                })
+            }
+            gen_cyls = move new_gc_b
+
+            let new_live_b: Vec<Vec<u64>> = []
+            for pf in all_planes {
+                new_live_b.push(pf.outer_loop.clone())
+                for hl in pf.hole_loops { new_live_b.push(hl.clone()) }
+            }
+            for clp in cyl_half_loops { new_live_b.push(clp.clone()) }
+            for gc in gen_cyls {
+                new_live_b.push(gc.outer_loop.clone())
+                for hl in gc.hole_loops { new_live_b.push(hl.clone()) }
+            }
+            live_loops = move new_live_b
+        }
+    }
+
     // 2. Paired EDGE_CURVE entities strictly from surviving live loops (upgrade rim edges to CIRCLE).
     let edge_lists: Map<u64, Vec<u64>> = Map.new()
     let fwd_seen: Map<u64, u64> = Map.new()
@@ -5140,14 +5670,27 @@ pub fn write_manifold_mesh_to_step(
                                 w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$circ_id,$ec_sense)")
                             }
                             .None => {
-                                let plo = m.verts[lo]
-                                let phi = m.verts[hi]
-                                let d = v_norm(v_sub(phi, plo))
-                                let orig = emit_pt(mut w, plo)
-                                let dir_id = emit_dir(mut w, d)
-                                let vec_id = w.emit("VECTOR('',#$dir_id,1.0)")
-                                let line_id = w.emit("LINE('',#$orig,#$vec_id)")
-                                w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$line_id,.T.)")
+                                match bspline_edge_idx.lookup(key) {
+                                    .Some(bsi) => {
+                                        let bs = bsplines[bsi]
+                                        let q_refs: Vec<u64> = Vec.with_capacity(bs.ctrl.len())
+                                        for qp in bs.ctrl { q_refs.push(emit_pt(mut w, qp)) }
+                                        let mult_s = fmt_u64_list(bs.mults.view_of())
+                                        let knot_s = fmt_real_list(bs.uknots.view_of())
+                                        let bs_id = w.emit("B_SPLINE_CURVE_WITH_KNOTS('',3,${fmt_ref_list(q_refs.view_of())},.UNSPECIFIED.,.F.,.F.,$mult_s,$knot_s,.UNSPECIFIED.)")
+                                        w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$bs_id,.T.)")
+                                    }
+                                    .None => {
+                                        let plo = m.verts[lo]
+                                        let phi = m.verts[hi]
+                                        let d = v_norm(v_sub(phi, plo))
+                                        let orig = emit_pt(mut w, plo)
+                                        let dir_id = emit_dir(mut w, d)
+                                        let vec_id = w.emit("VECTOR('',#$dir_id,1.0)")
+                                        let line_id = w.emit("LINE('',#$orig,#$vec_id)")
+                                        w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$line_id,.T.)")
+                                    }
+                                }
                             }
                         }
                     }
