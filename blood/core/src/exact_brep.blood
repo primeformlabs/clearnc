@@ -1544,7 +1544,67 @@ pub fn contour_arcs_to_profile_wire(
     if segs.is_empty() {
         return .Err("empty contour after cleaning")
     }
-    .Ok(clearnc_brep.build.ProfileWire2 { segments: segs, closed: true })
+    // Stitch exact endpoints between consecutive segments so `LineSeg2 <-> ArcSeg2` and
+    // `ArcSeg2 <-> ArcSeg2` joins never fail `make_prism`'s `1e-7` connectivity tolerance due
+    // to tiny chord/fixed-point rounding.
+    let m = segs.len()
+    for i in 0..m {
+        let j = (i + 1u64) % m
+        let ep = match segs[i] {
+            .LineSeg2 { p1, .. } => p1,
+            .ArcSeg2 { center, radius, a1, .. } => clearnc_brep.geom.Pt2.new(
+                center.x + radius * a1.cos(),
+                center.y + radius * a1.sin(),
+            ),
+        }
+        let sp = match segs[j] {
+            .LineSeg2 { p0, .. } => p0,
+            .ArcSeg2 { center, radius, a0, .. } => clearnc_brep.geom.Pt2.new(
+                center.x + radius * a0.cos(),
+                center.y + radius * a0.sin(),
+            ),
+        }
+        let gap = (ep.x - sp.x).hypot(ep.y - sp.y)
+        if gap > 1e-9 && gap <= 0.05 {
+            match (segs[i], segs[j]) {
+                (.LineSeg2 { p0, .. }, .ArcSeg2 { .. }) => {
+                    segs[i] = .LineSeg2 { p0, p1: sp }
+                }
+                (.ArcSeg2 { .. }, .LineSeg2 { p1, .. }) => {
+                    segs[j] = .LineSeg2 { p0: ep, p1 }
+                }
+                (.LineSeg2 { p0, .. }, .LineSeg2 { .. }) => {
+                    segs[i] = .LineSeg2 { p0, p1: sp }
+                }
+                (.ArcSeg2 { .. }, .ArcSeg2 { .. }) => {}
+            }
+        }
+    }
+    let out_segs: Vec<clearnc_brep.build.ProfileSeg2> = Vec.with_capacity(segs.len())
+    for i in 0..m {
+        let s_cur = segs[i]
+        out_segs.push(s_cur)
+        let s_nxt = segs[(i + 1u64) % m]
+        let ep = match s_cur {
+            .LineSeg2 { p1, .. } => p1,
+            .ArcSeg2 { center, radius, a1, .. } => clearnc_brep.geom.Pt2.new(
+                center.x + radius * a1.cos(),
+                center.y + radius * a1.sin(),
+            ),
+        }
+        let sp = match s_nxt {
+            .LineSeg2 { p0, .. } => p0,
+            .ArcSeg2 { center, radius, a0, .. } => clearnc_brep.geom.Pt2.new(
+                center.x + radius * a0.cos(),
+                center.y + radius * a0.sin(),
+            ),
+        }
+        let gap = (ep.x - sp.x).hypot(ep.y - sp.y)
+        if gap > 1e-8 && gap <= 0.05 {
+            out_segs.push(.LineSeg2 { p0: ep, p1: sp })
+        }
+    }
+    .Ok(clearnc_brep.build.ProfileWire2 { segments: out_segs, closed: true })
 }
 
 priv fn make_work_plane_frame(
@@ -1585,8 +1645,9 @@ priv fn build_initial_brep_for_setup(
             y_dir: clearnc_brep.geom.Vec3.unit_y(),
             z_dir: clearnc_brep.geom.Vec3.unit_z(),
         }
-        let .Ok(raw) = clearnc_brep.build.make_cylinder(f, stock_r, dz, std.f64.TAU) else {
-            return .Err("make_cylinder stock failed")
+        let raw = match clearnc_brep.build.make_cylinder(f, stock_r, dz, std.f64.TAU) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("make_cylinder stock failed: ${e}"),
         }
         validate_closed_brep(move raw, "stock_cyl", mut fuel)
     } else {
@@ -1598,8 +1659,9 @@ priv fn build_initial_brep_for_setup(
             y_dir: clearnc_brep.geom.Vec3.unit_y(),
             z_dir: clearnc_brep.geom.Vec3.unit_z(),
         }
-        let .Ok(raw) = clearnc_brep.build.make_box(f, dx, dy, dz) else {
-            return .Err("make_box stock failed")
+        let raw = match clearnc_brep.build.make_box(f, dx, dy, dz) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("make_box stock failed: ${e}"),
         }
         validate_closed_brep(move raw, "stock_box", mut fuel)
     }
@@ -1950,8 +2012,9 @@ priv fn apply_event_exact_brep(
             y_dir: clearnc_brep.geom.Vec3.unit_y(),
             z_dir: clearnc_brep.geom.Vec3.unit_z(),
         }
-        let .Ok(raw) = clearnc_brep.build.make_box(f, 2.0 * sr, 2.0 * sr, (bz1 - bz0).max(0.1)) else {
-            return .Err("EV_CUTOFF make_box failed")
+        let raw = match clearnc_brep.build.make_box(f, 2.0 * sr, 2.0 * sr, (bz1 - bz0).max(0.1)) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_CUTOFF make_box failed: ${e}"),
         }
         let slab = validate_closed_brep(move raw, "cutoff_slab", mut fuel)?
         return brep_cut(cur, slab, "cutoff", mut fuel)
@@ -1967,8 +2030,9 @@ priv fn apply_event_exact_brep(
         ) else {
             return .Err("EV_DRILL frame failed")
         }
-        let .Ok(raw) = clearnc_brep.build.make_cylinder(f, rad, full_d, std.f64.TAU) else {
-            return .Err("EV_DRILL make_cylinder failed")
+        let raw = match clearnc_brep.build.make_cylinder(f, rad, full_d, std.f64.TAU) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_DRILL make_cylinder failed: ${e}"),
         }
         let cutter = validate_closed_brep(move raw, "drill_cyl", mut fuel)?
         return brep_cut(cur, cutter, "drill", mut fuel)
@@ -1993,8 +2057,9 @@ priv fn apply_event_exact_brep(
             }
         }
         let ext = frame.z_dir.scale(depth)
-        let .Ok(raw) = clearnc_brep.build.make_prism(frame, outer_w, hole_ws, ext) else {
-            return .Err("EV_POCKET make_prism failed")
+        let raw = match clearnc_brep.build.make_prism(frame, outer_w, hole_ws, ext) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_POCKET make_prism failed: ${e}"),
         }
         let cutter = validate_closed_brep(move raw, "pocket_prism", mut fuel)?
         return brep_cut(cur, cutter, "pocket", mut fuel)
@@ -2019,8 +2084,9 @@ priv fn apply_event_exact_brep(
         let inner_w = contour_arcs_to_profile_wire(ev.pts2d.view_of(), ev.arc_edges.view_of())?
         let ext = frame.z_dir.scale(depth)
         // Single exact prism with the kept part profile as an inner hole wire — ZERO extra Boolean!
-        let .Ok(raw) = clearnc_brep.build.make_prism(frame, outer_rect, [inner_w], ext) else {
-            return .Err("EV_PROFILE_OUTSIDE make_prism failed")
+        let raw = match clearnc_brep.build.make_prism(frame, outer_rect, [inner_w], ext) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_PROFILE_OUTSIDE make_prism failed: ${e}"),
         }
         let ring_cutter = validate_closed_brep(move raw, "profile_ring", mut fuel)?
         return brep_cut(cur, ring_cutter, "profile_outside", mut fuel)

@@ -170,7 +170,7 @@ test "exact_brep Phase C1.2 eval_session_exact_brep cuts block + pocket + drill 
     let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
         .Ok(v) => v,
         .Err(e) => {
-            assert e == ""
+            assert "${e}" == ""
             return
         }
     }
@@ -234,7 +234,7 @@ test "exact_brep Phase C1.2 face_mill slab + island outer tier on block" {
     let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
         .Ok(v) => v,
         .Err(e) => {
-            assert e == ""
+            assert "${e}" == ""
             return
         }
     }
@@ -315,7 +315,7 @@ test "exact_brep Phase C1.3 circular EV_CHAMFER emits CONICAL_SURFACE with exact
     let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
         .Ok(v) => v,
         .Err(e) => {
-            assert e == ""
+            assert "${e}" == ""
             return
         }
     }
@@ -370,7 +370,7 @@ test "exact_brep Phase C1.3 EV_TURN_REPLACE builds stepped revolved solid with e
     let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
         .Ok(v) => v,
         .Err(e) => {
-            assert e == ""
+            assert "${e}" == ""
             return
         }
     }
@@ -389,4 +389,52 @@ test "exact_brep Phase C1.3 EV_TURN_REPLACE builds stepped revolved solid with e
     }
     assert txt.contains("CYLINDRICAL_SURFACE")
     assert txt.contains("PLANE(")
+}
+
+test "exact_brep contour_arcs_to_profile_wire stitches tiny Arc-Arc and Line-Arc gaps" {
+    // Two adjacent arcs whose shared contour vertex has an exact 0.003mm chord mismatch
+    // (plus LineSeg2 endpoints adjacent to an arc).
+    let pts: [(f64, f64)] = [
+        (5.0, 0.0),
+        (0.0, 5.0),
+        (-5.003, 10.0),
+        (-5.003, 0.0),
+    ]
+    let arcs: [clearnc_core.geom2d.ArcEdge2D] = [
+        clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: 0.0, radius: 5.0, group: 1u32 },
+        clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: 10.0, radius: 5.003, group: 2u32 },
+        clearnc_core.geom2d.ArcEdge2D {},
+        clearnc_core.geom2d.ArcEdge2D {},
+    ]
+    let wire = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(pts, arcs) {
+        .Ok(w) => w,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert wire.segments.len() == 5u64
+    let f = clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(0.0, 0.0, 0.0),
+        x_dir: clearnc_brep.geom.Vec3.unit_x(),
+        y_dir: clearnc_brep.geom.Vec3.unit_y(),
+        z_dir: clearnc_brep.geom.Vec3.unit_z(),
+    }
+    let raw = match clearnc_brep.build.make_prism(f, wire, [], clearnc_brep.geom.Vec3.new(0.0, 0.0, 2.0)) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    let fuel = clearnc_brep.error.CancelToken.default_budget()
+    let val = match clearnc_brep.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => move v,
+        .Err((bad, err)) => {
+            let _ = clearnc_brep.validate.UncheckedBrep.into_snapshot(move bad)
+            assert "${err}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
 }
