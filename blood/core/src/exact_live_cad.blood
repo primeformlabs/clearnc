@@ -589,7 +589,7 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
     out
 }
 
-priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
+priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp, side_str: str) -> Vec<Vec<(f64, f64)>> {
     let names: Vec<str> = []
     for key in ["boundary", "contour", "contours"] {
         if op.fields.get_view(key) is .Some(v) {
@@ -631,7 +631,11 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
                     20.0
                 }
                 let rad = dia.max(0.2) * 0.5
-                let n_segs = clearnc_core.cad_csg3d.adaptive_revolve_segs(rad)
+                let n_segs = if side_str == "inside" {
+                    clearnc_core.cad_csg3d.adaptive_hole_segs(rad)
+                } else {
+                    clearnc_core.cad_csg3d.adaptive_revolve_segs(rad)
+                }
                 let pts: Vec<(f64, f64)> = Vec.with_capacity(n_segs)
                 for k in 0..n_segs {
                     let a = std.f64.TAU * k.to_f64() / n_segs.to_f64()
@@ -1690,7 +1694,8 @@ pub fn build_exact_live_session_data(
                         }
                     }
                 } else if op.kind == "edge_break" || op.kind == "chamfer" {
-                    let clist = eval_edge_break_contour_list_lc(prog, op)
+                    let side_str_eb = map_str_lc(op.fields, "side") ?? "outside"
+                    let clist = eval_edge_break_contour_list_lc(prog, op, side_str_eb)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
