@@ -2111,7 +2111,7 @@ fn emit_wall_backoff_before_retract(
             x: Some(cand.0),
             y: Some(cand.1),
             z: Some(z_next),
-            feed: Some(cfg.reposition_feed.min(3000.0)),
+            feed: Some(cfg.linear_cut_feed),
             feed_mode: Some("mm_min".into()),
             ..base.clone()
         };
