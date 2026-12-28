@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.30.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.30.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.30.1</span>
+        <span class="brand-tag">v0.30.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.30.1
+            Release Notes &middot; ClearNC v0.30.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 84 of 84 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 85 of 85 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,33 @@
           </article>
           -->
 
-          <!-- ===== v0.30.1 (LATEST): Override Control Fix for Spot-Drill & Axial Holemaking BUE Floor ===== -->
-          <article id="v0.30.1" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.30.2 (LATEST): Pocket Wall Backoff Before Retract & SUS304 Small Endmill Stepdown Cap ===== -->
+          <article id="v0.30.2" class="release-entry latest" data-categories="gcode sim">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.2" target="_blank" rel="noopener noreferrer">v0.30.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 28, 2026</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Pocket CAM Safety</span>
+                <span class="release-tag tag-sim">SUS304 Auto-Params</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor CAM &amp; Tool Safety</span>
+                  <h2>Pocket Wall Backoff Before Rapid Z-Retract &amp; SUS304 Small Endmill Step-Down Cap</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Automatic Pocket Wall Backoff (<code>retract_backoff</code>, default <code>1.0mm</code>):</strong> Adaptive and open HEM pockets now step cleanly off nearby pocket/island walls into cleared interior space at cutting feed before firing <code>G00 Z</code> retracts, preventing deflection rubbing and chip pinching.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>SUS304 Small Endmill <code>profile_inside</code> Step-Down Safety:</strong> Omitting <code>step_down</code> on standalone/heavy <code>profile_inside</code> cuts with small solid endmills (&le; &Oslash;8mm) in work-hardening stainless now caps axial depth at <code>0.65&times;D</code> (e.g. &le; 3.9mm for &Oslash;6mm) while preserving full-flute light finish skims after pockets.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>Full Rust test suite, Lean 4 certification proofs, golden controller locks, and <code>tests/shopfloor_safety_fixes.rs</code> passing cleanly.</span></li>
+              </ul>
+            </div>
+          </article>
+
+          <!-- ===== v0.30.1: Override Control Fix for Spot-Drill & Axial Holemaking BUE Floor ===== -->
+          <article id="v0.30.1" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.1" target="_blank" rel="noopener noreferrer">v0.30.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 26, 2026</span>
