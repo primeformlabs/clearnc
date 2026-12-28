@@ -67,7 +67,6 @@ program "SUS304_Small_EM_Stepdown" {
 }
 stock { form: block, size: (100mm, 80mm, 25mm) }
 tools {
-  tool em12 { pocket: 1, type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 36mm, reach: 42mm, shank_dia: 12mm, holder_dia: 38mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
   tool em_6 { pocket: 2, type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 24mm, shank_dia: 6mm, holder_dia: 25mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
 }
 contour slot_15 {
@@ -78,9 +77,8 @@ setup "Op 1" (axis: +Z) {
   datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
   safety { retract_z: 35mm, clearance_z: 2.0mm, cut_direction: climb }
   defaults { coolant: flood }
-  step "Rough pocket then finish 15mm slot with Ø6" {
-    pocket         { tool: em12, boundary: slot_15, z_top: 0mm, z_bottom: -15mm, step_over: 15%, leave_wall: 0.25mm }
-    profile_inside { tool: em_6, contour:  slot_15, z_top: 0mm, z_bottom: -15mm, comp_mode: wear, lead_in: arc(rad: 2mm) }
+  step "Standalone 15mm slot profile_inside with Ø6" {
+    profile_inside { tool: em_6, contour: slot_15, z_top: 0mm, z_bottom: -15mm, comp_mode: wear, lead_in: arc(rad: 2mm) }
   }
 }
 "#;
