@@ -3458,8 +3458,17 @@ priv fn detect_coplanar_planar_merges(
                 let nbr_fi = if inc[0] == cur_fi { inc[1] } else { inc[0] }
                 if visited[nbr_fi] { continue }
                 let nn = f_norms[nbr_fi]
-                if v_dot(n_seed, nn) < cos_tol { continue }
                 let nf_v = m.faces[nbr_fi]
+                if v_dot(n_seed, nn) < cos_tol {
+                    // Absorb strictly coplanar sub-0.001 mm^2 flipped T-junction micro-slivers
+                    // so they cannot leave bogus pinholes that block merging an entire flat floor.
+                    let nbr_a2: f64 = 0.0
+                    let pa0 = m.verts[nf_v[0]]
+                    for kk in 1..(nf_v.len() - 1) {
+                        nbr_a2 += v_len(v_cross(v_sub(m.verts[nf_v[kk]], pa0), v_sub(m.verts[nf_v[kk + 1]], pa0)))
+                    }
+                    if !(v_dot(n_seed, nn).abs() >= cos_tol && nbr_a2 < 2e-3) { continue }
+                }
                 let all_cop = true
                 for vi in nf_v {
                     if (v_dot(n_seed, m.verts[vi]) - d_seed).abs() > plane_tol {
@@ -3474,11 +3483,14 @@ priv fn detect_coplanar_planar_merges(
         }
         if comp.len() < 2 { continue }
 
-        // Count directed half-edges inside `comp` to separate interior seams from boundary wires.
+        // Count net directed half-edges inside `comp` so zero-area welded needle quads
+        // `(A, B, C, B)` cancel cleanly to `net == 0` instead of blocking the entire floor merge.
         let fwd_cnt: Map<u64, u32> = Map.new()
         let rev_cnt: Map<u64, u32> = Map.new()
         let comp_keys: Vec<u64> = []
         let key_seen: Set<u64> = Set.new()
+        let comp_set: Set<u64> = Set.new()
+        for fi in comp { comp_set.insert(fi) }
         let u_p = v_ortho_x(n_seed)
         let v_p = v_norm(v_cross(n_seed, u_p))
         let p_ref = m.verts[m.faces[comp[0]][0]]
@@ -3498,23 +3510,24 @@ priv fn detect_coplanar_planar_merges(
                 }
                 if u < v {
                     let c = (fwd_cnt.lookup(k) ?? 0u32) + 1u32
-                    if c > 1u32 { comp_ok = false; break }
                     fwd_cnt.insert(k, c)
                 } else {
                     let c = (rev_cnt.lookup(k) ?? 0u32) + 1u32
-                    if c > 1u32 { comp_ok = false; break }
                     rev_cnt.insert(k, c)
                 }
                 let du = v_sub(m.verts[u], p_ref)
                 let dv = v_sub(m.verts[v], p_ref)
                 fa2 += v_dot(du, u_p) * v_dot(dv, v_p) - v_dot(dv, u_p) * v_dot(du, v_p)
             }
-            if !comp_ok || fa2 <= 0.0 { comp_ok = false; break }
+            // Allow sub-0.001 mm^2 welded T-junction micro-slivers & zero-area needle quads
+            // while strictly rejecting genuinely flipped faces.
+            if !comp_ok || fa2 < -2e-3 { comp_ok = false; break }
             comp_area2 += fa2
         }
-        if !comp_ok { continue }
+        if !comp_ok || comp_area2 <= 1e-6 { continue }
 
         let interior_keys: Vec<u64> = []
+        let extra_skip: Vec<u64> = []
         let bnd_out: Map<u64, u64> = Map.new()
         let bnd_in_deg: Map<u64, u32> = Map.new()
         let bnd_out_deg: Map<u64, u32> = Map.new()
@@ -3522,17 +3535,52 @@ priv fn detect_coplanar_planar_merges(
         for k in comp_keys {
             let fc = fwd_cnt.lookup(k) ?? 0u32
             let rc = rev_cnt.lookup(k) ?? 0u32
-            if fc == 1u32 && rc == 1u32 {
-                let inc_len = match e_faces_all.lookup(k) { .Some(l) => l.len(), .None => 0u64 }
-                if inc_len != 2 || hidden_edges.contains(k) {
-                    comp_ok = false
-                    break
+            let net: i64 = fc.to_i64() - rc.to_i64()
+            if net == 0i64 {
+                if hidden_edges.contains(k) { comp_ok = false; break }
+                let .Some(inc_f) = e_faces_all.lookup(k) else { comp_ok = false; break }
+                let all_in = true
+                for ifi in inc_f {
+                    if comp_set.contains(ifi) { continue }
+                    // Allow co-located zero-area self-canceling needle quads like `(A, B, C, B)`
+                    // whose own half-edges cancel pairwise to zero boundary & zero area.
+                    let nf_v = m.faces[ifi]
+                    let is_needle = false
+                    if nf_v.len() >= 3 && !skip_face[ifi] {
+                        let nd_cnt: Map<u64, i64> = Map.new()
+                        let nd_keys: Vec<u64> = []
+                        let na2: f64 = 0.0
+                        for ii in 0..nf_v.len() {
+                            let nu = nf_v[ii]; let nv2 = nf_v[(ii + 1) % nf_v.len()]
+                            if nu == nv2 { continue }
+                            let nk = pack_edge_key(nu, nv2)
+                            let prev_n = match nd_cnt.lookup(nk) { .Some(c) => c, .None => { nd_keys.push(nk); 0i64 } }
+                            nd_cnt.insert(nk, prev_n + (if nu < nv2 { 1i64 } else { -1i64 }))
+                            let du = v_sub(m.verts[nu], p_ref)
+                            let dv = v_sub(m.verts[nv2], p_ref)
+                            na2 += v_dot(du, u_p) * v_dot(dv, v_p) - v_dot(dv, u_p) * v_dot(du, v_p)
+                        }
+                        if na2.abs() <= 1e-6 {
+                            let all_zero = true
+                            for nk in nd_keys {
+                                if (nd_cnt.lookup(nk) ?? 0i64) != 0i64 { all_zero = false; break }
+                            }
+                            if all_zero { is_needle = true }
+                        }
+                    }
+                    if is_needle {
+                        if !extra_skip.contains(ifi) { extra_skip.push(ifi) }
+                    } else {
+                        all_in = false
+                        break
+                    }
                 }
+                if !all_in { comp_ok = false; break }
                 interior_keys.push(k)
-            } else if fc + rc == 1u32 {
+            } else if net == 1i64 || net == -1i64 {
                 let lo = k >> 32u64
                 let hi = k & 0xFFFFFFFFu64
-                let (src, dst): (u64, u64) = if fc == 1u32 { (lo, hi) } else { (hi, lo) }
+                let (src, dst): (u64, u64) = if net == 1i64 { (lo, hi) } else { (hi, lo) }
                 let od = (bnd_out_deg.lookup(src) ?? 0u32) + 1u32
                 let ind = (bnd_in_deg.lookup(dst) ?? 0u32) + 1u32
                 // Strictly simple vertices only (no bowtie/pinch loops!).
@@ -3597,8 +3645,10 @@ priv fn detect_coplanar_planar_merges(
         if !comp_ok || outer_loops.len() != 1 { continue }
         if (loops_area2 - comp_area2).abs() > comp_area2.max(1.0) * 1e-3 { continue }
 
-        // Commit merge: skip component faces and hide strictly interior coplanar seam edges.
+        // Commit merge: skip component faces (plus any absorbed zero-area needle quads)
+        // and hide strictly interior coplanar seam edges.
         for fi in comp { skip_face[fi] = true }
+        for fi in extra_skip { skip_face[fi] = true }
         for k in interior_keys { hidden_edges.insert(k) }
         let fname = if comp[0] < m.face_names.len() { m.face_names[comp[0]].clone() } else { "" }
         out.push(MergedPlaneFace {
