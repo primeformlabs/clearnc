@@ -2278,10 +2278,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
     if b_near.is_empty() { return }
 
-    // Gather overlapping live `a_near` polygons in O(|local|) via the persistent XY grid!
+    // Gather overlapping live `a_near_ids` in O(|local|) via the persistent XY grid (zero cloning!).
     let a_near_ids: Vec<u64> = []
-    let a_near: Vec<CsgPoly> = []
-    let a_near_bbs: Vec<BBox3> = []
     s.near_stamp += 1
     let nstamp = s.near_stamp
     let x0 = xy_x_of(s.xy_idx, b_bb_pad.min.x - 1e-5)
@@ -2299,8 +2297,6 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 if !s.alive[k] { continue }
                 if s.bbs[k].overlaps(b_bb_pad) {
                     a_near_ids.push(k)
-                    a_near.push(s.polys[k].clone())
-                    a_near_bbs.push(bbox_pad(s.bbs[k], 1e-3))
                 }
             }
         }
@@ -2321,21 +2317,6 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
     let b_stamp: u64 = 0
 
-    let an_bb = BBox3 {
-        min: Vec3.new(s.solid_bb.min.x, s.solid_bb.min.y, s.solid_bb.min.z.max(b_bb_pad.min.z)),
-        max: Vec3.new(s.solid_bb.max.x, s.solid_bb.max.y, s.solid_bb.max.z.min(b_bb_pad.max.z)),
-    }
-    let use_an_idx = a_near.len() > 24
-    let an_zidx = if use_an_idx { build_z_slab_index(a_near_bbs.view_of(), an_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
-    let an_seen: Vec<u64> = if use_an_idx {
-        let v: Vec<u64> = Vec.with_capacity(a_near.len())
-        for _ in 0..a_near.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let an_stamp: u64 = 0
-
     let use_bn_idx = b_near.len() > 24
     let bn_zidx = if use_bn_idx { build_z_slab_index(b_near_bbs.view_of(), b_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
     let bn_seen: Vec<u64> = if use_bn_idx {
@@ -2347,11 +2328,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
     let bn_stamp: u64 = 0
 
-    let new_polys: Vec<CsgPoly> = Vec.with_capacity(a_near.len() + b_near.len())
+    let new_polys: Vec<CsgPoly> = Vec.with_capacity(b_near.len() + 32)
+    let retire_ids: Vec<u64> = []
 
-    // 1. Keep fragments of A whose inner side is NOT inside B.
-    for pa in a_near {
-        let pa_bb = bbox_pad(pa.bbox(), 1e-3)
+    // 1. Keep fragments of A whose inner side is NOT inside B; leave untouched `a_near_ids` polys
+    //    alive in-place (zero clone / zero retire / zero re-index churn!).
+    for orig_k in a_near_ids {
+        let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
         let sub_b: Vec<CsgPoly> = []
         let sub_b_bbs: Vec<BBox3> = []
         if use_bn_idx {
@@ -2378,11 +2361,32 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 }
             }
         }
-        let frags: Vec<CsgPoly> = if sub_b.is_empty() {
-            [pa.clone()]
-        } else {
-            split_poly_against_overlapping(pa, sub_b.view_of(), sub_b_bbs.view_of())
+        if sub_b.is_empty() {
+            let pa = s.polys[orig_k]
+            let c = poly_centroid(pa)
+            let eps = frag_sample_eps_cleared(pa, c, sub_b.view_of(), sub_b_bbs.view_of())
+            let p_in = c.sub(pa.normal.scale(eps))
+            let inside_b = if use_b_idx {
+                let sb = b_stamp
+                b_stamp += 3
+                point_in_solid_exact_yz(
+                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_yzidx,
+                    p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut b_seen, sb,
+                )
+            } else {
+                point_in_solid_exact(
+                    b.polys.view_of(), b_bbs.view_of(), b_bb,
+                    p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                )
+            }
+            if inside_b {
+                retire_ids.push(orig_k)
+            }
+            continue
         }
+        retire_ids.push(orig_k)
+        let pa = s.polys[orig_k].clone()
+        let frags = split_poly_against_overlapping(pa, sub_b.view_of(), sub_b_bbs.view_of())
         for fa in frags {
             let c = poly_centroid(fa)
             let eps = frag_sample_eps_cleared(fa, c, sub_b.view_of(), sub_b_bbs.view_of())
@@ -2406,32 +2410,32 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2. Keep flipped fragments of B strictly inside A (testing against full live `s` BEFORE retirement).
+    // 2. Keep flipped fragments of B strictly inside A (querying persistent XY grid directly
+    //    against live `s` BEFORE retirement — zero `an_zidx` build & zero flat-plate collapse!).
     for pb in b_near {
         let pb_bb = bbox_pad(pb.bbox(), 1e-3)
         let sub_a: Vec<CsgPoly> = []
         let sub_a_bbs: Vec<BBox3> = []
-        if use_an_idx {
-            an_stamp += 1
-            let s0 = z_slab_of(an_zidx, pb_bb.min.z)
-            let s1 = z_slab_of(an_zidx, pb_bb.max.z)
-            for si in s0..=s1 {
-                let bucket = an_zidx.slabs[si]
+        s.near_stamp += 1
+        let astamp = s.near_stamp
+        let px0 = xy_x_of(s.xy_idx, pb_bb.min.x)
+        let px1 = xy_x_of(s.xy_idx, pb_bb.max.x)
+        let py0 = xy_y_of(s.xy_idx, pb_bb.min.y)
+        let py1 = xy_y_of(s.xy_idx, pb_bb.max.y)
+        for yc in py0..=py1 {
+            let base = yc * XY_X_COUNT
+            for xc in px0..=px1 {
+                let bucket = s.xy_idx.cells[base + xc]
                 for bi in 0..bucket.len() {
-                    let j = bucket[bi]
-                    if an_seen[j] == an_stamp { continue }
-                    an_seen[j] = an_stamp
-                    if pb_bb.overlaps(a_near_bbs[j]) {
-                        sub_a.push(a_near[j].clone())
-                        sub_a_bbs.push(a_near_bbs[j])
+                    let k = bucket[bi]
+                    if s.near_seen[k] == astamp { continue }
+                    s.near_seen[k] = astamp
+                    if !s.alive[k] { continue }
+                    let sbb = bbox_pad(s.bbs[k], 1e-3)
+                    if pb_bb.overlaps(sbb) {
+                        sub_a.push(s.polys[k].clone())
+                        sub_a_bbs.push(sbb)
                     }
-                }
-            }
-        } else {
-            for j in 0..a_near.len() {
-                if pb_bb.overlaps(a_near_bbs[j]) {
-                    sub_a.push(a_near[j].clone())
-                    sub_a_bbs.push(a_near_bbs[j])
                 }
             }
         }
@@ -2467,8 +2471,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 3. Commit in-place: retire replaced `a_near_ids` and append `new_polys` into persistent indices!
-    for k in a_near_ids {
+    // 3. Commit in-place: retire ONLY replaced/deleted `retire_ids` and append `new_polys`!
+    for k in retire_ids {
         s.alive[k] = false
         s.dead_count += 1
     }
@@ -2503,7 +2507,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             }
         }
     }
-    if s.dead_count * 2 > s.polys.len() && s.dead_count > 1024 {
+    if s.dead_count * 3 > s.polys.len() && s.dead_count > 512 {
         compact_subtractor(mut s)
     }
 }
