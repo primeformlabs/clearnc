@@ -1437,3 +1437,377 @@ pub fn min_contour_gap_mm(
         .None
     }
 }
+
+/// Returns `true` iff a rotary disk of radius `cutter_r` physically fits inside closed
+/// CCW polygon `pts` (at least one interior point has exact distance `>= cutter_r - 0.02`
+/// to every boundary segment). Works identically for convex, concave, rotated, and arc polygons.
+priv fn disk_fits_inside_polygon(pts: [Vec2], cutter_r: f64) -> bool {
+    let n = pts.len()
+    if n < 3 { return false }
+    let req = (cutter_r - 0.02).max(0.0)
+    let req2 = req * req
+    let x0: f64 = 1e30; let x1: f64 = -1e30
+    let y0: f64 = 1e30; let y1: f64 = -1e30
+    for p in pts {
+        if p.x < x0 { x0 = p.x }; if p.x > x1 { x1 = p.x }
+        if p.y < y0 { y0 = p.y }; if p.y > y1 { y1 = p.y }
+    }
+    if x1 - x0 < 2.0 * req || y1 - y0 < 2.0 * req { return false }
+
+    // Fast path: check bounding-box center and polygon centroid first.
+    let cx: f64 = 0.0; let cy: f64 = 0.0
+    for p in pts { cx += p.x; cy += p.y }
+    let inv_n = 1.0 / n.to_f64()
+    let seeds: [Vec2; 2] = [Vec2.new(0.5 * (x0 + x1), 0.5 * (y0 + y1)), Vec2.new(cx * inv_n, cy * inv_n)]
+    for q in seeds {
+        if point_in_polygon(q, pts) {
+            let ok = true
+            for i in 0..n {
+                let d2 = q.sub(closest_pt_on_segment(q, pts[i], pts[(i + 1) % n])).len_sq()
+                if d2 < req2 { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+
+    // Coarse-to-fine grid scan (19x19) covers arbitrary concave/L/crescent/rotated slots.
+    let gx: u64 = 18
+    let gy: u64 = 18
+    let sx = (x1 - x0) / gx.to_f64()
+    let sy = (y1 - y0) / gy.to_f64()
+    for iy in 1..gy {
+        let qy = y0 + iy.to_f64() * sy
+        for ix in 1..gx {
+            let q = Vec2.new(x0 + ix.to_f64() * sx, qy)
+            if !point_in_polygon(q, pts) { continue }
+            let ok = true
+            for i in 0..n {
+                let d2 = q.sub(closest_pt_on_segment(q, pts[i], pts[(i + 1) % n])).len_sq()
+                if d2 < req2 { ok = false; break }
+            }
+            if ok { return true }
+        }
+    }
+    // Check edge-midpoint inward offsets at exactly `cutter_r` (handles exact-width rotated slots).
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1) % n]
+        let dv = b.sub(a)
+        let l = dv.len()
+        if l < 1e-4 { continue }
+        let q = Vec2.new(0.5 * (a.x + b.x) - dv.y / l * cutter_r, 0.5 * (a.y + b.y) + dv.x / l * cutter_r)
+        if !point_in_polygon(q, pts) { continue }
+        let ok = true
+        for j in 0..n {
+            let d2 = q.sub(closest_pt_on_segment(q, pts[j], pts[(j + 1) % n])).len_sq()
+            if d2 < req2 { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn wrap_pi_g2d(a: f64) -> f64 {
+    let x = a
+    while x > std.f64.PI { x -= std.f64.TAU }
+    while x <= -std.f64.PI { x += std.f64.TAU }
+    x
+}
+
+/// Physical Law 1: applies exact 2D rotary cutter corner radius `cutter_r = tool.dia / 2`
+/// to a closed contour polygon while preserving straight segments and smooth `ArcEdge2D`
+/// provenance (emitting exact `ArcEdge2D` fillets at every cutter-obstructed sharp corner).
+/// - `is_outer_part = false` (`pocket`, `rest_pocket`, `slot`, `profile_inside`):
+///   fillets concave interior pocket corners (CCW left turns, `cross > 0`), preserves
+///   sharp protruding boss corners (`cross < 0`), and returns `.None` if the cutter
+///   cannot physically enter (e.g. hole/slot narrower than `2 * cutter_r`).
+/// - `is_outer_part = true` (`profile_outside` `inner_kept` and pocket islands):
+///   preserves sharp convex outer corners (`cross > 0`) and fillets concave interior
+///   notches/elbows (CCW right turns, `cross < 0`).
+pub fn apply_cutter_radius_with_arcs(
+    raw_pts: [(f64, f64)],
+    raw_arcs: [ArcEdge2D],
+    cutter_r: f64,
+    is_outer_part: bool,
+) -> Option<(Vec<(f64, f64)>, Vec<ArcEdge2D>)> {
+    let n0 = raw_pts.len()
+    if n0 < 3 { return .None }
+    let has_arcs = raw_arcs.len() == n0
+    if cutter_r <= 1e-4 {
+        let cp: Vec<(f64, f64)> = Vec.with_capacity(n0)
+        let ca: Vec<ArcEdge2D> = Vec.with_capacity(n0)
+        for i in 0..n0 {
+            cp.push(raw_pts[i])
+            ca.push(if has_arcs { raw_arcs[i] } else { ArcEdge2D {} })
+        }
+        return .Some((move cp, move ca))
+    }
+
+    // Deduplicate consecutive identical vertices while keeping parallel `ArcEdge2D`.
+    let pts: Vec<Vec2> = Vec.with_capacity(n0)
+    let arcs: Vec<ArcEdge2D> = Vec.with_capacity(n0)
+    for i in 0..n0 {
+        let p = Vec2.new(raw_pts[i].0, raw_pts[i].1)
+        let ea = if has_arcs { raw_arcs[i] } else { ArcEdge2D {} }
+        if !pts.is_empty() && p.dist(pts[pts.len() - 1]) <= 1e-5 {
+            arcs[arcs.len() - 1] = ea
+            continue
+        }
+        pts.push(p)
+        arcs.push(ea)
+    }
+    while pts.len() > 1 && pts[0].dist(pts[pts.len() - 1]) <= 1e-5 {
+        let _ = pts.pop() ?? Vec2.zero()
+        let _ = arcs.pop() ?? ArcEdge2D {}
+    }
+    let n = pts.len()
+    if n < 3 { return .None }
+
+    // Ensure CCW winding (matching `contour_to_polygon_with_arcs` edge reversal).
+    if polygon_signed_area(pts.view_of()) < 0.0 {
+        pts.reverse()
+        let rev_arcs: Vec<ArcEdge2D> = Vec.with_capacity(n)
+        for i in 0..n {
+            rev_arcs.push(arcs[(n - 2 + n - i) % n])
+        }
+        arcs = move rev_arcs
+    }
+
+    // Exact single-circle fast-path: preserve exact circle geometry & provenance.
+    let g0 = arcs[0].group
+    let r0 = arcs[0].radius
+    if g0 > 0u32 && r0 > 1e-4 {
+        let all_same_circle = true
+        for i in 1..n {
+            if arcs[i].group != g0 || (arcs[i].radius - r0).abs() > 1e-4 {
+                all_same_circle = false
+                break
+            }
+        }
+        if all_same_circle {
+            if !is_outer_part && r0 < cutter_r - 1e-4 {
+                return .None
+            }
+            let cp: Vec<(f64, f64)> = Vec.with_capacity(n)
+            for p in pts { cp.push((p.x, p.y)) }
+            return .Some((move cp, move arcs))
+        }
+    }
+
+    // Physical entry-width guard for pockets/slots/inside profiles: require at least one
+    // interior disk center with exact clearance >= `cutter_r - 0.02` from every boundary edge.
+    if !is_outer_part && !disk_fits_inside_polygon(pts.view_of(), cutter_r) {
+        return .None
+    }
+
+    // Find next unique `ArcEdge2D.group` id and precompute edge unit vectors/lengths.
+    let next_grp: u32 = 1u32
+    let e_dirs: Vec<Vec2> = Vec.with_capacity(n)
+    let e_lens: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        if arcs[i].group >= next_grp { next_grp = arcs[i].group + 1u32 }
+        let dv = pts[(i + 1) % n].sub(pts[i])
+        let l = dv.len()
+        e_lens.push(l)
+        e_dirs.push(if l > 1e-9 { dv.scale(1.0 / l) } else { Vec2.new(1.0, 0.0) })
+    }
+
+    // Identify cutter-obstructed sharp corners and compute ideal tangent setback distances.
+    let do_fillet: Vec<bool> = Vec.with_capacity(n)
+    let d_req: Vec<f64> = Vec.with_capacity(n)
+    let tan_half: Vec<f64> = Vec.with_capacity(n)
+    let any_fillet = false
+    for i in 0..n {
+        let prev_e = (i + n - 1) % n
+        let t_in = e_dirs[prev_e]
+        let t_out = e_dirs[i]
+        let cross = t_in.cross(t_out)
+        let obstructed = if is_outer_part { cross < -1e-4 } else { cross > 1e-4 }
+        if !obstructed || e_lens[prev_e] < 1e-4 || e_lens[i] < 1e-4 {
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+        }
+        // Skip vertices already smoothly blended by an existing arc >= cutter_r.
+        let a_prev = arcs[prev_e]
+        let a_curr = arcs[i]
+        let same_arc = a_prev.group == a_curr.group
+            || ((a_prev.cx - a_curr.cx).abs() < 1e-3
+                && (a_prev.cy - a_curr.cy).abs() < 1e-3
+                && (a_prev.radius - a_curr.radius).abs() < 1e-3)
+        let smooth_ok = (a_prev.group > 0u32 && a_prev.radius >= cutter_r - 1e-4)
+            && (a_curr.group > 0u32 && a_curr.radius >= cutter_r - 1e-4)
+            && same_arc
+        if smooth_ok {
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+        }
+        let cos_int = t_in.scale(-1.0).dot(t_out).clamp(-1.0, 1.0)
+        let theta = cos_int.acos()
+        // Ignore nearly collinear bends (`> 174 deg`) and ultra-sharp spikes (`< 2 deg`).
+        if theta > 174.0 * std.f64.PI / 180.0 || theta < 2.0 * std.f64.PI / 180.0 {
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+        }
+        let th = (theta * 0.5).tan()
+        if th < 1e-4 {
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+        }
+        let d_raw = cutter_r / th
+        do_fillet.push(true)
+        d_req.push(d_raw)
+        tan_half.push(th)
+        any_fillet = true
+    }
+
+    if !any_fillet {
+        let cp: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for p in pts { cp.push((p.x, p.y)) }
+        return .Some((move cp, move arcs))
+    }
+
+    // Proportionally clamp setbacks per edge so neighboring corner fillets never overlap
+    // and never leave sub-0.01mm straight slivers that stall ear-clipping triangulation.
+    let d_eff: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { d_eff.push(d_req[i]) }
+    for ei in 0..n {
+        let ej = (ei + 1) % n
+        let sum_d = d_eff[ei] + d_eff[ej]
+        let max_sum = (e_lens[ei] - 0.01).max(0.0)
+        if sum_d > max_sum && sum_d > 1e-9 {
+            let s = max_sum / sum_d
+            d_eff[ei] = d_eff[ei] * s
+            d_eff[ej] = d_eff[ej] * s
+        }
+    }
+
+    // Record original signed area so we can safely reject any degenerate fillet result.
+    let orig_area = polygon_signed_area(pts.view_of())
+
+    // Emit rounded polygon + exact `ArcEdge2D` metadata per fillet corner.
+    let out_pts_v: Vec<Vec2> = []
+    let out_arcs: Vec<ArcEdge2D> = []
+    for i in 0..n {
+        let prev_e = (i + n - 1) % n
+        let cur_arc = arcs[i]
+        if !do_fillet[i] {
+            out_pts_v.push(pts[i])
+            out_arcs.push(cur_arc)
+            continue
+        }
+        let d_i = d_eff[i]
+        let r_eff = d_i * tan_half[i]
+        // Skip degenerate micro-fillets (e.g. 0.25mm voxel staircases hit by a D12 cutter),
+        // while keeping full fillets on small cutters (e.g. D0.5mm with r_eff == cutter_r == 0.25).
+        if r_eff < 0.05 || (r_eff < 0.25 && r_eff < cutter_r * 0.5) {
+            out_pts_v.push(pts[i])
+            out_arcs.push(cur_arc)
+            continue
+        }
+        // Never emit a fake chord-clamped fillet at a line-arc junction (e.g. R=1.503 clamped to a
+        // 1.65mm tessellation chord of an R=42 arc, which also creates sub-micron seam slivers).
+        if (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < cutter_r * 0.98 {
+            out_pts_v.push(pts[i])
+            out_arcs.push(cur_arc)
+            continue
+        }
+        let t_in = e_dirs[prev_e]
+        let t_out = e_dirs[i]
+        let n_in = if is_outer_part { t_in.perp_right() } else { t_in.perp_left() }
+        let t1 = pts[i].sub(t_in.scale(d_i))
+        let t2 = pts[i].add(t_out.scale(d_i))
+        let ctr = t1.add(n_in.scale(r_eff))
+        let a0 = (t1.y - ctr.y).atan2(t1.x - ctr.x)
+        let a1 = (t2.y - ctr.y).atan2(t2.x - ctr.x)
+        let sweep = wrap_pi_g2d(a1 - a0)
+        if sweep.abs() < 0.05 {
+            out_pts_v.push(pts[i])
+            out_arcs.push(cur_arc)
+            continue
+        }
+        let sag_n = arc_sagitta_segs(r_eff, sweep.abs(), 0.015)
+        let segs = if sag_n > DEFAULT_CORNER_ARC_SEGS { sag_n } else { DEFAULT_CORNER_ARC_SEGS }
+        let grp = next_grp
+        next_grp += 1u32
+        let fa = ArcEdge2D { cx: ctr.x, cy: ctr.y, radius: r_eff, group: grp }
+        for k in 0..segs {
+            let ang = a0 + sweep * (k.to_f64() / segs.to_f64())
+            out_pts_v.push(Vec2.new(ctr.x + r_eff * ang.cos(), ctr.y + r_eff * ang.sin()))
+            out_arcs.push(fa)
+        }
+        out_pts_v.push(t2)
+        out_arcs.push(cur_arc)
+    }
+
+    // Final consecutive dedup while keeping parallel `ArcEdge2D`.
+    let clean_pts: Vec<(f64, f64)> = Vec.with_capacity(out_pts_v.len())
+    let clean_arcs: Vec<ArcEdge2D> = Vec.with_capacity(out_pts_v.len())
+    for i in 0..out_pts_v.len() {
+        let p = out_pts_v[i]
+        let ea = out_arcs[i]
+        if !clean_pts.is_empty() {
+            let prev = Vec2.new(clean_pts[clean_pts.len() - 1].0, clean_pts[clean_pts.len() - 1].1)
+            if p.dist(prev) <= 1e-4 {
+                clean_arcs[clean_arcs.len() - 1] = ea
+                continue
+            }
+        }
+        clean_pts.push((p.x, p.y))
+        clean_arcs.push(ea)
+    }
+    while clean_pts.len() > 1 {
+        let p0 = Vec2.new(clean_pts[0].0, clean_pts[0].1)
+        let pl = Vec2.new(clean_pts[clean_pts.len() - 1].0, clean_pts[clean_pts.len() - 1].1)
+        if p0.dist(pl) <= 1e-4 {
+            let _ = clean_pts.pop() ?? (0.0, 0.0)
+            let _ = clean_arcs.pop() ?? ArcEdge2D {}
+        } else {
+            break
+        }
+    }
+    // Sanity guard: if filleting collapsed the polygon, flipped its winding, or introduced a
+    // self-intersection, fall back safely to the un-filleted original contour (never erase islands).
+    if clean_pts.len() < 3 {
+        let cp: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for p in pts { cp.push((p.x, p.y)) }
+        return .Some((move cp, move arcs))
+    }
+    let clean_v: Vec<Vec2> = Vec.with_capacity(clean_pts.len())
+    for p in clean_pts { clean_v.push(Vec2.new(p.0, p.1)) }
+    let new_area = polygon_signed_area(clean_v.view_of())
+    let area_ok = if orig_area > 1e-3 {
+        new_area > 1e-3
+            && (if is_outer_part { new_area >= orig_area - 1e-2 } else { new_area <= orig_area + 1e-2 })
+    } else {
+        new_area.abs() > 1e-3
+    }
+    if !area_ok {
+        let cp: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for p in pts { cp.push((p.x, p.y)) }
+        return .Some((move cp, move arcs))
+    }
+    // Reject filleting if it introduced a non-adjacent crossing (bounded for very large rings).
+    let m_cl = clean_v.len()
+    if m_cl <= 512 {
+        let orig_has_cross = false
+        for i in 0..n {
+            for j in (i + 2)..n {
+                if i == 0 && j == n - 1 { continue }
+                if segments_intersect_2d(pts[i], pts[(i + 1) % n], pts[j], pts[(j + 1) % n]).is_some() {
+                    orig_has_cross = true
+                    break
+                }
+            }
+            if orig_has_cross { break }
+        }
+        if !orig_has_cross {
+            for i in 0..m_cl {
+                for j in (i + 2)..m_cl {
+                    if i == 0 && j == m_cl - 1 { continue }
+                    if segments_intersect_2d(clean_v[i], clean_v[(i + 1) % m_cl], clean_v[j], clean_v[(j + 1) % m_cl]).is_some() {
+                        let cp: Vec<(f64, f64)> = Vec.with_capacity(n)
+                        for p in pts { cp.push((p.x, p.y)) }
+                        return .Some((move cp, move arcs))
+                    }
+                }
+            }
+        }
+    }
+    .Some((move clean_pts, move clean_arcs))
+}

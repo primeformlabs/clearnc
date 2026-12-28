@@ -589,6 +589,71 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
     out
 }
 
+priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
+    let names: Vec<str> = []
+    for key in ["boundary", "contour", "contours"] {
+        if op.fields.get_view(key) is .Some(v) {
+            match v {
+                .Str(s) | .Ident(s) => {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(s) {
+                            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !names.is_empty() { break }
+    }
+    let out: Vec<Vec<(f64, f64)>> = []
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            // For circular edge_break/chamfer contours, match `adaptive_revolve_segs(rad)` (64..=128)
+            // so turned OD/ID chamfers align vertex-for-vertex with `turn_finish` revolves (zero seam wobble!).
+            let resampled = false
+            if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+                let it = cont.items[0]
+                let (cx, cy): (f64, f64) = match it.fields.get_view("center") {
+                    .Some(cv) => cv.as_xy() ?? (0.0, 0.0),
+                    .None => (0.0, 0.0),
+                }
+                let dia: f64 = if it.fields.get_view("dia") is .Some(v) {
+                    v.as_f64() ?? 20.0
+                } else if it.fields.get_view("rad") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else if it.fields.get_view("radius") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else {
+                    20.0
+                }
+                let rad = dia.max(0.2) * 0.5
+                let n_segs = clearnc_core.cad_csg3d.adaptive_revolve_segs(rad)
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(n_segs)
+                for k in 0..n_segs {
+                    let a = std.f64.TAU * k.to_f64() / n_segs.to_f64()
+                    pts.push(op.transform.apply_xy(cx + rad * a.cos(), cy + rad * a.sin()))
+                }
+                if pts.len() >= 3 {
+                    out.push(move pts)
+                    resampled = true
+                }
+            }
+            if !resampled {
+                if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                    let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                    for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                    if pts.len() >= 3 { out.push(move pts) }
+                }
+            }
+        }
+    }
+    out
+}
+
 priv fn eval_island_pts_with_arcs_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> (Vec<Vec<(f64, f64)>>, Vec<Vec<clearnc_core.geom2d.ArcEdge2D>>) {
     let out: Vec<Vec<(f64, f64)>> = []
     let out_a: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = []
@@ -718,6 +783,49 @@ priv fn op_tool_corner_rad_lc(prog: clearnc_core.ir.ExpandedProgram, tool_name: 
         return if dia > 0.0 { cr.min(dia * 0.5) } else { cr }
     }
     0.0
+}
+
+/// Returns the rotary milling cutter radius (`dia * 0.5`) for physical Law 1 corner filleting,
+/// or `0.0` for non-endmill / unknown tools.
+priv fn op_rotary_cutter_rad_lc(prog: clearnc_core.ir.ExpandedProgram, tool_name: str) -> f64 {
+    let .Some(td) = prog.tools.get_view(tool_name) else { return 0.0 }
+    let ttype = map_str_lc(td.fields, "type") ?? ""
+    let dia = (map_f64_lc(td.fields, "dia") ?? 0.0).max(0.0)
+    if dia <= 1e-4 { return 0.0 }
+    if ttype == "flat_end_mill" || ttype == "ball_end_mill" || ttype == "bull_end_mill"
+        || ttype == "end_mill" || ttype == "slot_drill" || ttype == "roughing_end_mill"
+        || ttype == "taper_end_mill" || ttype == "micro_mill"
+    {
+        return dia * 0.5
+    }
+    0.0
+}
+
+/// Physical Law 2: returns `true` strictly for genuine undercut/neck-cleared tools that
+/// are physically allowed to cut underneath an overhanging roof along their work plane axis.
+priv fn is_undercut_tool_lc(prog: clearnc_core.ir.ExpandedProgram, tool_name: str) -> bool {
+    let .Some(td) = prog.tools.get_view(tool_name) else { return false }
+    let ttype = map_str_lc(td.fields, "type") ?? ""
+    ttype == "t_slot" || ttype == "woodruff" || ttype == "lollipop"
+        || ttype == "undercut" || ttype == "dovetail" || ttype == "keyseat"
+}
+
+/// Computes the maximum setup stock projection along work plane axis `+w` relative to `orig`,
+/// plus `1.0 mm` entry clearance, so standard tools sweep physically from outside the stock.
+priv fn wp_stock_entry_z_lc(smin: [f64; 3], smax: [f64; 3], orig: [f64; 3], w: [f64; 3]) -> f64 {
+    let best: f64 = -1e30
+    for ix in 0..2u64 {
+        let x = if ix == 0u64 { smin[0] } else { smax[0] }
+        for iy in 0..2u64 {
+            let y = if iy == 0u64 { smin[1] } else { smax[1] }
+            for iz in 0..2u64 {
+                let z = if iz == 0u64 { smin[2] } else { smax[2] }
+                let d = (x - orig[0]) * w[0] + (y - orig[1]) * w[1] + (z - orig[2]) * w[2]
+                if d > best { best = d }
+            }
+        }
+    }
+    best + 1.0
 }
 
 priv fn is_live_mill_op_lc(op: clearnc_core.ir.ExpandedOp) -> bool {
@@ -1448,47 +1556,63 @@ pub fn build_exact_live_session_data(
                         })
                     }
                 } else if op.kind == "profile_outside" {
-                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d, arc_edges)) {
-                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
-                        let z_top = (map_f64_lc(op.fields, "z_top") ?? smax[2]) + op.transform.dz
-                        let z_bot = match map_f64_lc(op.fields, "z_bottom") {
-                            .Some(zb) => zb + op.transform.dz,
-                            .None => z_top - (map_f64_lc(op.fields, "depth") ?? (smax[2] - smin[2])).abs(),
+                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d_raw, arc_edges_raw)) {
+                        let cutter_r = op_rotary_cutter_rad_lc(prog, op_tn)
+                        if clearnc_core.geom2d.apply_cutter_radius_with_arcs(
+                            pts2d_raw.view_of(), arc_edges_raw.view_of(), cutter_r, true,
+                        ) is .Some((pts2d, arc_edges)) {
+                            let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                            let (orig, u, v, w) = op_wp_basis_lc(op)
+                            let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? smax[2]) + op.transform.dz
+                            let z_bot = match map_f64_lc(op.fields, "z_bottom") {
+                                .Some(zb) => zb + op.transform.dz,
+                                .None => z_top_raw - (map_f64_lc(op.fields, "depth") ?? (smax[2] - smin[2])).abs(),
+                            }
+                            let is_undercut = is_undercut_tool_lc(prog, op_tn)
+                            let z_top = if is_undercut {
+                                z_top_raw
+                            } else {
+                                z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                            }
+                            let orig_reach = orig[0].abs().max(orig[1].abs()).max(orig[2].abs())
+                            let span_max = (smax[0] - smin[0]).max(smax[1] - smin[1]).max(smax[2] - smin[2]).max(20.0) + orig_reach + 20.0
+                            let pts_max: f64 = 0.0
+                            for pt in pts2d {
+                                let m = pt.0.abs().max(pt.1.abs())
+                                if m > pts_max { pts_max = m }
+                            }
+                            let pad = span_max.max(pts_max + 20.0)
+                            let z_flag: u8 = if is_undercut {
+                                if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
+                            } else {
+                                1u8
+                            }
+                            step_evs.push(ExactLiveEvent {
+                                kind: EV_PROFILE_OUTSIDE,
+                                tag: 1u8,
+                                op_id,
+                                p0: orig,
+                                p1: w,
+                                p2: u,
+                                p3: v,
+                                pts2d,
+                                arc_edges,
+                                meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
+                            })
                         }
-                        let orig_reach = orig[0].abs().max(orig[1].abs()).max(orig[2].abs())
-                        let span_max = (smax[0] - smin[0]).max(smax[1] - smin[1]).max(smax[2] - smin[2]).max(20.0) + orig_reach + 20.0
-                        let pts_max: f64 = 0.0
-                        for pt in pts2d {
-                            let m = pt.0.abs().max(pt.1.abs())
-                            if m > pts_max { pts_max = m }
-                        }
-                        let pad = span_max.max(pts_max + 20.0)
-                        let z_flag: u8 = if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
-                        step_evs.push(ExactLiveEvent {
-                            kind: EV_PROFILE_OUTSIDE,
-                            tag: 1u8,
-                            op_id,
-                            p0: orig,
-                            p1: w,
-                            p2: u,
-                            p3: v,
-                            pts2d,
-                            arc_edges,
-                            meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
-                        })
                     }
                 } else if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "slot" || op.kind == "profile_inside" {
-                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d, arc_edges)) {
-                        let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d_raw, arc_edges_raw)) {
+                        let cutter_r = op_rotary_cutter_rad_lc(prog, op_tn)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
-                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let z_bot = match map_f64_lc(op.fields, "z_bottom") {
                             .Some(zb) => zb + op.transform.dz,
-                            .None => z_top - (map_f64_lc(op.fields, "depth") ?? 5.0).abs(),
+                            .None => z_top_raw - (map_f64_lc(op.fields, "depth") ?? 5.0).abs(),
                         }
                         let fillet_rad = op_tool_corner_rad_lc(prog, op_tn)
                         if map_f64_lc(op.fields, "wrap_dia") is .Some(wrap_dia) && wrap_dia > 0.5 {
+                            let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                             let r_ref = wrap_dia * 0.5
                             let c_deg = match op.work_plane {
                                 .Some(wp) => wp.rotate_c_deg,
@@ -1500,7 +1624,7 @@ pub fn build_exact_live_session_data(
                                 .Some(fd) => (fd * 0.5).max(0.1),
                                 .None => (r_base + z_bot).max(0.1),
                             }
-                            let r_start = (r_base + z_top).max(r_floor + 0.1)
+                            let r_start = (r_base + z_top_raw).max(r_floor + 0.1)
                             let r_top = r_start + 1.5
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_WRAPPED_POCKET,
@@ -1509,16 +1633,46 @@ pub fn build_exact_live_session_data(
                                 p0: [orig[2], c_deg * std.f64.PI / 180.0, r_ref],
                                 p1: [r_floor, r_top, r_start],
                                 p2: [fillet_rad, 0.0, 0.0],
-                                pts2d,
+                                pts2d: pts2d_raw,
                             })
-                        } else {
-                            let z_flag: u8 = if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
+                        } else if clearnc_core.geom2d.apply_cutter_radius_with_arcs(
+                            pts2d_raw.view_of(), arc_edges_raw.view_of(), cutter_r, false,
+                        ) is .Some((pts2d, arc_edges)) {
+                            let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                            let is_undercut = is_undercut_tool_lc(prog, op_tn)
+                            let z_top = if is_undercut {
+                                z_top_raw
+                            } else {
+                                z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                            }
+                            let z_flag: u8 = if is_undercut {
+                                if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
+                            } else {
+                                1u8
+                            }
                             let pocket_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
                                 [(z_top, z_bot, z_flag), (fillet_rad, 0.0, 0u8)]
                             } else {
                                 [(z_top, z_bot, z_flag)]
                             }
-                            let (isl_pts, isl_arcs) = eval_island_pts_with_arcs_lc(prog, op)
+                            let (isl_pts_raw, isl_arcs_raw) = eval_island_pts_with_arcs_lc(prog, op)
+                            let isl_pts: Vec<Vec<(f64, f64)>> = []
+                            let isl_arcs: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = []
+                            for ii in 0..isl_pts_raw.len() {
+                                let ip = isl_pts_raw[ii]
+                                let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+                                let ia = if ii < isl_arcs_raw.len() { isl_arcs_raw[ii].view_of() } else { empty_a }
+                                if clearnc_core.geom2d.apply_cutter_radius_with_arcs(ip.view_of(), ia, cutter_r, true) is .Some((fp, fa)) {
+                                    isl_pts.push(move fp)
+                                    isl_arcs.push(move fa)
+                                } else {
+                                    // Never silently drop a keep-out island (would erase the part beneath it).
+                                    isl_pts.push(ip.clone())
+                                    let ia_copy: Vec<clearnc_core.geom2d.ArcEdge2D> = []
+                                    for a in ia { ia_copy.push(a) }
+                                    isl_arcs.push(move ia_copy)
+                                }
+                            }
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_POCKET,
                                 tag: 1u8,
@@ -1536,7 +1690,7 @@ pub fn build_exact_live_session_data(
                         }
                     }
                 } else if op.kind == "edge_break" || op.kind == "chamfer" {
-                    let clist = eval_contour_list_lc(prog, op)
+                    let clist = eval_edge_break_contour_list_lc(prog, op)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
@@ -2663,8 +2817,8 @@ priv fn apply_event_at_progress(
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
         let exact_z_top = ev.meridian_od[0].2 == 2u8
-        let z_pad: f64 = if exact_z_top { 0.005 } else { 1.5 }
-        let inner_pad: f64 = if exact_z_top { 0.5 } else { 2.0 }
+        let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let live_bot = z_top - (z_top - z_bot) * t
         let outer_pts: Vec<(f64, f64)> = [
@@ -4083,8 +4237,8 @@ priv fn apply_event_to_sub_lc(
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
         let exact_z_top = ev.meridian_od[0].2 == 2u8
-        let z_pad: f64 = if exact_z_top { 0.005 } else { 1.5 }
-        let inner_pad: f64 = if exact_z_top { 0.5 } else { 2.0 }
+        let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(

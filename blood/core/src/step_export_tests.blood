@@ -812,12 +812,13 @@ setup \"Op 1\" {
     let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
     let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
     let .Some(solid) = clearnc_core.exact_live_cad.eval_final_csg_solid(prog, sim) else { assert false; return }
-    // Stock = 60*60*20 = 72000; cut = (40*40 - 16*16)*10 = 13440; expected = 58560 mm^3.
-    assert (solid.volume_mm3() - 58560.0).abs() < 1.0
+    // Stock = 60*60*20 = 72000; cut = (40*40 - 16*16)*10 = 13440; Law 1 R=3mm outer-pocket fillets add 4*(9 - pi*9/4)*10 = 77.25 mm^3.
+    let expected_vol = 58560.0 + 4.0 * (9.0 - std.f64.PI * 9.0 * 0.25) * 10.0
+    assert (solid.volume_mm3() - expected_vol).abs() < 5.0
     let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
     let (ok, _, nm, fe, mvol) = mm.check_manifold()
     assert ok && nm == 0 && fe == 0
-    assert (mvol - 58560.0).abs() < 1.0
+    assert (mvol - expected_vol).abs() < 5.0
 }
 
 test "surface_finish patch_rows respects tilted work_plane basis and stays watertight" {

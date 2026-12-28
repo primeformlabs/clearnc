@@ -497,8 +497,10 @@ setup "Op 2 - Bottom" (axis: +Z) {
     assert ok && nm == 0 && fe == 0
     // After flip_left_to_right (x -> -x), Op 1 pocket (-15, 0) moves to (+15, 0) on the BOTTOM
     // (z = -24..-18), completely disjoint from Op 2 pocket (+15, 0) on the TOP (z = -5..0)!
-    let expected_vol = 80.0 * 50.0 * 24.0 - (20.0 * 16.0 * 6.0) - (18.0 * 14.0 * 5.0)
-    assert (vol - expected_vol).abs() < 40.0
+    // Law 1: both sharp pockets leave exact R=5mm corner fillets: 4*(25 - pi*25/4)*(6 + 5) = 236.06 mm^3.
+    let fillet_vol = 4.0 * (25.0 - std.f64.PI * 25.0 * 0.25) * (6.0 + 5.0)
+    let expected_vol = 80.0 * 50.0 * 24.0 - (20.0 * 16.0 * 6.0) - (18.0 * 14.0 * 5.0) + fillet_vol
+    assert (vol - expected_vol).abs() < 10.0
 }
 
 test "edge_break 45-degree chamfer CSG removes exact outside and inside bevel volume" {
@@ -971,30 +973,32 @@ setup "Op 1" (axis: +Z) {
     out
 }
 
-test "exact_z_top tightens CSG cutter top pad to 0.005mm while default preserves 1.5mm" {
+test "Law 2 sweeps standard flat endmill through overhanging roof while t_slot honors exact_z_top" {
     // Stock: 40*40*10 = 16,000 mm^3.
-    // Step 1 ("Keep Upper Boss", z=0..-1, outside 16x16 at x=-10): leaves 16*16*1 = 256 mm^3 boss + 40*40*9 = 14,400 -> 14,656 mm^3.
-    // Step 2 ("Lower Side Pocket", 16x16 at x=0, z=-1..-2) overlaps boss by x in [-8, -2] (6x16 = 96 mm^2), leaving 10x16 attached.
-    // With exact_z_top: true, z_pad=0.005 removes 96*0.005 = 0.48 mm^3 from boss -> 14,656 - 256 - 0.48 = 14,399.52 mm^3.
-    // With default exact_z_top (false), z_pad=1.5 removes 96*1.0 = 96 mm^3 from boss -> 14,656 - 256 - 96 = 14,304.0 mm^3.
+    // Step 1 ("Keep Upper Boss", z=0..-1, outside 16x16 at x=-10): leaves 16*16*1 = 256 mm^3 boss + 14,400 = 14,656 mm^3.
+    // Step 2 ("Lower Side Pocket", 16x16 at x=0, z=-1..-2, em_10 R=5mm) overlaps boss by x in [-8, -2] (96 mm^2).
+    // Law 2: standard flat_end_mill CANNOT teleport under the roof even with exact_z_top: true — it sweeps up to smax[2]+1.0!
+    // Law 1: 4 R=5mm corner fillets remain in z=-1..-2 (4*5.365 = 21.46 mm^3) and 2 R=5mm fillets remain in overlap roof z=0..-1 (2*5.365 = 10.73 mm^3).
+    // Exact volume for BOTH exact_z_top: true AND false = 14,656 - (256 - 21.46) - (96 - 10.73) = 14,336.19 mm^3!
     let (p_exact_opt, _) = clearnc_core.expander.parse_and_expand(zpad_test_src("      exact_z_top: true,\n"))
     let .Some(p_exact) = p_exact_opt else { assert false; return }
     let plan_e = clearnc_core.compiler_mill3.compile_mill3(p_exact)
     let sim_e = clearnc_core.simulate.simulate_program_with_resolution(p_exact, plan_e, .Standard)
     let sess_e = build_exact_live_session_data(p_exact, sim_e)
     assert sess_e.setups.len() == 1
+    // Standard flat endmill must NOT emit z_flag == 2u8 (exact_z_top bypass blocked!).
     let seen_flag2 = 0u64
     for ev in sess_e.setups[0].events {
         if !ev.meridian_od.is_empty() && ev.meridian_od[0].2 == 2u8 {
             seen_flag2 += 1
         }
     }
-    assert seen_flag2 == 2
+    assert seen_flag2 == 0
     let .Some(sol_e) = eval_final_csg_solid(p_exact, sim_e) else { assert false; return }
     let mm_e = clearnc_core.step_export.csg_solid_to_manifold(sol_e)
     let (ok_e, _, nm_e, fe_e, vol_e) = clearnc_core.step_export.check_balanced_closed(mm_e)
     assert ok_e && nm_e == 0 && fe_e == 0
-    assert (vol_e - 14399.52).abs() < 5.0
+    assert (vol_e - 14336.19).abs() < 8.0
 
     let (p_def_opt, _) = clearnc_core.expander.parse_and_expand(zpad_test_src(""))
     let .Some(p_def) = p_def_opt else { assert false; return }
@@ -1004,5 +1008,117 @@ test "exact_z_top tightens CSG cutter top pad to 0.005mm while default preserves
     let mm_d = clearnc_core.step_export.csg_solid_to_manifold(sol_d)
     let (ok_d, _, nm_d, fe_d, vol_d) = clearnc_core.step_export.check_balanced_closed(mm_d)
     assert ok_d && nm_d == 0 && fe_d == 0
-    assert (vol_d - 14304.0).abs() < 5.0
+    assert (vol_d - vol_e).abs() < 1.0
+}
+
+test "Law 1 pocket leaves exact tool-radius fillets as AP214 CYLINDRICAL_SURFACEs and blocks narrow slots" {
+    let src_pkt = """
+program "law1_pocket" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (40mm, 40mm, 10mm), allowance: 0mm }
+tools {
+  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, holder_dia: 20mm, holder_len: 30mm }
+}
+contour sq { rect center: (0mm, 0mm), size: (20mm, 20mm), corner_rad: 0mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -9mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 20mm, clearance_z: 2mm }
+  step "Sharp Rect Pocket" {
+    pocket { tool: em_10, boundary: sq, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, step_over: 50%, speed: 8000 rpm, feed: 1200 mm/min, coolant: flood }
+  }
+}
+"""
+    let (p_opt, _) = clearnc_core.expander.parse_and_expand(src_pkt)
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some(sol) = eval_final_csg_solid(prog, sim) else { assert false; return }
+    assert sol.arcs.len() == 4
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(sol)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // 16,000 - (400 - 4*25 + pi*25) * 5 = 16,000 - 378.5398 * 5 = 14,107.30 mm^3
+    assert (vol - 14107.30).abs() < 8.0
+    let st = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "law1_pkt", "law1_pkt.step")
+    let .Ok(ss) = st else { assert false; return }
+    assert ss.step_text.contains("CYLINDRICAL_SURFACE(")
+
+    // Narrow 4mm slot milled with Ø6mm endmill -> physically cannot enter!
+    let src_slot = """
+program "law1_narrow" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (40mm, 40mm, 10mm), allowance: 0mm }
+tools {
+  tool em_6 { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 18mm, reach: 28mm, holder_dia: 16mm, holder_len: 30mm }
+}
+contour narrow_slot { rect center: (0mm, 0mm), size: (20mm, 4mm), corner_rad: 0mm }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -9mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 20mm, clearance_z: 2mm }
+  step "Too Narrow" {
+    pocket { tool: em_6, boundary: narrow_slot, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, step_over: 50%, speed: 8000 rpm, feed: 1200 mm/min, coolant: flood }
+  }
+}
+"""
+    let (ps_opt, _) = clearnc_core.expander.parse_and_expand(src_slot)
+    let .Some(progs) = ps_opt else { assert false; return }
+    let plans = clearnc_core.compiler_mill3.compile_mill3(progs)
+    let sims = clearnc_core.simulate.simulate_program_with_resolution(progs, plans, .Standard)
+    let .Some(sols) = eval_final_csg_solid(progs, sims) else { assert false; return }
+    let mms = clearnc_core.step_export.csg_solid_to_manifold(sols)
+    let (oks, _, nms, fes, vols) = clearnc_core.step_export.check_balanced_closed(mms)
+    assert oks && nms == 0 && fes == 0
+    assert (vols - 16000.0).abs() < 0.5
+}
+
+test "Law 1 profile_outside keeps convex outer corners sharp and fillets concave inner elbow" {
+    let src = """
+program "law1_lbracket" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock { form: block, size: (40mm, 40mm, 10mm), allowance: 0mm }
+tools {
+  tool em_6 { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 18mm, reach: 28mm, holder_dia: 16mm, holder_len: 30mm }
+}
+contour l_prof {
+  start (-15mm, -15mm);
+  line to (15mm, -15mm);
+  line to (15mm, 0mm);
+  line to (0mm, 0mm);
+  line to (0mm, 15mm);
+  line to (-15mm, 15mm);
+  line to (-15mm, -15mm);
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -9mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 20mm, clearance_z: 2mm }
+  step "Cut L-Bracket" {
+    profile_outside { tool: em_6, contour: l_prof, z_top: 0mm, z_bottom: -5mm, step_down: 5mm, speed: 8000 rpm, feed: 1200 mm/min, coolant: flood }
+  }
+}
+"""
+    let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some(sol) = eval_final_csg_solid(prog, sim) else { assert false; return }
+    // Exactly 1 concave elbow -> exactly 1 R=3mm arc fillet!
+    assert sol.arcs.len() == 1
+    assert (sol.arcs[0].radius - 3.0).abs() < 1e-3
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(sol)
+    let (ok, _, nm, fe, vol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+    // Base 40*40*5 = 8,000 + L-bracket (675 + 9 - pi*9/4) * 5 = 8,000 + 676.9314 * 5 = 11,384.66 mm^3
+    assert (vol - 11384.66).abs() < 8.0
 }

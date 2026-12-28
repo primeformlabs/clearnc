@@ -4230,6 +4230,299 @@ priv fn promote_plane_quad_bands_to_cylinders(
     }
 }
 
+/// Second-pass closed 360-degree conical frustum detector run AFTER `simplify_collinear_plane_edges`
+/// and `promote_plane_quad_bands_to_cylinders`, rescuing T-junction-split chamfer/bevel cones
+/// (e.g. turned OD chamfers split by an intersecting sub-spindle edge break) into analytical
+/// `CONICAL_SURFACE` half-faces sharing exact `CIRCLE` rims with adjacent cylinders and planes.
+priv fn promote_plane_quad_bands_to_cones(
+    verts: [[f64; 3]],
+    gen_cyls: [GeneralCylFace],
+    mut all_planes: Vec<MergedPlaneFace>,
+    mut cyl_bands: Vec<MergedCylBand>,
+    mut rim_edge_band: Map<u64, u64>,
+) {
+    let np = all_planes.len()
+    if np < 8 { return }
+
+    let e_plane_faces: Map<u64, Vec<u64>> = Map.new()
+    let e_all_cnt: Map<u64, u64> = Map.new()
+    for pi in 0..np {
+        let pf = all_planes[pi]
+        let ol = pf.outer_loop
+        let m_ol = ol.len()
+        for i in 0..m_ol {
+            let u = ol[i]; let v = ol[(i + 1) % m_ol]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            if pf.hole_loops.is_empty() && m_ol == 4 {
+                let lst: Vec<u64> = match e_plane_faces.lookup(k) { .Some(l) => l, .None => [] }
+                lst.push(pi)
+                e_plane_faces.insert(k, move lst)
+            }
+        }
+        for hl in pf.hole_loops {
+            let mh = hl.len()
+            for i in 0..mh {
+                let u = hl[i]; let v = hl[(i + 1) % mh]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            }
+        }
+    }
+    for cb in cyl_bands {
+        if !cb.is_open {
+            let n_st = cb.bot_verts.len()
+            let half_m = n_st / 2
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(cb.bot_verts[k], cb.bot_verts[kn])
+                let kt = pack_edge_key(cb.top_verts[k], cb.top_verts[kn])
+                e_all_cnt.insert(kb, (e_all_cnt.lookup(kb) ?? 0u64) + 1)
+                e_all_cnt.insert(kt, (e_all_cnt.lookup(kt) ?? 0u64) + 1)
+            }
+            let ks0 = pack_edge_key(cb.bot_verts[0], cb.top_verts[0])
+            let ksh = pack_edge_key(cb.bot_verts[half_m], cb.top_verts[half_m])
+            e_all_cnt.insert(ks0, (e_all_cnt.lookup(ks0) ?? 0u64) + 2)
+            e_all_cnt.insert(ksh, (e_all_cnt.lookup(ksh) ?? 0u64) + 2)
+        } else {
+            let n_st = cb.bot_verts.len() - 1
+            for k in 0..n_st {
+                let kb = pack_edge_key(cb.bot_verts[k], cb.bot_verts[k + 1])
+                let kt = pack_edge_key(cb.top_verts[k], cb.top_verts[k + 1])
+                e_all_cnt.insert(kb, (e_all_cnt.lookup(kb) ?? 0u64) + 1)
+                e_all_cnt.insert(kt, (e_all_cnt.lookup(kt) ?? 0u64) + 1)
+            }
+            let ks0 = pack_edge_key(cb.bot_verts[0], cb.top_verts[0])
+            let kse = pack_edge_key(cb.bot_verts[n_st], cb.top_verts[n_st])
+            e_all_cnt.insert(ks0, (e_all_cnt.lookup(ks0) ?? 0u64) + 1)
+            e_all_cnt.insert(kse, (e_all_cnt.lookup(kse) ?? 0u64) + 1)
+            if cb.split_two {
+                let half_m = n_st / 2
+                let ksh = pack_edge_key(cb.bot_verts[half_m], cb.top_verts[half_m])
+                e_all_cnt.insert(ksh, (e_all_cnt.lookup(ksh) ?? 0u64) + 2)
+            }
+        }
+    }
+    for gc in gen_cyls {
+        let mo = gc.outer_loop.len()
+        for i in 0..mo {
+            let u = gc.outer_loop[i]; let v = gc.outer_loop[(i + 1) % mo]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+        }
+        for hl in gc.hole_loops {
+            let mh = hl.len()
+            for i in 0..mh {
+                let u = hl[i]; let v = hl[(i + 1) % mh]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            }
+        }
+    }
+
+    let drop_plane: Vec<bool> = Vec.with_capacity(np)
+    for _ in 0..np { drop_plane.push(false) }
+
+    let cos_min_dih = (32.0 * std.f64.PI / 180.0).cos()
+    let cos_max_dih = (2.0 * std.f64.PI / 180.0).cos()
+    let min_sa = 2.0 * std.f64.PI / 180.0
+    let max_sa = 85.0 * std.f64.PI / 180.0
+    let promoted = false
+
+    for start_pi in 0..np {
+        if drop_plane[start_pi] { continue }
+        if !all_planes[start_pi].hole_loops.is_empty() || all_planes[start_pi].outer_loop.len() != 4 { continue }
+        for mode in 0..2u64 {
+            if drop_plane[start_pi] { break }
+            let .Some(s0) = try_parse_trapezoid_strip_mode(verts, all_planes[start_pi].outer_loop.view_of(), mode == 1u64) else { continue }
+            let chain_p: Vec<u64> = [start_pi]
+            let chain_bot: Vec<u64> = [s0.bl, s0.br]
+            let chain_top: Vec<u64> = [s0.tl, s0.tr]
+            let chain_n: Vec<[f64; 3]> = [s0.normal]
+            let ax_sum: [f64; 3] = [0.0, 0.0, 0.0]
+            let prev_pi = start_pi
+            let prev_s = s0
+            let closed = false
+            let valid = true
+
+            for _step in 0..512u64 {
+                let ek = pack_edge_key(prev_s.br, prev_s.tr)
+                if (e_all_cnt.lookup(ek) ?? 0u64) != 2 { valid = false; break }
+                let .Some(inc) = e_plane_faces.lookup(ek) else { valid = false; break }
+                if inc.len() != 2 { valid = false; break }
+                let next_pi = if inc[0] == prev_pi { inc[1] } else { inc[0] }
+                if next_pi == start_pi {
+                    ax_sum = v_add(ax_sum, v_cross(prev_s.bot_dir, s0.bot_dir))
+                    closed = true
+                    break
+                }
+                if drop_plane[next_pi] { valid = false; break }
+                let .Some(ns) = match_trapezoid_strip(verts, all_planes[next_pi].outer_loop.view_of(), prev_s.br, prev_s.tr) else {
+                    valid = false; break
+                }
+                if (ns.slant_len - prev_s.slant_len).abs() > 2e-3 { valid = false; break }
+                if (ns.bot_len - prev_s.bot_len).abs() > prev_s.bot_len * 0.05 + 1e-3 { valid = false; break }
+                if (ns.top_len - prev_s.top_len).abs() > prev_s.top_len * 0.05 + 1e-3 { valid = false; break }
+                let d_dih = v_dot(prev_s.normal, ns.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { valid = false; break }
+                ax_sum = v_add(ax_sum, v_cross(prev_s.bot_dir, ns.bot_dir))
+                chain_p.push(next_pi)
+                chain_n.push(ns.normal)
+                if ns.br != chain_bot[0] {
+                    chain_bot.push(ns.br)
+                    chain_top.push(ns.tr)
+                }
+                prev_pi = next_pi
+                prev_s = ns
+            }
+            if !valid || !closed || chain_p.len() < 8 { continue }
+            let n_st = chain_p.len()
+            if chain_bot.len() != n_st || chain_top.len() != n_st { continue }
+            let ax_l = v_len(ax_sum)
+            if ax_l < 1e-6 { continue }
+            let ax = v_scale(ax_sum, 1.0 / ax_l)
+
+            let turn_sign: f64 = 0.0
+            let turn_ok = true
+            for k in 0..n_st {
+                let sgn = v_dot(v_cross(chain_n[k], chain_n[(k + 1) % n_st]), ax)
+                if sgn.abs() < 1e-4 { turn_ok = false; break }
+                if turn_sign == 0.0 {
+                    turn_sign = sgn
+                } else if sgn * turn_sign < 0.0 {
+                    turn_ok = false; break
+                }
+            }
+            if !turn_ok { continue }
+
+            let inv_nst = 1.0 / n_st.to_f64()
+            let zb_raw: f64 = 0.0; let zt_raw: f64 = 0.0
+            for k in 0..n_st {
+                zb_raw += v_dot(verts[chain_bot[k]], ax)
+                zt_raw += v_dot(verts[chain_top[k]], ax)
+            }
+            if zt_raw < zb_raw { ax = v_scale(ax, -1.0) }
+
+            let u_ref = v_ortho_x(ax)
+            let v_ref = v_norm(v_cross(ax, u_ref))
+            let bot_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let top_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let z_bot_sum: f64 = 0.0; let z_top_sum: f64 = 0.0
+            for k in 0..n_st {
+                let pb = verts[chain_bot[k]]
+                let pt = verts[chain_top[k]]
+                bot_2d.push((v_dot(pb, u_ref), v_dot(pb, v_ref)))
+                top_2d.push((v_dot(pt, u_ref), v_dot(pt, v_ref)))
+                z_bot_sum += v_dot(pb, ax)
+                z_top_sum += v_dot(pt, ax)
+            }
+            let z_bot = z_bot_sum * inv_nst
+            let z_top = z_top_sum * inv_nst
+            let height = z_top - z_bot
+            if height < 0.02 { continue }
+            let plane_ok = true
+            for k in 0..n_st {
+                if (v_dot(verts[chain_bot[k]], ax) - z_bot).abs() > 1e-3 { plane_ok = false; break }
+                if (v_dot(verts[chain_top[k]], ax) - z_top).abs() > 1e-3 { plane_ok = false; break }
+            }
+            if !plane_ok { continue }
+
+            let .Some((bcx, bcy, br, b_err)) = fit_circle_2d_kasa(bot_2d.view_of()) else { continue }
+            let .Some((tcx, tcy, tr, t_err)) = fit_circle_2d_kasa(top_2d.view_of()) else { continue }
+            if b_err > 0.02 || t_err > 0.02 { continue }
+            if (bcx - tcx).hypot(bcy - tcy) > 0.005 { continue }
+            if br < 0.05 || tr <= br + 0.005 { continue }
+            let semi_angle = (tr - br).atan2(height)
+            if semi_angle < min_sa || semi_angle > max_sa { continue }
+            let cx = 0.5 * (bcx + tcx)
+            let cy = 0.5 * (bcy + tcy)
+            let bot_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_bot))
+            let top_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_top))
+
+            let rim_ok = true
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                if (e_all_cnt.lookup(kb) ?? 0u64) != 2 || (e_all_cnt.lookup(kt) ?? 0u64) != 2 {
+                    rim_ok = false; break
+                }
+                if rim_edge_band.lookup(kb) is .Some(enc) {
+                    if !band_rim_matches_circle(cyl_bands[enc / 2], (enc % 2) == 1, bot_center, br, ax) {
+                        rim_ok = false; break
+                    }
+                }
+                if rim_edge_band.lookup(kt) is .Some(enc) {
+                    if !band_rim_matches_circle(cyl_bands[enc / 2], (enc % 2) == 1, top_center, tr, ax) {
+                        rim_ok = false; break
+                    }
+                }
+            }
+            if !rim_ok { continue }
+
+            let cs = semi_angle.cos()
+            let sn = semi_angle.sin()
+            let pos_cnt: u64 = 0; let neg_cnt: u64 = 0
+            for k in 0..n_st {
+                let p_mid = v_scale(v_add(verts[chain_bot[k]], verts[chain_bot[(k + 1) % n_st]]), 0.5)
+                let rv = v_sub(p_mid, bot_center)
+                let r_perp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
+                let r_len = v_len(r_perp)
+                if r_len < 1e-4 { pos_cnt = 1; neg_cnt = 1; break }
+                let n_nat = v_sub(v_scale(r_perp, cs / r_len), v_scale(ax, sn))
+                let d = v_dot(chain_n[k], n_nat)
+                if d > 0.0 { pos_cnt += 1 } else { neg_cnt += 1 }
+            }
+            if pos_cnt > 0 && neg_cnt > 0 { continue }
+            let same_sense = pos_cnt == n_st
+
+            let band_idx = cyl_bands.len()
+            let fname = all_planes[chain_p[0]].face_name.clone()
+            for k in 0..n_st {
+                drop_plane[chain_p[k]] = true
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                if rim_edge_band.lookup(kb).is_none() { rim_edge_band.insert(kb, band_idx * 2) }
+                if rim_edge_band.lookup(kt).is_none() { rim_edge_band.insert(kt, band_idx * 2 + 1) }
+            }
+            cyl_bands.push(MergedCylBand {
+                strip_faces: [],
+                bot_verts: chain_bot,
+                top_verts: chain_top,
+                axis: ax,
+                bot_center,
+                top_center,
+                u_ref,
+                v_ref,
+                radius: br,
+                same_sense,
+                face_name: fname,
+                is_cone: true,
+                top_radius: tr,
+                semi_angle,
+                is_open: false,
+                split_two: true,
+            })
+            promoted = true
+        }
+    }
+
+    if promoted {
+        let kept: Vec<MergedPlaneFace> = Vec.with_capacity(np)
+        for pi in 0..np {
+            if !drop_plane[pi] {
+                kept.push(all_planes[pi].clone())
+            }
+        }
+        all_planes = move kept
+    }
+}
+
 /// Fails closed if any edge is free (`count == 1`) or sense-unbalanced (`fwd != rev`),
 /// or if signed volume is non-positive. Balanced pinch edges (`fwd == rev >= 2`) are emitted
 /// as cleanly paired distinct `EDGE_CURVE` entities (`1 x .T.` + `1 x .F.` each).
@@ -4290,6 +4583,7 @@ pub fn write_manifold_mesh_to_step(
     }
     simplify_collinear_plane_edges(m.verts.view_of(), cyl_bands.view_of(), mut all_planes)
     promote_plane_quad_bands_to_cylinders(m.verts.view_of(), gen_cyls.view_of(), mut all_planes, mut cyl_bands, mut rim_edge_band)
+    promote_plane_quad_bands_to_cones(m.verts.view_of(), gen_cyls.view_of(), mut all_planes, mut cyl_bands, mut rim_edge_band)
 
     // Build exact directed face loops for analytical cylinder/cone face(s) (1 or 2 per band).
     let cyl_half_loops: Vec<Vec<u64>> = Vec.with_capacity(cyl_bands.len() * 2)
@@ -4526,7 +4820,17 @@ pub fn write_manifold_mesh_to_step(
                         let ang_lo = v_dot(plo, cb.v_ref).atan2(v_dot(plo, cb.u_ref))
                         let ang_hi = v_dot(phi, cb.v_ref).atan2(v_dot(phi, cb.u_ref))
                         let d_ang = wrap_pi_se(ang_hi - ang_lo)
-                        if d_ang.abs() <= 1e-4 {
+                        let r_target = if is_top_rim { cb.top_radius } else { cb.radius }
+                        let z_lo_a = v_dot(plo, cb.axis)
+                        let z_hi_a = v_dot(phi, cb.axis)
+                        let r_lo = v_len(v_sub(plo, v_scale(cb.axis, z_lo_a)))
+                        let r_hi = v_len(v_sub(phi, v_scale(cb.axis, z_hi_a)))
+                        let rim_ok = d_ang.abs() > 1e-4
+                            && (r_lo - r_target).abs() <= 0.0005
+                            && (r_hi - r_target).abs() <= 0.0005
+                            && z_lo_a.abs() <= 5e-4
+                            && z_hi_a.abs() <= 5e-4
+                        if !rim_ok {
                             let plo_w = m.verts[lo]
                             let phi_w = m.verts[hi]
                             let d = v_norm(v_sub(phi_w, plo_w))
@@ -4586,6 +4890,7 @@ pub fn write_manifold_mesh_to_step(
         for i in 0..om {
             let u = mp.outer_loop[i]
             let v = mp.outer_loop[(i + 1) % om]
+            if u == v { continue }
             let key = pack_edge_key(u, v)
             let is_fwd = u < v
             let use_idx = if is_fwd {
@@ -4609,6 +4914,7 @@ pub fn write_manifold_mesh_to_step(
             for i in 0..hm {
                 let u = hl[i]
                 let v = hl[(i + 1) % hm]
+                if u == v { continue }
                 let key = pack_edge_key(u, v)
                 let is_fwd = u < v
                 let use_idx = if is_fwd {
@@ -4701,6 +5007,7 @@ pub fn write_manifold_mesh_to_step(
             for i in 0..hm {
                 let u = hl[i]
                 let v = hl[(i + 1) % hm]
+                if u == v { continue }
                 let key = pack_edge_key(u, v)
                 let is_fwd = u < v
                 let use_idx = if is_fwd {
