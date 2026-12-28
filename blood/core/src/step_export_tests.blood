@@ -1046,8 +1046,11 @@ test "write_manifold_mesh_to_step merges 360-deg axial bore and boss into CYLIND
     let cyl_n = sum.step_text.split("CYLINDRICAL_SURFACE(").len() - 1
     assert cyl_n == 1
     assert sum.step_text.contains("CIRCLE(")
-    // Exact 32 flat hole strips merged into 2 CYLINDRICAL_SURFACE half-faces (-30 faces)!
-    assert sum.faces == orig_f - 30
+    // 32 flat hole strips merge into 2 CYLINDRICAL_SURFACE half-faces AND coplanar top/bottom/wall
+    // faces merge into single PLANEs with FACE_BOUND holes -> EXACTLY 8 ADVANCED_FACEs (down from 564)!
+    assert orig_f > 500
+    assert sum.faces == 8
+    assert sum.step_text.contains("FACE_BOUND(")
 }
 
 test "build_lofted_grid_cutter_solid handles curved 5-axis overhang and rejects folded concave top_rows" {
@@ -1115,4 +1118,36 @@ test "build_lofted_grid_cutter_solid handles curved 5-axis overhang and rejects 
         bot_rows.view_of(), folded_top.view_of(), 1u8,
     )
     assert bad.polys.is_empty()
+}
+
+test "write_manifold_mesh_to_step merges coplanar planar faces while preserving interior hole FACE_BOUND" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-50.0, -50.0, -12.7),
+        clearnc_core.cad_csg3d.Vec3.new(50.0, 50.0, 0.0),
+        0u8,
+    )
+    let hole = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+        10.0,
+        15.0,
+        32,
+        2u8,
+    )
+    let cut = stock.subtract_fast(hole)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let orig_f = mm.faces.len()
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "cop_hole_test", "cop_hole_test.step") else {
+        assert false
+        return
+    }
+    assert sum.step_text.contains("MANIFOLD_SOLID_BREP(")
+    assert sum.step_text.contains("CLOSED_SHELL(")
+    assert sum.step_text.contains("CYLINDRICAL_SURFACE(")
+    assert sum.step_text.contains("CIRCLE(")
+    assert sum.step_text.contains("FACE_BOUND(")
+    // Entire box with 32-seg through-hole collapses to EXACTLY 8 ADVANCED_FACEs:
+    // 4 outer side walls + 1 top deck (with hole wire) + 1 bottom deck (with hole wire) + 2 cylinder half-faces!
+    assert orig_f > 40
+    assert sum.faces == 8
 }

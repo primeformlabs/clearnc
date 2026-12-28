@@ -2008,12 +2008,245 @@ priv fn detect_cylindrical_bands(m: ManifoldMesh) -> (Vec<MergedCylBand>, Vec<bo
     (bands, skip_face, hidden_internal_edges, rim_edge_band)
 }
 
+priv struct MergedPlaneFace {
+    outer_loop: Vec<u64>,
+    hole_loops: Vec<Vec<u64>>,
+    normal: [f64; 3],
+    origin: [f64; 3],
+    face_name: str,
+}
+
+/// Detects connected components of strictly coplanar adjacent unmerged `PLANE` faces
+/// (`dot(n_i, n_j) >= 0.999999`, plane offset within `5e-4 mm`, strictly 2-manifold interior
+/// edges, zero bowtie/pinch boundary vertices, exact area balance across outer CCW wire +
+/// CW interior hole wires) and merges each component into a single AP214 `PLANE` `ADVANCED_FACE`
+/// with `FACE_OUTER_BOUND` + `FACE_BOUND` holes (preserving shared `CIRCLE` rims with cylinders!).
+priv fn detect_coplanar_planar_merges(
+    m: ManifoldMesh,
+    mut skip_face: Vec<bool>,
+    mut hidden_edges: Set<u64>,
+) -> Vec<MergedPlaneFace> {
+    let nf = m.faces.len()
+    let out: Vec<MergedPlaneFace> = []
+    if nf < 2 { return out }
+
+    // Global edge valence across ALL faces so we never hide a pinch edge (`val >= 3`).
+    let e_faces_all: Map<u64, Vec<u64>> = Map.new()
+    let f_norms: Vec<[f64; 3]> = Vec.with_capacity(nf)
+    let f_ds: Vec<f64> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fl = f.len()
+        if fl < 3 {
+            f_norms.push([0.0, 0.0, 1.0])
+            f_ds.push(0.0)
+            continue
+        }
+        let n = face_normal_newell(m.verts.view_of(), f.view_of())
+        f_norms.push(n)
+        f_ds.push(v_dot(n, m.verts[f[0]]))
+        for i in 0..fl {
+            let u = f[i]; let v = f[(i + 1) % fl]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let lst: Vec<u64> = match e_faces_all.lookup(k) { .Some(l) => l, .None => [] }
+            lst.push(fi)
+            e_faces_all.insert(k, move lst)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf {
+        visited.push(skip_face[fi] || m.faces[fi].len() < 3)
+    }
+
+    let cos_tol: f64 = 0.999999
+    let plane_tol: f64 = 5e-4
+
+    for start_fi in 0..nf {
+        if visited[start_fi] { continue }
+        let n_seed = f_norms[start_fi]
+        if v_len(n_seed) < 0.5 { visited[start_fi] = true; continue }
+        let d_seed = f_ds[start_fi]
+
+        let comp: Vec<u64> = [start_fi]
+        visited[start_fi] = true
+        let qi: u64 = 0
+        while qi < comp.len() {
+            let cur_fi = comp[qi]
+            qi += 1
+            let cf = m.faces[cur_fi]
+            let cl = cf.len()
+            for i in 0..cl {
+                let u = cf[i]; let v = cf[(i + 1) % cl]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                let .Some(inc) = e_faces_all.lookup(k) else { continue }
+                if inc.len() != 2 { continue }
+                let nbr_fi = if inc[0] == cur_fi { inc[1] } else { inc[0] }
+                if visited[nbr_fi] { continue }
+                let nn = f_norms[nbr_fi]
+                if v_dot(n_seed, nn) < cos_tol { continue }
+                let nf_v = m.faces[nbr_fi]
+                let all_cop = true
+                for vi in nf_v {
+                    if (v_dot(n_seed, m.verts[vi]) - d_seed).abs() > plane_tol {
+                        all_cop = false
+                        break
+                    }
+                }
+                if !all_cop { continue }
+                visited[nbr_fi] = true
+                comp.push(nbr_fi)
+            }
+        }
+        if comp.len() < 2 { continue }
+
+        // Count directed half-edges inside `comp` to separate interior seams from boundary wires.
+        let fwd_cnt: Map<u64, u32> = Map.new()
+        let rev_cnt: Map<u64, u32> = Map.new()
+        let comp_keys: Vec<u64> = []
+        let key_seen: Set<u64> = Set.new()
+        let u_p = v_ortho_x(n_seed)
+        let v_p = v_norm(v_cross(n_seed, u_p))
+        let p_ref = m.verts[m.faces[comp[0]][0]]
+        let comp_area2: f64 = 0.0
+        let comp_ok = true
+        for fi in comp {
+            let f = m.faces[fi]
+            let fl = f.len()
+            let fa2: f64 = 0.0
+            for i in 0..fl {
+                let u = f[i]; let v = f[(i + 1) % fl]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                if !key_seen.contains(k) {
+                    key_seen.insert(k)
+                    comp_keys.push(k)
+                }
+                if u < v {
+                    let c = (fwd_cnt.lookup(k) ?? 0u32) + 1u32
+                    if c > 1u32 { comp_ok = false; break }
+                    fwd_cnt.insert(k, c)
+                } else {
+                    let c = (rev_cnt.lookup(k) ?? 0u32) + 1u32
+                    if c > 1u32 { comp_ok = false; break }
+                    rev_cnt.insert(k, c)
+                }
+                let du = v_sub(m.verts[u], p_ref)
+                let dv = v_sub(m.verts[v], p_ref)
+                fa2 += v_dot(du, u_p) * v_dot(dv, v_p) - v_dot(dv, u_p) * v_dot(du, v_p)
+            }
+            if !comp_ok || fa2 <= 0.0 { comp_ok = false; break }
+            comp_area2 += fa2
+        }
+        if !comp_ok { continue }
+
+        let interior_keys: Vec<u64> = []
+        let bnd_out: Map<u64, u64> = Map.new()
+        let bnd_in_deg: Map<u64, u32> = Map.new()
+        let bnd_out_deg: Map<u64, u32> = Map.new()
+        let bnd_edges: Vec<(u64, u64)> = []
+        for k in comp_keys {
+            let fc = fwd_cnt.lookup(k) ?? 0u32
+            let rc = rev_cnt.lookup(k) ?? 0u32
+            if fc == 1u32 && rc == 1u32 {
+                let inc_len = match e_faces_all.lookup(k) { .Some(l) => l.len(), .None => 0u64 }
+                if inc_len != 2 || hidden_edges.contains(k) {
+                    comp_ok = false
+                    break
+                }
+                interior_keys.push(k)
+            } else if fc + rc == 1u32 {
+                let lo = k >> 32u64
+                let hi = k & 0xFFFFFFFFu64
+                let (src, dst): (u64, u64) = if fc == 1u32 { (lo, hi) } else { (hi, lo) }
+                let od = (bnd_out_deg.lookup(src) ?? 0u32) + 1u32
+                let ind = (bnd_in_deg.lookup(dst) ?? 0u32) + 1u32
+                // Strictly simple vertices only (no bowtie/pinch loops!).
+                if od > 1u32 || ind > 1u32 {
+                    comp_ok = false
+                    break
+                }
+                bnd_out_deg.insert(src, od)
+                bnd_in_deg.insert(dst, ind)
+                bnd_out.insert(src, dst)
+                bnd_edges.push((src, dst))
+            } else {
+                comp_ok = false
+                break
+            }
+        }
+        if !comp_ok || interior_keys.is_empty() || bnd_edges.is_empty() { continue }
+
+        // Trace strictly simple closed boundary loops.
+        let used_v: Set<u64> = Set.new()
+        let outer_loops: Vec<Vec<u64>> = []
+        let hole_loops: Vec<Vec<u64>> = []
+        let loops_area2: f64 = 0.0
+        for (start_v, _) in bnd_edges {
+            if used_v.contains(start_v) { continue }
+            let lp: Vec<u64> = []
+            let cur = start_v
+            let closed = false
+            for _step in 0..(bnd_edges.len() + 2) {
+                if cur == start_v && !lp.is_empty() {
+                    closed = true
+                    break
+                }
+                if used_v.contains(cur) { break }
+                used_v.insert(cur)
+                lp.push(cur)
+                let .Some(nxt) = bnd_out.lookup(cur) else { break }
+                cur = nxt
+            }
+            if !closed || lp.len() < 3 {
+                comp_ok = false
+                break
+            }
+            let a2: f64 = 0.0
+            let lm = lp.len()
+            for i in 0..lm {
+                let du = v_sub(m.verts[lp[i]], p_ref)
+                let dv = v_sub(m.verts[lp[(i + 1) % lm]], p_ref)
+                a2 += v_dot(du, u_p) * v_dot(dv, v_p) - v_dot(dv, u_p) * v_dot(du, v_p)
+            }
+            if a2.abs() < 1e-8 {
+                comp_ok = false
+                break
+            }
+            loops_area2 += a2
+            if a2 > 0.0 {
+                outer_loops.push(move lp)
+            } else {
+                hole_loops.push(move lp)
+            }
+        }
+        if !comp_ok || outer_loops.len() != 1 { continue }
+        if (loops_area2 - comp_area2).abs() > comp_area2.max(1.0) * 1e-3 { continue }
+
+        // Commit merge: skip component faces and hide strictly interior coplanar seam edges.
+        for fi in comp { skip_face[fi] = true }
+        for k in interior_keys { hidden_edges.insert(k) }
+        let fname = if comp[0] < m.face_names.len() { m.face_names[comp[0]].clone() } else { "" }
+        out.push(MergedPlaneFace {
+            outer_loop: outer_loops[0].clone(),
+            hole_loops,
+            normal: n_seed,
+            origin: p_ref,
+            face_name: fname,
+        })
+    }
+    out
+}
+
 /// Fails closed if any edge is free (`count == 1`) or sense-unbalanced (`fwd != rev`),
 /// or if signed volume is non-positive. Balanced pinch edges (`fwd == rev >= 2`) are emitted
 /// as cleanly paired distinct `EDGE_CURVE` entities (`1 x .T.` + `1 x .F.` each).
 /// Enforces single connected shell (drops any detached floating metal islands).
 /// Clean closed 360-degree planar-capped axial cylindrical bands are merged into analytical
 /// `CYLINDRICAL_SURFACE` half-faces with exact `CIRCLE` rim edges and 2 seam `LINE`s.
+/// Coplanar adjacent `PLANE` faces are merged into single `ADVANCED_FACE`s preserving hole wires.
 pub fn write_manifold_mesh_to_step(
     mesh: ManifoldMesh,
     flavor: str,
@@ -2038,6 +2271,7 @@ pub fn write_manifold_mesh_to_step(
     let esc_file = escape_step_str(file_name)
 
     let (cyl_bands, skip_face, hidden_edges, rim_edge_band) = detect_cylindrical_bands(m)
+    let merged_planes = detect_coplanar_planar_merges(m, mut skip_face, mut hidden_edges)
 
     let w = Part21Emitter {
         next_id: 1,
@@ -2279,6 +2513,60 @@ pub fn write_manifold_mesh_to_step(
             let fob_id = w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
             f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$cyl_id,$ss_str)"))
         }
+    }
+
+    // 3c. Emit merged coplanar PLANE faces preserving outer CCW bound + all CW interior hole bounds!
+    for mp in merged_planes {
+        let bound_ids: Vec<u64> = Vec.with_capacity(1 + mp.hole_loops.len())
+        let outer_oe: Vec<u64> = Vec.with_capacity(mp.outer_loop.len())
+        let om = mp.outer_loop.len()
+        for i in 0..om {
+            let u = mp.outer_loop[i]
+            let v = mp.outer_loop[(i + 1) % om]
+            let key = pack_edge_key(u, v)
+            let is_fwd = u < v
+            let use_idx = if is_fwd {
+                let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                fwd_use.insert(key, s + 1); s
+            } else {
+                let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                rev_use.insert(key, s + 1); s
+            }
+            let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing merged plane outer edge") }
+            let ori = if is_fwd { ".T." } else { ".F." }
+            outer_oe.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+        }
+        let outer_el = w.emit("EDGE_LOOP('',${fmt_ref_list(outer_oe.view_of())})")
+        bound_ids.push(w.emit("FACE_OUTER_BOUND('',#$outer_el,.T.)"))
+
+        for hl in mp.hole_loops {
+            let hole_oe: Vec<u64> = Vec.with_capacity(hl.len())
+            let hm = hl.len()
+            for i in 0..hm {
+                let u = hl[i]
+                let v = hl[(i + 1) % hm]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing merged plane hole edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                hole_oe.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            let hole_el = w.emit("EDGE_LOOP('',${fmt_ref_list(hole_oe.view_of())})")
+            bound_ids.push(w.emit("FACE_BOUND('',#$hole_el,.T.)"))
+        }
+
+        let ux = v_ortho_x(mp.normal)
+        let ax_id = emit_axis2(mut w, mp.origin, mp.normal, ux)
+        let pl_id = w.emit("PLANE('',#$ax_id)")
+        let esc_fname = escape_step_str(mp.face_name)
+        f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',${fmt_ref_list(bound_ids.view_of())},#$pl_id,.T.)"))
     }
 
     let cs_id = w.emit("CLOSED_SHELL('',${fmt_ref_list(f_ids.view_of())})")
