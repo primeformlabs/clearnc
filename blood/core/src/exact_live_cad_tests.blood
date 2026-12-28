@@ -1122,3 +1122,23 @@ setup "Op 1" (axis: +Z) {
     // Base 40*40*5 = 8,000 + L-bracket (675 + 9 - pi*9/4) * 5 = 8,000 + 676.9314 * 5 = 11,384.66 mm^3
     assert (vol - 11384.66).abs() < 8.0
 }
+
+test "prof_to_bore_od_lc preserves exact stepped shoulder order for Z-descending front bores" {
+    let bp = clearnc_core.ir.EvaluatedProfile {
+        name: "front_bore",
+        side: "id",
+        segments: [
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "start", dia_mm: 73.02, z_mm: 0.0 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 73.02, z_mm: -53.97 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 69.85, z_mm: -53.97 },
+            clearnc_core.ir.EvaluatedProfileSeg { kind: "line", dia_mm: 69.85, z_mm: -66.2 },
+        ],
+    }
+    let od = prof_to_bore_od_lc(bp)
+    assert od.len() == 4
+    // Must stay strictly sorted Z-ascending with tied shoulder (-53.97, 34.925) BEFORE (-53.97, 36.51)!
+    assert (od[0].0 - (-66.2)).abs() < 1e-6 && (od[0].1 - 34.925).abs() < 1e-6
+    assert (od[1].0 - (-53.97)).abs() < 1e-6 && (od[1].1 - 34.925).abs() < 1e-6
+    assert (od[2].0 - (-53.97)).abs() < 1e-6 && (od[2].1 - 36.51).abs() < 1e-6
+    assert (od[3].0 - 0.0).abs() < 1e-6 && (od[3].1 - 36.51).abs() < 1e-6
+}

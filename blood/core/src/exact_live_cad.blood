@@ -843,7 +843,7 @@ priv fn is_live_mill_op_lc(op: clearnc_core.ir.ExpandedOp) -> bool {
     false
 }
 
-priv fn prof_to_bore_od_lc(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, f64, u8)> {
+pub fn prof_to_bore_od_lc(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, f64, u8)> {
     let pts: Vec<(f64, f64, u8)> = []
     let expanded = clearnc_core.lathe_path.polyline(clearnc_core.lathe_path.explicit(prof).view_of())
     if expanded.len() >= 2 {
@@ -856,6 +856,12 @@ priv fn prof_to_bore_od_lc(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, 
         }
     }
     if pts.len() >= 2 {
+        // Front bores are authored from z=0 downward (z descending). Reverse first so
+        // tied-Z vertical step pairs keep their exact shoulder order instead of turning
+        // into a self-crossing Z-bowtie conical ramp during the stable ascending sort!
+        if pts[0].0 > pts[pts.len() - 1].0 {
+            pts.reverse()
+        }
         for a in 1..pts.len() {
             let key = pts[a]
             let b = a
