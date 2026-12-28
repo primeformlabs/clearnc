@@ -2249,17 +2249,168 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
     }
 }
 
+priv fn pack_v3_hash_csg(v: Vec3) -> u64 {
+    let ix = (v.x * 1000.0).round().to_i64() + 1048576i64
+    let iy = (v.y * 1000.0).round().to_i64() + 1048576i64
+    let iz = (v.z * 1000.0).round().to_i64() + 1048576i64
+    let ux = (if ix < 0 { 0i64 } else if ix > 2097151i64 { 2097151i64 } else { ix }).to_u64()
+    let uy = (if iy < 0 { 0i64 } else if iy > 2097151i64 { 2097151i64 } else { iy }).to_u64()
+    let uz = (if iz < 0 { 0i64 } else if iz > 2097151i64 { 2097151i64 } else { iz }).to_u64()
+    (ux << 42u64) | (uy << 21u64) | uz
+}
+
+priv fn mix_u64_csg(x: u64) -> u64 {
+    let z = x ^ (x >> 30u64)
+    let y = z ^ (z << 17u64)
+    y ^ (y >> 23u64)
+}
+
+priv fn edge_dir_hash_csg(u: Vec3, v: Vec3) -> u64 {
+    let a = pack_v3_hash_csg(u)
+    let b = pack_v3_hash_csg(v)
+    let h1 = mix_u64_csg(a ^ ((b << 41u64) | (b >> 23u64)))
+    let h2 = mix_u64_csg(b ^ ((a << 19u64) | (a >> 45u64)))
+    h1 ^ ((h2 << 11u64) | (h2 >> 53u64))
+}
+
+priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64) -> Option<CsgPoly> {
+    if p.tag != q.tag || p.op_id != q.op_id { return .None }
+    let pn = p.normal
+    if pn.dot(q.normal) < 0.999999 { return .None }
+    if (p.w - q.w).abs() > 1e-5 { return .None }
+    let pm = p.verts.len()
+    let qm = q.verts.len()
+    if pm < 3 || qm < 3 || pm + qm > 22 { return .None }
+    let pu = p.verts[pe]
+    let pv = p.verts[(pe + 1) % pm]
+    let qu = q.verts[qe]
+    let qv = q.verts[(qe + 1) % qm]
+    if pu.sub(qv).len() > 1e-5 || pv.sub(qu).len() > 1e-5 { return .None }
+
+    // Walk `p` from (pe+1) around to pe, then `q` from (qe+2) around to (qe-1).
+    let raw: Vec<Vec3> = Vec.with_capacity(pm + qm - 2)
+    for k in 1..=pm {
+        raw.push(p.verts[(pe + k) % pm])
+    }
+    for k in 2..qm {
+        raw.push(q.verts[(qe + k) % qm])
+    }
+    // Strip strictly collinear vertices (e.g. merged edge junctions).
+    let clean: Vec<Vec3> = Vec.with_capacity(raw.len())
+    let rn = raw.len()
+    for i in 0..rn {
+        let a = raw[(i + rn - 1) % rn]
+        let b = raw[i]
+        let c = raw[(i + 1) % rn]
+        let ab = b.sub(a)
+        let bc = c.sub(b)
+        let ab_len = ab.len()
+        let bc_len = bc.len()
+        if bc_len <= 1e-6 { continue }
+        let cr = ab.cross(bc)
+        if cr.len() <= 1e-7 * ab_len * bc_len && ab.dot(bc) > 0.0 && rn > 3 { continue }
+        clean.push(b)
+    }
+    let cn = clean.len()
+    if cn < 3 || cn > 16 { return .None }
+    // Verify strict convexity and exact coplanarity at every vertex.
+    for i in 0..cn {
+        let a = clean[(i + cn - 1) % cn]
+        let b = clean[i]
+        let c = clean[(i + 1) % cn]
+        if (pn.dot(b) - p.w).abs() > 1e-5 { return .None }
+        let turn = b.sub(a).cross(c.sub(b)).dot(pn)
+        if turn < -1e-7 { return .None }
+    }
+    let merged = CsgPoly { verts: move clean, normal: pn, w: p.w, tag: p.tag, op_id: p.op_id }
+    let target_area = poly_area_csg(p) + poly_area_csg(q)
+    if (poly_area_csg(merged) - target_area).abs() > 1e-5 { return .None }
+    .Some(move merged)
+}
+
+/// Exact geometry- and provenance-preserving coplanar convex pair merge pass.
+/// Never alters volume, normals, `tag`, or `op_id`; skips strictly concave results.
+priv fn merge_coplanar_convex_polys(move polys_in: Vec<CsgPoly>, max_passes: u64) -> Vec<CsgPoly> {
+    let cur = move polys_in
+    let ambig: u64 = 0xFFFFFFFFFFFFFFFFu64
+    for _pass in 0..max_passes {
+        let n = cur.len()
+        if n < 2 { break }
+        let edge_map: Map<u64, u64> = Map.new()
+        let used: Vec<bool> = Vec.with_capacity(n)
+        for _ in 0..n { used.push(false) }
+        for pi in 0..n {
+            let p = cur[pi]
+            let pm = p.verts.len()
+            if pm < 3 || pm > 16 { continue }
+            for ei in 0..pm {
+                let h = edge_dir_hash_csg(p.verts[ei], p.verts[(ei + 1) % pm])
+                match edge_map.lookup(h) {
+                    .None => {
+                        edge_map.insert(h, (pi << 8u64) | ei)
+                    }
+                    .Some(prev) => {
+                        if prev != ambig {
+                            edge_map.insert(h, ambig)
+                        }
+                    }
+                }
+            }
+        }
+        let next: Vec<CsgPoly> = Vec.with_capacity(n)
+        let merged_pairs: u64 = 0
+        for pi in 0..n {
+            if used[pi] { continue }
+            let p = cur[pi]
+            let pm = p.verts.len()
+            let did_merge = false
+            if pm >= 3 && pm <= 16 {
+                for ei in 0..pm {
+                    let h_rev = edge_dir_hash_csg(p.verts[(ei + 1) % pm], p.verts[ei])
+                    let .Some(packed) = edge_map.lookup(h_rev) else { continue }
+                    if packed == ambig { continue }
+                    let qi = packed >> 8u64
+                    let qe = packed & 0xFFu64
+                    if qi <= pi || used[qi] { continue }
+                    if try_merge_coplanar_convex_pair(p, ei, cur[qi], qe) is .Some(mp) {
+                        used[pi] = true
+                        used[qi] = true
+                        next.push(move mp)
+                        merged_pairs += 1
+                        did_merge = true
+                        break
+                    }
+                }
+            }
+            if !did_merge {
+                used[pi] = true
+                next.push(p.clone())
+            }
+        }
+        cur = move next
+        if merged_pairs * 20 < n { break }
+    }
+    cur
+}
+
 priv fn compact_subtractor(mut s: CsgSubtractor) {
     let live_n = s.polys.len() - s.dead_count
     let np: Vec<CsgPoly> = Vec.with_capacity(live_n)
-    let nb: Vec<BBox3> = Vec.with_capacity(live_n)
-    let nbr: Vec<BBox3> = Vec.with_capacity(live_n)
-    let na: Vec<bool> = Vec.with_capacity(live_n)
     for k in 0..s.polys.len() {
         if !s.alive[k] { continue }
         np.push(s.polys[k].clone())
-        nb.push(s.bbs[k])
-        nbr.push(s.bbs_ray[k])
+    }
+    if np.len() > 16000 {
+        np = merge_coplanar_convex_polys(move np, 2u64)
+    }
+    let mlen = np.len()
+    let nb: Vec<BBox3> = Vec.with_capacity(mlen)
+    let nbr: Vec<BBox3> = Vec.with_capacity(mlen)
+    let na: Vec<bool> = Vec.with_capacity(mlen)
+    for p in np {
+        let bb = p.bbox()
+        nb.push(bb)
+        nbr.push(bbox_pad(bb, 1e-4))
         na.push(true)
     }
     s.polys = move np
@@ -2483,6 +2634,9 @@ pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
         if s.alive[k] {
             out.push(s.polys[k].clone())
         }
+    }
+    if out.len() > 16000 {
+        out = merge_coplanar_convex_polys(move out, 3u64)
     }
     CsgSolid { polys: move out }
 }
