@@ -1783,230 +1783,12 @@ priv fn frag_sample_eps_cleared(
     (best_t * 0.25).clamp(5e-7, eps)
 }
 
-/// Exact AABB-accelerated polyhedral boolean difference (`a \ b`).
-/// NO BSP trees: never hits a depth limit, never truncates polygons, never misclassifies
-/// against open patches, and guarantees closed-solid completeness for arbitrary overlapping cuts!
+/// Exact BVH-accelerated polyhedral boolean difference (`a \ b`), backed by `CsgSubtractor` (`CsgBvh`).
 pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     if a.polys.is_empty() || b.polys.is_empty() { return a.clone() }
-    let a_bb = a.bbox()
-    let b_bb = b.bbox()
-    let a_bb_pad = bbox_pad(a_bb, 1e-2)
-    let b_bb_pad = bbox_pad(b_bb, 1e-2)
-    if !a_bb_pad.overlaps(b_bb_pad) { return a.clone() }
-
-    let a_bbs: Vec<BBox3> = Vec.with_capacity(a.polys.len())
-    let a_far: Vec<CsgPoly> = Vec.with_capacity(a.polys.len())
-    let a_near: Vec<CsgPoly> = []
-    let a_near_bbs: Vec<BBox3> = []
-    for p in a.polys {
-        let pb = p.bbox()
-        let pb_ray = bbox_pad(pb, 1e-4)
-        a_bbs.push(pb_ray)
-        if pb.overlaps(b_bb_pad) {
-            a_near.push(p.clone())
-            a_near_bbs.push(bbox_pad(pb, 1e-3))
-        } else {
-            a_far.push(p.clone())
-        }
-    }
-    // Note: do NOT bail when `a_near` is empty — `b` may be strictly enclosed inside `a`
-    // (e.g., an axial blind/through drill beneath a turned shoulder later opened by `part_off`).
-    // Loop 1 becomes a no-op and Loop 2 tests `b` against `a` via `point_in_solid_exact_indexed`.
-
-    let b_bbs: Vec<BBox3> = Vec.with_capacity(b.polys.len())
-    let b_near: Vec<CsgPoly> = []
-    let b_near_bbs: Vec<BBox3> = []
-    for p in b.polys {
-        let pb = p.bbox()
-        let pb_ray = bbox_pad(pb, 1e-4)
-        b_bbs.push(pb_ray)
-        if pb.overlaps(a_bb_pad) {
-            b_near.push(p.clone())
-            b_near_bbs.push(bbox_pad(pb, 1e-3))
-        }
-    }
-    if b_near.is_empty() { return a.clone() }
-
-    // Precompute 2 nearly-±X skew irrational rays (traverse only 1-2 (Y,Z) grid cells!)
-    // plus 1 nearly-+Y orthogonal tie-breaker ray for rare grazing splits.
-    let d0 = Vec3.new(0.99943, 0.02917, 0.01683).normalize()
-    let d1 = Vec3.new(-0.99917, -0.03613, -0.01871).normalize()
-    let d2 = Vec3.new(0.03179, 0.99923, -0.02291).normalize()
-    let inv0 = Vec3.new(1.0 / d0.x, 1.0 / d0.y, 1.0 / d0.z)
-    let inv1 = Vec3.new(1.0 / d1.x, 1.0 / d1.y, 1.0 / d1.z)
-    let inv2 = Vec3.new(1.0 / d2.x, 1.0 / d2.y, 1.0 / d2.z)
-
-    // Index strictly the `(Y, Z)` band reachable by nearly-±X rays originating inside `b_bb_pad`.
-    let max_x_a = (a_bb_pad.max.x - a_bb_pad.min.x).max(0.0)
-    let ray_dy = max_x_a * 0.04 + 0.5
-    let ray_dz = max_x_a * 0.025 + 0.5
-    let ray_y_lo = b_bb_pad.min.y.max(a_bb_pad.min.y) - ray_dy
-    let ray_y_hi = b_bb_pad.max.y.min(a_bb_pad.max.y) + ray_dy
-    let ray_z_lo = b_bb_pad.min.z.max(a_bb_pad.min.z) - ray_dz
-    let ray_z_hi = b_bb_pad.max.z.min(a_bb_pad.max.z) + ray_dz
-    let a_yzidx = build_yz_grid_index_band(a_bbs.view_of(), ray_y_lo, ray_y_hi, ray_z_lo, ray_z_hi)
-    let a_seen: Vec<u64> = Vec.with_capacity(a.polys.len())
-    for _ in 0..a.polys.len() { a_seen.push(0u64) }
-    let a_stamp: u64 = 0
-
-    let use_b_idx = b.polys.len() > 64
-    let b_yzidx = if use_b_idx {
-        build_yz_grid_index_band(b_bbs.view_of(), b_bb_pad.min.y, b_bb_pad.max.y, b_bb_pad.min.z, b_bb_pad.max.z)
-    } else {
-        YZGridIndex { min_y: 0.0, inv_dy: 1.0, min_z: 0.0, inv_dz: 1.0, cells: [] }
-    }
-    let b_seen: Vec<u64> = if use_b_idx {
-        let v: Vec<u64> = Vec.with_capacity(b.polys.len())
-        for _ in 0..b.polys.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let b_stamp: u64 = 0
-
-    // Build compact Z-slab indices over `a_near` and `b_near` using the tight overlap Z-band
-    // so localized cuts spread across all 64 slabs instead of crowding into 1-2 slabs!
-    let an_bb = BBox3 {
-        min: Vec3.new(a_bb.min.x, a_bb.min.y, a_bb.min.z.max(b_bb_pad.min.z)),
-        max: Vec3.new(a_bb.max.x, a_bb.max.y, a_bb.max.z.min(b_bb_pad.max.z)),
-    }
-    let use_an_idx = a_near.len() > 24
-    let an_zidx = if use_an_idx { build_z_slab_index(a_near_bbs.view_of(), an_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
-    let an_seen: Vec<u64> = if use_an_idx {
-        let v: Vec<u64> = Vec.with_capacity(a_near.len())
-        for _ in 0..a_near.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let an_stamp: u64 = 0
-
-    let use_bn_idx = b_near.len() > 24
-    let bn_zidx = if use_bn_idx { build_z_slab_index(b_near_bbs.view_of(), b_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
-    let bn_seen: Vec<u64> = if use_bn_idx {
-        let v: Vec<u64> = Vec.with_capacity(b_near.len())
-        for _ in 0..b_near.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let bn_stamp: u64 = 0
-
-    // 1. Keep fragments of A whose inner side is NOT inside B.
-    for pa in a_near {
-        let pa_bb = bbox_pad(pa.bbox(), 1e-3)
-        let sub_b: Vec<CsgPoly> = []
-        let sub_b_bbs: Vec<BBox3> = []
-        if use_bn_idx {
-            bn_stamp += 1
-            let s0 = z_slab_of(bn_zidx, pa_bb.min.z)
-            let s1 = z_slab_of(bn_zidx, pa_bb.max.z)
-            for s in s0..=s1 {
-                let bucket = bn_zidx.slabs[s]
-                for bi in 0..bucket.len() {
-                    let j = bucket[bi]
-                    if bn_seen[j] == bn_stamp { continue }
-                    bn_seen[j] = bn_stamp
-                    if pa_bb.overlaps(b_near_bbs[j]) {
-                        sub_b.push(b_near[j].clone())
-                        sub_b_bbs.push(b_near_bbs[j])
-                    }
-                }
-            }
-        } else {
-            for j in 0..b_near.len() {
-                if pa_bb.overlaps(b_near_bbs[j]) {
-                    sub_b.push(b_near[j].clone())
-                    sub_b_bbs.push(b_near_bbs[j])
-                }
-            }
-        }
-        let frags: Vec<CsgPoly> = if sub_b.is_empty() {
-            [pa.clone()]
-        } else {
-            split_poly_against_overlapping(pa, sub_b.view_of(), sub_b_bbs.view_of())
-        }
-        for fa in frags {
-            let c = poly_centroid(fa)
-            let eps = frag_sample_eps_cleared(fa, c, sub_b.view_of(), sub_b_bbs.view_of())
-            let p_in = c.sub(fa.normal.scale(eps))
-            let inside_b = if use_b_idx {
-                let sb = b_stamp
-                b_stamp += 3
-                point_in_solid_exact_yz(
-                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_yzidx,
-                    p_in, d0, inv0, d1, inv1, d2, inv2, mut b_seen, sb,
-                )
-            } else {
-                point_in_solid_exact(
-                    b.polys.view_of(), b_bbs.view_of(), b_bb,
-                    p_in, d0, inv0, d1, inv1, d2, inv2,
-                )
-            }
-            if !inside_b {
-                a_far.push(fa.clone())
-            }
-        }
-    }
-
-    // 2. Keep flipped fragments of B strictly inside A (both sides inside A).
-    for pb in b_near {
-        let pb_bb = bbox_pad(pb.bbox(), 1e-3)
-        let sub_a: Vec<CsgPoly> = []
-        let sub_a_bbs: Vec<BBox3> = []
-        if use_an_idx {
-            an_stamp += 1
-            let s0 = z_slab_of(an_zidx, pb_bb.min.z)
-            let s1 = z_slab_of(an_zidx, pb_bb.max.z)
-            for s in s0..=s1 {
-                let bucket = an_zidx.slabs[s]
-                for bi in 0..bucket.len() {
-                    let j = bucket[bi]
-                    if an_seen[j] == an_stamp { continue }
-                    an_seen[j] = an_stamp
-                    if pb_bb.overlaps(a_near_bbs[j]) {
-                        sub_a.push(a_near[j].clone())
-                        sub_a_bbs.push(a_near_bbs[j])
-                    }
-                }
-            }
-        } else {
-            for j in 0..a_near.len() {
-                if pb_bb.overlaps(a_near_bbs[j]) {
-                    sub_a.push(a_near[j].clone())
-                    sub_a_bbs.push(a_near_bbs[j])
-                }
-            }
-        }
-        let frags: Vec<CsgPoly> = if sub_a.is_empty() {
-            [pb.clone()]
-        } else {
-            split_poly_against_overlapping(pb, sub_a.view_of(), sub_a_bbs.view_of())
-        }
-        for fb in frags {
-            let c = poly_centroid(fb)
-            let eps = frag_sample_eps_cleared(fb, c, sub_a.view_of(), sub_a_bbs.view_of())
-            let p_solid = c.add(fb.normal.scale(eps))
-            let p_void = c.sub(fb.normal.scale(eps))
-            let s1 = a_stamp
-            a_stamp += 3
-            let s2 = a_stamp
-            a_stamp += 3
-            if point_in_solid_exact_yz(
-                a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_yzidx,
-                p_solid, d0, inv0, d1, inv1, d2, inv2, mut a_seen, s1,
-            )
-                && point_in_solid_exact_yz(
-                    a.polys.view_of(), a_bbs.view_of(), a_bb, a_bb_pad, a_yzidx,
-                    p_void, d0, inv0, d1, inv1, d2, inv2, mut a_seen, s2,
-                )
-            {
-                a_far.push(fb.flipped())
-            }
-        }
-    }
-
-    CsgSolid { polys: move a_far }
+    let sub = CsgSubtractor.new(a)
+    sub.subtract(b)
+    sub.finish()
 }
 
 priv const XY_X_COUNT: u64 = 32
@@ -2532,14 +2314,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     let empty_alive: [bool] = []
     let empty_pend: [u64] = []
 
-    // Build fast 3D BVH over `b` (and `b_near`) in < 0.2ms for O(log |b|) overlap & ray tests.
+    // Build fast 3D BVH over `b`; reuse directly for Step 1 when all `b` polys overlap `s`.
+    let b_all_near = b_near.len() == b.polys.len()
     let use_b_bvh = b.polys.len() > 32
     let b_bvh = if use_b_bvh {
         build_csg_bvh_alive(b_bbs.view_of(), empty_alive, false)
     } else {
         CsgBvh { nodes: [], order: [] }
     }
-    let use_bn_bvh = b_near.len() > 24
+    let use_bn_bvh = !b_all_near && b_near.len() > 24
     let bn_bvh = if use_bn_bvh {
         build_csg_bvh_alive(b_near_bbs.view_of(), empty_alive, false)
     } else {
@@ -2563,7 +2346,14 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
         let sub_b: Vec<CsgPoly> = []
         let sub_b_bbs: Vec<BBox3> = []
-        if use_bn_bvh {
+        if b_all_near && use_b_bvh {
+            let b_hits: Vec<u64> = []
+            bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut b_hits)
+            for j in b_hits {
+                sub_b.push(b.polys[j].clone())
+                sub_b_bbs.push(bbox_pad(b_bbs[j], 1e-3))
+            }
+        } else if use_bn_bvh {
             let b_hits: Vec<u64> = []
             bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut b_hits)
             for j in b_hits {
@@ -3324,8 +3114,10 @@ priv fn poly_mostly_inside_2d(inner: [(f64, f64)], outer: [(f64, f64)]) -> bool 
 /// Subtracts a pocket keep-out island contour (including pinch-touching multi-lobe islands
 /// and interior holes pinched against the island boundary) from `cutter` inside work plane
 /// `(origin, u, v, w)`. Zero-overhead fast path for normal simple island polygons.
-pub fn subtract_island_in_work_plane(
-    cutter: CsgSolid,
+/// Incremental variant of `subtract_island_in_work_plane` reusing a persistent `CsgSubtractor`
+/// across multiple islands inside the same pocket (zero repeated cutter BVH rebuilds!).
+pub fn subtract_island_in_work_plane_sub(
+    mut csub: CsgSubtractor,
     raw_pts: [(f64, f64)],
     origin: Vec3,
     u: Vec3,
@@ -3335,29 +3127,18 @@ pub fn subtract_island_in_work_plane(
     z_bot: f64,
     tag: u8,
     op_id: u32,
-) -> CsgSolid {
-    if raw_pts.len() < 3 { return cutter.clone() }
+) {
+    if raw_pts.len() < 3 { return }
     let d0 = dedup_no_rev_2d(raw_pts)
-    if d0.len() < 3 { return cutter.clone() }
+    if d0.len() < 3 { return }
     let pinch_tol: f64 = 1e-4
     if !has_pinch_vertex_2d(d0.view_of(), pinch_tol) {
-        let isl = extrude_contour_in_work_plane(
-            raw_pts,
-            origin,
-            u,
-            v,
-            w,
-            z_top,
-            z_bot,
-            tag,
-        ).with_op_id(op_id)
+        let isl = extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bot, tag).with_op_id(op_id)
         if !isl.polys.is_empty() {
-            return subtract_exact(cutter, isl)
+            csub.subtract(isl)
         }
-        return cutter.clone()
+        return
     }
-    // Orient overall contour CCW so positive sub-loops are solid keep-out lobes
-    // and negative sub-loops are cuttable interior holes or exterior courtyards.
     if poly2d_signed_area(d0.view_of()) < 0.0 {
         d0.reverse()
     }
@@ -3370,8 +3151,7 @@ pub fn subtract_island_in_work_plane(
         let n = cur.len()
         if n < 3 { continue }
         let found = false
-        let fi: u64 = 0
-        let fj: u64 = 0
+        let fi: u64 = 0; let fj: u64 = 0
         if splits < 128u64 {
             for i in 0..n {
                 let pi = cur[i]
@@ -3379,10 +3159,7 @@ pub fn subtract_island_in_work_plane(
                     if i == 0 && j == n - 1 { continue }
                     let pj = cur[j]
                     if (pi.0 - pj.0).abs() <= pinch_tol && (pi.1 - pj.1).abs() <= pinch_tol {
-                        fi = i
-                        fj = j
-                        found = true
-                        break
+                        fi = i; fj = j; found = true; break
                     }
                 }
                 if found { break }
@@ -3401,46 +3178,41 @@ pub fn subtract_island_in_work_plane(
             if db.len() >= 3 { stack.push(move db) }
         } else {
             let sa = poly2d_signed_area(cur.view_of())
-            if sa > 1e-3 {
-                pos_lobes.push(move cur)
-            } else if sa < -1e-3 {
-                neg_holes.push(move cur)
-            }
+            if sa > 1e-3 { pos_lobes.push(move cur) }
+            else if sa < -1e-3 { neg_holes.push(move cur) }
         }
     }
-    let cur_cutter = cutter.clone()
     for pi in 0..pos_lobes.len() {
-        let isl_lobe = extrude_contour_in_work_plane(
-            pos_lobes[pi].view_of(),
-            origin,
-            u,
-            v,
-            w,
-            z_top,
-            z_bot,
-            tag,
-        ).with_op_id(op_id)
+        let isl_lobe = extrude_contour_in_work_plane(pos_lobes[pi].view_of(), origin, u, v, w, z_top, z_bot, tag).with_op_id(op_id)
         if isl_lobe.polys.is_empty() { continue }
         for ni in 0..neg_holes.len() {
             if poly_mostly_inside_2d(neg_holes[ni].view_of(), pos_lobes[pi].view_of()) {
-                let hole_solid = extrude_contour_in_work_plane(
-                    neg_holes[ni].view_of(),
-                    origin,
-                    u,
-                    v,
-                    w,
-                    z_top + 0.5,
-                    z_bot - 0.5,
-                    tag,
-                ).with_op_id(op_id)
+                let hole_solid = extrude_contour_in_work_plane(neg_holes[ni].view_of(), origin, u, v, w, z_top + 0.5, z_bot - 0.5, tag).with_op_id(op_id)
                 if !hole_solid.polys.is_empty() {
                     isl_lobe = subtract_exact(isl_lobe, hole_solid)
                 }
             }
         }
-        cur_cutter = subtract_exact(cur_cutter, isl_lobe)
+        csub.subtract(isl_lobe)
     }
-    cur_cutter
+}
+
+pub fn subtract_island_in_work_plane(
+    cutter: CsgSolid,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    if raw_pts.len() < 3 { return cutter.clone() }
+    let csub = CsgSubtractor.new(cutter)
+    subtract_island_in_work_plane_sub(mut csub, raw_pts, origin, u, v, w, z_top, z_bot, tag, op_id)
+    csub.finish()
 }
 
 /// Builds a closed rectangular stroke ribbon solid inside work plane `(origin, u, v, w)`

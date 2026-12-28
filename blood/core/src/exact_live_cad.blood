@@ -3930,14 +3930,15 @@ priv fn apply_event_to_sub_lc(
             let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
                 ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
             ).with_op_id(ev.op_id)
+            let csub = clearnc_core.cad_csg3d.CsgSubtractor.new(cutter)
             for isl_pts in ev.islands2d {
                 if isl_pts.len() >= 3 {
-                    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
-                        cutter, isl_pts.view_of(), orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, ev.tag, ev.op_id,
+                    clearnc_core.cad_csg3d.subtract_island_in_work_plane_sub(
+                        mut csub, isl_pts.view_of(), orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, ev.tag, ev.op_id,
                     )
                 }
             }
-            sub.subtract(cutter)
+            sub.subtract(csub.finish())
             return true
         }
         if fillet_rad >= 0.15 {
