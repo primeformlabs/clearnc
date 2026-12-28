@@ -3179,8 +3179,24 @@ priv fn apply_live_mill_op_to_csg_ex(
                 }
             }
             if rows.len() >= 2 {
+                let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = []
+                if op.fields.get_view("top_rows") is .Some(.List(trows_v)) && trows_v.len() >= 2 {
+                    for rv in trows_v {
+                        if rv is .List(cols_v) && cols_v.len() >= 2 {
+                            let trow: Vec<clearnc_core.cad_csg3d.Vec3> = []
+                            for cv in cols_v {
+                                if cv is .Tuple(pt) && pt.len() >= 3 {
+                                    trow.push(clearnc_core.cad_csg3d.Vec3.new(pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0, pt[2].as_f64() ?? 0.0))
+                                }
+                            }
+                            if trow.len() >= 2 { top_rows.push(move trow) }
+                        }
+                    }
+                }
                 let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
-                let cutter = if op.work_plane.is_some() {
+                let cutter = if top_rows.len() >= 2 {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(rows.view_of(), top_rows.view_of(), 1u8)
+                } else if op.work_plane.is_some() {
                     let (orig, u, v, w) = op_work_plane_basis(op)
                     clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
                 } else {
@@ -3954,8 +3970,24 @@ priv fn apply_live_mill_op_to_sub_se(
                 }
             }
             if rows.len() >= 2 {
+                let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = []
+                if op.fields.get_view("top_rows") is .Some(.List(trows_v)) && trows_v.len() >= 2 {
+                    for rv in trows_v {
+                        if rv is .List(cols_v) && cols_v.len() >= 2 {
+                            let trow: Vec<clearnc_core.cad_csg3d.Vec3> = []
+                            for cv in cols_v {
+                                if cv is .Tuple(pt) && pt.len() >= 3 {
+                                    trow.push(clearnc_core.cad_csg3d.Vec3.new(pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0, pt[2].as_f64() ?? 0.0))
+                                }
+                            }
+                            if trow.len() >= 2 { top_rows.push(move trow) }
+                        }
+                    }
+                }
                 let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
-                let cutter = if op.work_plane.is_some() {
+                let cutter = if top_rows.len() >= 2 {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(rows.view_of(), top_rows.view_of(), 1u8)
+                } else if op.work_plane.is_some() {
                     let (orig, u, v, w) = op_work_plane_basis(op)
                     clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
                 } else {

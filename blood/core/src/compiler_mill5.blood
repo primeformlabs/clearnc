@@ -1118,6 +1118,21 @@ priv fn lower_local_3d_surfacing(
                 }
             }
         }
+        let t_rows: Vec<Vec<[f64; 3]>> = []
+        if op.fields.get_view("top_rows") is .Some(.List(trows_v)) && trows_v.len() >= 2 {
+            for rv in trows_v {
+                if rv is .List(cols_v) && cols_v.len() >= 2 {
+                    let trow: Vec<[f64; 3]> = []
+                    for cv in cols_v {
+                        if cv is .Tuple(pt) && pt.len() >= 3 {
+                            trow.push([pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0, pt[2].as_f64() ?? 0.0])
+                        }
+                    }
+                    if trow.len() >= 2 { t_rows.push(move trow) }
+                }
+            }
+        }
+        let has_5x_axes = t_rows.len() == p_rows.len() && p_rows.len() >= 2
         if p_rows.len() >= 2 {
             let p_start = p_rows[0][0]
             out.push(clearnc_core.ir.Move {
@@ -1145,14 +1160,38 @@ priv fn lower_local_3d_surfacing(
                 for step_j in 0..nc {
                     let j = if fwd { step_j } else { nc - 1 - step_j }
                     let pt = row[j]
-                    out.push(clearnc_core.ir.Move {
-                        kind: "linear",
-                        x: .Some(r4(pt[0])),
-                        y: .Some(r4(pt[1])),
-                        z: .Some(r4(pt[2])),
-                        feed: .Some(feed),
-                        ..base.clone()
-                    })
+                    if has_5x_axes && j < t_rows[ri].len() {
+                        let tp = t_rows[ri][j]
+                        let dx = tp[0] - pt[0]
+                        let dy = tp[1] - pt[1]
+                        let dz = tp[2] - pt[2]
+                        let dl = (dx * dx + dy * dy + dz * dz).sqrt()
+                        let (tx, ty, tz): (f64, f64, f64) = if dl > 1e-6 {
+                            (dx / dl, dy / dl, dz / dl)
+                        } else {
+                            (0.0, 0.0, 1.0)
+                        }
+                        out.push(clearnc_core.ir.Move {
+                            kind: "linear",
+                            x: .Some(r4(pt[0])),
+                            y: .Some(r4(pt[1])),
+                            z: .Some(r4(pt[2])),
+                            tx: .Some(r4(tx)),
+                            ty: .Some(r4(ty)),
+                            tz: .Some(r4(tz)),
+                            feed: .Some(feed),
+                            ..base.clone()
+                        })
+                    } else {
+                        out.push(clearnc_core.ir.Move {
+                            kind: "linear",
+                            x: .Some(r4(pt[0])),
+                            y: .Some(r4(pt[1])),
+                            z: .Some(r4(pt[2])),
+                            feed: .Some(feed),
+                            ..base.clone()
+                        })
+                    }
                 }
             }
         } else {
@@ -2677,9 +2716,18 @@ pub fn compile_mill5_with_pickup_mode(
                 lm.a = .Some(r4(a_deg))
                 lm.b = .Some(r4(b_deg))
                 lm.c = .Some(r4(c_deg))
-                lm.tx = .Some(r4(w[0]))
-                lm.ty = .Some(r4(w[1]))
-                lm.tz = .Some(r4(w[2]))
+                if lm.tx is .Some(ltx) && lm.ty is .Some(lty) && lm.tz is .Some(ltz) {
+                    let gtx = u[0] * ltx + v[0] * lty + w[0] * ltz
+                    let gty = u[1] * ltx + v[1] * lty + w[1] * ltz
+                    let gtz = u[2] * ltx + v[2] * lty + w[2] * ltz
+                    lm.tx = .Some(r4(gtx))
+                    lm.ty = .Some(r4(gty))
+                    lm.tz = .Some(r4(gtz))
+                } else {
+                    lm.tx = .Some(r4(w[0]))
+                    lm.ty = .Some(r4(w[1]))
+                    lm.tz = .Some(r4(w[2]))
+                }
                 lm.work_plane = wp_label.clone()
                 lm.tool_name = .Some(tname.clone())
                 lm.step_index = step.index

@@ -1049,3 +1049,70 @@ test "write_manifold_mesh_to_step merges 360-deg axial bore and boss into CYLIND
     // Exact 32 flat hole strips merged into 2 CYLINDRICAL_SURFACE half-faces (-30 faces)!
     assert sum.faces == orig_f - 30
 }
+
+test "build_lofted_grid_cutter_solid handles curved 5-axis overhang and rejects folded concave top_rows" {
+    let bot_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = [
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-10.0, -8.0, -6.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, -8.0, -8.0),
+            clearnc_core.cad_csg3d.Vec3.new(10.0, -8.0, -6.0),
+        ],
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-10.0, 0.0, -7.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -9.5),
+            clearnc_core.cad_csg3d.Vec3.new(10.0, 0.0, -7.0),
+        ],
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-10.0, 8.0, -6.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 8.0, -8.0),
+            clearnc_core.cad_csg3d.Vec3.new(10.0, 8.0, -6.0),
+        ],
+    ]
+    let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = [
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-12.0, -10.0, 2.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, -10.0, 1.5),
+            clearnc_core.cad_csg3d.Vec3.new(12.0, -10.0, 2.0),
+        ],
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-12.0, 0.0, 2.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+            clearnc_core.cad_csg3d.Vec3.new(12.0, 0.0, 2.0),
+        ],
+        [
+            clearnc_core.cad_csg3d.Vec3.new(-12.0, 10.0, 2.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 10.0, 1.5),
+            clearnc_core.cad_csg3d.Vec3.new(12.0, 10.0, 2.0),
+        ],
+    ]
+    let cutter = clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+        bot_rows.view_of(), top_rows.view_of(), 1u8,
+    )
+    assert !cutter.polys.is_empty()
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -15.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    )
+    let cut = stock.subtract_fast(cutter)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_5axis", "loft_5x_test", "loft_5x_test.step") else {
+        assert false
+        return
+    }
+    assert sum.step_text.contains("MANIFOLD_SOLID_BREP(")
+    assert sum.step_text.contains("CLOSED_SHELL(")
+    // Stock = 40 * 40 * 15 = 24,000 mm^3; curved 5-axis loft carves ~2,845 mm^3 -> ~21,155 mm^3.
+    assert sum.volume_mm3 > 20500.0 && sum.volume_mm3 < 22000.0
+
+    // Anti-fold guard: reversed top X ordering folds cells relative to bot and must return empty solid.
+    let folded_top: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = [
+        [top_rows[0][2], top_rows[0][1], top_rows[0][0]],
+        [top_rows[1][2], top_rows[1][1], top_rows[1][0]],
+        [top_rows[2][2], top_rows[2][1], top_rows[2][0]],
+    ]
+    let bad = clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+        bot_rows.view_of(), folded_top.view_of(), 1u8,
+    )
+    assert bad.polys.is_empty()
+}

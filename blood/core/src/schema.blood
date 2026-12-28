@@ -1053,6 +1053,7 @@ priv fn schema_op_mill_3axis_surface_finish_35() -> OperationSchema {
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Upper Z bound of 3D surface", []),
                 p("z_bottom", "mm", true, .Some("-8mm"), "-8mm", "Lower Z bound of 3D surface", []),
                 p("patch_rows", "point3_grid", false, .None, "[[(x,y,z), ...], ...]", "Optional sampled 3D surface patch grid (nu x nv rows of (x,y,z)) for exact sculpted surface finishing", []),
+                p("top_rows", "point3_grid", false, .None, "[[(x,y,z), ...], ...]", "Optional matching upper retracted surface grid (nu x nv rows of (x,y,z)) for continuous 5-axis offset-normal lofted surfacing", []),
                 p("scallop", "mm", false, .Some("0.0125mm"), "0.0125mm", "Target cusp/scallop height for step-over calculation", []),
                 p("step_over", "%", false, .Some("10%"), "10%", "Optional explicit raster step-over percentage", []),
                 p("speed", "rpm | m/min", true, .Some("10000 rpm"), "10000 rpm", "Spindle speed", []),

@@ -1605,6 +1605,7 @@ pub fn build_exact_live_session_data(
                 } else if op.kind == "surface_finish" {
                     let patch_xy: Vec<(f64, f64)> = []
                     let patch_z: Vec<(f64, f64, u8)> = []
+                    let top_xy: Vec<(f64, f64, u8)> = []
                     let p_nr: u64 = 0
                     let p_nc: u64 = 0
                     if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) && rows_v.len() >= 2 {
@@ -1623,7 +1624,35 @@ pub fn build_exact_live_session_data(
                             }
                         }
                     }
+                    let has_top_rows = false
                     if p_nr >= 2 && p_nc >= 2 && patch_xy.len() >= p_nr * p_nc {
+                        if op.fields.get_view("top_rows") is .Some(.List(trows_v)) && trows_v.len() >= p_nr {
+                            let tr_ok = true
+                            for ri in 0..p_nr {
+                                if trows_v[ri] is .List(tcols_v) && tcols_v.len() >= p_nc {
+                                    for ci in 0..p_nc {
+                                        if tcols_v[ci] is .Tuple(tpt) && tpt.len() >= 3 {
+                                            let idx = ri * p_nc + ci
+                                            let bz = patch_z[idx].0
+                                            top_xy.push((tpt[0].as_f64() ?? 0.0, tpt[1].as_f64() ?? 0.0, 0u8))
+                                            patch_z[idx] = (bz, tpt[2].as_f64() ?? 0.0, 1u8)
+                                        } else {
+                                            tr_ok = false
+                                        }
+                                    }
+                                } else {
+                                    tr_ok = false
+                                }
+                            }
+                            if tr_ok && top_xy.len() >= p_nr * p_nc {
+                                has_top_rows = true
+                            } else {
+                                top_xy = []
+                                for idx in 0..patch_z.len() {
+                                    patch_z[idx] = (patch_z[idx].0, 0.0, 0u8)
+                                }
+                            }
+                        }
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, _) = op_wp_basis_lc(op)
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
@@ -1637,6 +1666,7 @@ pub fn build_exact_live_session_data(
                             p3: v,
                             pts2d: patch_xy,
                             meridian_od: patch_z,
+                            meridian_id: if has_top_rows { top_xy } else { [] },
                         })
                     } else {
                     let clist = eval_contour_list_lc(prog, op)
@@ -2403,20 +2433,36 @@ priv fn apply_event_at_progress(
             }
             rows.push(move row)
         }
-        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-        let cutter = if u_len > 0.5 && v_len > 0.5 {
-            let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
-            let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
-            let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
-            let w = u.cross(v).normalize()
-            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
-                rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+        let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
+        let cutter = if has_top_loft {
+            let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
+            for i in 0..nr {
+                let trow: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(nc)
+                for j in 0..nc {
+                    let idx = i * nc + j
+                    trow.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[idx].0, ev.meridian_id[idx].1, ev.meridian_od[idx].1))
+                }
+                top_rows.push(move trow)
+            }
+            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                rows.view_of(), top_rows.view_of(), ev.tag,
             ).with_op_id(ev.op_id)
         } else {
-            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
-                rows.view_of(), z_top + 1.0, ev.tag,
-            ).with_op_id(ev.op_id)
+            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+            if u_len > 0.5 && v_len > 0.5 {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
+                    rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+                ).with_op_id(ev.op_id)
+            } else {
+                clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
+                    rows.view_of(), z_top + 1.0, ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         }
         return cur.subtract_fast(cutter)
     }
@@ -3819,20 +3865,36 @@ priv fn apply_event_to_sub_lc(
             }
             rows.push(move row)
         }
-        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-        let cutter = if u_len > 0.5 && v_len > 0.5 {
-            let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
-            let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
-            let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
-            let w = u.cross(v).normalize()
-            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
-                rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+        let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
+        let cutter = if has_top_loft {
+            let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
+            for i in 0..nr {
+                let trow: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(nc)
+                for j in 0..nc {
+                    let idx = i * nc + j
+                    trow.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[idx].0, ev.meridian_id[idx].1, ev.meridian_od[idx].1))
+                }
+                top_rows.push(move trow)
+            }
+            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                rows.view_of(), top_rows.view_of(), ev.tag,
             ).with_op_id(ev.op_id)
         } else {
-            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
-                rows.view_of(), z_top + 1.0, ev.tag,
-            ).with_op_id(ev.op_id)
+            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+            if u_len > 0.5 && v_len > 0.5 {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
+                    rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+                ).with_op_id(ev.op_id)
+            } else {
+                clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
+                    rows.view_of(), z_top + 1.0, ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         }
         sub.subtract(cutter)
         return true

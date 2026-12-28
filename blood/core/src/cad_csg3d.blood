@@ -3995,6 +3995,192 @@ pub fn build_surface_patch_cutter_solid_in_work_plane(
     CsgSolid { polys }
 }
 
+priv fn emit_merged_grid_shell(
+    mut polys: Vec<CsgPoly>,
+    grid: [Vec3],
+    nr: u64,
+    nc: u64,
+    flip: bool,
+    tag: u8,
+) {
+    for i in 0..(nr - 1) {
+        let has_run = false
+        let run_j0: u64 = 0
+        let run_n = Vec3 {}
+        let run_p0 = Vec3 {}
+        for j in 0..(nc - 1) {
+            let p00 = grid[i * nc + j]
+            let p10 = grid[(i + 1) * nc + j]
+            let p11 = grid[(i + 1) * nc + (j + 1)]
+            let p01 = grid[i * nc + (j + 1)]
+            let n1_raw = if flip {
+                p10.sub(p00).cross(p11.sub(p00))
+            } else {
+                p01.sub(p00).cross(p11.sub(p00))
+            }
+            let n2_raw = if flip {
+                p11.sub(p00).cross(p01.sub(p00))
+            } else {
+                p11.sub(p00).cross(p10.sub(p00))
+            }
+            let l1 = n1_raw.len()
+            let l2 = n2_raw.len()
+            let cell_planar = false
+            let n_cell = Vec3 {}
+            if l1 > 1e-12 && l2 > 1e-12 {
+                let n1 = n1_raw.scale(1.0 / l1)
+                let n2 = n2_raw.scale(1.0 / l2)
+                if n1.dot(n2) > 0.999999999999 {
+                    cell_planar = true
+                    n_cell = n1
+                }
+            }
+            if cell_planar {
+                let can_extend = has_run
+                    && run_n.dot(n_cell) > 0.999999999999
+                    && run_n.dot(p01.sub(run_p0)).abs() < 1e-9
+                    && run_n.dot(p11.sub(run_p0)).abs() < 1e-9
+                if can_extend { continue }
+                if has_run {
+                    let r00 = grid[i * nc + run_j0]
+                    let r10 = grid[(i + 1) * nc + run_j0]
+                    let r01 = grid[i * nc + j]
+                    let r11 = grid[(i + 1) * nc + j]
+                    if flip {
+                        if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+                    } else {
+                        if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+                    }
+                }
+                has_run = true
+                run_j0 = j
+                run_n = n_cell
+                run_p0 = p00
+            } else {
+                if has_run {
+                    let r00 = grid[i * nc + run_j0]
+                    let r10 = grid[(i + 1) * nc + run_j0]
+                    let r01 = grid[i * nc + j]
+                    let r11 = grid[(i + 1) * nc + j]
+                    if flip {
+                        if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+                    } else {
+                        if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+                    }
+                    has_run = false
+                }
+                let (q00, q10, q11, q01) = if flip { (p00, p01, p11, p10) } else { (p00, p10, p11, p01) }
+                if CsgPoly.from_verts([q00, q01, q11], tag) is .Some(b1) { polys.push(move b1) }
+                if CsgPoly.from_verts([q00, q11, q10], tag) is .Some(b2) { polys.push(move b2) }
+            }
+        }
+        if has_run {
+            let je = nc - 1
+            let r00 = grid[i * nc + run_j0]
+            let r10 = grid[(i + 1) * nc + run_j0]
+            let r01 = grid[i * nc + je]
+            let r11 = grid[(i + 1) * nc + je]
+            if flip {
+                if CsgPoly.from_verts([r00, r10, r11, r01], tag) is .Some(bp) { polys.push(move bp) }
+            } else {
+                if CsgPoly.from_verts([r00, r01, r11, r10], tag) is .Some(bp) { polys.push(move bp) }
+            }
+        }
+    }
+}
+
+/// Builds a single closed watertight genus-0 lofted shell between doubly-curved bottom surface
+/// `bot_rows` (`nr x nc`) and matching retracted 5-axis upper surface `top_rows` (`nr x nc`).
+/// Reuses exact `1e-9` coplanar quad merging on both shells, triangulates all 4 perimeter skirt
+/// walls for exact planarity on tilted 5-axis boundaries, guards against concave self-folding
+/// (`dot(top_n, bot_n) < 0.05`), and flips winding if signed volume is negative.
+pub fn build_lofted_grid_cutter_solid(
+    bot_rows: [Vec<Vec3>],
+    top_rows: [Vec<Vec3>],
+    tag: u8,
+) -> CsgSolid {
+    let nr = if bot_rows.len() < top_rows.len() { bot_rows.len() } else { top_rows.len() }
+    if nr < 2 { return CsgSolid {} }
+    let nc = bot_rows[0].len()
+    for i in 0..nr {
+        if bot_rows[i].len() < nc { nc = bot_rows[i].len() }
+        if top_rows[i].len() < nc { nc = top_rows[i].len() }
+    }
+    if nc < 2 { return CsgSolid {} }
+
+    let bot: Vec<Vec3> = Vec.with_capacity(nr * nc)
+    let top: Vec<Vec3> = Vec.with_capacity(nr * nc)
+    let sep_sum: f64 = 0.0
+    for i in 0..nr {
+        for j in 0..nc {
+            let bp = bot_rows[i][j]
+            let tp = top_rows[i][j]
+            sep_sum += tp.sub(bp).len()
+            bot.push(bp)
+            top.push(tp)
+        }
+    }
+    if sep_sum / (nr * nc).to_f64() < 0.05 { return CsgSolid {} }
+
+    // Anti-fold guard: reject steeply converging concave upper shells where any top cell flips
+    // relative to its corresponding bottom cell (prevents self-intersecting non-manifold solids).
+    for i in 0..(nr - 1) {
+        for j in 0..(nc - 1) {
+            let i00 = i * nc + j
+            let i10 = (i + 1) * nc + j
+            let i01 = i * nc + (j + 1)
+            let bn_raw = bot[i10].sub(bot[i00]).cross(bot[i01].sub(bot[i00]))
+            let tn_raw = top[i10].sub(top[i00]).cross(top[i01].sub(top[i00]))
+            let bl = bn_raw.len()
+            let tl = tn_raw.len()
+            if bl > 1e-10 && tl > 1e-10 {
+                if bn_raw.scale(1.0 / bl).dot(tn_raw.scale(1.0 / tl)) < 0.05 {
+                    return CsgSolid {}
+                }
+            }
+        }
+    }
+
+    let polys: Vec<CsgPoly> = Vec.with_capacity(4 * (nr - 1) * (nc - 1) + 4 * (nr + nc - 2))
+    emit_merged_grid_shell(mut polys, bot.view_of(), nr, nc, false, tag)
+    emit_merged_grid_shell(mut polys, top.view_of(), nr, nc, true, tag)
+
+    // 4 triangulated outer perimeter skirt walls (exact planarity for twisted 5-axis tool axes).
+    for j in 0..(nc - 1) {
+        let a = j + 1; let b = j
+        if CsgPoly.from_verts([bot[a], bot[b], top[b]], tag) is .Some(t1) { polys.push(move t1) }
+        if CsgPoly.from_verts([bot[a], top[b], top[a]], tag) is .Some(t2) { polys.push(move t2) }
+    }
+    let rbase = (nr - 1) * nc
+    for j in 0..(nc - 1) {
+        let a = rbase + j; let b = rbase + j + 1
+        if CsgPoly.from_verts([bot[a], bot[b], top[b]], tag) is .Some(t1) { polys.push(move t1) }
+        if CsgPoly.from_verts([bot[a], top[b], top[a]], tag) is .Some(t2) { polys.push(move t2) }
+    }
+    for i in 0..(nr - 1) {
+        let a = i * nc; let b = (i + 1) * nc
+        if CsgPoly.from_verts([bot[a], bot[b], top[b]], tag) is .Some(t1) { polys.push(move t1) }
+        if CsgPoly.from_verts([bot[a], top[b], top[a]], tag) is .Some(t2) { polys.push(move t2) }
+    }
+    for i in 0..(nr - 1) {
+        let a = (i + 1) * nc + nc - 1; let b = i * nc + nc - 1
+        if CsgPoly.from_verts([bot[a], bot[b], top[b]], tag) is .Some(t1) { polys.push(move t1) }
+        if CsgPoly.from_verts([bot[a], top[b], top[a]], tag) is .Some(t2) { polys.push(move t2) }
+    }
+
+    let out = CsgSolid { polys }
+    let vol = out.volume_mm3()
+    if vol.abs() < 1e-6 { return CsgSolid {} }
+    if vol < 0.0 {
+        let flipped: Vec<CsgPoly> = Vec.with_capacity(out.polys.len())
+        for p in out.polys {
+            flipped.push(CsgPoly.flipped(p.clone()))
+        }
+        return CsgSolid { polys: flipped }
+    }
+    out
+}
+
 /// Deterministic edge-plane intersection against horizontal line `y = y_cut`.
 /// Canonicalizes endpoints so adjacent triangles sharing an edge compute bit-identical cuts.
 priv fn intersect_edge_y_det(a: (f64, f64), b: (f64, f64), y_cut: f64) -> (f64, f64) {
