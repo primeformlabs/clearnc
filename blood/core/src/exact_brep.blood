@@ -1860,6 +1860,87 @@ priv fn dedup_clean_ccw_2d_eb(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
     pts
 }
 
+priv fn build_revol_sector_rz(
+    wp: clearnc_brep.geom.Frame3,
+    cx: f64,
+    cy: f64,
+    a_start: f64,
+    sweep: f64,
+    raw_rz: [(f64, f64)],
+    stage: str,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let pts = dedup_rz_loop(raw_rz)
+    if pts.len() < 3u64 {
+        return .Err("${stage}: revolved profile has < 3 distinct points")
+    }
+    let segs: Vec<clearnc_brep.build.ProfileSeg2> = Vec.with_capacity(pts.len())
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        segs.push(.LineSeg2 {
+            p0: clearnc_brep.geom.Pt2.new(a.0, a.1),
+            p1: clearnc_brep.geom.Pt2.new(b.0, b.1),
+        })
+    }
+    let wire = clearnc_brep.build.ProfileWire2 { segments: segs, closed: true }
+    let orig = clearnc_brep.geom.Pt3.new(
+        wp.origin.x + wp.x_dir.x * cx + wp.y_dir.x * cy,
+        wp.origin.y + wp.x_dir.y * cx + wp.y_dir.y * cy,
+        wp.origin.z + wp.x_dir.z * cx + wp.y_dir.z * cy,
+    )
+    let dir = wp.z_dir
+    let raw = match clearnc_brep.build.make_revol(orig, dir, wire, sweep) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("${stage} make_revol failed: ${e}"),
+    }
+    let base = match clearnc_brep.geom.Frame3.from_origin_z(orig, dir) {
+        .Ok(b) => b,
+        .Err(e) => {
+            let _ = clearnc_brep.validate.UncheckedBrep.into_snapshot(move raw)
+            return .Err("${stage} frame failed: ${e}")
+        }
+    }
+    let d0 = wp.x_dir.scale(a_start.cos()).add(wp.y_dir.scale(a_start.sin()))
+    let theta0 = base.y_dir.dot(d0).atan2(base.x_dir.dot(d0))
+    if theta0.abs() <= 1e-9 {
+        return validate_closed_brep(move raw, stage, mut fuel)
+    }
+    let k = base.z_dir
+    let c = theta0.cos()
+    let s = theta0.sin()
+    let t = 1.0 - c
+    let rot = clearnc_brep.geom.Mat3 {
+        m00: t * k.x * k.x + c,
+        m01: t * k.x * k.y - s * k.z,
+        m02: t * k.x * k.z + s * k.y,
+        m10: t * k.y * k.x + s * k.z,
+        m11: t * k.y * k.y + c,
+        m12: t * k.y * k.z - s * k.x,
+        m20: t * k.z * k.x - s * k.y,
+        m21: t * k.z * k.y + s * k.x,
+        m22: t * k.z * k.z + c,
+    }
+    let ro = clearnc_brep.geom.Vec3.new(
+        rot.m00 * orig.x + rot.m01 * orig.y + rot.m02 * orig.z,
+        rot.m10 * orig.x + rot.m11 * orig.y + rot.m12 * orig.z,
+        rot.m20 * orig.x + rot.m21 * orig.y + rot.m22 * orig.z,
+    )
+    let trsf = clearnc_brep.geom.RigidTrsf {
+        rot,
+        trans: clearnc_brep.geom.Vec3.new(orig.x - ro.x, orig.y - ro.y, orig.z - ro.z),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    let snap = clearnc_brep.validate.UncheckedBrep.into_snapshot(move raw)
+    let .Ok(tsnap) = clearnc_brep.topo.transform_brep(snap, trsf) else {
+        return .Err("${stage} transform_brep failed")
+    }
+    let r2 = clearnc_brep.validate.UncheckedBrep.from_snapshot(move tsnap)
+    validate_closed_brep(move r2, stage, mut fuel)
+}
+
 priv fn apply_chamfer_exact_brep(
     cur: clearnc_brep.validate.ValidatedBrep,
     ev: clearnc_core.exact_live_cad.ExactLiveEvent,
@@ -1885,9 +1966,164 @@ priv fn apply_chamfer_exact_brep(
     let dz = sz / tan_a
     let eps = 0.05
     let dr_eps = eps * tan_a
+    let wp = make_work_plane_frame(ev.p0, ev.p2, ev.p3, ev.p1, 0.0)?
+
+    // Fast path B: exact arc+line contour (e.g. rounded rect / slot) -> 1 exact CONICAL_SURFACE
+    // partial revolution per arc corner + 1 exact PLANE bevel wedge per straight side!
+    let n_raw = ev.pts2d.len()
+    let has_arc_runs = false
+    if ev.arc_edges.len() == n_raw {
+        let g0 = ev.arc_edges[0].group
+        let all_same_arc = g0 > 0u32
+        for ae in ev.arc_edges {
+            if ae.group > 0u32 && ae.radius > 1e-4 {
+                has_arc_runs = true
+            }
+            if ae.group != g0 {
+                all_same_arc = false
+            }
+        }
+        if all_same_arc {
+            has_arc_runs = false
+        }
+    }
+    if has_arc_runs {
+        // Compute signed area on raw loop so straight bevel normals always point into solid.
+        let area2_r: f64 = 0.0
+        for i in 0..n_raw {
+            let a = ev.pts2d[i]
+            let b = ev.pts2d[(i + 1u64) % n_raw]
+            area2_r += a.0 * b.1 - b.0 * a.1
+        }
+        let ccw_sign: f64 = if area2_r >= 0.0 { 1.0 } else { -1.0 }
+        let start_i = 0u64
+        if ev.arc_edges[0].group > 0u32 && ev.arc_edges[n_raw - 1u64].group == ev.arc_edges[0].group {
+            for i in 1..n_raw {
+                if ev.arc_edges[i].group != ev.arc_edges[i - 1u64].group {
+                    start_i = i
+                    break
+                }
+            }
+        }
+        let out = cur.clone()
+        let walked = 0u64
+        let seg_idx = 0u64
+        while walked < n_raw {
+            let idx = (start_i + walked) % n_raw
+            let ae = ev.arc_edges[idx]
+            if ae.group > 0u32 && ae.radius > 1e-4 {
+                let run_len = 1u64
+                while walked + run_len < n_raw {
+                    let nxt = (start_i + walked + run_len) % n_raw
+                    if ev.arc_edges[nxt].group != ae.group { break }
+                    run_len += 1u64
+                }
+                let p_s = ev.pts2d[idx]
+                let a0 = (p_s.1 - ae.cy).atan2(p_s.0 - ae.cx)
+                let total_da = 0.0
+                for k in 0..run_len {
+                    let pa = ev.pts2d[(start_i + walked + k) % n_raw]
+                    let pb = ev.pts2d[(start_i + walked + k + 1u64) % n_raw]
+                    let d = (pb.1 - ae.cy).atan2(pb.0 - ae.cx) - (pa.1 - ae.cy).atan2(pa.0 - ae.cx)
+                    while d > std.f64.PI { d -= std.f64.TAU }
+                    while d <= -std.f64.PI { d += std.f64.TAU }
+                    total_da += d
+                }
+                let sweep = total_da.abs().min(std.f64.TAU)
+                if sweep > 1e-3 {
+                    let a_start = if total_da >= 0.0 { a0 } else { a0 + total_da }
+                    let r_nom = ae.radius
+                    let rz: Vec<(f64, f64)> = if is_inside {
+                        let r_in = (r_nom - dr_eps - 0.1).max(0.0)
+                        let r_top = r_nom + sz + dr_eps
+                        let r_bot = (r_nom - dr_eps).max(0.0)
+                        [
+                            (r_in, z_face + eps),
+                            (r_top, z_face + eps),
+                            (r_bot, z_face - dz - eps),
+                            (r_in, z_face - dz - eps),
+                        ]
+                    } else {
+                        let r_out = r_nom + sz + 1.0
+                        let r_top = (r_nom - sz - dr_eps).max(0.0)
+                        let r_bot = r_nom + dr_eps
+                        [
+                            (r_top, z_face + eps),
+                            (r_out, z_face + eps),
+                            (r_out, z_face - dz - eps),
+                            (r_bot, z_face - dz - eps),
+                        ]
+                    }
+                    let cutter = build_revol_sector_rz(wp, ae.cx, ae.cy, a_start, sweep, rz.view_of(), "chamfer_arc_${seg_idx}", mut fuel)?
+                    out = brep_cut(out, cutter, "chamfer_arc_${seg_idx}", mut fuel)?
+                    seg_idx += 1u64
+                }
+                walked += run_len
+            } else {
+                let a = ev.pts2d[idx]
+                let b = ev.pts2d[(start_i + walked + 1u64) % n_raw]
+                let ex = b.0 - a.0
+                let ey = b.1 - a.1
+                let elen = ex.hypot(ey)
+                if elen >= 0.05 {
+                    let tx = ex / elen
+                    let ty = ey / elen
+                    let (nx, ny) = if is_inside { (ccw_sign * ty, -ccw_sign * tx) } else { (-ccw_sign * ty, ccw_sign * tx) }
+                    let base_pt = clearnc_brep.geom.Pt3.new(
+                        wp.origin.x + wp.x_dir.x * a.0 + wp.y_dir.x * a.1 + wp.z_dir.x * z_face,
+                        wp.origin.y + wp.x_dir.y * a.0 + wp.y_dir.y * a.1 + wp.z_dir.y * z_face,
+                        wp.origin.z + wp.x_dir.z * a.0 + wp.y_dir.z * a.1 + wp.z_dir.z * z_face,
+                    )
+                    let n_vec = clearnc_brep.geom.Vec3.new(
+                        wp.x_dir.x * nx + wp.y_dir.x * ny,
+                        wp.x_dir.y * nx + wp.y_dir.y * ny,
+                        wp.x_dir.z * nx + wp.y_dir.z * ny,
+                    )
+                    let t_vec = clearnc_brep.geom.Vec3.new(
+                        wp.x_dir.x * tx + wp.y_dir.x * ty,
+                        wp.x_dir.y * tx + wp.y_dir.y * ty,
+                        wp.x_dir.z * tx + wp.y_dir.z * ty,
+                    )
+                    let y_sign: f64 = if t_vec.cross(n_vec).dot(wp.z_dir) >= 0.0 { 1.0 } else { -1.0 }
+                    let ef = clearnc_brep.geom.Frame3 {
+                        origin: base_pt,
+                        x_dir: n_vec,
+                        y_dir: wp.z_dir.scale(y_sign),
+                        z_dir: t_vec,
+                    }
+                    let p_a = clearnc_brep.geom.Pt2.new(-dr_eps, y_sign * eps)
+                    let p_b = clearnc_brep.geom.Pt2.new(sz + dr_eps, y_sign * eps)
+                    let p_c = clearnc_brep.geom.Pt2.new(-dr_eps, y_sign * (-dz - eps))
+                    let tri_segs: Vec<clearnc_brep.build.ProfileSeg2> = if y_sign >= 0.0 {
+                        [
+                            .LineSeg2 { p0: p_a, p1: p_b },
+                            .LineSeg2 { p0: p_b, p1: p_c },
+                            .LineSeg2 { p0: p_c, p1: p_a },
+                        ]
+                    } else {
+                        [
+                            .LineSeg2 { p0: p_a, p1: p_c },
+                            .LineSeg2 { p0: p_c, p1: p_b },
+                            .LineSeg2 { p0: p_b, p1: p_a },
+                        ]
+                    }
+                    let tri_w = clearnc_brep.build.ProfileWire2 { segments: tri_segs, closed: true }
+                    let raw_w = match clearnc_brep.build.make_prism(ef, tri_w, [], t_vec.scale(elen)) {
+                        .Ok(r) => move r,
+                        .Err(e) => return .Err("EV_CHAMFER line make_prism failed: ${e}"),
+                    }
+                    let wedge = validate_closed_brep(move raw_w, "chamfer_line", mut fuel)?
+                    out = brep_cut(out, wedge, "chamfer_line_${seg_idx}", mut fuel)?
+                    seg_idx += 1u64
+                }
+                walked += 1u64
+            }
+        }
+        return .Ok(out)
+    }
+
     let pts = dedup_clean_ccw_2d_eb(ev.pts2d.view_of())
     if pts.len() < 3u64 { return .Ok(cur.clone()) }
-    let wp = make_work_plane_frame(ev.p0, ev.p2, ev.p3, ev.p1, 0.0)?
 
     // Case A: circular hole countersink / OD chamfer -> exact CONICAL_SURFACE via `make_revol`.
     if detect_circle_2d(pts.view_of()) is .Some((cx, cy, r_nom)) {

@@ -1727,7 +1727,23 @@ pub fn build_exact_live_session_data(
                             [(z_face, sz, side_flag)]
                         }
                         if sz >= 0.02 {
-                            for pts2d in clist {
+                            let arc_opt = eval_contour_pts_with_arcs_lc(prog, op)
+                            for ci in 0..clist.len() {
+                                let pts2d = clist[ci]
+                                let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = if clist.len() == 1u64 {
+                                    match arc_opt {
+                                        .Some((apts, aa)) => {
+                                            if apts.len() == pts2d.len() && aa.len() == pts2d.len() {
+                                                aa.clone()
+                                            } else {
+                                                []
+                                            }
+                                        }
+                                        .None => [],
+                                    }
+                                } else {
+                                    []
+                                }
                                 step_evs.push(ExactLiveEvent {
                                     kind: EV_CHAMFER,
                                     tag: 1u8,
@@ -1737,6 +1753,7 @@ pub fn build_exact_live_session_data(
                                     p2: u,
                                     p3: v,
                                     pts2d: pts2d.clone(),
+                                    arc_edges: earcs,
                                     meridian_od: ch_meta.clone(),
                                 })
                             }
