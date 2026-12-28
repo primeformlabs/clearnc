@@ -2603,17 +2603,72 @@ priv fn detect_provenance_cylindrical_bands(
                     }
                 }
             } else {
-                // Split into two hemispheres by face-centroid sign of `rp · u_ref`,
+                // Group faces of `comp` across any non-ruling, non-circular diagonal edge
+                // (`|dz| > 1e-3 && |dθ| > 1e-3`) so sector splits never expose a triangulation
+                // diagonal chord cutting through the cylinder interior (e.g. `so102` stepped bore).
+                let n_c = comp.len()
+                let comp_pos: Map<u64, u64> = Map.new()
+                let dsu: Vec<u64> = Vec.with_capacity(n_c)
+                for ci in 0..n_c { comp_pos.insert(comp[ci], ci); dsu.push(ci) }
+                let e_owner: Map<u64, u64> = Map.new()
+                let diag_edges: Set<u64> = Set.new()
+                for ci in 0..n_c {
+                    let f = m.faces[comp[ci]]
+                    let fl = f.len()
+                    for ei in 0..fl {
+                        let u = f[ei]; let v = f[(ei + 1) % fl]
+                        if u == v { continue }
+                        let ek = pack_edge_key(u, v)
+                        match e_owner.lookup(ek) {
+                            .None => { e_owner.insert(ek, ci) }
+                            .Some(cj) => {
+                                if cj == ci { continue }
+                                let ru = v_sub(m.verts[u], c0)
+                                let rv = v_sub(m.verts[v], c0)
+                                let zu = v_dot(ru, ax)
+                                let zv = v_dot(rv, ax)
+                                if (zu - zv).abs() > 1e-3 {
+                                    let rpu = v_sub(ru, v_scale(ax, zu))
+                                    let rpv = v_sub(rv, v_scale(ax, zv))
+                                    let au = v_dot(rpu, v_ref).atan2(v_dot(rpu, u_ref))
+                                    let av = v_dot(rpv, v_ref).atan2(v_dot(rpv, u_ref))
+                                    if wrap_pi_se(av - au).abs() > 1e-3 {
+                                        diag_edges.insert(ek)
+                                        let ra = ci; while dsu[ra] != ra { ra = dsu[ra] }
+                                        let rb = cj; while dsu[rb] != rb { rb = dsu[rb] }
+                                        if ra != rb { dsu[ra] = rb }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let grp_sum: Map<u64, [f64; 3]> = Map.new()
+                let grp_cnt: Map<u64, u64> = Map.new()
+                let comp_root: Vec<u64> = Vec.with_capacity(n_c)
+                for ci in 0..n_c {
+                    let r = ci; while dsu[r] != r { r = dsu[r] }
+                    comp_root.push(r)
+                    let f = m.faces[comp[ci]]
+                    let cx: f64 = 0.0; let cy: f64 = 0.0; let cz: f64 = 0.0
+                    for vi in f { cx += m.verts[vi][0]; cy += m.verts[vi][1]; cz += m.verts[vi][2] }
+                    let il = 1.0 / f.len().to_f64()
+                    let ps: [f64; 3] = match grp_sum.lookup(r) { .Some(s) => s, .None => [0.0, 0.0, 0.0] }
+                    grp_sum.insert(r, [ps[0] + cx * il, ps[1] + cy * il, ps[2] + cz * il])
+                    grp_cnt.insert(r, (grp_cnt.lookup(r) ?? 0u64) + 1)
+                }
+
+                // Split into two hemispheres by diagonal-group centroid sign of `rp · u_ref`,
                 // then BFS-split each hemisphere into edge-connected components so
                 // disjoint patches never combine into one outer_loop + bogus hole_loop.
                 let half_a: Vec<u64> = []
                 let half_b: Vec<u64> = []
-                for fi in comp {
-                    let f = m.faces[fi]
-                    let cx: f64 = 0.0; let cy: f64 = 0.0; let cz: f64 = 0.0
-                    for vi in f { cx += m.verts[vi][0]; cy += m.verts[vi][1]; cz += m.verts[vi][2] }
-                    let il = 1.0 / f.len().to_f64()
-                    let rv = v_sub([cx * il, cy * il, cz * il], c0)
+                for ci in 0..n_c {
+                    let fi = comp[ci]
+                    let r = comp_root[ci]
+                    let ps: [f64; 3] = grp_sum.lookup(r) ?? [0.0, 0.0, 0.0]
+                    let inv_n = 1.0 / (grp_cnt.lookup(r) ?? 1u64).to_f64()
+                    let rv = v_sub([ps[0] * inv_n, ps[1] * inv_n, ps[2] * inv_n], c0)
                     let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
                     if v_dot(rp, u_ref) >= 0.0 { half_a.push(fi) } else { half_b.push(fi) }
                 }
@@ -2637,12 +2692,12 @@ priv fn detect_provenance_cylindrical_bands(
                     let s0: Vec<u64> = []
                     let s1: Vec<u64> = []
                     let s2: Vec<u64> = []
-                    for fi in comp {
-                        let f = m.faces[fi]
-                        let cx: f64 = 0.0; let cy: f64 = 0.0; let cz: f64 = 0.0
-                        for vi in f { cx += m.verts[vi][0]; cy += m.verts[vi][1]; cz += m.verts[vi][2] }
-                        let il = 1.0 / f.len().to_f64()
-                        let rv = v_sub([cx * il, cy * il, cz * il], c0)
+                    for ci in 0..n_c {
+                        let fi = comp[ci]
+                        let r = comp_root[ci]
+                        let ps: [f64; 3] = grp_sum.lookup(r) ?? [0.0, 0.0, 0.0]
+                        let inv_n = 1.0 / (grp_cnt.lookup(r) ?? 1u64).to_f64()
+                        let rv = v_sub([ps[0] * inv_n, ps[1] * inv_n, ps[2] * inv_n], c0)
                         let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
                         let ang = v_dot(rp, v_ref).atan2(v_dot(rp, u_ref))
                         if ang < -std.f64.PI / 3.0 {
@@ -2659,9 +2714,39 @@ priv fn detect_provenance_cylindrical_bands(
                     for sp in split_face_subset_connected(m, s2.view_of()) { tri_parts.push(sp.clone()) }
                     all_parts = move tri_parts
                 }
+                // Refuse any sector whose boundary exposes an internal diagonal triangulation edge.
+                let clean_parts: Vec<Vec<u64>> = []
                 for part in all_parts {
                     if part.len() < 2 { continue }
                     if cyl_subset_angular_span(m, part.view_of(), c0, ax, u_ref, v_ref) > max_span_rad { continue }
+                    let p_ec: Map<u64, u64> = Map.new()
+                    for fi in part {
+                        let f = m.faces[fi]
+                        let fl = f.len()
+                        for ei in 0..fl {
+                            let u = f[ei]; let v = f[(ei + 1) % fl]
+                            if u == v { continue }
+                            let ek = pack_edge_key(u, v)
+                            p_ec.insert(ek, (p_ec.lookup(ek) ?? 0u64) + 1)
+                        }
+                    }
+                    let seam_ok = true
+                    for fi in part {
+                        let f = m.faces[fi]
+                        let fl = f.len()
+                        for ei in 0..fl {
+                            let u = f[ei]; let v = f[(ei + 1) % fl]
+                            if u == v { continue }
+                            let ek = pack_edge_key(u, v)
+                            if (p_ec.lookup(ek) ?? 0u64) == 1 && diag_edges.contains(ek) {
+                                seam_ok = false; break
+                            }
+                        }
+                        if !seam_ok { break }
+                    }
+                    if seam_ok { clean_parts.push(part.clone()) }
+                }
+                for part in clean_parts {
                     if extract_simple_cyl_loops(m, part.view_of(), g_c0, ax, u_ref, v_ref, r_cyl) is .Some((op, hp, ip)) {
                         let e_ok = true
                         for ie in ip { if rim_edge_band.lookup(ie) is .Some(_) { e_ok = false; break } }
