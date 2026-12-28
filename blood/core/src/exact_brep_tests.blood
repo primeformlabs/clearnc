@@ -1,0 +1,138 @@
+/// Pure-Blood unit tests for `clearnc_core.exact_brep` (Phase C1 Native Curved-Surface B-Rep PoC).
+namespace clearnc_core.exact_brep_tests
+
+test "exact_brep box - through_cylinder - counterbore - open_pocket is 1:1 native STEP" {
+    // 40 x 30 x 15 mm billet
+    let s = clearnc_core.exact_brep.ExactBrepSolid.box([0.0, 0.0, 0.0], [40.0, 30.0, 15.0], 0u8, 0u32)
+    let a0 = s.verify_manifold()
+    assert a0.ok && a0.face_count == 6u64 && a0.edge_count == 12u64
+    assert (a0.exact_volume_mm3 - 18000.0).abs() < 1e-9
+
+    // 1. Subtract through-bore Ø6mm at (8, 8)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_through_cylinder(mut s, 8.0, 8.0, 3.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    // 2. Subtract coaxial counterbore Ø10 x 5mm + Ø5 through-bore at (12, 20)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_counterbore_through(
+        mut s, 12.0, 20.0, 5.0, 5.0, 2.5, 2u8, 2u32,
+    ) else {
+        assert false; return
+    }
+    // 3. Subtract Law-1 open-mouth +X U-channel pocket [24,40] x [8,22] x [9,15] with R=2.0mm back corners!
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_open_pocket_px(
+        mut s, 24.0, 8.0, 22.0, 9.0, 2.0, 3u8, 3u32,
+    ) else {
+        assert false; return
+    }
+
+    let aud = s.verify_manifold()
+    assert aud.ok
+    assert aud.open_edges == 0u64
+    assert aud.unbalanced_edges == 0u64
+    assert aud.non_manifold_edges == 0u64
+    assert aud.discontinuous_loops == 0u64
+    // Exact native SolidWorks counts:
+    // 6 box + 2 through_cyl + (4 cbore_cyl + 1 shoulder) + (1 floor + 3 walls + 2 R=2mm fillets) = 19 AF!
+    assert aud.face_count == 19u64
+    assert aud.plane_faces == 11u64
+    assert aud.cyl_faces == 8u64
+    assert aud.cone_faces == 0u64
+
+    // Exact analytical volume check to 1e-6 mm^3
+    let v_thru = std.f64.PI * 9.0 * 15.0
+    let v_cb = std.f64.PI * 25.0 * 5.0 + std.f64.PI * 6.25 * 10.0
+    let v_pkt = (16.0 * 14.0 - 2.0 * 4.0 * (1.0 - 0.25 * std.f64.PI)) * 6.0
+    let v_want = 18000.0 - v_thru - v_cb - v_pkt
+    assert (aud.exact_volume_mm3 - v_want).abs() < 1e-6
+
+    // Direct 1:1 STEP AP214 export (zero post-hoc promotion!)
+    let .Ok(exp) = s.to_step_ap214("ExactPoCBracket", "exact_poc.step") else {
+        assert false; return
+    }
+    assert exp.ok
+    assert exp.step_text.contains("MANIFOLD_SOLID_BREP('ExactPoCBracket'")
+    assert exp.step_text.contains("CYLINDRICAL_SURFACE")
+    assert exp.step_text.contains("CIRCLE(")
+    assert exp.step_text.contains("FACE_BOUND(")
+
+    // On-demand WebGL tessellation succeeds cleanly without touching B-Rep!
+    let tri = s.to_tri_mesh(0.05)
+    assert tri.indices.len() >= 36u64
+    assert tri.positions.len() >= 12u64
+}
+
+test "exact_brep box - conical countersink emits exact CONICAL_SURFACE" {
+    let s = clearnc_core.exact_brep.ExactBrepSolid.box([0.0, 0.0, 0.0], [30.0, 30.0, 12.0], 0u8, 0u32)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_countersink(mut s, 15.0, 15.0, 6.0, 2.0, 4.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    let aud = s.verify_manifold()
+    assert aud.ok && aud.face_count == 9u64 && aud.cone_faces == 2u64 && aud.plane_faces == 7u64
+    let v_want = 10800.0 - (std.f64.PI * 4.0 / 3.0) * (36.0 + 12.0 + 4.0)
+    assert (aud.exact_volume_mm3 - v_want).abs() < 1e-6
+    let .Ok(exp) = s.to_step_ap214("CsinkBlock", "csink.step") else {
+        assert false; return
+    }
+    assert exp.step_text.contains("CONICAL_SURFACE")
+}
+
+test "exact_brep orthogonal cross-drilled cylinder emits 6 AF 12 EC with exact C2 B-spline saddles" {
+    let .Ok(s) = clearnc_core.exact_brep.exact_cylinder_cross_bore_x(15.0, 0.0, 40.0, 5.0, 20.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    let aud = s.verify_manifold()
+    assert aud.ok
+    // Literal 1:1 SolidWorks topology: 2 end caps + 2 outer cyl halves + 2 cross-bore halves = 6 AF!
+    assert aud.face_count == 6u64
+    assert aud.plane_faces == 2u64
+    assert aud.cyl_faces == 4u64
+    assert aud.edge_count == 12u64
+    assert aud.bspline_edges == 4u64
+
+    // Verify every B-spline saddle edge stays within 1e-4 mm of BOTH cylinders along its whole span!
+    for e in s.edges {
+        match e.curve {
+            .BSpline3D { .. } => {
+                for k in 0..=20u64 {
+                    let u = k.to_f64() / 20.0
+                    let p = clearnc_core.exact_brep.eval_bspline_3d(e.curve.clone(), u)
+                    let r_out_err = ((p[0] * p[0] + p[1] * p[1]).sqrt() - 15.0).abs()
+                    let r_bore_err = ((p[1] * p[1] + (p[2] - 20.0) * (p[2] - 20.0)).sqrt() - 5.0).abs()
+                    assert r_out_err < 1e-4
+                    assert r_bore_err < 1e-4
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let .Ok(exp) = s.to_step_ap214("CrossDrilledShaft", "cross_shaft.step") else {
+        assert false; return
+    }
+    assert exp.step_text.contains("B_SPLINE_CURVE_WITH_KNOTS")
+    assert exp.step_text.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep routing gate dispatches Plane+Cyl+Cone vs swept 5-axis fallback" {
+    let prismatic = clearnc_core.exact_live_cad.ExactLiveSetup {
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_DRILL },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_POCKET },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_BORE_REV },
+        ],
+    }
+    let r1 = clearnc_core.exact_brep.classify_setup_for_exact_brep(prismatic)
+    assert r1.route == clearnc_core.exact_brep.ExactBrepRoute.ExactBrep
+    assert r1.eligible_events == 3u64 && r1.fallback_events == 0u64
+
+    let freeform = clearnc_core.exact_live_cad.ExactLiveSetup {
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_DRILL },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_PATCH_GRID },
+        ],
+    }
+    let r2 = clearnc_core.exact_brep.classify_setup_for_exact_brep(freeform)
+    assert r2.route == clearnc_core.exact_brep.ExactBrepRoute.FallbackCsg
+    assert r2.eligible_events == 1u64 && r2.fallback_events == 1u64
+    assert r2.first_fallback_kind == clearnc_core.exact_live_cad.EV_PATCH_GRID
+}

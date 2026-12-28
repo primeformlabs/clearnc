@@ -1,0 +1,1524 @@
+/// Pure-Blood Native Curved-Surface B-Rep Solid Kernel Proof-of-Concept & ClearNC Router
+/// (`caps: []`, zero host I/O, zero external repo deps, `imports=0` WASM safe — Phase C1 `#1957`/`#1970`).
+///
+/// Represents machined solids directly with exact analytical surfaces (`PLANE`,
+/// `CYLINDRICAL_SURFACE`, `CONICAL_SURFACE`) and exact shared edge curves (`LINE`, `CIRCLE`,
+/// `B_SPLINE_CURVE_WITH_KNOTS`) — zero faceted `CsgPoly` intermediate, zero 9-stage post-hoc
+/// quad-band reconstruction, 1:1 native ISO 10303-21 AP214 STEP export, and on-demand WebGL
+/// triangle tessellation.
+namespace clearnc_core.exact_brep
+
+// ============================================================================
+// 1. Exact Geometric & Topological B-Rep Data Model
+// ============================================================================
+
+/// Exact analytical surface geometry (no pre-tessellation).
+@derive(Copy, Eq, Show)
+pub enum ExactSurface {
+    Plane {
+        origin: [f64; 3],
+        normal: [f64; 3],
+        u_dir: [f64; 3],
+    }
+    Cylinder {
+        origin: [f64; 3],
+        axis: [f64; 3],
+        u_dir: [f64; 3],
+        radius: f64,
+    }
+    Cone {
+        origin: [f64; 3],
+        axis: [f64; 3],
+        u_dir: [f64; 3],
+        ref_radius: f64,
+        semi_angle_rad: f64,
+    }
+}
+
+/// Exact 3D edge curve geometry shared by adjacent faces (`fwd == 1, rev == 1`).
+@derive(Eq, Show)
+pub enum ExactCurve3D {
+    Line {
+        origin: [f64; 3],
+        dir: [f64; 3],
+    }
+    Circle {
+        center: [f64; 3],
+        axis: [f64; 3],
+        u_dir: [f64; 3],
+        radius: f64,
+    }
+    BSpline3D {
+        degree: u64,
+        ctrl_pts: Vec<[f64; 3]>,
+        knots: Vec<f64>,
+        mults: Vec<u64>,
+    }
+}
+
+/// Topological edge connecting `v0 -> v1` along an exact 3D curve.
+@derive(Eq, Show)
+pub struct ExactEdge {
+    pub v0: u64 = 0u64,
+    pub v1: u64 = 0u64,
+    pub curve: ExactCurve3D = ExactCurve3D.Line { origin: [0.0, 0.0, 0.0], dir: [1.0, 0.0, 0.0] },
+}
+
+/// Directed edge reference inside a closed face boundary loop.
+@derive(Copy, Default, Eq, Show)
+pub struct EdgeUse {
+    pub edge_id: u64 = 0u64,
+    pub forward: bool = true,
+}
+
+/// Closed oriented loop of `EdgeUse`s (outer wire CCW, inner hole wire CW).
+@derive(Default, Eq, Show)
+pub struct ExactLoop {
+    pub uses: Vec<EdgeUse> = [],
+}
+
+/// Single exact analytical B-Rep face with ClearNC `tag` & `op_id` provenance.
+@derive(Eq, Show)
+pub struct ExactFace {
+    pub surf: ExactSurface = ExactSurface.Plane {
+        origin: [0.0, 0.0, 0.0],
+        normal: [0.0, 0.0, 1.0],
+        u_dir: [1.0, 0.0, 0.0],
+    },
+    pub outer: ExactLoop = ExactLoop {},
+    pub inners: Vec<ExactLoop> = [],
+    pub same_sense: bool = true,
+    pub tag: u8 = 0u8,
+    pub op_id: u32 = 0u32,
+    pub name: str = "",
+}
+
+/// Exact analytical solid B-Rep carrying exact volume tracking and stock bounds.
+@derive(Default, Eq)
+pub struct ExactBrepSolid {
+    pub verts: Vec<[f64; 3]> = [],
+    pub edges: Vec<ExactEdge> = [],
+    pub faces: Vec<ExactFace> = [],
+    pub exact_volume_mm3: f64 = 0.0,
+    pub bbox_min: [f64; 3] = [0.0, 0.0, 0.0],
+    pub bbox_max: [f64; 3] = [0.0, 0.0, 0.0],
+}
+
+/// Topological watertightness and entity-count audit result.
+@derive(Default, Eq, Show, std.Json)
+pub struct ManifoldAudit {
+    pub ok: bool = false,
+    pub vertex_count: u64 = 0u64,
+    pub edge_count: u64 = 0u64,
+    pub face_count: u64 = 0u64,
+    pub plane_faces: u64 = 0u64,
+    pub cyl_faces: u64 = 0u64,
+    pub cone_faces: u64 = 0u64,
+    pub line_edges: u64 = 0u64,
+    pub circle_edges: u64 = 0u64,
+    pub bspline_edges: u64 = 0u64,
+    pub open_edges: u64 = 0u64,
+    pub unbalanced_edges: u64 = 0u64,
+    pub non_manifold_edges: u64 = 0u64,
+    pub discontinuous_loops: u64 = 0u64,
+    pub exact_volume_mm3: f64 = 0.0,
+}
+
+/// Native 1:1 STEP AP214 export result (zero post-hoc promotion).
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactStepExport {
+    pub ok: bool = false,
+    pub audit: ManifoldAudit = ManifoldAudit {},
+    pub step_text: str = "",
+}
+
+/// On-demand triangulated mesh for WebGL Studio rendering (strictly downstream of B-Rep).
+@derive(Default, Eq)
+pub struct ExactTriMesh {
+    pub positions: Vec<[f64; 3]> = [],
+    pub normals: Vec<[f64; 3]> = [],
+    pub indices: Vec<u64> = [],
+    pub face_op_ids: Vec<u32> = [],
+}
+
+// ============================================================================
+// 2. Small Vector Math & Clamped Cubic B-Spline Interpolation (Piegl-Tiller)
+// ============================================================================
+
+priv fn v_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+priv fn v_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn v_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+priv fn v_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn v_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn v_len(a: [f64; 3]) -> f64 {
+    v_dot(a, a).sqrt()
+}
+
+priv fn v_norm(a: [f64; 3]) -> [f64; 3] {
+    let l = v_len(a)
+    if l > 1e-12 { [a[0] / l, a[1] / l, a[2] / l] } else { [0.0, 0.0, 1.0] }
+}
+
+priv fn v_ortho(n: [f64; 3]) -> [f64; 3] {
+    let r: [f64; 3] = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+    v_norm(v_cross(r, n))
+}
+
+/// Evaluates normalized Cox-de Boor cubic B-spline basis functions on clamped knot vector.
+priv fn eval_cubic_basis(knots: [f64], n_ctrl: u64, u: f64) -> Vec<f64> {
+    let b: Vec<f64> = Vec.with_capacity(n_ctrl)
+    for _ in 0..n_ctrl { b.push(0.0) }
+    if u >= knots[n_ctrl] - 1e-15 {
+        b[n_ctrl - 1u64] = 1.0
+        return b
+    }
+    if u <= knots[3] + 1e-15 {
+        b[0] = 1.0
+        return b
+    }
+    let span: u64 = 3u64
+    for i in 3..n_ctrl {
+        if u >= knots[i] && u < knots[i + 1u64] {
+            span = i
+            break
+        }
+    }
+    let n0: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
+    let left: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    let right: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in 1..=3u64 {
+        left[j] = u - knots[span + 1u64 - j]
+        right[j] = knots[span + j] - u
+        let saved = 0.0
+        for r in 0..j {
+            let denom = right[r + 1u64] + left[j - r]
+            let temp = if denom.abs() > 1e-15 { n0[r] / denom } else { 0.0 }
+            n0[r] = saved + right[r + 1u64] * temp
+            saved = left[j - r] * temp
+        }
+        n0[j] = saved
+    }
+    for j in 0..=3u64 {
+        b[span - 3u64 + j] = n0[j]
+    }
+    b
+}
+
+/// Fits an exact C2 clamped cubic `BSpline3D` interpolating `pts` (Piegl-Tiller Eq. 9.8).
+pub fn fit_exact_cubic_bspline_3d(pts: [[f64; 3]]) -> ExactCurve3D {
+    let m = pts.len()
+    if m < 4u64 {
+        let z_dir: [f64; 3] = [1.0, 0.0, 0.0]
+        let z_org: [f64; 3] = [0.0, 0.0, 0.0]
+        let dir = if m >= 2u64 { v_norm(v_sub(pts[m - 1u64], pts[0])) } else { z_dir }
+        let org = if m > 0u64 { pts[0] } else { z_org }
+        return .Line { origin: org, dir }
+    }
+    let params: Vec<f64> = Vec.with_capacity(m)
+    params.push(0.0)
+    let total_len = 0.0
+    for i in 1..m {
+        total_len += v_len(v_sub(pts[i], pts[i - 1u64]))
+        params.push(total_len)
+    }
+    if total_len <= 1e-12 {
+        return .Line { origin: pts[0], dir: [1.0, 0.0, 0.0] }
+    }
+    for i in 0..m { params[i] = params[i] / total_len }
+    params[m - 1u64] = 1.0
+
+    let full_knots: Vec<f64> = Vec.with_capacity(m + 4u64)
+    for _ in 0..4u64 { full_knots.push(0.0) }
+    for j in 1..(m - 3u64) {
+        let avg = (params[j] + params[j + 1u64] + params[j + 2u64]) / 3.0
+        full_knots.push(avg)
+    }
+    for _ in 0..4u64 { full_knots.push(1.0) }
+
+    // Solve dense M x M linear system with partial pivoting for exact interpolation.
+    let a: Vec<Vec<f64>> = Vec.with_capacity(m)
+    let bx: Vec<f64> = Vec.with_capacity(m)
+    let by: Vec<f64> = Vec.with_capacity(m)
+    let bz: Vec<f64> = Vec.with_capacity(m)
+    for i in 0..m {
+        a.push(eval_cubic_basis(full_knots.view_of(), m, params[i]))
+        bx.push(pts[i][0]); by.push(pts[i][1]); bz.push(pts[i][2])
+    }
+    for col in 0..m {
+        let piv = col
+        let best = a[col][col].abs()
+        for r in (col + 1u64)..m {
+            let v = a[r][col].abs()
+            if v > best { best = v; piv = r }
+        }
+        if piv != col {
+            let tr = a[col].clone(); a[col] = a[piv].clone(); a[piv] = move tr
+            let tx = bx[col]; bx[col] = bx[piv]; bx[piv] = tx
+            let ty = by[col]; by[col] = by[piv]; by[piv] = ty
+            let tz = bz[col]; bz[col] = bz[piv]; bz[piv] = tz
+        }
+        let diag = a[col][col]
+        if diag.abs() < 1e-14 { continue }
+        for r in (col + 1u64)..m {
+            let f = a[r][col] / diag
+            if f.abs() < 1e-16 { continue }
+            for c in col..m { a[r][c] -= f * a[col][c] }
+            bx[r] -= f * bx[col]; by[r] -= f * by[col]; bz[r] -= f * bz[col]
+        }
+    }
+    let cx: Vec<f64> = Vec.with_capacity(m)
+    let cy: Vec<f64> = Vec.with_capacity(m)
+    let cz: Vec<f64> = Vec.with_capacity(m)
+    for _ in 0..m { cx.push(0.0); cy.push(0.0); cz.push(0.0) }
+    let row = m
+    while row > 0u64 {
+        row -= 1u64
+        let sx = bx[row]; let sy = by[row]; let sz = bz[row]
+        for c in (row + 1u64)..m {
+            sx -= a[row][c] * cx[c]
+            sy -= a[row][c] * cy[c]
+            sz -= a[row][c] * cz[c]
+        }
+        let d = a[row][row]
+        if d.abs() > 1e-14 {
+            cx[row] = sx / d; cy[row] = sy / d; cz[row] = sz / d
+        }
+    }
+    let ctrl: Vec<[f64; 3]> = Vec.with_capacity(m)
+    for i in 0..m { ctrl.push([cx[i], cy[i], cz[i]]) }
+    // Pin exact endpoints to guarantee watertight vertex coincidence.
+    ctrl[0] = pts[0]
+    ctrl[m - 1u64] = pts[m - 1u64]
+
+    // Compress clamped knot vector into `(knots, mults)` for ISO 10303-21 AP214.
+    let u_knots: Vec<f64> = [0.0]
+    let u_mults: Vec<u64> = [4u64]
+    for j in 4..m {
+        u_knots.push(full_knots[j])
+        u_mults.push(1u64)
+    }
+    u_knots.push(1.0)
+    u_mults.push(4u64)
+
+    .BSpline3D { degree: 3u64, ctrl_pts: ctrl, knots: u_knots, mults: u_mults }
+}
+
+/// Evaluates a `BSpline3D` curve at parameter `u in [0, 1]`.
+pub fn eval_bspline_3d(curve: ExactCurve3D, u: f64) -> [f64; 3] {
+    match curve {
+        .BSpline3D { ctrl_pts, knots, mults, .. } => {
+            let full: Vec<f64> = []
+            for i in 0..knots.len() {
+                for _ in 0..mults[i] { full.push(knots[i]) }
+            }
+            let n = ctrl_pts.len()
+            let b = eval_cubic_basis(full.view_of(), n, u)
+            let px = 0.0; let py = 0.0; let pz = 0.0
+            for i in 0..n {
+                px += b[i] * ctrl_pts[i][0]
+                py += b[i] * ctrl_pts[i][1]
+                pz += b[i] * ctrl_pts[i][2]
+            }
+            [px, py, pz]
+        }
+        .Line { origin, dir } => v_add(origin, v_scale(dir, u)),
+        .Circle { center, axis, u_dir, radius } => {
+            let v_dir = v_cross(axis, u_dir)
+            let ang = u * std.f64.TAU
+            v_add(center, v_add(v_scale(u_dir, radius * ang.cos()), v_scale(v_dir, radius * ang.sin())))
+        }
+    }
+}
+
+// ============================================================================
+// 3. Topology Helpers & Exact Primitive Builders
+// ============================================================================
+
+priv fn add_vert(mut s: ExactBrepSolid, p: [f64; 3]) -> u64 {
+    let id = s.verts.len()
+    s.verts.push(p)
+    id
+}
+
+priv fn add_line_edge(mut s: ExactBrepSolid, v0: u64, v1: u64) -> u64 {
+    let p0 = s.verts[v0]
+    let p1 = s.verts[v1]
+    let dir = v_norm(v_sub(p1, p0))
+    let id = s.edges.len()
+    s.edges.push(ExactEdge { v0, v1, curve: .Line { origin: p0, dir } })
+    id
+}
+
+priv fn add_circle_edge(
+    mut s: ExactBrepSolid,
+    v0: u64,
+    v1: u64,
+    center: [f64; 3],
+    axis: [f64; 3],
+    u_dir: [f64; 3],
+    radius: f64,
+) -> u64 {
+    let id = s.edges.len()
+    s.edges.push(ExactEdge {
+        v0,
+        v1,
+        curve: .Circle { center, axis: v_norm(axis), u_dir: v_norm(u_dir), radius },
+    })
+    id
+}
+
+priv fn add_bspline_edge(
+    mut s: ExactBrepSolid,
+    v0: u64,
+    v1: u64,
+    pts: [[f64; 3]],
+) -> u64 {
+    let id = s.edges.len()
+    s.edges.push(ExactEdge { v0, v1, curve: fit_exact_cubic_bspline_3d(pts) })
+    id
+}
+
+/// Builds an exact analytical rectangular stock solid `[min_p, max_p]` (`6 PLANE, 12 LINE, 8 V`).
+pub fn ExactBrepSolid.box(
+    min_p: [f64; 3],
+    max_p: [f64; 3],
+    tag: u8,
+    op_id: u32,
+) -> ExactBrepSolid {
+    let x0 = min_p[0]; let y0 = min_p[1]; let z0 = min_p[2]
+    let x1 = max_p[0]; let y1 = max_p[1]; let z1 = max_p[2]
+    let s = ExactBrepSolid {
+        exact_volume_mm3: (x1 - x0) * (y1 - y0) * (z1 - z0),
+        bbox_min: min_p,
+        bbox_max: max_p,
+    }
+    let v0 = add_vert(mut s, [x0, y0, z0])
+    let v1 = add_vert(mut s, [x1, y0, z0])
+    let v2 = add_vert(mut s, [x1, y1, z0])
+    let v3 = add_vert(mut s, [x0, y1, z0])
+    let v4 = add_vert(mut s, [x0, y0, z1])
+    let v5 = add_vert(mut s, [x1, y0, z1])
+    let v6 = add_vert(mut s, [x1, y1, z1])
+    let v7 = add_vert(mut s, [x0, y1, z1])
+
+    // Bottom edges (0..3)
+    let e01 = add_line_edge(mut s, v0, v1)
+    let e12 = add_line_edge(mut s, v1, v2)
+    let e23 = add_line_edge(mut s, v2, v3)
+    let e30 = add_line_edge(mut s, v3, v0)
+    // Top edges (4..7)
+    let e45 = add_line_edge(mut s, v4, v5)
+    let e56 = add_line_edge(mut s, v5, v6)
+    let e67 = add_line_edge(mut s, v6, v7)
+    let e74 = add_line_edge(mut s, v7, v4)
+    // Vertical edges (8..11)
+    let e04 = add_line_edge(mut s, v0, v4)
+    let e15 = add_line_edge(mut s, v1, v5)
+    let e26 = add_line_edge(mut s, v2, v6)
+    let e37 = add_line_edge(mut s, v3, v7)
+
+    // Face 0: -Z bottom
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x0, y0, z0], normal: [0.0, 0.0, -1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e30, forward: false },
+            EdgeUse { edge_id: e23, forward: false },
+            EdgeUse { edge_id: e12, forward: false },
+            EdgeUse { edge_id: e01, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_neg_z",
+    })
+    // Face 1: +Z top
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x0, y0, z1], normal: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e45, forward: true },
+            EdgeUse { edge_id: e56, forward: true },
+            EdgeUse { edge_id: e67, forward: true },
+            EdgeUse { edge_id: e74, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_pos_z",
+    })
+    // Face 2: -Y front
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x0, y0, z0], normal: [0.0, -1.0, 0.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e01, forward: true },
+            EdgeUse { edge_id: e15, forward: true },
+            EdgeUse { edge_id: e45, forward: false },
+            EdgeUse { edge_id: e04, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_neg_y",
+    })
+    // Face 3: +Y back
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x0, y1, z0], normal: [0.0, 1.0, 0.0], u_dir: [-1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e37, forward: true },
+            EdgeUse { edge_id: e67, forward: false },
+            EdgeUse { edge_id: e26, forward: false },
+            EdgeUse { edge_id: e23, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_pos_y",
+    })
+    // Face 4: -X left
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x0, y0, z0], normal: [-1.0, 0.0, 0.0], u_dir: [0.0, -1.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e04, forward: true },
+            EdgeUse { edge_id: e74, forward: false },
+            EdgeUse { edge_id: e37, forward: false },
+            EdgeUse { edge_id: e30, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_neg_x",
+    })
+    // Face 5: +X right
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x1, y0, z0], normal: [1.0, 0.0, 0.0], u_dir: [0.0, 1.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: e12, forward: true },
+            EdgeUse { edge_id: e26, forward: true },
+            EdgeUse { edge_id: e56, forward: false },
+            EdgeUse { edge_id: e15, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "box_pos_x",
+    })
+    s
+}
+
+// ============================================================================
+// 4. Exact Analytic Boolean Subtraction Operations (Zero Faceting!)
+// ============================================================================
+
+/// Helper: finds face index of horizontal `Plane` with matching `normal_z` and `z_val`.
+priv fn find_z_plane_face(s: ExactBrepSolid, nz_want: f64, z_want: f64) -> Option<u64> {
+    for fi in 0..s.faces.len() {
+        match s.faces[fi].surf {
+            .Plane { origin, normal, .. } => {
+                if (normal[2] - nz_want).abs() < 1e-6 && (origin[2] - z_want).abs() < 1e-5 {
+                    return .Some(fi)
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// Helper: emits 2 exact concave `CYLINDRICAL_SURFACE` half-faces spanning `[z_bot, z_top]`
+/// and returns `(eb_01, eb_10, et_01, et_10)` (all canonical CCW `CIRCLE` edges).
+priv fn add_concave_cyl_barrel(
+    mut s: ExactBrepSolid,
+    cx: f64,
+    cy: f64,
+    z_bot: f64,
+    z_top: f64,
+    radius: f64,
+    tag: u8,
+    op_id: u32,
+    label: str,
+) -> (u64, u64, u64, u64) {
+    let b0 = add_vert(mut s, [cx + radius, cy, z_bot])
+    let b1 = add_vert(mut s, [cx - radius, cy, z_bot])
+    let t0 = add_vert(mut s, [cx + radius, cy, z_top])
+    let t1 = add_vert(mut s, [cx - radius, cy, z_top])
+    let eb_01 = add_circle_edge(mut s, b0, b1, [cx, cy, z_bot], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius)
+    let eb_10 = add_circle_edge(mut s, b1, b0, [cx, cy, z_bot], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius)
+    let et_01 = add_circle_edge(mut s, t0, t1, [cx, cy, z_top], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius)
+    let et_10 = add_circle_edge(mut s, t1, t0, [cx, cy, z_top], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius)
+    let es0 = add_line_edge(mut s, b0, t0)
+    let es1 = add_line_edge(mut s, b1, t1)
+    let cyl_surf = ExactSurface.Cylinder {
+        origin: [cx, cy, z_bot],
+        axis: [0.0, 0.0, 1.0],
+        u_dir: [1.0, 0.0, 0.0],
+        radius,
+    }
+    // Half 1 (theta in [0, pi]): inward normal -> same_sense = false
+    s.faces.push(ExactFace {
+        surf: cyl_surf,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: es0, forward: true },
+            EdgeUse { edge_id: et_01, forward: true },
+            EdgeUse { edge_id: es1, forward: false },
+            EdgeUse { edge_id: eb_01, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "${label}_h0",
+    })
+    // Half 2 (theta in [pi, 2pi]): inward normal -> same_sense = false
+    s.faces.push(ExactFace {
+        surf: cyl_surf,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: es1, forward: true },
+            EdgeUse { edge_id: et_10, forward: true },
+            EdgeUse { edge_id: es0, forward: false },
+            EdgeUse { edge_id: eb_10, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "${label}_h1",
+    })
+    (eb_01, eb_10, et_01, et_10)
+}
+
+/// Exact analytical subtraction of a Z-axis through-cylinder `(cx, cy, radius)` from a
+/// planar-topped/bottomed solid (`+2 CYL AF, +6 EC`, zero facets!).
+pub fn exact_subtract_through_cylinder(
+    mut s: ExactBrepSolid,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    tag: u8,
+    op_id: u32,
+) -> Result<(), str> {
+    let z0 = s.bbox_min[2]
+    let z1 = s.bbox_max[2]
+    let .Some(f_bot) = find_z_plane_face(s, -1.0, z0) else {
+        return .Err("missing -Z planar face for through cylinder")
+    }
+    let .Some(f_top) = find_z_plane_face(s, 1.0, z1) else {
+        return .Err("missing +Z planar face for through cylinder")
+    }
+    let (eb_01, eb_10, et_01, et_10) = add_concave_cyl_barrel(
+        mut s, cx, cy, z0, z1, radius, tag, op_id, "through_bore",
+    )
+    // Top +Z inner loop (CW viewed from +Z)
+    s.faces[f_top].inners.push(ExactLoop { uses: [
+        EdgeUse { edge_id: et_10, forward: false },
+        EdgeUse { edge_id: et_01, forward: false },
+    ]})
+    // Bottom -Z inner loop (CW viewed from -Z == CCW viewed from +Z)
+    s.faces[f_bot].inners.push(ExactLoop { uses: [
+        EdgeUse { edge_id: eb_01, forward: true },
+        EdgeUse { edge_id: eb_10, forward: true },
+    ]})
+    s.exact_volume_mm3 -= std.f64.PI * radius * radius * (z1 - z0)
+    .Ok(())
+}
+
+/// Exact analytical subtraction of a Z-axis coaxial counterbore (`cb_rad`, `cb_depth` from top)
+/// + through-bore (`through_rad` < `cb_rad`) — emits exact annular `PLANE` shoulder + 4 exact
+/// `CYLINDRICAL_SURFACE` halves (`+5 AF, +12 EC` total, literal 1:1 SolidWorks topology!).
+pub fn exact_subtract_counterbore_through(
+    mut s: ExactBrepSolid,
+    cx: f64,
+    cy: f64,
+    cb_rad: f64,
+    cb_depth: f64,
+    through_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Result<(), str> {
+    let z0 = s.bbox_min[2]
+    let z1 = s.bbox_max[2]
+    let z_sh = z1 - cb_depth
+    if !(through_rad > 0.0 && cb_rad > through_rad + 1e-4 && z_sh > z0 + 1e-4) {
+        return .Err("invalid counterbore dimensions")
+    }
+    let .Some(f_bot) = find_z_plane_face(s, -1.0, z0) else {
+        return .Err("missing -Z planar face")
+    }
+    let .Some(f_top) = find_z_plane_face(s, 1.0, z1) else {
+        return .Err("missing +Z planar face")
+    }
+    let (ecb_b01, ecb_b10, ecb_t01, ecb_t10) = add_concave_cyl_barrel(
+        mut s, cx, cy, z_sh, z1, cb_rad, tag, op_id, "counterbore",
+    )
+    let (eth_b01, eth_b10, eth_t01, eth_t10) = add_concave_cyl_barrel(
+        mut s, cx, cy, z0, z_sh, through_rad, tag, op_id, "pilot_bore",
+    )
+    // Top +Z face inner loop at cb_rad (CW viewed from +Z)
+    s.faces[f_top].inners.push(ExactLoop { uses: [
+        EdgeUse { edge_id: ecb_t10, forward: false },
+        EdgeUse { edge_id: ecb_t01, forward: false },
+    ]})
+    // Bottom -Z face inner loop at through_rad (CCW viewed from +Z)
+    s.faces[f_bot].inners.push(ExactLoop { uses: [
+        EdgeUse { edge_id: eth_b01, forward: true },
+        EdgeUse { edge_id: eth_b10, forward: true },
+    ]})
+    // Annular shoulder PLANE at z = z_sh (+Z normal): outer CCW at cb_rad, inner CW at through_rad!
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [cx, cy, z_sh], normal: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: ecb_b01, forward: true },
+            EdgeUse { edge_id: ecb_b10, forward: true },
+        ]},
+        inners: [ExactLoop { uses: [
+            EdgeUse { edge_id: eth_t10, forward: false },
+            EdgeUse { edge_id: eth_t01, forward: false },
+        ]}],
+        same_sense: true,
+        tag,
+        op_id,
+        name: "cbore_shoulder",
+    })
+    s.exact_volume_mm3 -= std.f64.PI * cb_rad * cb_rad * cb_depth
+        + std.f64.PI * through_rad * through_rad * (z_sh - z0)
+    .Ok(())
+}
+
+/// Exact analytical subtraction of a Z-axis blind conical countersink (`r_top > r_bot > 0`)
+/// from the `+Z` face (`+2 CONE AF + 1 PLANE floor, +6 EC`, zero facets!).
+pub fn exact_subtract_countersink(
+    mut s: ExactBrepSolid,
+    cx: f64,
+    cy: f64,
+    r_top: f64,
+    r_bot: f64,
+    depth: f64,
+    tag: u8,
+    op_id: u32,
+) -> Result<(), str> {
+    let z0 = s.bbox_min[2]
+    let z1 = s.bbox_max[2]
+    let z_bot = z1 - depth
+    if !(r_top > r_bot && r_bot > 0.0 && z_bot > z0 + 1e-4) {
+        return .Err("invalid countersink dimensions")
+    }
+    let .Some(f_top) = find_z_plane_face(s, 1.0, z1) else {
+        return .Err("missing +Z planar face")
+    }
+    let b0 = add_vert(mut s, [cx + r_bot, cy, z_bot])
+    let b1 = add_vert(mut s, [cx - r_bot, cy, z_bot])
+    let t0 = add_vert(mut s, [cx + r_top, cy, z1])
+    let t1 = add_vert(mut s, [cx - r_top, cy, z1])
+    let eb_01 = add_circle_edge(mut s, b0, b1, [cx, cy, z_bot], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_bot)
+    let eb_10 = add_circle_edge(mut s, b1, b0, [cx, cy, z_bot], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_bot)
+    let et_01 = add_circle_edge(mut s, t0, t1, [cx, cy, z1], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_top)
+    let et_10 = add_circle_edge(mut s, t1, t0, [cx, cy, z1], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_top)
+    let es0 = add_line_edge(mut s, b0, t0)
+    let es1 = add_line_edge(mut s, b1, t1)
+    let semi_ang = (r_top - r_bot).atan2(depth)
+    let cone_surf = ExactSurface.Cone {
+        origin: [cx, cy, z_bot],
+        axis: [0.0, 0.0, 1.0],
+        u_dir: [1.0, 0.0, 0.0],
+        ref_radius: r_bot,
+        semi_angle_rad: semi_ang,
+    }
+    s.faces.push(ExactFace {
+        surf: cone_surf,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: es0, forward: true },
+            EdgeUse { edge_id: et_01, forward: true },
+            EdgeUse { edge_id: es1, forward: false },
+            EdgeUse { edge_id: eb_01, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "csink_h0",
+    })
+    s.faces.push(ExactFace {
+        surf: cone_surf,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: es1, forward: true },
+            EdgeUse { edge_id: et_10, forward: true },
+            EdgeUse { edge_id: es0, forward: false },
+            EdgeUse { edge_id: eb_10, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "csink_h1",
+    })
+    // Flat circular floor at z_bot (+Z normal)
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [cx, cy, z_bot], normal: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_01, forward: true },
+            EdgeUse { edge_id: eb_10, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "csink_floor",
+    })
+    s.faces[f_top].inners.push(ExactLoop { uses: [
+        EdgeUse { edge_id: et_10, forward: false },
+        EdgeUse { edge_id: et_01, forward: false },
+    ]})
+    s.exact_volume_mm3 -= (std.f64.PI * depth / 3.0) * (r_top * r_top + r_top * r_bot + r_bot * r_bot)
+    .Ok(())
+}
+
+/// Exact analytical subtraction of a Law-1 open-mouth `+X` U-channel pocket from a box solid
+/// (`x in [x_back, x_max]`, `y in [y0, y1]`, `z in [z_bot, z_max]`, exact `CYLINDRICAL_SURFACE`
+/// back-corner fillets of radius `corner_rad` and sharp `90°` open-air mouth corners — `#1944`!).
+pub fn exact_subtract_open_pocket_px(
+    mut s: ExactBrepSolid,
+    x_back: f64,
+    y0: f64,
+    y1: f64,
+    z_bot: f64,
+    corner_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Result<(), str> {
+    let x1 = s.bbox_max[0]
+    let z1 = s.bbox_max[2]
+    let r = corner_rad
+    if !(x_back > s.bbox_min[0] + 1e-4 && x_back + r < x1 - 1e-4
+        && y0 > s.bbox_min[1] + 1e-4 && y1 < s.bbox_max[1] - 1e-4
+        && y1 - y0 > 2.0 * r + 1e-4 && r > 1e-4 && z_bot > s.bbox_min[2] + 1e-4 && z_bot < z1 - 1e-4)
+    {
+        return .Err("invalid open-mouth U-channel pocket dimensions")
+    }
+    let .Some(f_top) = find_z_plane_face(s, 1.0, z1) else {
+        return .Err("missing +Z top face")
+    }
+    // Locate +X face (face 5 on ExactBrepSolid.box) and its shared top-right edge `(v5 -> v6)`.
+    let f_px: Option<u64> = .None
+    for fi in 0..s.faces.len() {
+        match s.faces[fi].surf {
+            .Plane { origin, normal, .. } => {
+                if (normal[0] - 1.0).abs() < 1e-6 && (origin[0] - x1).abs() < 1e-5 {
+                    f_px = .Some(fi); break
+                }
+            }
+            _ => {}
+        }
+    }
+    let .Some(f_right) = f_px else { return .Err("missing +X face") }
+
+    // Find the shared `(v5 -> v6)` edge on `f_top` (x == x1, going +Y).
+    let shared_edge_opt: Option<u64> = .None
+    let top_pos = 0u64
+    for i in 0..s.faces[f_top].outer.uses.len() {
+        let eu = s.faces[f_top].outer.uses[i]
+        let e = s.edges[eu.edge_id]
+        let a = if eu.forward { s.verts[e.v0] } else { s.verts[e.v1] }
+        let b = if eu.forward { s.verts[e.v1] } else { s.verts[e.v0] }
+        if (a[0] - x1).abs() < 1e-5 && (b[0] - x1).abs() < 1e-5 && b[1] > a[1] {
+            shared_edge_opt = .Some(eu.edge_id)
+            top_pos = i
+            break
+        }
+    }
+    let .Some(e_split) = shared_edge_opt else { return .Err("missing +X/+Z shared edge") }
+    let v_y0_top = s.edges[e_split].v0
+    let v_y1_top = s.edges[e_split].v1
+
+    // Create 6 top perimeter vertices (t0..t5) and 6 floor perimeter vertices (b0..b5).
+    let t0 = add_vert(mut s, [x1, y0, z1])
+    let t1 = add_vert(mut s, [x_back + r, y0, z1])
+    let t2 = add_vert(mut s, [x_back, y0 + r, z1])
+    let t3 = add_vert(mut s, [x_back, y1 - r, z1])
+    let t4 = add_vert(mut s, [x_back + r, y1, z1])
+    let t5 = add_vert(mut s, [x1, y1, z1])
+
+    let b0 = add_vert(mut s, [x1, y0, z_bot])
+    let b1 = add_vert(mut s, [x_back + r, y0, z_bot])
+    let b2 = add_vert(mut s, [x_back, y0 + r, z_bot])
+    let b3 = add_vert(mut s, [x_back, y1 - r, z_bot])
+    let b4 = add_vert(mut s, [x_back + r, y1, z_bot])
+    let b5 = add_vert(mut s, [x1, y1, z_bot])
+
+    // Split +X/+Z rim outside the pocket mouth: (v_y0_top -> t0) and (t5 -> v_y1_top).
+    let e_rim_lo = add_line_edge(mut s, v_y0_top, t0)
+    let e_rim_hi = add_line_edge(mut s, t5, v_y1_top)
+
+    // Top pocket perimeter edges (in direction walking +Z face boundary: t0 -> t1 -> t2 -> t3 -> t4 -> t5).
+    // Note: arc t1 -> t2 around c_lo=(x_back+r, y0+r) goes from -pi/2 to -pi (CW viewed from +Z),
+    // so canonical CCW CIRCLE edge runs t2 -> t1 (used `forward: false` on +Z!).
+    let c_lo_top = [x_back + r, y0 + r, z1]
+    let c_hi_top = [x_back + r, y1 - r, z1]
+    let c_lo_bot = [x_back + r, y0 + r, z_bot]
+    let c_hi_bot = [x_back + r, y1 - r, z_bot]
+
+    let et_01 = add_line_edge(mut s, t0, t1)
+    let et_21 = add_circle_edge(mut s, t2, t1, c_lo_top, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)
+    let et_23 = add_line_edge(mut s, t2, t3)
+    let et_43 = add_circle_edge(mut s, t4, t3, c_hi_top, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)
+    let et_45 = add_line_edge(mut s, t4, t5)
+
+    // Bottom pocket floor edges (canonical CCW floor loop: b0 -> b5 -> b4 -> b3 -> b2 -> b1 -> b0).
+    let eb_05 = add_line_edge(mut s, b0, b5)
+    let eb_54 = add_line_edge(mut s, b5, b4)
+    let eb_43 = add_circle_edge(mut s, b4, b3, c_hi_bot, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)
+    let eb_32 = add_line_edge(mut s, b3, b2)
+    let eb_21 = add_circle_edge(mut s, b2, b1, c_lo_bot, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r)
+    let eb_10 = add_line_edge(mut s, b1, b0)
+
+    // Vertical wall edges (b -> t).
+    let ev0 = add_line_edge(mut s, b0, t0)
+    let ev1 = add_line_edge(mut s, b1, t1)
+    let ev2 = add_line_edge(mut s, b2, t2)
+    let ev3 = add_line_edge(mut s, b3, t3)
+    let ev4 = add_line_edge(mut s, b4, t4)
+    let ev5 = add_line_edge(mut s, b5, t5)
+
+    // 1. Splice +Z top face outer loop replacing `e_split` with the U-channel indent!
+    let new_top: Vec<EdgeUse> = []
+    for i in 0..s.faces[f_top].outer.uses.len() {
+        if i == top_pos {
+            new_top.push(EdgeUse { edge_id: e_rim_lo, forward: true })
+            new_top.push(EdgeUse { edge_id: et_01, forward: true })
+            new_top.push(EdgeUse { edge_id: et_21, forward: false })
+            new_top.push(EdgeUse { edge_id: et_23, forward: true })
+            new_top.push(EdgeUse { edge_id: et_43, forward: false })
+            new_top.push(EdgeUse { edge_id: et_45, forward: true })
+            new_top.push(EdgeUse { edge_id: e_rim_hi, forward: true })
+        } else {
+            new_top.push(s.faces[f_top].outer.uses[i])
+        }
+    }
+    s.faces[f_top].outer = ExactLoop { uses: new_top }
+
+    // 2. Splice +X right face outer loop replacing `(e_split, false)` with the rectangular mouth notch!
+    let new_right: Vec<EdgeUse> = []
+    for eu in s.faces[f_right].outer.uses {
+        if eu.edge_id == e_split {
+            new_right.push(EdgeUse { edge_id: e_rim_hi, forward: false })
+            new_right.push(EdgeUse { edge_id: ev5, forward: false })
+            new_right.push(EdgeUse { edge_id: eb_05, forward: false })
+            new_right.push(EdgeUse { edge_id: ev0, forward: true })
+            new_right.push(EdgeUse { edge_id: e_rim_lo, forward: false })
+        } else {
+            new_right.push(eu)
+        }
+    }
+    s.faces[f_right].outer = ExactLoop { uses: new_right }
+
+    // 3. Add pocket floor PLANE (z = z_bot, +Z normal).
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x_back, y0, z_bot], normal: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_05, forward: true },
+            EdgeUse { edge_id: eb_54, forward: true },
+            EdgeUse { edge_id: eb_43, forward: true },
+            EdgeUse { edge_id: eb_32, forward: true },
+            EdgeUse { edge_id: eb_21, forward: true },
+            EdgeUse { edge_id: eb_10, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "upkt_floor",
+    })
+    // 4. Add 3 planar walls (south y=y0 +Y normal, back x=x_back +X normal, north y=y1 -Y normal).
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x_back, y0, z_bot], normal: [0.0, 1.0, 0.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_10, forward: false },
+            EdgeUse { edge_id: ev1, forward: true },
+            EdgeUse { edge_id: et_01, forward: false },
+            EdgeUse { edge_id: ev0, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "upkt_wall_neg_y",
+    })
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x_back, y0, z_bot], normal: [1.0, 0.0, 0.0], u_dir: [0.0, 1.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_32, forward: false },
+            EdgeUse { edge_id: ev3, forward: true },
+            EdgeUse { edge_id: et_23, forward: false },
+            EdgeUse { edge_id: ev2, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "upkt_wall_back",
+    })
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [x_back, y1, z_bot], normal: [0.0, -1.0, 0.0], u_dir: [-1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_54, forward: false },
+            EdgeUse { edge_id: ev5, forward: true },
+            EdgeUse { edge_id: et_45, forward: false },
+            EdgeUse { edge_id: ev4, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "upkt_wall_pos_y",
+    })
+    // 5. Add 2 exact 90-degree Law-1 concave CYLINDRICAL_SURFACE back corner fillets!
+    s.faces.push(ExactFace {
+        surf: .Cylinder { origin: c_lo_bot, axis: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0], radius: r },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_21, forward: false },
+            EdgeUse { edge_id: ev2, forward: true },
+            EdgeUse { edge_id: et_21, forward: true },
+            EdgeUse { edge_id: ev1, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "upkt_fillet_lo",
+    })
+    s.faces.push(ExactFace {
+        surf: .Cylinder { origin: c_hi_bot, axis: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0], radius: r },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_43, forward: false },
+            EdgeUse { edge_id: ev4, forward: true },
+            EdgeUse { edge_id: et_43, forward: true },
+            EdgeUse { edge_id: ev3, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "upkt_fillet_hi",
+    })
+
+    // Exact area of open-mouth U-channel = W * H - 2 * r^2 * (1 - pi/4).
+    let pkt_area = (x1 - x_back) * (y1 - y0) - 2.0 * r * r * (1.0 - 0.25 * std.f64.PI)
+    s.exact_volume_mm3 -= pkt_area * (z1 - z_bot)
+    .Ok(())
+}
+
+/// Builds an exact analytical cylinder (`R = r_outer`, `z in [z0, z1]`) minus an orthogonal
+/// X-axis through cross-bore (`r = r_bore < r_outer`, centered at `z = z_bore`) using exact
+/// closed-form C2 clamped cubic `B_SPLINE_CURVE_WITH_KNOTS` saddle intersection curves shared
+/// directly between BOTH `CYLINDRICAL_SURFACE`s (`6 AF · 12 EC`, exact 1:1 SolidWorks topology!).
+pub fn exact_cylinder_cross_bore_x(
+    r_outer: f64,
+    z0: f64,
+    z1: f64,
+    r_bore: f64,
+    z_bore: f64,
+    tag: u8,
+    op_id: u32,
+) -> Result<ExactBrepSolid, str> {
+    if !(r_outer > r_bore + 1e-3 && r_bore > 1e-3
+        && z_bore - r_bore > z0 + 1e-3 && z_bore + r_bore < z1 - 1e-3)
+    {
+        return .Err("invalid cross-drilled cylinder dimensions")
+    }
+    let s = ExactBrepSolid {
+        bbox_min: [-r_outer, -r_outer, z0],
+        bbox_max: [r_outer, r_outer, z1],
+    }
+    // Outer cylinder end-cap vertices at theta = -pi/2 (y=-R) and +pi/2 (y=+R) so both
+    // +X (x>0) and -X (x<0) outer cylinder halves contain one complete closed saddle mouth!
+    let vb0 = add_vert(mut s, [0.0, -r_outer, z0])
+    let vb1 = add_vert(mut s, [0.0, r_outer, z0])
+    let vt0 = add_vert(mut s, [0.0, -r_outer, z1])
+    let vt1 = add_vert(mut s, [0.0, r_outer, z1])
+    let eb_px = add_circle_edge(mut s, vb0, vb1, [0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_outer)
+    let eb_nx = add_circle_edge(mut s, vb1, vb0, [0.0, 0.0, z0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_outer)
+    let et_px = add_circle_edge(mut s, vt0, vt1, [0.0, 0.0, z1], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_outer)
+    let et_nx = add_circle_edge(mut s, vt1, vt0, [0.0, 0.0, z1], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r_outer)
+    let es_ny = add_line_edge(mut s, vb0, vt0)
+    let es_py = add_line_edge(mut s, vb1, vt1)
+
+    // Exact saddle intersection points on +X (x = +sqrt(R^2 - y^2)) and -X (x = -sqrt(R^2 - y^2)).
+    let x_eq = (r_outer * r_outer - r_bore * r_bore).sqrt()
+    let vp_p = add_vert(mut s, [x_eq, r_bore, z_bore])    // +X, theta=0 (y=+r, z=zb)
+    let vp_m = add_vert(mut s, [x_eq, -r_bore, z_bore])   // +X, theta=pi (y=-r, z=zb)
+    let vn_p = add_vert(mut s, [-x_eq, r_bore, z_bore])   // -X, theta=0
+    let vn_m = add_vert(mut s, [-x_eq, -r_bore, z_bore])  // -X, theta=pi
+
+    let n_samp = 16u64
+    let pts_pu: Vec<[f64; 3]> = []
+    let pts_pl: Vec<[f64; 3]> = []
+    let pts_nu: Vec<[f64; 3]> = []
+    let pts_nl: Vec<[f64; 3]> = []
+    for k in 0..=n_samp {
+        let th_u = std.f64.PI * k.to_f64() / n_samp.to_f64()
+        let yu = r_bore * th_u.cos()
+        let zu = z_bore + r_bore * th_u.sin()
+        let xu = (r_outer * r_outer - yu * yu).sqrt()
+        pts_pu.push([xu, yu, zu])
+        pts_nu.push([-xu, yu, zu])
+
+        let th_l = std.f64.PI + std.f64.PI * k.to_f64() / n_samp.to_f64()
+        let yl = r_bore * th_l.cos()
+        let zl = z_bore + r_bore * th_l.sin()
+        let xl = (r_outer * r_outer - yl * yl).sqrt()
+        pts_pl.push([xl, yl, zl])
+        pts_nl.push([-xl, yl, zl])
+    }
+    // Saddle B-spline edges oriented CCW about +X: upper (vp_p -> vp_m), lower (vp_m -> vp_p).
+    let esp_u = add_bspline_edge(mut s, vp_p, vp_m, pts_pu.view_of())
+    let esp_l = add_bspline_edge(mut s, vp_m, vp_p, pts_pl.view_of())
+    let esn_u = add_bspline_edge(mut s, vn_p, vn_m, pts_nu.view_of())
+    let esn_l = add_bspline_edge(mut s, vn_m, vn_p, pts_nl.view_of())
+    let ebore_p = add_line_edge(mut s, vn_p, vp_p)
+    let ebore_m = add_line_edge(mut s, vn_m, vp_m)
+
+    let outer_cyl = ExactSurface.Cylinder {
+        origin: [0.0, 0.0, z0], axis: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0], radius: r_outer,
+    }
+    let bore_cyl = ExactSurface.Cylinder {
+        origin: [-x_eq, 0.0, z_bore], axis: [1.0, 0.0, 0.0], u_dir: [0.0, 1.0, 0.0], radius: r_bore,
+    }
+
+    // 1-2: Bottom -Z & Top +Z end caps
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [0.0, 0.0, z0], normal: [0.0, 0.0, -1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_nx, forward: false },
+            EdgeUse { edge_id: eb_px, forward: false },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "cyl_bot",
+    })
+    s.faces.push(ExactFace {
+        surf: .Plane { origin: [0.0, 0.0, z1], normal: [0.0, 0.0, 1.0], u_dir: [1.0, 0.0, 0.0] },
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: et_px, forward: true },
+            EdgeUse { edge_id: et_nx, forward: true },
+        ]},
+        inners: [], same_sense: true, tag, op_id, name: "cyl_top",
+    })
+    // 3-4: Outer cylinder +X half and -X half, each with 1 exact 2-B-spline saddle inner loop!
+    s.faces.push(ExactFace {
+        surf: outer_cyl,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_px, forward: true },
+            EdgeUse { edge_id: es_py, forward: true },
+            EdgeUse { edge_id: et_px, forward: false },
+            EdgeUse { edge_id: es_ny, forward: false },
+        ]},
+        inners: [ExactLoop { uses: [
+            EdgeUse { edge_id: esp_l, forward: false },
+            EdgeUse { edge_id: esp_u, forward: false },
+        ]}],
+        same_sense: true, tag, op_id, name: "outer_cyl_px",
+    })
+    s.faces.push(ExactFace {
+        surf: outer_cyl,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: eb_nx, forward: true },
+            EdgeUse { edge_id: es_ny, forward: true },
+            EdgeUse { edge_id: et_nx, forward: false },
+            EdgeUse { edge_id: es_py, forward: false },
+        ]},
+        inners: [ExactLoop { uses: [
+            EdgeUse { edge_id: esn_u, forward: true },
+            EdgeUse { edge_id: esn_l, forward: true },
+        ]}],
+        same_sense: true, tag, op_id, name: "outer_cyl_nx",
+    })
+    // 5-6: Concave cross-bore cylinder upper & lower halves sharing the EXACT same B-spline edges!
+    s.faces.push(ExactFace {
+        surf: bore_cyl,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: ebore_p, forward: true },
+            EdgeUse { edge_id: esp_u, forward: true },
+            EdgeUse { edge_id: ebore_m, forward: false },
+            EdgeUse { edge_id: esn_u, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "cross_bore_upper",
+    })
+    s.faces.push(ExactFace {
+        surf: bore_cyl,
+        outer: ExactLoop { uses: [
+            EdgeUse { edge_id: ebore_m, forward: true },
+            EdgeUse { edge_id: esp_l, forward: true },
+            EdgeUse { edge_id: ebore_p, forward: false },
+            EdgeUse { edge_id: esn_l, forward: false },
+        ]},
+        inners: [], same_sense: false, tag, op_id, name: "cross_bore_lower",
+    })
+
+    // Exact Steinmetz cross-bore volume via 64-point Simpson quadrature:
+    // V_removed = 8 * int_0^r sqrt(r^2 - y^2) * sqrt(R^2 - y^2) dy.
+    let n_q = 64u64
+    let hy = r_bore / n_q.to_f64()
+    let sum = 0.0
+    for k in 0..=n_q {
+        let y = hy * k.to_f64()
+        let f = ((r_bore * r_bore - y * y).max(0.0)).sqrt() * ((r_outer * r_outer - y * y).max(0.0)).sqrt()
+        let w = if k == 0u64 || k == n_q { 1.0 } else if k % 2u64 == 1u64 { 4.0 } else { 2.0 }
+        sum += w * f
+    }
+    let v_rem = 8.0 * sum * hy / 3.0
+    s.exact_volume_mm3 = std.f64.PI * r_outer * r_outer * (z1 - z0) - v_rem
+    .Ok(s)
+}
+
+// ============================================================================
+// 5. Topological Manifold Verifier (`mO == 0 && bal == 0` By Construction)
+// ============================================================================
+
+/// Verifies loop vertex continuity and closed 2-manifold edge balance (`fwd==1 && rev==1`).
+pub fn ExactBrepSolid.verify_manifold(s: ExactBrepSolid) -> ManifoldAudit {
+    let fwd_cnt: Vec<u64> = Vec.with_capacity(s.edges.len())
+    let rev_cnt: Vec<u64> = Vec.with_capacity(s.edges.len())
+    for _ in 0..s.edges.len() { fwd_cnt.push(0u64); rev_cnt.push(0u64) }
+
+    let pl_f = 0u64; let cy_f = 0u64; let co_f = 0u64
+    let disc = 0u64
+    for f in s.faces {
+        match f.surf {
+            .Plane { .. } => { pl_f += 1u64 }
+            .Cylinder { .. } => { cy_f += 1u64 }
+            .Cone { .. } => { co_f += 1u64 }
+        }
+        let all_loops: Vec<ExactLoop> = [f.outer.clone()]
+        for il in f.inners { all_loops.push(il.clone()) }
+        for lp in all_loops {
+            let m = lp.uses.len()
+            if m == 0u64 { disc += 1u64; continue }
+            for i in 0..m {
+                let cur = lp.uses[i]
+                let nxt = lp.uses[(i + 1u64) % m]
+                if cur.forward { fwd_cnt[cur.edge_id] += 1u64 } else { rev_cnt[cur.edge_id] += 1u64 }
+                let e_cur = s.edges[cur.edge_id]
+                let e_nxt = s.edges[nxt.edge_id]
+                let cur_end = if cur.forward { e_cur.v1 } else { e_cur.v0 }
+                let nxt_start = if nxt.forward { e_nxt.v0 } else { e_nxt.v1 }
+                if cur_end != nxt_start { disc += 1u64 }
+            }
+        }
+    }
+
+    let li_e = 0u64; let ci_e = 0u64; let bs_e = 0u64
+    let open_e = 0u64; let unbal_e = 0u64; let nonman_e = 0u64
+    let active_e = 0u64
+    for ei in 0..s.edges.len() {
+        let fc = fwd_cnt[ei]
+        let rc = rev_cnt[ei]
+        let tot = fc + rc
+        if tot == 0u64 { continue } // Retired edge (e.g. split box rim)
+        active_e += 1u64
+        match s.edges[ei].curve {
+            .Line { .. } => { li_e += 1u64 }
+            .Circle { .. } => { ci_e += 1u64 }
+            .BSpline3D { .. } => { bs_e += 1u64 }
+        }
+        if tot == 1u64 {
+            open_e += 1u64
+        } else if tot > 2u64 {
+            nonman_e += 1u64
+        } else if fc != 1u64 || rc != 1u64 {
+            unbal_e += 1u64
+        }
+    }
+
+    let ok = open_e == 0u64 && unbal_e == 0u64 && nonman_e == 0u64 && disc == 0u64 && s.exact_volume_mm3 > 1e-9
+    ManifoldAudit {
+        ok,
+        vertex_count: s.verts.len(),
+        edge_count: active_e,
+        face_count: s.faces.len(),
+        plane_faces: pl_f,
+        cyl_faces: cy_f,
+        cone_faces: co_f,
+        line_edges: li_e,
+        circle_edges: ci_e,
+        bspline_edges: bs_e,
+        open_edges: open_e,
+        unbalanced_edges: unbal_e,
+        non_manifold_edges: nonman_e,
+        discontinuous_loops: disc,
+        exact_volume_mm3: s.exact_volume_mm3,
+    }
+}
+
+// ============================================================================
+// 6. Native 1:1 ISO 10303-21 AP214 STEP Exporter (Zero Post-Hoc Promotion!)
+// ============================================================================
+
+priv struct P21Buf {
+    next_id: u64 = 1u64,
+    buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn P21Buf.emit(mut w: P21Buf, body: str) -> u64 {
+    let id = w.next_id
+    w.next_id += 1u64
+    w.buf.push_str("#${id}=${body};\n")
+    id
+}
+
+priv fn fmt_real(x: f64) -> str {
+    let v = if !x.is_finite() || x.abs() < 1e-13 { 0.0 } else { x }
+    let s = std.text.show(v)
+    if s.contains(".") || s.contains("e") || s.contains("E") { s } else { "${s}." }
+}
+
+priv fn emit_pt(mut w: P21Buf, p: [f64; 3]) -> u64 {
+    w.emit("CARTESIAN_POINT('',(${fmt_real(p[0])},${fmt_real(p[1])},${fmt_real(p[2])}))")
+}
+
+priv fn emit_dir(mut w: P21Buf, d: [f64; 3]) -> u64 {
+    let u = v_norm(d)
+    w.emit("DIRECTION('',(${fmt_real(u[0])},${fmt_real(u[1])},${fmt_real(u[2])}))")
+}
+
+priv fn emit_ax2(mut w: P21Buf, org: [f64; 3], z_dir: [f64; 3], x_dir: [f64; 3]) -> u64 {
+    let p = emit_pt(mut w, org)
+    let z = emit_dir(mut w, z_dir)
+    let x = emit_dir(mut w, x_dir)
+    w.emit("AXIS2_PLACEMENT_3D('',#${p},#${z},#${x})")
+}
+
+priv fn fmt_refs(ids: [u64]) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0..ids.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_str("#${ids[i]}")
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+/// Projects `ExactBrepSolid` 1:1 into ISO 10303-21 AP214 `MANIFOLD_SOLID_BREP` ASCII text.
+/// Fails loud if `verify_manifold()` reports any open, unbalanced, or discontinuous loop.
+pub fn ExactBrepSolid.to_step_ap214(
+    s: ExactBrepSolid,
+    solid_name: str,
+    file_name: str,
+) -> Result<ExactStepExport, str> {
+    let audit = s.verify_manifold()
+    if !audit.ok {
+        return .Err("ExactBrepSolid failed manifold pre-flight (open=${audit.open_edges}, unbal=${audit.unbalanced_edges}, nonman=${audit.non_manifold_edges}, disc=${audit.discontinuous_loops})")
+    }
+
+    let w = P21Buf { next_id: 1u64, buf: std.bytes.Bytes.with_capacity(8192) }
+    w.buf.push_str("ISO-10303-21;\nHEADER;\n")
+    w.buf.push_str("FILE_DESCRIPTION(('STEP AP214'),'2;1');\n")
+    w.buf.push_str("FILE_NAME('${file_name}','2026-01-01T00:00:00',(''),(''),'ClearNC ExactBrep','ClearNC ExactBrep','');\n")
+    w.buf.push_str("FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n")
+
+    let len_u = w.emit("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )")
+    let ang_u = w.emit("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )")
+    let sol_u = w.emit("( NAMED_UNIT(*) SOLID_ANGLE_UNIT() SI_UNIT($,.STERADIAN.) )")
+    let unc = w.emit("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#${len_u},'distance_accuracy_value','confusion accuracy')")
+    let ctx = w.emit("( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#${unc})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#${len_u},#${ang_u},#${sol_u})) REPRESENTATION_CONTEXT('Context #1','3D Context') )")
+    let app_ctx = w.emit("APPLICATION_CONTEXT('core data for automotive mechanical design processes')")
+    let _apd = w.emit("APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#${app_ctx})")
+    let prod_ctx = w.emit("PRODUCT_CONTEXT('',#${app_ctx},'mechanical')")
+    let prod = w.emit("PRODUCT('${solid_name}','${solid_name}','',(#${prod_ctx}))")
+    let pdf = w.emit("PRODUCT_DEFINITION_FORMATION('','',#${prod})")
+    let pd_ctx = w.emit("PRODUCT_DEFINITION_CONTEXT('part definition',#${app_ctx},'design')")
+    let pd = w.emit("PRODUCT_DEFINITION('design','',#${pdf},#${pd_ctx})")
+    let pds = w.emit("PRODUCT_DEFINITION_SHAPE('','',#${pd})")
+    let origin_ax = emit_ax2(mut w, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0])
+
+    // 1. Emit VERTEX_POINT for all vertices
+    let vp_ids: Vec<u64> = Vec.with_capacity(s.verts.len())
+    for p in s.verts {
+        let cp = emit_pt(mut w, p)
+        vp_ids.push(w.emit("VERTEX_POINT('',#${cp})"))
+    }
+
+    // 2. Emit exact EDGE_CURVE for every edge (LINE / CIRCLE / B_SPLINE_CURVE_WITH_KNOTS)
+    let ec_ids: Vec<u64> = Vec.with_capacity(s.edges.len())
+    for e in s.edges {
+        let v0_id = vp_ids[e.v0]
+        let v1_id = vp_ids[e.v1]
+        let curve_id = match e.curve {
+            .Line { origin, dir } => {
+                let p = emit_pt(mut w, origin)
+                let d = emit_dir(mut w, dir)
+                let vec_id = w.emit("VECTOR('',#${d},1.0)")
+                w.emit("LINE('',#${p},#${vec_id})")
+            }
+            .Circle { center, axis, u_dir, radius } => {
+                let ax = emit_ax2(mut w, center, axis, u_dir)
+                w.emit("CIRCLE('',#${ax},${fmt_real(radius)})")
+            }
+            .BSpline3D { degree, ctrl_pts, knots, mults } => {
+                let cp_ids: Vec<u64> = Vec.with_capacity(ctrl_pts.len())
+                for cp in ctrl_pts { cp_ids.push(emit_pt(mut w, cp)) }
+                let mb = std.bytes.Bytes.new()
+                for i in 0..mults.len() {
+                    if i > 0u64 { mb.push_byte(',') }
+                    mb.push_str("${mults[i]}")
+                }
+                let ms = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move mb).view_of())
+                let kb = std.bytes.Bytes.new()
+                for i in 0..knots.len() {
+                    if i > 0u64 { kb.push_byte(',') }
+                    kb.push_str(fmt_real(knots[i]))
+                }
+                let ks = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move kb).view_of())
+                w.emit("B_SPLINE_CURVE_WITH_KNOTS('',${degree},(${fmt_refs(cp_ids.view_of())}),.UNSPECIFIED.,.F.,.F.,(${ms}),(${ks}),.UNSPECIFIED.)")
+            }
+        }
+        ec_ids.push(w.emit("EDGE_CURVE('',#${v0_id},#${v1_id},#${curve_id},.T.)"))
+    }
+
+    // 3. Emit exact ADVANCED_FACE for every face (PLANE / CYLINDRICAL_SURFACE / CONICAL_SURFACE)
+    let af_ids: Vec<u64> = Vec.with_capacity(s.faces.len())
+    for f in s.faces {
+        let surf_id = match f.surf {
+            .Plane { origin, normal, u_dir } => {
+                let ax = emit_ax2(mut w, origin, normal, u_dir)
+                w.emit("PLANE('',#${ax})")
+            }
+            .Cylinder { origin, axis, u_dir, radius } => {
+                let ax = emit_ax2(mut w, origin, axis, u_dir)
+                w.emit("CYLINDRICAL_SURFACE('',#${ax},${fmt_real(radius)})")
+            }
+            .Cone { origin, axis, u_dir, ref_radius, semi_angle_rad } => {
+                let ax = emit_ax2(mut w, origin, axis, u_dir)
+                w.emit("CONICAL_SURFACE('',#${ax},${fmt_real(ref_radius)},${fmt_real(semi_angle_rad)})")
+            }
+        }
+        let bnd_ids: Vec<u64> = []
+        // Outer loop
+        let oe_out: Vec<u64> = Vec.with_capacity(f.outer.uses.len())
+        for eu in f.outer.uses {
+            let flg = if eu.forward { ".T." } else { ".F." }
+            oe_out.push(w.emit("ORIENTED_EDGE('',*,*,#${ec_ids[eu.edge_id]},${flg})"))
+        }
+        let el_out = w.emit("EDGE_LOOP('',(${fmt_refs(oe_out.view_of())}))")
+        bnd_ids.push(w.emit("FACE_OUTER_BOUND('',#${el_out},.T.)"))
+        // Inner loops
+        for il in f.inners {
+            let oe_in: Vec<u64> = Vec.with_capacity(il.uses.len())
+            for eu in il.uses {
+                let flg = if eu.forward { ".T." } else { ".F." }
+                oe_in.push(w.emit("ORIENTED_EDGE('',*,*,#${ec_ids[eu.edge_id]},${flg})"))
+            }
+            let el_in = w.emit("EDGE_LOOP('',(${fmt_refs(oe_in.view_of())}))")
+            bnd_ids.push(w.emit("FACE_BOUND('',#${el_in},.T.)"))
+        }
+        let ss = if f.same_sense { ".T." } else { ".F." }
+        af_ids.push(w.emit("ADVANCED_FACE('${f.name}',(${fmt_refs(bnd_ids.view_of())}),#${surf_id},${ss})"))
+    }
+
+    let shell = w.emit("CLOSED_SHELL('',(${fmt_refs(af_ids.view_of())}))")
+    let msb = w.emit("MANIFOLD_SOLID_BREP('${solid_name}',#${shell})")
+    let absr = w.emit("ADVANCED_BREP_SHAPE_REPRESENTATION('${solid_name}',(#${msb},#${origin_ax}),#${ctx})")
+    let _sdr = w.emit("SHAPE_DEFINITION_REPRESENTATION(#${pds},#${absr})")
+    w.buf.push_str("ENDSEC;\nEND-ISO-10303-21;\n")
+
+    let step_text = std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move w.buf).view_of())
+    .Ok(ExactStepExport { ok: true, audit, step_text })
+}
+
+// ============================================================================
+// 7. On-Demand WebGL Tessellator (Downstream of ExactBrepSolid)
+// ============================================================================
+
+/// Samples an `ExactEdge` into `n_segs` chord points strictly for Studio display tessellation.
+priv fn sample_edge_pts(s: ExactBrepSolid, eu: EdgeUse, chord_tol_mm: f64) -> Vec<[f64; 3]> {
+    let e = s.edges[eu.edge_id]
+    let p_start = if eu.forward { s.verts[e.v0] } else { s.verts[e.v1] }
+    let p_end = if eu.forward { s.verts[e.v1] } else { s.verts[e.v0] }
+    match e.curve {
+        .Line { .. } => [p_start, p_end],
+        .Circle { center, axis, u_dir, radius } => {
+            let v_dir = v_cross(axis, u_dir)
+            let d0 = v_sub(p_start, center)
+            let d1 = v_sub(p_end, center)
+            let a0 = v_dot(d0, v_dir).atan2(v_dot(d0, u_dir))
+            let a1 = v_dot(d1, v_dir).atan2(v_dot(d1, u_dir))
+            let da = a1 - a0
+            if eu.forward {
+                while da <= 1e-9 { da += std.f64.TAU }
+                if da > std.f64.TAU + 1e-6 { da -= std.f64.TAU }
+            } else {
+                while da >= -1e-9 { da -= std.f64.TAU }
+                if da < -std.f64.TAU - 1e-6 { da += std.f64.TAU }
+            }
+            let tol = chord_tol_mm.max(0.005)
+            let step_ang = if radius > tol { 2.0 * ((1.0 - tol / radius).max(-1.0)).acos() } else { 0.5 }
+            let n_raw = (da.abs() / step_ang.max(0.05)).ceil().to_u64()
+            let n = if n_raw < 4u64 { 4u64 } else if n_raw > 64u64 { 64u64 } else { n_raw }
+            let out: Vec<[f64; 3]> = Vec.with_capacity(n + 1u64)
+            for k in 0..=n {
+                let ang = a0 + da * (k.to_f64() / n.to_f64())
+                out.push(v_add(center, v_add(v_scale(u_dir, radius * ang.cos()), v_scale(v_dir, radius * ang.sin()))))
+            }
+            out
+        }
+        .BSpline3D { .. } => {
+            let n = 16u64
+            let out: Vec<[f64; 3]> = Vec.with_capacity(n + 1u64)
+            for k in 0..=n {
+                let u = k.to_f64() / n.to_f64()
+                let uu = if eu.forward { u } else { 1.0 - u }
+                out.push(eval_bspline_3d(e.curve.clone(), uu))
+            }
+            out
+        }
+    }
+}
+
+/// On-demand display tessellator for ClearNC WebGL Studio (never feeds back into B-Rep!).
+pub fn ExactBrepSolid.to_tri_mesh(s: ExactBrepSolid, chord_tol_mm: f64) -> ExactTriMesh {
+    let mesh = ExactTriMesh {}
+    for f in s.faces {
+        let poly: Vec<[f64; 3]> = []
+        for eu in f.outer.uses {
+            let pts = sample_edge_pts(s, eu, chord_tol_mm)
+            for k in 0..(pts.len() - 1u64) { poly.push(pts[k]) }
+        }
+        if poly.len() < 3u64 { continue }
+        let base_idx = mesh.positions.len()
+        let fnrm = match f.surf {
+            .Plane { normal, .. } => if f.same_sense { normal } else { v_scale(normal, -1.0) }
+            .Cylinder { origin, axis, .. } => {
+                let d = v_sub(poly[0], origin)
+                let rad_v = v_norm(v_sub(d, v_scale(axis, v_dot(d, axis))))
+                if f.same_sense { rad_v } else { v_scale(rad_v, -1.0) }
+            }
+            .Cone { origin, axis, .. } => {
+                let d = v_sub(poly[0], origin)
+                let rad_v = v_norm(v_sub(d, v_scale(axis, v_dot(d, axis))))
+                if f.same_sense { rad_v } else { v_scale(rad_v, -1.0) }
+            }
+        }
+        for p in poly {
+            mesh.positions.push(p)
+            mesh.normals.push(fnrm)
+        }
+        for k in 1..(poly.len() - 1u64) {
+            mesh.indices.push(base_idx)
+            mesh.indices.push(base_idx + k)
+            mesh.indices.push(base_idx + k + 1u64)
+            mesh.face_op_ids.push(f.op_id)
+        }
+    }
+    mesh
+}
+
+// ============================================================================
+// 8. ClearNC ExactBrep Routing Gate (Plane+Cyl+Cone vs CsgSolid Fallback)
+// ============================================================================
+
+/// Dispatch decision for a compiled `ExactLiveSetup`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExactBrepRoute {
+    ExactBrep
+    FallbackCsg
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct ExactBrepEligibility {
+    pub route: ExactBrepRoute = ExactBrepRoute.FallbackCsg,
+    pub eligible_events: u64 = 0u64,
+    pub fallback_events: u64 = 0u64,
+    pub first_fallback_kind: u8 = 255u8,
+}
+
+/// Returns true iff an atomic ClearNC `ExactLiveEvent` kind is natively representable as
+/// exact `Plane + Cylinder + Cone` B-Rep geometry (Phase C1 scope).
+pub fn is_event_kind_exact_brep_eligible(kind: u8) -> bool {
+    kind == clearnc_core.exact_live_cad.EV_TURN_REPLACE
+        || kind == clearnc_core.exact_live_cad.EV_DRILL
+        || kind == clearnc_core.exact_live_cad.EV_POCKET
+        || kind == clearnc_core.exact_live_cad.EV_CUTOFF
+        || kind == clearnc_core.exact_live_cad.EV_BORE_REV
+        || kind == clearnc_core.exact_live_cad.EV_GROOVE
+        || kind == clearnc_core.exact_live_cad.EV_REVOLVED_BOSS
+        || kind == clearnc_core.exact_live_cad.EV_PROFILE_OUTSIDE
+        || kind == clearnc_core.exact_live_cad.EV_CHAMFER
+        || kind == clearnc_core.exact_live_cad.EV_DOVETAIL
+}
+
+/// Classifies an `ExactLiveSetup` for native `ExactBrepSolid` execution vs automatic fallback
+/// to `CsgSolid + brep_canonicalize` (for helical flutes, wrapped cylinder pockets, 5-axis
+/// swarf strips, and freeform surface patch grids).
+pub fn classify_setup_for_exact_brep(
+    setup: clearnc_core.exact_live_cad.ExactLiveSetup,
+) -> ExactBrepEligibility {
+    let elig = 0u64
+    let fall = 0u64
+    let first_fb: u8 = 255u8
+    for ev in setup.events {
+        if is_event_kind_exact_brep_eligible(ev.kind) {
+            elig += 1u64
+        } else {
+            fall += 1u64
+            if first_fb == 255u8 { first_fb = ev.kind }
+        }
+    }
+    let route = if fall == 0u64 { ExactBrepRoute.ExactBrep } else { ExactBrepRoute.FallbackCsg }
+    ExactBrepEligibility {
+        route,
+        eligible_events: elig,
+        fallback_events: fall,
+        first_fallback_kind: first_fb,
+    }
+}
