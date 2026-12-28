@@ -975,3 +975,33 @@ test "csg_solid_to_manifold_with_tol seals closed pure-c3 unbalanced needle cycl
     assert fe == 0
     assert (mvol - 8000.0).abs() < 1.0
 }
+
+test "build_swarf_strip_cutter_solid builds single closed watertight manifold loft" {
+    let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = [
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, 0.0, 0.0),
+        clearnc_core.cad_csg3d.Vec3.new(-10.0, 4.0, 0.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 6.0, 0.0),
+        clearnc_core.cad_csg3d.Vec3.new(10.0, 4.0, 0.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 0.0, 0.0),
+    ]
+    let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = [
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, 0.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(-10.0, 2.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 3.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(10.0, 2.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 0.0, -10.0),
+    ]
+    let loft = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
+        top_pts.view_of(), bot_pts.view_of(), 2.0, 1u8,
+    )
+    // 5 stations -> 8*(5-1)+4 = 36 triangles, single closed genus-0 solid (zero internal caps).
+    assert loft.polys.len() == 36
+    let vol = loft.volume_mm3()
+    assert vol > 1200.0 && vol < 2500.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(loft)
+    let (ok, _, unbal, fe, mvol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok
+    assert unbal == 0
+    assert fe == 0
+    assert (mvol - vol).abs() < 1.0
+}

@@ -2693,14 +2693,10 @@ priv fn apply_live_mill_op_to_csg_ex(
             .Some(td) => ((map_f64_se(td.fields, "dia") ?? 6.0) * 0.5).max(0.2),
             .None => 3.0,
         }
-        let next_s = cur.clone()
-        for i in 0..(n_st - 1) {
-            let cutter = clearnc_core.cad_csg3d.build_swarf_segment_cutter_solid(
-                top_pts[i], bot_pts[i], top_pts[i + 1], bot_pts[i + 1], tr, 1u8,
-            )
-            next_s = next_s.subtract_fast(cutter)
-        }
-        return (next_s, true)
+        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
+            top_pts.view_of(), bot_pts.view_of(), tr, 1u8,
+        )
+        return (cur.subtract_fast(cutter), true)
     }
 
     if k == "surface_finish" {

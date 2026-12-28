@@ -32,6 +32,7 @@ pub const EV_CHAMFER: u8 = 10u8
 pub const EV_DOVETAIL: u8 = 11u8
 pub const EV_SWARF: u8 = 12u8
 pub const EV_PATCH_GRID: u8 = 13u8
+pub const EV_SWARF_STRIP: u8 = 14u8
 
 /// Source-code provenance entry mapping a compact `op_id` back to its ClearNC line/step/tool
 /// AND exact simulation move range `[start_seg, end_seg]` for "View at Operation Timeline".
@@ -1570,18 +1571,23 @@ pub fn build_exact_live_session_data(
                             .Some(td) => ((map_f64_lc(td.fields, "dia") ?? 6.0) * 0.5).max(0.2),
                             .None => 3.0,
                         }
-                        for i in 0..(n_st - 1) {
-                            step_evs.push(ExactLiveEvent {
-                                kind: EV_SWARF,
-                                tag: 1u8,
-                                op_id,
-                                p0: top_pts[i],
-                                p1: bot_pts[i],
-                                p2: top_pts[i + 1],
-                                p3: bot_pts[i + 1],
-                                meridian_od: [(tr, 0.0, 0u8)],
-                            })
+                        let top_xy: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+                        let z_pairs: Vec<(f64, f64, u8)> = Vec.with_capacity(n_st)
+                        let bot_xy: Vec<(f64, f64, u8)> = Vec.with_capacity(n_st)
+                        for i in 0..n_st {
+                            top_xy.push((top_pts[i][0], top_pts[i][1]))
+                            z_pairs.push((top_pts[i][2], bot_pts[i][2], 0u8))
+                            bot_xy.push((bot_pts[i][0], bot_pts[i][1], 0u8))
                         }
+                        step_evs.push(ExactLiveEvent {
+                            kind: EV_SWARF_STRIP,
+                            tag: 1u8,
+                            op_id,
+                            p0: [n_st.to_f64(), tr, 0.0],
+                            pts2d: top_xy,
+                            meridian_od: z_pairs,
+                            meridian_id: bot_xy,
+                        })
                     }
                 } else if op.kind == "surface_finish" {
                     let patch_xy: Vec<(f64, f64)> = []
@@ -2342,6 +2348,23 @@ priv fn apply_event_at_progress(
         let tr = ev.meridian_od[0].0
         let cutter = clearnc_core.cad_csg3d.build_swarf_segment_cutter_solid(
             top0, bot0, top1, bot1, tr, ev.tag,
+        ).with_op_id(ev.op_id)
+        return cur.subtract_fast(cutter)
+    }
+    if ev.kind == EV_SWARF_STRIP {
+        let n_st = ev.p0[0].round().to_u64()
+        let tr = ev.p0[1]
+        if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
+            return cur.clone()
+        }
+        let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+        let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+        for i in 0..n_st {
+            top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
+            bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
+        }
+        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
+            top_pts.view_of(), bot_pts.view_of(), tr, ev.tag,
         ).with_op_id(ev.op_id)
         return cur.subtract_fast(cutter)
     }

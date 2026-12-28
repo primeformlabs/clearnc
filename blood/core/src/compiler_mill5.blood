@@ -942,7 +942,11 @@ priv fn lower_single_op_local(
         false
     }
 
-    if !has_motion && (op.kind == "level_rough" || op.kind == "surface_finish") {
+    let has_patch_rows = op.kind == "surface_finish" && match op.fields.get_view("patch_rows") {
+        .Some(.List(rows_v)) => rows_v.len() >= 2,
+        _ => false,
+    }
+    if has_patch_rows || (!has_motion && (op.kind == "level_rough" || op.kind == "surface_finish")) {
         return lower_local_3d_surfacing(prog, setup, step, op, retract_z, clearance_z)
     }
 
@@ -1098,53 +1102,108 @@ priv fn lower_local_3d_surfacing(
             })
         }
     } else {
-        // surface_finish via steep-and-shallow planner
-        let plan = clearnc_core.surf3d_opt.plan_steep_and_shallow_finish(
-            z_top,
-            z_bot,
-            tool_dia,
-            tool_dia * 0.5,
-            q_opt(op.fields, "step_down"),
-            q_opt(op.fields, "step_over"),
-            q_opt(op.fields, "scallop"),
-            clearnc_core.surf3d_opt.DEFAULT_STEEP_ANGLE_DEG,
-        )
-        out.push(clearnc_core.ir.Move {
-            kind: "rapid",
-            x: .Some(x0),
-            y: .Some(y0),
-            z: .Some(retract_z),
-            ..base.clone()
-        })
-        // Shallow raster pass at z_bot
-        out.push(clearnc_core.ir.Move {
-            kind: "rapid",
-            z: .Some((z_top + clearance_z).min(retract_z)),
-            ..base.clone()
-        })
-        out.push(clearnc_core.ir.Move {
-            kind: "linear",
-            z: .Some(r4(z_bot)),
-            feed: .Some(plunge_feed),
-            ..base.clone()
-        })
-        let step_y = plan.shallow_step_over_mm.max(0.5)
-        let y_cur = y0
-        let fwd = true
-        let guard: u64 = 0
-        while y_cur <= y1 + 1e-4 && guard < 64 {
-            let tx = if fwd { x1 } else { x0 }
+        // surface_finish: when `patch_rows` is supplied, emit a sculpted boustrophedon 3D path
+        // tracking every sampled (x, y, z) row point directly; otherwise fall back to flat raster.
+        let p_rows: Vec<Vec<[f64; 3]>> = []
+        if op.fields.get_view("patch_rows") is .Some(.List(rows_v)) && rows_v.len() >= 2 {
+            for rv in rows_v {
+                if rv is .List(cols_v) && cols_v.len() >= 2 {
+                    let row: Vec<[f64; 3]> = []
+                    for cv in cols_v {
+                        if cv is .Tuple(pt) && pt.len() >= 3 {
+                            row.push([pt[0].as_f64() ?? 0.0, pt[1].as_f64() ?? 0.0, pt[2].as_f64() ?? 0.0])
+                        }
+                    }
+                    if row.len() >= 2 { p_rows.push(move row) }
+                }
+            }
+        }
+        if p_rows.len() >= 2 {
+            let p_start = p_rows[0][0]
             out.push(clearnc_core.ir.Move {
-                kind: "linear",
-                x: .Some(r4(tx)),
-                y: .Some(r4(y_cur)),
-                z: .Some(r4(z_bot)),
-                feed: .Some(feed),
+                kind: "rapid",
+                x: .Some(r4(p_start[0])),
+                y: .Some(r4(p_start[1])),
+                z: .Some(retract_z),
                 ..base.clone()
             })
-            y_cur += step_y
-            fwd = !fwd
-            guard += 1
+            out.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some((z_top + clearance_z).min(retract_z)),
+                ..base.clone()
+            })
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(r4(p_start[2])),
+                feed: .Some(plunge_feed),
+                ..base.clone()
+            })
+            for ri in 0..p_rows.len() {
+                let row = p_rows[ri]
+                let nc = row.len()
+                let fwd = (ri % 2) == 0
+                for step_j in 0..nc {
+                    let j = if fwd { step_j } else { nc - 1 - step_j }
+                    let pt = row[j]
+                    out.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(r4(pt[0])),
+                        y: .Some(r4(pt[1])),
+                        z: .Some(r4(pt[2])),
+                        feed: .Some(feed),
+                        ..base.clone()
+                    })
+                }
+            }
+        } else {
+            // surface_finish via steep-and-shallow planner
+            let plan = clearnc_core.surf3d_opt.plan_steep_and_shallow_finish(
+                z_top,
+                z_bot,
+                tool_dia,
+                tool_dia * 0.5,
+                q_opt(op.fields, "step_down"),
+                q_opt(op.fields, "step_over"),
+                q_opt(op.fields, "scallop"),
+                clearnc_core.surf3d_opt.DEFAULT_STEEP_ANGLE_DEG,
+            )
+            out.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                x: .Some(x0),
+                y: .Some(y0),
+                z: .Some(retract_z),
+                ..base.clone()
+            })
+            // Shallow raster pass at z_bot
+            out.push(clearnc_core.ir.Move {
+                kind: "rapid",
+                z: .Some((z_top + clearance_z).min(retract_z)),
+                ..base.clone()
+            })
+            out.push(clearnc_core.ir.Move {
+                kind: "linear",
+                z: .Some(r4(z_bot)),
+                feed: .Some(plunge_feed),
+                ..base.clone()
+            })
+            let step_y = plan.shallow_step_over_mm.max(0.5)
+            let y_cur = y0
+            let fwd = true
+            let guard: u64 = 0
+            while y_cur <= y1 + 1e-4 && guard < 64 {
+                let tx = if fwd { x1 } else { x0 }
+                out.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(r4(tx)),
+                    y: .Some(r4(y_cur)),
+                    z: .Some(r4(z_bot)),
+                    feed: .Some(feed),
+                    ..base.clone()
+                })
+                y_cur += step_y
+                fwd = !fwd
+                guard += 1
+            }
         }
     }
 
