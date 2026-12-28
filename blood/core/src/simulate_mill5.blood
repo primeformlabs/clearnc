@@ -1591,6 +1591,8 @@ pub fn simulate_mill5_setup_with_carry(
     let cur_rotary: [f64; 3] = [0.0, 0.0, 0.0]
     let cur_work_plane: Option<str> = .None
     let cur_tool: Option<str> = .None
+    let cur_tool_def: Option<clearnc_core.ir.ToolDef> = .None
+    let cur_tool_asm: ToolAssembly5 = ToolAssembly5.from_tool_def(.None)
     let pending_plane_index = false
     let (planned_by_line, planned_by_step_op) = build_planned_engagement_maps(prog, exp_setup)
 
@@ -1610,6 +1612,11 @@ pub fn simulate_mill5_setup_with_carry(
         match mv.kind {
             "tool_change" => {
                 cur_tool = mv.tool_name.clone()
+                cur_tool_def = match cur_tool {
+                    .Some(tn) => prog.tools.get_cloned(tn),
+                    .None => .None,
+                }
+                cur_tool_asm = ToolAssembly5.from_tool_def(cur_tool_def.clone())
                 continue
             }
             "spindle" | "coolant" | "g69_cancel" => continue,
@@ -1703,11 +1710,8 @@ pub fn simulate_mill5_setup_with_carry(
         let next_rotary: [f64; 3] = [mv.a ?? cur_rotary[0], mv.b ?? cur_rotary[1], mv.c ?? cur_rotary[2]]
         let next_pos: [f64; 3] = [mv.x ?? cur_pos[0], mv.y ?? cur_pos[1], mv.z ?? cur_pos[2]]
 
-        let tdef_opt: Option<clearnc_core.ir.ToolDef> = match cur_tool {
-            .Some(tn) => prog.tools.get_cloned(tn),
-            .None => .None,
-        }
-        let tool = ToolAssembly5.from_tool_def(tdef_opt)
+        let tdef_opt: Option<clearnc_core.ir.ToolDef> = cur_tool_def.clone()
+        let tool = cur_tool_asm
 
         if mv.kind == "probe" {
             segments.push(Mill5Segment {
@@ -2066,4 +2070,38 @@ pub fn simulate_mill5_setup_with_carry(
         },
     }
     (result, grid, final_csg)
+}
+
+/// Builds a lightweight `SimulationResult` carrying ONLY exact `mill_5axis` stock bounds
+/// (`stock_form`, `stock_min`, `stock_max`) when `prog.stock` explicitly specifies `size` or
+/// `od`/`dia`. Lets headless `audit-faces` and `export-step` skip redundant voxel carving,
+/// base64 snapshots, and per-step greedy-mesh generation while guaranteeing 100% identical CSG.
+pub fn build_csg_only_sim_result_mill5(
+    prog: clearnc_core.ir.ExpandedProgram,
+) -> Option<clearnc_core.simulate.SimulationResult> {
+    if prog.flavor != "mill_5axis" || prog.setups.is_empty() { return .None }
+    let has_size = prog.stock.get_view("size") is .Some(.Tuple(items)) && items.len() == 3
+    let has_cyl = prog.stock.contains("od") || prog.stock.contains("dia")
+    if !has_size && !has_cyl { return .None }
+    let setups: Vec<clearnc_core.simulate.SetupSimulation> = []
+    let empty_sm = clearnc_core.ir.SetupMotion { index: 0, title: "" }
+    for exp_su in prog.setups {
+        let spec = infer_stock_spec5(prog, exp_su, empty_sm)
+        setups.push(clearnc_core.simulate.SetupSimulation {
+            setup_index: exp_su.index,
+            title: exp_su.title.clone(),
+            orientation: exp_su.orientation.clone(),
+            mill5: .Some(Mill5SimData {
+                stock_form: spec.form,
+                stock_min: pt3(spec.stock_min),
+                stock_max: pt3(spec.stock_max),
+            }),
+        })
+    }
+    .Some(clearnc_core.simulate.SimulationResult {
+        ok: true,
+        flavor: "mill_5axis",
+        collision_count: 0,
+        setups,
+    })
 }

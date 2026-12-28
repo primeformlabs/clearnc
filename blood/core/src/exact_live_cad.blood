@@ -3718,6 +3718,205 @@ priv fn merge_setup_prov_lc(
     id_map
 }
 
+priv fn apply_event_to_sub_lc(
+    mut sub: clearnc_core.cad_csg3d.CsgSubtractor,
+    ev: ExactLiveEvent,
+) -> bool {
+    if ev.kind == EV_CUTOFF {
+        let z0 = ev.p0[0].min(ev.p0[1])
+        let z1 = ev.p0[0].max(ev.p0[1])
+        let sr = (ev.p0[2].abs() + 10.0).max(50.0)
+        let is_rear = if ev.p1[0] > 0.5 { true } else if ev.p1[0] < -0.5 { false } else { z0 < -5.0 }
+        let slab = if is_rear {
+            clearnc_core.cad_csg3d.box_solid(
+                clearnc_core.cad_csg3d.Vec3.new(-sr, -sr, z0 - 10.0),
+                clearnc_core.cad_csg3d.Vec3.new(sr, sr, z1),
+                ev.tag,
+            )
+        } else {
+            clearnc_core.cad_csg3d.box_solid(
+                clearnc_core.cad_csg3d.Vec3.new(-sr, -sr, z0),
+                clearnc_core.cad_csg3d.Vec3.new(sr, sr, z1 + 10.0),
+                ev.tag,
+            )
+        }
+        sub.subtract(slab.with_op_id(ev.op_id))
+        return true
+    }
+    if ev.kind == EV_DRILL {
+        let p_top = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let dir = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let rad = ev.p2[0]
+        let full_d = ev.p2[1]
+        let segs = if ev.p2[2] < 8.0 { clearnc_core.cad_csg3d.adaptive_hole_segs(rad) } else { ev.p2[2].round().to_u64() }
+        let cutter = clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, full_d, segs, ev.tag).with_op_id(ev.op_id)
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_SWARF {
+        if ev.meridian_od.is_empty() { return true }
+        let top0 = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let bot0 = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let top1 = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let bot1 = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let tr = ev.meridian_od[0].0
+        let cutter = clearnc_core.cad_csg3d.build_swarf_segment_cutter_solid(
+            top0, bot0, top1, bot1, tr, ev.tag,
+        ).with_op_id(ev.op_id)
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_SWARF_STRIP {
+        let n_st = ev.p0[0].round().to_u64()
+        let tr = ev.p0[1]
+        if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
+            return true
+        }
+        let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+        let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+        for i in 0..n_st {
+            top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
+            bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
+        }
+        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
+            top_pts.view_of(), bot_pts.view_of(), tr, ev.tag,
+        ).with_op_id(ev.op_id)
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_PATCH_GRID {
+        let nr = ev.p0[0].round().to_u64()
+        let nc = ev.p0[1].round().to_u64()
+        let z_top = ev.p0[2]
+        if nr < 2 || nc < 2 || ev.pts2d.len() < nr * nc || ev.meridian_od.len() < nr * nc {
+            return true
+        }
+        let rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
+        for i in 0..nr {
+            let row: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(nc)
+            for j in 0..nc {
+                let idx = i * nc + j
+                row.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[idx].0, ev.pts2d[idx].1, ev.meridian_od[idx].0))
+            }
+            rows.push(move row)
+        }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let cutter = if u_len > 0.5 && v_len > 0.5 {
+            let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+            let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+            let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+            let w = u.cross(v).normalize()
+            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(
+                rows.view_of(), orig, u, v, w, z_top + 1.0, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(
+                rows.view_of(), z_top + 1.0, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_DOVETAIL {
+        if ev.pts2d.len() < 2 || ev.meridian_od.len() < 2 { return true }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let z_mid = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let top_hw = ev.meridian_od[1].0
+        let bot_hw = ev.meridian_od[1].1
+        let cutter = clearnc_core.cad_csg3d.build_dovetail_ribbon_in_work_plane(
+            ev.pts2d[0].0, ev.pts2d[0].1, ev.pts2d[1].0, ev.pts2d[1].1,
+            top_hw, bot_hw, orig, u, v, w, z_mid, z_bot, ev.tag,
+        ).with_op_id(ev.op_id)
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_POCKET {
+        if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return true }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let z_top = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
+        if !ev.islands2d.is_empty() {
+            let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+                ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
+            ).with_op_id(ev.op_id)
+            for isl_pts in ev.islands2d {
+                if isl_pts.len() >= 3 {
+                    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
+                        cutter, isl_pts.view_of(), orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, ev.tag, ev.op_id,
+                    )
+                }
+            }
+            sub.subtract(cutter)
+            return true
+        }
+        if fillet_rad >= 0.15 {
+            clearnc_core.cad_csg3d.subtract_filleted_planar_pocket_sub(
+                mut sub, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
+            )
+            return true
+        }
+        let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+            ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
+        ).with_op_id(ev.op_id)
+        sub.subtract(cutter)
+        return true
+    }
+    if ev.kind == EV_PROFILE_OUTSIDE {
+        if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return true }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+        let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+        let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+        let z_top = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
+        let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+            outer_pts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, ev.tag,
+        ).with_op_id(ev.op_id)
+        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+            ev.pts2d.view_of(), orig, u, v, w, z_top + 2.0, z_bot - 0.5, ev.tag,
+        ).with_op_id(ev.op_id)
+        sub.subtract(outer_slab.subtract(inner_kept))
+        return true
+    }
+    if ev.kind == EV_REVOLVED_BOSS {
+        if ev.meridian_od.len() < 2 { return true }
+        let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2]).normalize()
+        let ref_v = if w.z.abs() < 0.9 {
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+        } else {
+            clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+        }
+        let u = ref_v.cross(w).normalize()
+        let v = w.cross(u).normalize()
+        let clear_r = ev.p2[0].max(0.5)
+        let z_top = ev.p2[1]
+        let segs: u64 = if ev.p2[2] < 8.0 { 0u64 } else { ev.p2[2].round().to_u64() }
+        let prof_rz: Vec<(f64, f64)> = []
+        for p in ev.meridian_od {
+            prof_rz.push((p.0, p.1))
+        }
+        let cutter = clearnc_core.cad_csg3d.build_revolved_boss_annulus_solid(
+            prof_rz.view_of(), clear_r, z_top, orig, u, v, w, segs, ev.tag, ev.op_id,
+        )
+        sub.subtract(cutter)
+        return true
+    }
+    false
+}
+
 priv fn eval_setup_events_with_prov(
     sess: ExactLiveSessionData,
     si: u64,
@@ -3747,10 +3946,16 @@ priv fn eval_setup_events_with_prov(
         }
     }
     let solid = base_solid.clone()
+    let sub_opt: Option<clearnc_core.cad_csg3d.CsgSubtractor> = .None
     let ei = loop_start
     while ei < done_count {
         let ev_raw = su.events[ei]
         if ev_raw.kind == EV_FLUTE {
+            solid = match move sub_opt {
+                .Some(sb) => sb.finish(),
+                .None => move solid,
+            }
+            sub_opt = .None
             let gid = ev_raw.p2[2].round().to_i64()
             if gid > 0 {
                 if last_flute_idx.lookup(gid.to_u64()) is .Some(last_ei) {
@@ -3786,6 +3991,29 @@ priv fn eval_setup_events_with_prov(
         let ev = ev_raw.clone()
         let oid = ev.op_id.to_u64()
         if oid > 0 && oid < op_id_map.len() { ev.op_id = op_id_map[oid] }
+        let ek = ev.kind
+        let is_sub_ev = ek == EV_CUTOFF || ek == EV_DRILL || ek == EV_SWARF || ek == EV_SWARF_STRIP
+            || ek == EV_PATCH_GRID || ek == EV_DOVETAIL || ek == EV_POCKET
+            || ek == EV_PROFILE_OUTSIDE || ek == EV_REVOLVED_BOSS
+        if is_sub_ev {
+            let cur_sub = match move sub_opt {
+                .Some(sb) => sb,
+                .None => clearnc_core.cad_csg3d.CsgSubtractor.new(solid),
+            }
+            if apply_event_to_sub_lc(mut cur_sub, ev) {
+                sub_opt = .Some(move cur_sub)
+                ei += 1
+                continue
+            }
+            solid = cur_sub.finish()
+            sub_opt = .None
+        } else {
+            solid = match move sub_opt {
+                .Some(sb) => sb.finish(),
+                .None => move solid,
+            }
+            sub_opt = .None
+        }
         let (prev_od, prev_od_ops): (Vec<(f64, f64, u8)>, Vec<u32>) = if ev.kind == EV_TURN_REPLACE || ev.kind == EV_GROOVE {
             prev_completed_od_with_ops_before(su.events.view_of(), ei, prov)
         } else {
@@ -3794,7 +4022,10 @@ priv fn eval_setup_events_with_prov(
         solid = apply_event_at_progress(solid, ev, 1.0, su.hex_flat_r, prev_od.view_of(), prev_od_ops.view_of(), prov)
         ei += 1
     }
-    solid.clone()
+    match move sub_opt {
+        .Some(sb) => sb.finish(),
+        .None => solid.clone(),
+    }
 }
 
 priv fn eval_setup_initial_with_carry(

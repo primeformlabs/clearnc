@@ -371,23 +371,58 @@ priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
             return 1
         }
     }
-    let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
-    let bundle = clearnc_core.pipeline.compile_program_bundle(
-        src,
-        ctrl_opt(flags.controller),
-        !flags.no_optimize,
-        sim_res,
-        1000u32,
-        clearnc_core.ir.Mill3PostOptions {},
-        clearnc_core.ir.LathePostOptions {},
-        clearnc_core.ir.Mill5PostOptions {},
-        clearnc_core.ir.MillTurnPostOptions {},
-    )
-    let step_sum = match clearnc_core.step_export.export_machined_step(bundle) {
-        .Ok(s) => s,
-        .Err(msg) => {
-            std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
-            return 1
+    let step_sum_opt: Option<clearnc_core.step_export.StepExportSummary> = {
+        let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+        match p_opt {
+            .Some(prog_fast) => {
+                if prog_fast.flavor == "mill_5axis" {
+                    let _ = clearnc_core.auto_params.apply_auto_params(mut prog_fast, .None)
+                    match clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog_fast) {
+                        .Some(fast_sim) => {
+                            let pname = prog_fast.name.clone()
+                            let light_bundle = clearnc_core.pipeline.FullCompileBundle {
+                                ok: true,
+                                program_name: .Some(pname),
+                                flavor: "mill_5axis",
+                                simulation: .Some(fast_sim),
+                                expanded_program: .Some(prog_fast),
+                            }
+                            match clearnc_core.step_export.export_machined_step(light_bundle) {
+                                .Ok(s) => .Some(s),
+                                .Err(_) => .None,
+                            }
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    }
+    let step_sum = match step_sum_opt {
+        .Some(s) => s,
+        .None => {
+            let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+            let bundle = clearnc_core.pipeline.compile_program_bundle(
+                src,
+                ctrl_opt(flags.controller),
+                !flags.no_optimize,
+                sim_res,
+                1000u32,
+                clearnc_core.ir.Mill3PostOptions {},
+                clearnc_core.ir.LathePostOptions {},
+                clearnc_core.ir.Mill5PostOptions {},
+                clearnc_core.ir.MillTurnPostOptions {},
+            )
+            match clearnc_core.step_export.export_machined_step(bundle) {
+                .Ok(s) => s,
+                .Err(msg) => {
+                    std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                    return 1
+                }
+            }
         }
     }
     let out_path = if !flags.emit_step.is_empty() {
@@ -461,25 +496,48 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                 return 1
             }
         }
-        let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
-        let bundle = clearnc_core.pipeline.compile_program_bundle(
-            src,
-            ctrl_opt(flags.controller),
-            !flags.no_optimize,
-            sim_res,
-            1000u32,
-            clearnc_core.ir.Mill3PostOptions {},
-            clearnc_core.ir.LathePostOptions {},
-            clearnc_core.ir.Mill5PostOptions {},
-            clearnc_core.ir.MillTurnPostOptions {},
-        )
-        let .Some(sim) = bundle.simulation else {
-            std.sys.Stdio.eprintln("error: audit-faces failed: no simulation produced")
-            return 1
+        let fast_pair: Option<(clearnc_core.ir.ExpandedProgram, clearnc_core.simulate.SimulationResult)> = {
+            let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+            match p_opt {
+                .Some(prog_fast) => {
+                    if prog_fast.flavor == "mill_5axis" {
+                        let _ = clearnc_core.auto_params.apply_auto_params(mut prog_fast, .None)
+                        match clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog_fast) {
+                            .Some(fast_sim) => .Some((prog_fast, fast_sim)),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
         }
-        let .Some(prog) = bundle.expanded_program else {
-            std.sys.Stdio.eprintln("error: audit-faces failed: no expanded program produced")
-            return 1
+        let (prog, sim): (clearnc_core.ir.ExpandedProgram, clearnc_core.simulate.SimulationResult) = match fast_pair {
+            .Some((pf, sf)) => (pf, sf),
+            .None => {
+                let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+                let bundle = clearnc_core.pipeline.compile_program_bundle(
+                    src,
+                    ctrl_opt(flags.controller),
+                    !flags.no_optimize,
+                    sim_res,
+                    1000u32,
+                    clearnc_core.ir.Mill3PostOptions {},
+                    clearnc_core.ir.LathePostOptions {},
+                    clearnc_core.ir.Mill5PostOptions {},
+                    clearnc_core.ir.MillTurnPostOptions {},
+                )
+                let .Some(s) = bundle.simulation else {
+                    std.sys.Stdio.eprintln("error: audit-faces failed: no simulation produced")
+                    return 1
+                }
+                let .Some(p) = bundle.expanded_program else {
+                    std.sys.Stdio.eprintln("error: audit-faces failed: no expanded program produced")
+                    return 1
+                }
+                (p, s)
+            }
         }
         if sim.setups.is_empty() || prog.setups.is_empty() {
             std.sys.Stdio.eprintln("error: audit-faces failed: empty setups")
