@@ -485,6 +485,11 @@ priv fn map_str_lc(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str
     v.as_str()
 }
 
+priv fn map_bool_lc(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bool> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_bool()
+}
+
 priv fn op_wp_basis_lc(op: clearnc_core.ir.ExpandedOp) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
     match op.work_plane {
         .Some(wp) => {
@@ -1372,6 +1377,7 @@ pub fn build_exact_live_session_data(
                             if m > pts_max { pts_max = m }
                         }
                         let pad = span_max.max(pts_max + 20.0)
+                        let z_flag: u8 = if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
                         step_evs.push(ExactLiveEvent {
                             kind: EV_PROFILE_OUTSIDE,
                             tag: 1u8,
@@ -1381,7 +1387,7 @@ pub fn build_exact_live_session_data(
                             p2: u,
                             p3: v,
                             pts2d,
-                            meridian_od: [(z_top, z_bot, 0u8), (pad, 0.0, 0u8)],
+                            meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
                         })
                     }
                 } else if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "slot" || op.kind == "profile_inside" {
@@ -1418,10 +1424,11 @@ pub fn build_exact_live_session_data(
                                 pts2d,
                             })
                         } else {
+                            let z_flag: u8 = if (map_bool_lc(op.fields, "exact_z_top") ?? false) { 2u8 } else { 0u8 }
                             let pocket_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
-                                [(z_top, z_bot, 0u8), (fillet_rad, 0.0, 0u8)]
+                                [(z_top, z_bot, z_flag), (fillet_rad, 0.0, 0u8)]
                             } else {
-                                [(z_top, z_bot, 0u8)]
+                                [(z_top, z_bot, z_flag)]
                             }
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_POCKET,
@@ -2491,7 +2498,7 @@ priv fn apply_event_at_progress(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
-        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 0.005 }
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
@@ -2558,16 +2565,19 @@ priv fn apply_event_at_progress(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
+        let exact_z_top = ev.meridian_od[0].2 == 2u8
+        let z_pad: f64 = if exact_z_top { 0.005 } else { 1.5 }
+        let inner_pad: f64 = if exact_z_top { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let live_bot = z_top - (z_top - z_bot) * t
         let outer_pts: Vec<(f64, f64)> = [
             (-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad),
         ]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 0.005, live_bot, ev.tag,
+            outer_pts.view_of(), orig, u, v, w, z_top + z_pad, live_bot, ev.tag,
         ).with_op_id(ev.op_id)
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + 0.5, live_bot - 0.5, ev.tag,
+            ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         let ring = outer_slab.subtract(inner_kept)
         return cur.subtract_fast(ring)
@@ -3924,7 +3934,7 @@ priv fn apply_event_to_sub_lc(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
-        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 0.005 }
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         if !ev.islands2d.is_empty() {
             let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
@@ -3961,13 +3971,16 @@ priv fn apply_event_to_sub_lc(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
+        let exact_z_top = ev.meridian_od[0].2 == 2u8
+        let z_pad: f64 = if exact_z_top { 0.005 } else { 1.5 }
+        let inner_pad: f64 = if exact_z_top { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 0.005, z_bot, ev.tag,
+            outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + 0.5, z_bot - 0.5, ev.tag,
+            ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         sub.subtract(outer_slab.subtract(inner_kept))
         return true

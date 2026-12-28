@@ -907,3 +907,102 @@ setup "Op 1" (axis: +Z) {
     // 40*40*16 = 25,600 mm^3 minus curved 20x20 patch (avg depth ~3.8mm -> ~1,500 mm^3 removed)
     assert vol < 24500.0 && vol > 23500.0
 }
+
+priv fn zpad_test_src(exact_flag: str) -> str {
+    let head = """
+clearnc v1
+program "zpad_test" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (40mm, 40mm, 10mm)
+  allowance: 0mm
+}
+tools {
+  tool em_10 { type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 25mm, reach: 35mm, holder_dia: 20mm, holder_len: 30mm }
+}
+contour upper_keep {
+  rect center: (-10mm, 0mm), size: (16mm, 16mm), corner_rad: 0mm
+}
+contour lower_pocket {
+  rect center: (0mm, 0mm), size: (16mm, 16mm), corner_rad: 0mm
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -9mm }
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 20mm, clearance_z: 2mm }
+  step "Keep Upper Boss" {
+    profile_outside {
+      tool: em_10,
+      contour: upper_keep,
+      z_top: 0mm,
+      z_bottom: -1mm,
+      step_down: 1mm,
+      exact_z_top: true,
+      speed: 8000 rpm,
+      feed: 1200 mm/min,
+      coolant: flood
+    }
+  }
+  step "Lower Side Pocket" {
+    pocket {
+      tool: em_10,
+      boundary: lower_pocket,
+      z_top: -1mm,
+      z_bottom: -2mm,
+      step_down: 1mm,
+      step_over: 50%,
+"""
+    let tail = """
+      speed: 8000 rpm,
+      feed: 1200 mm/min,
+      coolant: flood
+    }
+  }
+}
+"""
+    let out = ""
+    out.push(head)
+    out.push(exact_flag)
+    out.push(tail)
+    out
+}
+
+test "exact_z_top tightens CSG cutter top pad to 0.005mm while default preserves 1.5mm" {
+    // Stock: 40*40*10 = 16,000 mm^3.
+    // Step 1 ("Keep Upper Boss", z=0..-1, outside 16x16 at x=-10): leaves 16*16*1 = 256 mm^3 boss + 40*40*9 = 14,400 -> 14,656 mm^3.
+    // Step 2 ("Lower Side Pocket", 16x16 at x=0, z=-1..-2) overlaps boss by x in [-8, -2] (6x16 = 96 mm^2), leaving 10x16 attached.
+    // With exact_z_top: true, z_pad=0.005 removes 96*0.005 = 0.48 mm^3 from boss -> 14,656 - 256 - 0.48 = 14,399.52 mm^3.
+    // With default exact_z_top (false), z_pad=1.5 removes 96*1.0 = 96 mm^3 from boss -> 14,656 - 256 - 96 = 14,304.0 mm^3.
+    let (p_exact_opt, _) = clearnc_core.expander.parse_and_expand(zpad_test_src("      exact_z_top: true,\n"))
+    let .Some(p_exact) = p_exact_opt else { assert false; return }
+    let plan_e = clearnc_core.compiler_mill3.compile_mill3(p_exact)
+    let sim_e = clearnc_core.simulate.simulate_program_with_resolution(p_exact, plan_e, .Standard)
+    let sess_e = build_exact_live_session_data(p_exact, sim_e)
+    assert sess_e.setups.len() == 1
+    let seen_flag2 = 0u64
+    for ev in sess_e.setups[0].events {
+        if !ev.meridian_od.is_empty() && ev.meridian_od[0].2 == 2u8 {
+            seen_flag2 += 1
+        }
+    }
+    assert seen_flag2 == 2
+    let .Some(sol_e) = eval_final_csg_solid(p_exact, sim_e) else { assert false; return }
+    let mm_e = clearnc_core.step_export.csg_solid_to_manifold(sol_e)
+    let (ok_e, _, nm_e, fe_e, vol_e) = clearnc_core.step_export.check_balanced_closed(mm_e)
+    assert ok_e && nm_e == 0 && fe_e == 0
+    assert (vol_e - 14399.52).abs() < 5.0
+
+    let (p_def_opt, _) = clearnc_core.expander.parse_and_expand(zpad_test_src(""))
+    let .Some(p_def) = p_def_opt else { assert false; return }
+    let plan_d = clearnc_core.compiler_mill3.compile_mill3(p_def)
+    let sim_d = clearnc_core.simulate.simulate_program_with_resolution(p_def, plan_d, .Standard)
+    let .Some(sol_d) = eval_final_csg_solid(p_def, sim_d) else { assert false; return }
+    let mm_d = clearnc_core.step_export.csg_solid_to_manifold(sol_d)
+    let (ok_d, _, nm_d, fe_d, vol_d) = clearnc_core.step_export.check_balanced_closed(mm_d)
+    assert ok_d && nm_d == 0 && fe_d == 0
+    assert (vol_d - 14304.0).abs() < 5.0
+}
