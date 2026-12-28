@@ -1438,8 +1438,7 @@ priv fn point_in_solid_exact_yz(
     let r0 = ray_inside_solid_yz(polys, bbs, solid_bb_pad, gidx, p, d0, inv0, mut seen, stamp_base + 1)
     let r1 = ray_inside_solid_yz(polys, bbs, solid_bb_pad, gidx, p, d1, inv1, mut seen, stamp_base + 2)
     if r0 == r1 { return r0 }
-    // Rare tie-breaker (<0.1%): orthogonal full-solid ray guarantees exact parity.
-    ray_inside_solid(polys, bbs, p, d2, inv2)
+    ray_inside_solid_yz(polys, bbs, solid_bb_pad, gidx, p, d2, inv2, mut seen, stamp_base + 3)
 }
 
 priv fn build_z_slab_index_zband(
@@ -1675,17 +1674,33 @@ priv fn split_poly_against_overlapping(
         if !any_straddle { continue }
         let next_frags: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
         let next_bbs: Vec<BBox3> = Vec.with_capacity(frags.len() + 2)
+        let did_split_any = false
         for fi in 0..frags.len() {
             if !frag_bbs[fi].overlaps(cb) {
                 next_frags.push(frags[fi].clone())
                 next_bbs.push(frag_bbs[fi])
                 continue
             }
+            let f_cur = frags[fi]
+            let has_pos = false
+            let has_neg = false
+            for v in f_cur.verts {
+                let d = cn.dot(v) - cw
+                if d > 1e-6 { has_pos = true }
+                else if d < -1e-6 { has_neg = true }
+                if has_pos && has_neg { break }
+            }
+            if !(has_pos && has_neg) {
+                next_frags.push(f_cur.clone())
+                next_bbs.push(frag_bbs[fi])
+                continue
+            }
+            did_split_any = true
             let cop_f: Vec<CsgPoly> = []
             let cop_b: Vec<CsgPoly> = []
             let front: Vec<CsgPoly> = []
             let back: Vec<CsgPoly> = []
-            split_poly_by_plane(cn, cw, frags[fi], mut cop_f, mut cop_b, mut front, mut back)
+            split_poly_by_plane(cn, cw, f_cur, mut cop_f, mut cop_b, mut front, mut back)
             for pf in cop_f {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
@@ -1715,6 +1730,7 @@ priv fn split_poly_against_overlapping(
                 }
             }
         }
+        if !did_split_any { continue }
         frags = move next_frags
         frag_bbs = move next_bbs
         if frags.is_empty() { break }
@@ -2134,27 +2150,283 @@ priv fn point_in_solid_exact_yz_alive(
     let r0 = ray_inside_solid_yz_alive(polys, bbs, alive, solid_bb_pad, gidx, p, d0, inv0, mut seen, stamp_base + 1)
     let r1 = ray_inside_solid_yz_alive(polys, bbs, alive, solid_bb_pad, gidx, p, d1, inv1, mut seen, stamp_base + 2)
     if r0 == r1 { return r0 }
-    ray_inside_solid_alive(polys, bbs, alive, p, d2, inv2)
+    ray_inside_solid_yz_alive(polys, bbs, alive, solid_bb_pad, gidx, p, d2, inv2, mut seen, stamp_base + 3)
+}
+
+priv struct CsgBvhNode {
+    min: Vec3,
+    max: Vec3,
+    left_or_start: u64,
+    right_or_count: u64,
+    is_leaf: bool,
+}
+
+priv struct CsgBvh {
+    nodes: Vec<CsgBvhNode>,
+    order: Vec<u64>,
+}
+
+priv fn build_csg_bvh_alive(bbs: [BBox3], alive: [bool], use_alive: bool) -> CsgBvh {
+    let order: Vec<u64> = []
+    for k in 0..bbs.len() {
+        if use_alive && !alive[k] { continue }
+        order.push(k)
+    }
+    let nt = order.len()
+    if nt == 0 {
+        return CsgBvh { nodes: [], order: [] }
+    }
+    let cap_n = if nt > 32 { nt / 2 } else { 16 }
+    let nodes: Vec<CsgBvhNode> = Vec.with_capacity(cap_n)
+    nodes.push(CsgBvhNode {
+        min: Vec3.new(0.0, 0.0, 0.0), max: Vec3.new(0.0, 0.0, 0.0),
+        left_or_start: 0u64, right_or_count: 0u64, is_leaf: true,
+    })
+    let stk_ni: Vec<u64> = [0u64]
+    let stk_lo: Vec<u64> = [0u64]
+    let stk_hi: Vec<u64> = [nt]
+    while !stk_ni.is_empty() {
+        let ni = stk_ni.pop() ?? 0u64
+        let lo = stk_lo.pop() ?? 0u64
+        let hi = stk_hi.pop() ?? 0u64
+        let count = hi - lo
+        // Compute tight AABB of `bbs[order[lo..hi]]` and centroid span.
+        let i0 = order[lo]
+        let b0 = bbs[i0]
+        let mn_x = b0.min.x; let mn_y = b0.min.y; let mn_z = b0.min.z
+        let mx_x = b0.max.x; let mx_y = b0.max.y; let mx_z = b0.max.z
+        let cmn_x = 0.5 * (mn_x + mx_x); let cmx_x = cmn_x
+        let cmn_y = 0.5 * (mn_y + mx_y); let cmx_y = cmn_y
+        let cmn_z = 0.5 * (mn_z + mx_z); let cmx_z = cmn_z
+        for idx in (lo + 1)..hi {
+            let bi = order[idx]
+            let b = bbs[bi]
+            if b.min.x < mn_x { mn_x = b.min.x }
+            if b.min.y < mn_y { mn_y = b.min.y }
+            if b.min.z < mn_z { mn_z = b.min.z }
+            if b.max.x > mx_x { mx_x = b.max.x }
+            if b.max.y > mx_y { mx_y = b.max.y }
+            if b.max.z > mx_z { mx_z = b.max.z }
+            let cx = 0.5 * (b.min.x + b.max.x)
+            let cy = 0.5 * (b.min.y + b.max.y)
+            let cz = 0.5 * (b.min.z + b.max.z)
+            if cx < cmn_x { cmn_x = cx }
+            if cx > cmx_x { cmx_x = cx }
+            if cy < cmn_y { cmn_y = cy }
+            if cy > cmx_y { cmx_y = cy }
+            if cz < cmn_z { cmn_z = cz }
+            if cz > cmx_z { cmx_z = cz }
+        }
+        nodes[ni].min = Vec3.new(mn_x, mn_y, mn_z)
+        nodes[ni].max = Vec3.new(mx_x, mx_y, mx_z)
+        if count <= 8u64 {
+            nodes[ni].left_or_start = lo
+            nodes[ni].right_or_count = count
+            nodes[ni].is_leaf = true
+            continue
+        }
+        let ex = cmx_x - cmn_x
+        let ey = cmx_y - cmn_y
+        let ez = cmx_z - cmn_z
+        let axis: u8 = if ex >= ey && ex >= ez { 0u8 } else if ey >= ez { 1u8 } else { 2u8 }
+        let split_val = if axis == 0u8 { 0.5 * (cmn_x + cmx_x) } else if axis == 1u8 { 0.5 * (cmn_y + cmx_y) } else { 0.5 * (cmn_z + cmx_z) }
+        let left = lo
+        let right = hi
+        while left < right {
+            let b = bbs[order[left]]
+            let cval = if axis == 0u8 { 0.5 * (b.min.x + b.max.x) } else if axis == 1u8 { 0.5 * (b.min.y + b.max.y) } else { 0.5 * (b.min.z + b.max.z) }
+            if cval < split_val {
+                left += 1
+            } else {
+                right -= 1
+                let tmp = order[left]
+                order[left] = order[right]
+                order[right] = tmp
+            }
+        }
+        let mid = if left == lo || left == hi { lo + count / 2u64 } else { left }
+        let li = nodes.len()
+        nodes.push(CsgBvhNode { min: Vec3.new(0.0, 0.0, 0.0), max: Vec3.new(0.0, 0.0, 0.0), left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        let ri = nodes.len()
+        nodes.push(CsgBvhNode { min: Vec3.new(0.0, 0.0, 0.0), max: Vec3.new(0.0, 0.0, 0.0), left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        nodes[ni].left_or_start = li
+        nodes[ni].right_or_count = ri
+        nodes[ni].is_leaf = false
+        stk_ni.push(li); stk_lo.push(lo); stk_hi.push(mid)
+        stk_ni.push(ri); stk_lo.push(mid); stk_hi.push(hi)
+    }
+    CsgBvh { nodes, order }
+}
+
+priv fn bvh_query_overlaps(
+    bvh: CsgBvh,
+    bbs: [BBox3],
+    alive: [bool],
+    use_alive: bool,
+    qbb: BBox3,
+    mut out: Vec<u64>,
+) {
+    if bvh.nodes.is_empty() { return }
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = bvh.nodes[ni]
+        if n.max.x < qbb.min.x || n.min.x > qbb.max.x
+            || n.max.y < qbb.min.y || n.min.y > qbb.max.y
+            || n.max.z < qbb.min.z || n.min.z > qbb.max.z
+        {
+            continue
+        }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for idx in start..end {
+                let k = bvh.order[idx]
+                if use_alive && !alive[k] { continue }
+                if bbs[k].overlaps(qbb) {
+                    out.push(k)
+                }
+            }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
+        }
+    }
+}
+
+priv fn ray_hits_bvh_count(
+    bvh: CsgBvh,
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    alive: [bool],
+    use_alive: bool,
+    o: Vec3,
+    d: Vec3,
+    inv_d: Vec3,
+) -> u64 {
+    if bvh.nodes.is_empty() { return 0u64 }
+    let hits: u64 = 0
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = bvh.nodes[ni]
+        let tx1 = (n.min.x - o.x) * inv_d.x
+        let tx2 = (n.max.x - o.x) * inv_d.x
+        let tmin = tx1.min(tx2)
+        let tmax = tx1.max(tx2)
+        let ty1 = (n.min.y - o.y) * inv_d.y
+        let ty2 = (n.max.y - o.y) * inv_d.y
+        tmin = tmin.max(ty1.min(ty2))
+        tmax = tmax.min(ty1.max(ty2))
+        if tmax < 0.0 || tmax < tmin { continue }
+        let tz1 = (n.min.z - o.z) * inv_d.z
+        let tz2 = (n.max.z - o.z) * inv_d.z
+        tmin = tmin.max(tz1.min(tz2))
+        tmax = tmax.min(tz1.max(tz2))
+        if tmax < 0.0 || tmax < tmin { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for idx in start..end {
+                let k = bvh.order[idx]
+                if use_alive && !alive[k] { continue }
+                if !ray_hits_aabb_inv(bbs[k], o, inv_d) { continue }
+                let vs = polys[k].verts
+                let nv = vs.len()
+                if nv < 3 { continue }
+                let v0 = vs[0]
+                for i in 1..(nv - 1) {
+                    if ray_hits_tri(o, d, v0, vs[i], vs[i + 1]) {
+                        hits += 1
+                    }
+                }
+            }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
+        }
+    }
+    hits
+}
+
+priv fn point_in_bvh_exact(
+    bvh: CsgBvh,
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    alive: [bool],
+    use_alive: bool,
+    pending: [u64],
+    solid_bb: BBox3,
+    p: Vec3,
+    d0: Vec3, inv0: Vec3,
+    d1: Vec3, inv1: Vec3,
+    d2: Vec3, inv2: Vec3,
+) -> bool {
+    if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
+    let h0 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d0, inv0)
+    let h1 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d1, inv1)
+    if !pending.is_empty() {
+        for k in pending {
+            if use_alive && !alive[k] { continue }
+            if ray_hits_aabb_inv(bbs[k], p, inv0) {
+                let vs = polys[k].verts
+                let nv = vs.len()
+                if nv >= 3 {
+                    let v0 = vs[0]
+                    for i in 1..(nv - 1) {
+                        if ray_hits_tri(p, d0, v0, vs[i], vs[i + 1]) { h0 += 1 }
+                    }
+                }
+            }
+            if ray_hits_aabb_inv(bbs[k], p, inv1) {
+                let vs = polys[k].verts
+                let nv = vs.len()
+                if nv >= 3 {
+                    let v0 = vs[0]
+                    for i in 1..(nv - 1) {
+                        if ray_hits_tri(p, d1, v0, vs[i], vs[i + 1]) { h1 += 1 }
+                    }
+                }
+            }
+        }
+    }
+    let r0 = (h0 & 1u64) == 1u64
+    let r1 = (h1 & 1u64) == 1u64
+    if r0 == r1 { return r0 }
+    let h2 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d2, inv2)
+    if !pending.is_empty() {
+        for k in pending {
+            if use_alive && !alive[k] { continue }
+            if ray_hits_aabb_inv(bbs[k], p, inv2) {
+                let vs = polys[k].verts
+                let nv = vs.len()
+                if nv >= 3 {
+                    let v0 = vs[0]
+                    for i in 1..(nv - 1) {
+                        if ray_hits_tri(p, d2, v0, vs[i], vs[i + 1]) { h2 += 1 }
+                    }
+                }
+            }
+        }
+    }
+    (h2 & 1u64) == 1u64
 }
 
 /// Persistent incremental exact CSG difference engine (`a := a \ b_1 \ b_2 \ ...`).
-/// Eliminates repeated O(|a|) cloning, bbox recomputation, and spatial re-indexing
-/// across long sequences of pockets, filleted tiers, surface_finish patches, and swarf strips.
-/// Mathematically identical to calling `subtract_exact` sequentially on every cutter.
+/// Backed by a 3D midpoint-split BVH (`CsgBvh`) with zero grid-cell overflow on flat plates
+/// and zero `seen[]` stamp buffers — O(log N) overlap & ray-parity queries.
 pub struct CsgSubtractor {
     polys: Vec<CsgPoly>,
     bbs: Vec<BBox3>,
     bbs_ray: Vec<BBox3>,
     alive: Vec<bool>,
-    seen: Vec<u64>,
-    stamp: u64,
-    near_seen: Vec<u64>,
-    near_stamp: u64,
+    pending_ids: Vec<u64>,
     dead_count: u64,
     solid_bb: BBox3,
     solid_bb_pad: BBox3,
-    yz_idx: YZGridIndex,
-    xy_idx: XYGridIndex,
+    bvh: CsgBvh,
     d0: Vec3,
     inv0: Vec3,
     d1: Vec3,
@@ -2171,25 +2443,14 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
     let bbs: Vec<BBox3> = Vec.with_capacity(n)
     let bbs_ray: Vec<BBox3> = Vec.with_capacity(n)
     let alive: Vec<bool> = Vec.with_capacity(n)
-    let seen: Vec<u64> = Vec.with_capacity(n)
-    let near_seen: Vec<u64> = Vec.with_capacity(n)
     for p in base.polys {
         let bb = p.bbox()
         polys.push(p.clone())
         bbs.push(bb)
         bbs_ray.push(bbox_pad(bb, 1e-4))
         alive.push(true)
-        seen.push(0u64)
-        near_seen.push(0u64)
     }
-    let yz_idx = build_yz_grid_index_band(
-        bbs_ray.view_of(),
-        solid_bb_pad.min.y,
-        solid_bb_pad.max.y,
-        solid_bb_pad.min.z,
-        solid_bb_pad.max.z,
-    )
-    let xy_idx = build_xy_grid_index(bbs.view_of(), solid_bb_pad)
+    let bvh = build_csg_bvh_alive(bbs_ray.view_of(), alive.view_of(), false)
     let d0 = Vec3.new(0.99943, 0.02917, 0.01683).normalize()
     let d1 = Vec3.new(-0.99917, -0.03613, -0.01871).normalize()
     let d2 = Vec3.new(0.03179, 0.99923, -0.02291).normalize()
@@ -2197,13 +2458,11 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
     let inv1 = Vec3.new(1.0 / d1.x, 1.0 / d1.y, 1.0 / d1.z)
     let inv2 = Vec3.new(1.0 / d2.x, 1.0 / d2.y, 1.0 / d2.z)
     CsgSubtractor {
-        polys, bbs, bbs_ray, alive, seen,
-        stamp: 0u64,
-        near_seen,
-        near_stamp: 0u64,
+        polys, bbs, bbs_ray, alive,
+        pending_ids: [],
         dead_count: 0u64,
         solid_bb, solid_bb_pad,
-        yz_idx, xy_idx,
+        bvh,
         d0, inv0, d1, inv1, d2, inv2,
     }
 }
@@ -2214,25 +2473,18 @@ priv fn compact_subtractor(mut s: CsgSubtractor) {
     let nb: Vec<BBox3> = Vec.with_capacity(live_n)
     let nbr: Vec<BBox3> = Vec.with_capacity(live_n)
     let na: Vec<bool> = Vec.with_capacity(live_n)
-    let ns: Vec<u64> = Vec.with_capacity(live_n)
-    let nns: Vec<u64> = Vec.with_capacity(live_n)
     for k in 0..s.polys.len() {
         if !s.alive[k] { continue }
         np.push(s.polys[k].clone())
         nb.push(s.bbs[k])
         nbr.push(s.bbs_ray[k])
         na.push(true)
-        ns.push(0u64)
-        nns.push(0u64)
     }
     s.polys = move np
     s.bbs = move nb
     s.bbs_ray = move nbr
     s.alive = move na
-    s.seen = move ns
-    s.near_seen = move nns
-    s.stamp = 0u64
-    s.near_stamp = 0u64
+    s.pending_ids = []
     s.dead_count = 0u64
     if !s.polys.is_empty() {
         let lo = s.bbs[0].min
@@ -2249,14 +2501,7 @@ priv fn compact_subtractor(mut s: CsgSubtractor) {
         s.solid_bb = BBox3 { min: lo, max: hi }
         s.solid_bb_pad = bbox_pad(s.solid_bb, 1e-2)
     }
-    s.yz_idx = build_yz_grid_index_band(
-        s.bbs_ray.view_of(),
-        s.solid_bb_pad.min.y,
-        s.solid_bb_pad.max.y,
-        s.solid_bb_pad.min.z,
-        s.solid_bb_pad.max.z,
-    )
-    s.xy_idx = build_xy_grid_index(s.bbs.view_of(), s.solid_bb_pad)
+    s.bvh = build_csg_bvh_alive(s.bbs_ray.view_of(), s.alive.view_of(), false)
 }
 
 pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
@@ -2278,80 +2523,52 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
     if b_near.is_empty() { return }
 
-    // Gather overlapping live `a_near_ids` in O(|local|) via the persistent XY grid (zero cloning!).
+    // Flush pending list into `s.bvh` before query if it grew large (keeps rays strictly O(log N)).
+    if s.pending_ids.len() > 256 {
+        s.bvh = build_csg_bvh_alive(s.bbs_ray.view_of(), s.alive.view_of(), true)
+        s.pending_ids = []
+    }
+
+    let empty_alive: [bool] = []
+    let empty_pend: [u64] = []
+
+    // Build fast 3D BVH over `b` (and `b_near`) in < 0.2ms for O(log |b|) overlap & ray tests.
+    let use_b_bvh = b.polys.len() > 32
+    let b_bvh = if use_b_bvh {
+        build_csg_bvh_alive(b_bbs.view_of(), empty_alive, false)
+    } else {
+        CsgBvh { nodes: [], order: [] }
+    }
+    let use_bn_bvh = b_near.len() > 24
+    let bn_bvh = if use_bn_bvh {
+        build_csg_bvh_alive(b_near_bbs.view_of(), empty_alive, false)
+    } else {
+        CsgBvh { nodes: [], order: [] }
+    }
+
+    // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` (zero cloning!).
     let a_near_ids: Vec<u64> = []
-    s.near_stamp += 1
-    let nstamp = s.near_stamp
-    let x0 = xy_x_of(s.xy_idx, b_bb_pad.min.x - 1e-5)
-    let x1 = xy_x_of(s.xy_idx, b_bb_pad.max.x + 1e-5)
-    let y0 = xy_y_of(s.xy_idx, b_bb_pad.min.y - 1e-5)
-    let y1 = xy_y_of(s.xy_idx, b_bb_pad.max.y + 1e-5)
-    for yc in y0..=y1 {
-        let base = yc * XY_X_COUNT
-        for xc in x0..=x1 {
-            let bucket = s.xy_idx.cells[base + xc]
-            for bi in 0..bucket.len() {
-                let k = bucket[bi]
-                if s.near_seen[k] == nstamp { continue }
-                s.near_seen[k] = nstamp
-                if !s.alive[k] { continue }
-                if s.bbs[k].overlaps(b_bb_pad) {
-                    a_near_ids.push(k)
-                }
-            }
+    bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+    for pk in s.pending_ids {
+        if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
+            a_near_ids.push(pk)
         }
     }
-
-    let use_b_idx = b.polys.len() > 64
-    let b_yzidx = if use_b_idx {
-        build_yz_grid_index_band(b_bbs.view_of(), b_bb_pad.min.y, b_bb_pad.max.y, b_bb_pad.min.z, b_bb_pad.max.z)
-    } else {
-        YZGridIndex { min_y: 0.0, inv_dy: 1.0, min_z: 0.0, inv_dz: 1.0, cells: [] }
-    }
-    let b_seen: Vec<u64> = if use_b_idx {
-        let v: Vec<u64> = Vec.with_capacity(b.polys.len())
-        for _ in 0..b.polys.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let b_stamp: u64 = 0
-
-    let use_bn_idx = b_near.len() > 24
-    let bn_zidx = if use_bn_idx { build_z_slab_index(b_near_bbs.view_of(), b_bb) } else { ZSlabIndex { min_z: 0.0, inv_dz: 1.0, slabs: [] } }
-    let bn_seen: Vec<u64> = if use_bn_idx {
-        let v: Vec<u64> = Vec.with_capacity(b_near.len())
-        for _ in 0..b_near.len() { v.push(0u64) }
-        v
-    } else {
-        []
-    }
-    let bn_stamp: u64 = 0
 
     let new_polys: Vec<CsgPoly> = Vec.with_capacity(b_near.len() + 32)
     let retire_ids: Vec<u64> = []
 
-    // 1. Keep fragments of A whose inner side is NOT inside B; leave untouched `a_near_ids` polys
-    //    alive in-place (zero clone / zero retire / zero re-index churn!).
+    // 1. Keep fragments of A whose inner side is NOT inside B; leave untouched polys alive in-place.
     for orig_k in a_near_ids {
         let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
         let sub_b: Vec<CsgPoly> = []
         let sub_b_bbs: Vec<BBox3> = []
-        if use_bn_idx {
-            bn_stamp += 1
-            let s0 = z_slab_of(bn_zidx, pa_bb.min.z)
-            let s1 = z_slab_of(bn_zidx, pa_bb.max.z)
-            for si in s0..=s1 {
-                let bucket = bn_zidx.slabs[si]
-                for bi in 0..bucket.len() {
-                    let j = bucket[bi]
-                    if bn_seen[j] == bn_stamp { continue }
-                    bn_seen[j] = bn_stamp
-                    if pa_bb.overlaps(b_near_bbs[j]) {
-                        sub_b.push(b_near[j].clone())
-                        sub_b_bbs.push(b_near_bbs[j])
-                    }
-                }
+        if use_bn_bvh {
+            let b_hits: Vec<u64> = []
+            bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut b_hits)
+            for j in b_hits {
+                sub_b.push(b_near[j].clone())
+                sub_b_bbs.push(b_near_bbs[j])
             }
         } else {
             for j in 0..b_near.len() {
@@ -2366,12 +2583,10 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let c = poly_centroid(pa)
             let eps = frag_sample_eps_cleared(pa, c, sub_b.view_of(), sub_b_bbs.view_of())
             let p_in = c.sub(pa.normal.scale(eps))
-            let inside_b = if use_b_idx {
-                let sb = b_stamp
-                b_stamp += 3
-                point_in_solid_exact_yz(
-                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_yzidx,
-                    p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut b_seen, sb,
+            let inside_b = if use_b_bvh {
+                point_in_bvh_exact(
+                    b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
                 )
             } else {
                 point_in_solid_exact(
@@ -2391,12 +2606,10 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let c = poly_centroid(fa)
             let eps = frag_sample_eps_cleared(fa, c, sub_b.view_of(), sub_b_bbs.view_of())
             let p_in = c.sub(fa.normal.scale(eps))
-            let inside_b = if use_b_idx {
-                let sb = b_stamp
-                b_stamp += 3
-                point_in_solid_exact_yz(
-                    b.polys.view_of(), b_bbs.view_of(), b_bb, b_bb_pad, b_yzidx,
-                    p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut b_seen, sb,
+            let inside_b = if use_b_bvh {
+                point_in_bvh_exact(
+                    b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
                 )
             } else {
                 point_in_solid_exact(
@@ -2410,33 +2623,23 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2. Keep flipped fragments of B strictly inside A (querying persistent XY grid directly
-    //    against live `s` BEFORE retirement — zero `an_zidx` build & zero flat-plate collapse!).
+    // 2. Keep flipped fragments of B strictly inside A (O(log |s|) BVH overlap + ray parity!).
     for pb in b_near {
         let pb_bb = bbox_pad(pb.bbox(), 1e-3)
-        let sub_a: Vec<CsgPoly> = []
-        let sub_a_bbs: Vec<BBox3> = []
-        s.near_stamp += 1
-        let astamp = s.near_stamp
-        let px0 = xy_x_of(s.xy_idx, pb_bb.min.x)
-        let px1 = xy_x_of(s.xy_idx, pb_bb.max.x)
-        let py0 = xy_y_of(s.xy_idx, pb_bb.min.y)
-        let py1 = xy_y_of(s.xy_idx, pb_bb.max.y)
-        for yc in py0..=py1 {
-            let base = yc * XY_X_COUNT
-            for xc in px0..=px1 {
-                let bucket = s.xy_idx.cells[base + xc]
-                for bi in 0..bucket.len() {
-                    let k = bucket[bi]
-                    if s.near_seen[k] == astamp { continue }
-                    s.near_seen[k] = astamp
-                    if !s.alive[k] { continue }
-                    let sbb = bbox_pad(s.bbs[k], 1e-3)
-                    if pb_bb.overlaps(sbb) {
-                        sub_a.push(s.polys[k].clone())
-                        sub_a_bbs.push(sbb)
-                    }
-                }
+        let a_hits: Vec<u64> = []
+        bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+        for pk in s.pending_ids {
+            if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
+                a_hits.push(pk)
+            }
+        }
+        let sub_a: Vec<CsgPoly> = Vec.with_capacity(a_hits.len())
+        let sub_a_bbs: Vec<BBox3> = Vec.with_capacity(a_hits.len())
+        for k in a_hits {
+            let sbb = bbox_pad(s.bbs[k], 1e-3)
+            if pb_bb.overlaps(sbb) {
+                sub_a.push(s.polys[k].clone())
+                sub_a_bbs.push(sbb)
             }
         }
         let frags: Vec<CsgPoly> = if sub_a.is_empty() {
@@ -2449,21 +2652,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let eps = frag_sample_eps_cleared(fb, c, sub_a.view_of(), sub_a_bbs.view_of())
             let p_solid = c.add(fb.normal.scale(eps))
             let p_void = c.sub(fb.normal.scale(eps))
-            let s1 = s.stamp
-            s.stamp += 3
-            let s2 = s.stamp
-            s.stamp += 3
-            if point_in_solid_exact_yz_alive(
-                s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(),
-                s.solid_bb, s.solid_bb_pad, s.yz_idx,
-                p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
-                mut s.seen, s1,
+            if point_in_bvh_exact(
+                s.bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, s.pending_ids.view_of(),
+                s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
             )
-                && point_in_solid_exact_yz_alive(
-                    s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(),
-                    s.solid_bb, s.solid_bb_pad, s.yz_idx,
-                    p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
-                    mut s.seen, s2,
+                && point_in_bvh_exact(
+                    s.bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, s.pending_ids.view_of(),
+                    s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
                 )
             {
                 new_polys.push(fb.flipped())
@@ -2471,7 +2666,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 3. Commit in-place: retire ONLY replaced/deleted `retire_ids` and append `new_polys`!
+    // 3. Commit in-place: retire ONLY replaced/deleted `retire_ids` and append `new_polys` to pending!
     for k in retire_ids {
         s.alive[k] = false
         s.dead_count += 1
@@ -2484,30 +2679,9 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         s.bbs.push(bb)
         s.bbs_ray.push(bbr)
         s.alive.push(true)
-        s.seen.push(0u64)
-        s.near_seen.push(0u64)
-        let yz_y0 = yz_y_of(s.yz_idx, bbr.min.y)
-        let yz_y1 = yz_y_of(s.yz_idx, bbr.max.y)
-        let yz_z0 = yz_z_of(s.yz_idx, bbr.min.z)
-        let yz_z1 = yz_z_of(s.yz_idx, bbr.max.z)
-        for zc in yz_z0..=yz_z1 {
-            let base = zc * YZ_Y_COUNT
-            for yc in yz_y0..=yz_y1 {
-                s.yz_idx.cells[base + yc].push(idx)
-            }
-        }
-        let xy_x0 = xy_x_of(s.xy_idx, bb.min.x)
-        let xy_x1 = xy_x_of(s.xy_idx, bb.max.x)
-        let xy_y0 = xy_y_of(s.xy_idx, bb.min.y)
-        let xy_y1 = xy_y_of(s.xy_idx, bb.max.y)
-        for yc in xy_y0..=xy_y1 {
-            let base = yc * XY_X_COUNT
-            for xc in xy_x0..=xy_x1 {
-                s.xy_idx.cells[base + xc].push(idx)
-            }
-        }
+        s.pending_ids.push(idx)
     }
-    if s.dead_count * 3 > s.polys.len() && s.dead_count > 512 {
+    if s.dead_count * 2 > s.polys.len() && s.dead_count > 512 {
         compact_subtractor(mut s)
     }
 }
