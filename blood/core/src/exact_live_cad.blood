@@ -869,7 +869,7 @@ priv fn prof_to_bore_od_lc(prof: clearnc_core.ir.EvaluatedProfile) -> Vec<(f64, 
     pts
 }
 
-priv fn simplify_turn_meridian(
+pub fn simplify_turn_meridian(
     z_bins: [f64],
     od_r: [f64],
     id_r: [f64],
@@ -887,7 +887,7 @@ priv fn simplify_turn_meridian(
     (od_t, id_t)
 }
 
-priv fn fill_seg_ops_lc(n_verts: u64, op_id: u32) -> Vec<u32> {
+pub fn fill_seg_ops_lc(n_verts: u64, op_id: u32) -> Vec<u32> {
     let n_segs = if n_verts > 1 { n_verts - 1 } else { 0 }
     let out: Vec<u32> = Vec.with_capacity(n_segs)
     for _ in 0..n_segs { out.push(op_id) }
@@ -2230,7 +2230,7 @@ priv fn op_is_rough_lc(prov: [ProvenanceEntry], oid: u32) -> bool {
 ///   OR when a finishing pass ties (`|r_cur - r_prev| <= 1e-4`) an earlier roughing pass.
 /// - Untouched, grooved, or earlier finished segments keep `prev`'s `op_id`.
 /// Returns `(out_pts, out_seg_ops)` with `out_seg_ops.len() == out_pts.len() - 1` (for `out_pts.len() >= 2`).
-priv fn meridian_lower_envelope_with_ops(
+pub fn meridian_lower_envelope_with_ops(
     cur_od: [(f64, f64, u8)],
     cur_ops: [u32],
     prev_od: [(f64, f64, u8)],
@@ -2359,7 +2359,7 @@ priv fn meridian_lower_envelope_with_ops(
 
 /// Computes the cumulative completed OD meridian and parallel per-segment `op_id`s strictly
 /// before event `up_to_ei`. Returns empty when no prior `EV_TURN_REPLACE` or `EV_GROOVE` exists.
-priv fn prev_completed_od_with_ops_before(
+pub fn prev_completed_od_with_ops_before(
     events: [ExactLiveEvent],
     up_to_ei: u64,
     prov: [ProvenanceEntry],

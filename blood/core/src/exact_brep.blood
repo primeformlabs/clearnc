@@ -1650,16 +1650,291 @@ priv fn brep_cut(
     stage: str,
     mut fuel: clearnc_brep.error.CancelToken,
 ) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
-    let .Ok(raw) = clearnc_brep.boolean3d.boolean_3d(base, cutter, .Cut, mut fuel) else {
-        return .Err("clearnc_brep.boolean_3d(.Cut) failed at ${stage}")
+    let raw = match clearnc_brep.boolean3d.boolean_3d(base, cutter, .Cut, mut fuel) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("clearnc_brep.boolean_3d(.Cut) failed at ${stage}: ${e}"),
     }
     validate_closed_brep(move raw, "${stage}_cut", mut fuel)
+}
+
+priv fn dedup_rz_loop(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for pt in pts {
+        let r = if pt.0 < 1e-6 { 0.0 } else { pt.0 }
+        let z = pt.1
+        if out.is_empty() {
+            out.push((r, z))
+        } else {
+            let prev = out[out.len() - 1]
+            if (r - prev.0).hypot(z - prev.1) > 1e-5 {
+                out.push((r, z))
+            }
+        }
+    }
+    while out.len() >= 2 {
+        let f = out[0]
+        let l = out[out.len() - 1]
+        if (f.0 - l.0).hypot(f.1 - l.1) <= 1e-5 {
+            let _: (f64, f64) = try { out.pop()? } catch { std.NotFound { .. } => (0.0, 0.0) }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Builds a closed exact axisymmetric solid from a `(r >= 0, z)` polygon loop via `make_revol`.
+priv fn build_revol_solid_rz(
+    axis_orig: [f64; 3],
+    axis_dir: [f64; 3],
+    raw_rz: [(f64, f64)],
+    stage: str,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let pts = dedup_rz_loop(raw_rz)
+    if pts.len() < 3u64 {
+        return .Err("${stage}: revolved profile has < 3 distinct points")
+    }
+    let segs: Vec<clearnc_brep.build.ProfileSeg2> = Vec.with_capacity(pts.len())
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        segs.push(.LineSeg2 {
+            p0: clearnc_brep.geom.Pt2.new(a.0, a.1),
+            p1: clearnc_brep.geom.Pt2.new(b.0, b.1),
+        })
+    }
+    let wire = clearnc_brep.build.ProfileWire2 { segments: segs, closed: true }
+    let orig = clearnc_brep.geom.Pt3.new(axis_orig[0], axis_orig[1], axis_orig[2])
+    let dir = clearnc_brep.geom.Vec3.new(axis_dir[0], axis_dir[1], axis_dir[2])
+    let raw = match clearnc_brep.build.make_revol(orig, dir, wire, std.f64.TAU) {
+        .Ok(r) => move r,
+        .Err(e) => return .Err("${stage} make_revol failed: ${e}"),
+    }
+    validate_closed_brep(move raw, stage, mut fuel)
+}
+
+/// Converts `(z, r, tag)` OD meridian + optional ID meridian into a closed `(r, z)` loop.
+priv fn meridian_od_id_to_rz(
+    od: [(f64, f64, u8)],
+    id: [(f64, f64, u8)],
+) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    if od.len() < 2u64 { return pts }
+    for p in od {
+        pts.push((p.1.max(0.0), p.0))
+    }
+    if id.len() >= 2u64 {
+        let ri = id.len()
+        while ri > 0u64 {
+            ri -= 1u64
+            pts.push((id[ri].1.max(0.0), id[ri].0))
+        }
+    } else {
+        pts.push((0.0, od[od.len() - 1u64].0))
+        pts.push((0.0, od[0].0))
+    }
+    pts
+}
+
+/// Detects whether a 2D polygon is sampled along a circle within `0.02mm`, returning `(cx, cy, r)`.
+priv fn detect_circle_2d(pts: [(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let n = pts.len()
+    if n < 8u64 { return .None }
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    for p in pts { cx += p.0; cy += p.1 }
+    let inv_n = 1.0 / n.to_f64()
+    cx *= inv_n
+    cy *= inv_n
+    let r_sum: f64 = 0.0
+    for p in pts { r_sum += (p.0 - cx).hypot(p.1 - cy) }
+    let r_avg = r_sum * inv_n
+    if r_avg < 0.05 { return .None }
+    let max_err: f64 = 0.0
+    for p in pts {
+        let err = ((p.0 - cx).hypot(p.1 - cy) - r_avg).abs()
+        if err > max_err { max_err = err }
+    }
+    if max_err <= 0.02 { .Some((cx, cy, r_avg)) } else { .None }
+}
+
+priv fn dedup_clean_ccw_2d_eb(raw: [(f64, f64)]) -> Vec<(f64, f64)> {
+    let pts: Vec<(f64, f64)> = []
+    for p in raw {
+        if pts.is_empty() {
+            pts.push(p)
+        } else {
+            let prev = pts[pts.len() - 1u64]
+            if (p.0 - prev.0).hypot(p.1 - prev.1) > 1e-4 {
+                pts.push(p)
+            }
+        }
+    }
+    while pts.len() >= 2u64 {
+        let f = pts[0]
+        let l = pts[pts.len() - 1u64]
+        if (f.0 - l.0).hypot(f.1 - l.1) <= 1e-4 {
+            let _: (f64, f64) = try { pts.pop()? } catch { std.NotFound { .. } => (0.0, 0.0) }
+        } else {
+            break
+        }
+    }
+    if pts.len() < 3u64 { return pts }
+    let area2: f64 = 0.0
+    let n = pts.len()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        area2 += a.0 * b.1 - b.0 * a.1
+    }
+    if area2 < 0.0 {
+        let rev: Vec<(f64, f64)> = Vec.with_capacity(n)
+        let ri = n
+        while ri > 0u64 { ri -= 1u64; rev.push(pts[ri]) }
+        return rev
+    }
+    pts
+}
+
+priv fn apply_chamfer_exact_brep(
+    cur: clearnc_brep.validate.ValidatedBrep,
+    ev: clearnc_core.exact_live_cad.ExactLiveEvent,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    if ev.pts2d.len() < 3u64 || ev.meridian_od.is_empty() { return .Ok(cur.clone()) }
+    let z_face = ev.meridian_od[0].0
+    let sz = ev.meridian_od[0].1.abs()
+    let flag = ev.meridian_od[0].2
+    if sz < 0.02 { return .Ok(cur.clone()) }
+    if flag == 2u8 || flag == 3u8 {
+        return .Err("EV_CHAMFER fillet edge-break (flag=${flag}) deferred")
+    }
+    let is_inside = flag == 1u8
+    let ha_lo = 15.0 * std.f64.PI / 180.0
+    let ha_hi = 75.0 * std.f64.PI / 180.0
+    let ha = if ev.meridian_od.len() >= 2u64 && ev.meridian_od[1].0 > 0.05 {
+        ev.meridian_od[1].0.clamp(ha_lo, ha_hi)
+    } else {
+        std.f64.PI * 0.25
+    }
+    let tan_a = ha.tan()
+    let dz = sz / tan_a
+    let eps = 0.05
+    let dr_eps = eps * tan_a
+    let pts = dedup_clean_ccw_2d_eb(ev.pts2d.view_of())
+    if pts.len() < 3u64 { return .Ok(cur.clone()) }
+    let wp = make_work_plane_frame(ev.p0, ev.p2, ev.p3, ev.p1, 0.0)?
+
+    // Case A: circular hole countersink / OD chamfer -> exact CONICAL_SURFACE via `make_revol`.
+    if detect_circle_2d(pts.view_of()) is .Some((cx, cy, r_nom)) {
+        let axis_orig: [f64; 3] = [
+            wp.origin.x + wp.x_dir.x * cx + wp.y_dir.x * cy,
+            wp.origin.y + wp.x_dir.y * cx + wp.y_dir.y * cy,
+            wp.origin.z + wp.x_dir.z * cx + wp.y_dir.z * cy,
+        ]
+        let axis_dir: [f64; 3] = [wp.z_dir.x, wp.z_dir.y, wp.z_dir.z]
+        let rz: Vec<(f64, f64)> = if is_inside {
+            let r_in = (r_nom - dr_eps - 0.1).max(0.0)
+            let r_top = r_nom + sz + dr_eps
+            let r_bot = (r_nom - dr_eps).max(0.0)
+            [
+                (r_in, z_face + eps),
+                (r_top, z_face + eps),
+                (r_bot, z_face - dz - eps),
+                (r_in, z_face - dz - eps),
+            ]
+        } else {
+            let r_out = r_nom + sz + 1.0
+            let r_top = (r_nom - sz - dr_eps).max(0.0)
+            let r_bot = r_nom + dr_eps
+            [
+                (r_top, z_face + eps),
+                (r_out, z_face + eps),
+                (r_out, z_face - dz - eps),
+                (r_bot, z_face - dz - eps),
+            ]
+        }
+        let cutter = build_revol_solid_rz(axis_orig, axis_dir, rz.view_of(), "chamfer_cone", mut fuel)?
+        return brep_cut(cur, cutter, "chamfer_cone", mut fuel)
+    }
+
+    // Case B: polygonal edge break -> exact triangular bevel prism per straight edge.
+    let n = pts.len()
+    let out = cur.clone()
+    for i in 0..n {
+        let a = pts[i]
+        let b = pts[(i + 1u64) % n]
+        let ex = b.0 - a.0
+        let ey = b.1 - a.1
+        let elen = ex.hypot(ey)
+        if elen < 0.05 { continue }
+        let tx = ex / elen
+        let ty = ey / elen
+        // For CCW outer loop: inward points left (-ty, tx); for inside hole chamfer we cut
+        // outward into solid (ty, -tx).
+        let (nx, ny) = if is_inside { (ty, -tx) } else { (-ty, tx) }
+        let over = if is_inside { 0.0 } else { sz + eps }
+        let p0x = a.0 - tx * over
+        let p0y = a.1 - ty * over
+        let ext_len = elen + 2.0 * over
+        let base_pt = clearnc_brep.geom.Pt3.new(
+            wp.origin.x + wp.x_dir.x * p0x + wp.y_dir.x * p0y + wp.z_dir.x * z_face,
+            wp.origin.y + wp.x_dir.y * p0x + wp.y_dir.y * p0y + wp.z_dir.y * z_face,
+            wp.origin.z + wp.x_dir.z * p0x + wp.y_dir.z * p0y + wp.z_dir.z * z_face,
+        )
+        let n_vec = clearnc_brep.geom.Vec3.new(
+            wp.x_dir.x * nx + wp.y_dir.x * ny,
+            wp.x_dir.y * nx + wp.y_dir.y * ny,
+            wp.x_dir.z * nx + wp.y_dir.z * ny,
+        )
+        let t_vec = clearnc_brep.geom.Vec3.new(
+            wp.x_dir.x * tx + wp.y_dir.x * ty,
+            wp.x_dir.y * tx + wp.y_dir.y * ty,
+            wp.x_dir.z * tx + wp.y_dir.z * ty,
+        )
+        let y_sign: f64 = if t_vec.cross(n_vec).dot(wp.z_dir) >= 0.0 { 1.0 } else { -1.0 }
+        let ef = clearnc_brep.geom.Frame3 {
+            origin: base_pt,
+            x_dir: n_vec,
+            y_dir: wp.z_dir.scale(y_sign),
+            z_dir: t_vec,
+        }
+        let p_a = clearnc_brep.geom.Pt2.new(-dr_eps, y_sign * eps)
+        let p_b = clearnc_brep.geom.Pt2.new(sz + dr_eps, y_sign * eps)
+        let p_c = clearnc_brep.geom.Pt2.new(-dr_eps, y_sign * (-dz - eps))
+        let tri_segs: Vec<clearnc_brep.build.ProfileSeg2> = if y_sign >= 0.0 {
+            [
+                .LineSeg2 { p0: p_a, p1: p_b },
+                .LineSeg2 { p0: p_b, p1: p_c },
+                .LineSeg2 { p0: p_c, p1: p_a },
+            ]
+        } else {
+            [
+                .LineSeg2 { p0: p_a, p1: p_c },
+                .LineSeg2 { p0: p_c, p1: p_b },
+                .LineSeg2 { p0: p_b, p1: p_a },
+            ]
+        }
+        let tri_w = clearnc_brep.build.ProfileWire2 { segments: tri_segs, closed: true }
+        let raw_w = match clearnc_brep.build.make_prism(ef, tri_w, [], t_vec.scale(ext_len)) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_CHAMFER make_prism failed: ${e}"),
+        }
+        let wedge = validate_closed_brep(move raw_w, "chamfer_wedge", mut fuel)?
+        out = brep_cut(out, wedge, "chamfer_wedge_${i}", mut fuel)?
+    }
+    .Ok(out)
 }
 
 /// Applies one atomic ClearNC `ExactLiveEvent` to a `clearnc_brep.validate.ValidatedBrep`.
 priv fn apply_event_exact_brep(
     cur: clearnc_brep.validate.ValidatedBrep,
     ev: clearnc_core.exact_live_cad.ExactLiveEvent,
+    prev_od: [(f64, f64, u8)],
+    prev_od_ops: [u32],
+    prov: [clearnc_core.exact_live_cad.ProvenanceEntry],
     mut fuel: clearnc_brep.error.CancelToken,
 ) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
     let ek = ev.kind
@@ -1750,7 +2025,82 @@ priv fn apply_event_exact_brep(
         let ring_cutter = validate_closed_brep(move raw, "profile_ring", mut fuel)?
         return brep_cut(cur, ring_cutter, "profile_outside", mut fuel)
     }
-    .Err("event kind ${ek} requires CSG fallback in Phase C1.2")
+    if ek == clearnc_core.exact_live_cad.EV_TURN_REPLACE {
+        if ev.meridian_od.len() < 2u64 { return .Ok(cur.clone()) }
+        let cur_ops: Vec<u32> = if ev.meridian_od_ops.len() == ev.meridian_od.len() - 1u64 {
+            ev.meridian_od_ops.clone()
+        } else {
+            clearnc_core.exact_live_cad.fill_seg_ops_lc(ev.meridian_od.len(), ev.op_id)
+        }
+        let (merged_od, _) = if prev_od.len() >= 2u64 {
+            clearnc_core.exact_live_cad.meridian_lower_envelope_with_ops(
+                ev.meridian_od.view_of(),
+                cur_ops.view_of(),
+                prev_od,
+                prev_od_ops,
+                ev.p0[0] <= 0.5,
+                prov,
+            )
+        } else {
+            (ev.meridian_od.clone(), cur_ops)
+        }
+        let rz = meridian_od_id_to_rz(merged_od.view_of(), ev.meridian_id.view_of())
+        return build_revol_solid_rz([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rz.view_of(), "turn_replace", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_BORE_REV {
+        if ev.meridian_od.len() < 2u64 { return .Ok(cur.clone()) }
+        let first = ev.meridian_od[0]
+        let last = ev.meridian_od[ev.meridian_od.len() - 1u64]
+        let od: Vec<(f64, f64, u8)> = []
+        if ev.p0[2] >= 0.0 {
+            od.push((first.0 - 2.0, first.1, ev.tag))
+            for pt in ev.meridian_od { od.push(pt) }
+        } else {
+            for pt in ev.meridian_od { od.push(pt) }
+            od.push((last.0 + 2.0, last.1, ev.tag))
+        }
+        let rz = meridian_od_id_to_rz(od.view_of(), [])
+        let cutter = build_revol_solid_rz([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rz.view_of(), "bore_rev", mut fuel)?
+        return brep_cut(cur, cutter, "bore_rev", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_GROOVE {
+        let z_lo = ev.p0[0].min(ev.p0[1])
+        let z_hi = ev.p0[0].max(ev.p0[1])
+        let target_r = ev.p0[2].max(0.0)
+        if (z_hi - z_lo) < 1e-4 { return .Ok(cur.clone()) }
+        let r_out = target_r + 50.0
+        for pt in ev.meridian_od {
+            if pt.1 + 20.0 > r_out { r_out = pt.1 + 20.0 }
+        }
+        let rz: Vec<(f64, f64)> = [
+            (target_r, z_lo),
+            (r_out, z_lo),
+            (r_out, z_hi),
+            (target_r, z_hi),
+        ]
+        let ring = build_revol_solid_rz([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rz.view_of(), "groove_ring", mut fuel)?
+        return brep_cut(cur, ring, "groove", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_REVOLVED_BOSS {
+        if ev.meridian_od.len() < 2u64 { return .Ok(cur.clone()) }
+        let clear_r = ev.p2[0].max(0.5)
+        let z_top = ev.p2[1]
+        let z_min = ev.meridian_od[0].0
+        for p in ev.meridian_od { if p.0 < z_min { z_min = p.0 } }
+        let rz: Vec<(f64, f64)> = []
+        for p in ev.meridian_od {
+            let r_use = p.1.max(0.0).min(clear_r - 0.05)
+            rz.push((r_use, p.0))
+        }
+        rz.push((clear_r, z_top))
+        rz.push((clear_r, z_min))
+        let sleeve = build_revol_solid_rz(ev.p0, v_norm(ev.p1), rz.view_of(), "revolved_boss_sleeve", mut fuel)?
+        return brep_cut(cur, sleeve, "revolved_boss", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_CHAMFER {
+        return apply_chamfer_exact_brep(cur, ev, mut fuel)
+    }
+    .Err("event kind ${ek} requires CSG fallback in Phase C1.3")
 }
 
 priv fn eval_setup_exact_brep_chain(
@@ -1781,7 +2131,12 @@ priv fn eval_setup_exact_brep_chain(
         build_initial_brep_for_setup(su, mut fuel)?
     }
     for ei in 0..su.events.len() {
-        solid = match apply_event_exact_brep(solid, su.events[ei], mut fuel) {
+        let (prev_od, prev_od_ops): (Vec<(f64, f64, u8)>, Vec<u32>) = if su.events[ei].kind == clearnc_core.exact_live_cad.EV_TURN_REPLACE {
+            clearnc_core.exact_live_cad.prev_completed_od_with_ops_before(su.events.view_of(), ei, su.provenance.view_of())
+        } else {
+            ([], [])
+        }
+        solid = match apply_event_exact_brep(solid, su.events[ei], prev_od.view_of(), prev_od_ops.view_of(), su.provenance.view_of(), mut fuel) {
             .Ok(ns) => ns,
             .Err(msg) => {
                 return .Err("setup ${su.setup_index} ev[${ei}] (kind=${su.events[ei].kind}): ${msg}")
@@ -1815,8 +2170,66 @@ pub fn export_machined_step_exact_brep(
     let .Some(sim) = bundle.simulation else {
         return .Err("bundle missing simulation")
     }
-    let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
-    let val = eval_session_exact_brep(sess)?
+    let val = if sim.flavor == "lathe" && !sim.setups.is_empty() {
+        let .Some(ld) = sim.setups[sim.setups.len() - 1u64].lathe else {
+            return .Err("lathe setup missing LatheSimData")
+        }
+        // Pick the longest contiguous solid span (od_r > id_r + 0.05) so parted-off
+        // bar stub / chuck remnant is excluded, matching `build_revolved_manifold`.
+        let nb = ld.z_bins.len()
+        let best_i0: u64 = 0u64
+        let best_i1: u64 = 0u64
+        let best_len: u64 = 0u64
+        let cur_start: u64 = 0u64
+        let in_solid = false
+        for i in 0..nb {
+            let solid_bin = i < ld.final_od_r.len() && i < ld.final_id_r.len()
+                && ld.final_od_r[i] > ld.final_id_r[i] + 0.05
+            if solid_bin && !in_solid {
+                cur_start = i
+                in_solid = true
+            } else if !solid_bin && in_solid {
+                let l = i - cur_start
+                if l > best_len {
+                    best_len = l
+                    best_i0 = cur_start
+                    best_i1 = i - 1u64
+                }
+                in_solid = false
+            }
+        }
+        if in_solid {
+            let l = nb - cur_start
+            if l > best_len {
+                best_len = l
+                best_i0 = cur_start
+                best_i1 = nb - 1u64
+            }
+        }
+        if best_len == 0u64 {
+            return .Err("lathe setup has no contiguous solid span")
+        }
+        let sub_z: Vec<f64> = Vec.with_capacity(best_len)
+        let sub_od: Vec<f64> = Vec.with_capacity(best_len)
+        let sub_id: Vec<f64> = Vec.with_capacity(best_len)
+        for i in best_i0..=best_i1 {
+            sub_z.push(ld.z_bins[i])
+            sub_od.push(ld.final_od_r[i])
+            sub_id.push(ld.final_id_r[i])
+        }
+        let (od_f, id_f) = clearnc_core.exact_live_cad.simplify_turn_meridian(
+            sub_z.view_of(),
+            sub_od.view_of(),
+            sub_id.view_of(),
+            ld.bin_size_mm,
+        )
+        let rz = meridian_od_id_to_rz(od_f.view_of(), id_f.view_of())
+        let fuel = clearnc_brep.error.CancelToken.default_budget()
+        build_revol_solid_rz([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], rz.view_of(), "lathe_final_revol", mut fuel)?
+    } else {
+        let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
+        eval_session_exact_brep(sess)?
+    }
     let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
         return .Err("compute_mass_properties failed on exact B-Rep")
     }

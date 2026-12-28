@@ -274,3 +274,119 @@ test "exact_brep Phase C1.2 full ClearNC mill5 face_mill + island pocket" {
     }
     assert val.is_manifold_closed
 }
+
+test "exact_brep Phase C1.3 circular EV_CHAMFER emits CONICAL_SURFACE with exact volume" {
+    let circ: Vec<(f64, f64)> = []
+    let n = 16u64
+    let r = 5.0
+    for i in 0..n {
+        let a = i.to_f64() * std.f64.TAU / n.to_f64()
+        circ.push((20.0 + r * a.cos(), 15.0 + r * a.sin()))
+    }
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [0.0, 0.0, -10.0],
+        stock_max: [40.0, 30.0, 0.0],
+        events: [
+            // Through-drill Ø10mm at (20, 15)
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                p0: [20.0, 15.0, 2.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [5.0, 16.0, 28.0],
+            },
+            // Inside 45° chamfer 1.0mm at z=0
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_CHAMFER,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: circ,
+                meridian_od: [(0.0, 1.0, 1u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    // Chamfer removes frustum (r_top=6, r_bot=5, h=1) minus overlapping bore cylinder (r=5, h=1)
+    let v_box = 40.0 * 30.0 * 10.0
+    let v_bore = std.f64.PI * 25.0 * 10.0
+    let v_chamf = (std.f64.PI * 1.0 / 3.0) * (36.0 + 30.0 + 25.0) - std.f64.PI * 25.0 * 1.0
+    let want_v = v_box - v_bore - v_chamf
+    assert (mp.volume_mm3 - want_v).abs() < 0.05
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c13_chamf.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C13Chamf", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CONICAL_SURFACE")
+    assert txt.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep Phase C1.3 EV_TURN_REPLACE builds stepped revolved solid with exact volume" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "cylinder",
+        stock_min: [-20.0, -20.0, -40.0],
+        stock_max: [20.0, 20.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_TURN_REPLACE,
+                p0: [0.0, 0.0, 0.0],
+                meridian_od: [
+                    (-40.0, 15.0, 1u8),
+                    (-20.0, 15.0, 1u8),
+                    (-20.0, 10.0, 1u8),
+                    (0.0, 10.0, 1u8),
+                ],
+                meridian_id: [
+                    (-40.0, 4.0, 2u8),
+                    (0.0, 4.0, 2u8),
+                ],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_turn",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let want_v = std.f64.PI * (225.0 * 20.0 + 100.0 * 20.0 - 16.0 * 40.0)
+    assert (mp.volume_mm3 - want_v).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c13_revol.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C13Revol", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CYLINDRICAL_SURFACE")
+    assert txt.contains("PLANE(")
+}

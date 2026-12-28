@@ -39,6 +39,7 @@ pub struct StepExportSummary {
     pub bbox_max_mm: Vec<f64> = [0.0, 0.0, 0.0],
     pub representation: str = "MANIFOLD_SOLID_BREP",
     pub step_text: str = "",
+    pub rolled_back_stages: Vec<str> = [],
 }
 
 // ============================================================================
@@ -1743,6 +1744,12 @@ pub fn write_manifold_mesh_to_step(
         m,
         clearnc_core.brep_canonicalize.default_canon_tol_policy(),
     )?
+    let rolled_back_stages: Vec<str> = []
+    for sa in canon.stage_audits {
+        if sa.rolled_back {
+            rolled_back_stages.push(sa.stage_name.clone())
+        }
+    }
     let all_planes = move canon.planes
     let cyl_bands = move canon.cyl_bands
     let cyl_half_loops = move canon.cyl_half_loops
@@ -2180,6 +2187,7 @@ pub fn write_manifold_mesh_to_step(
         bbox_max_mm: [bmax[0], bmax[1], bmax[2]],
         representation: "MANIFOLD_SOLID_BREP",
         step_text,
+        rolled_back_stages,
     })
 }
 
