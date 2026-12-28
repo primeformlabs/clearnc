@@ -4093,11 +4093,11 @@ priv fn seal_deficit_micro_cycle(
         else { ub_starts.push((lo, hi)) }
     }
     // When `c1_starts` is empty (`fe == 0`), fall back to pure odd/over-shared (`c >= 3`)
-    // unbalanced deficit cycles with a tighter `0.01 mm^2` area ceiling so sub-micron
-    // weld-mismatch needle slivers seal without ever bridging real features.
+    // unbalanced deficit cycles under the same strict `0.05 mm^2` area ceiling so sub-micron
+    // weld-mismatch needle/slit slivers seal without ever bridging real features.
     let pure_ub_mode = c1_starts.is_empty()
     let starts: Vec<(u64, u64)> = if pure_ub_mode { ub_starts } else { c1_starts }
-    let max_area: f64 = if pure_ub_mode { 0.01 } else { 0.05 }
+    let max_area: f64 = 0.05
     if starts.is_empty() { return false }
 
     // Bounded BFS from `dst` back to `src` in the minority-direction deficit graph.
