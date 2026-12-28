@@ -2589,6 +2589,224 @@ priv fn detect_open_cylindrical_arcs(
     }
 }
 
+/// Promotes short `1..=3`-strip open cylindrical arcs (e.g. beside cross-drilled holes)
+/// by matching all vertices strictly against an already-proven Kåsa-fit `CYLINDRICAL_SURFACE`
+/// in `bands` (within `<= 0.005 mm` radius and `<= 1e-3 mm` rim plane — zero Kåsa under-conditioning!).
+priv fn detect_short_coaxial_cylinder_arcs(
+    m: ManifoldMesh,
+    mut bands: Vec<MergedCylBand>,
+    mut skip_face: Vec<bool>,
+    mut hidden_internal_edges: Set<u64>,
+    mut rim_edge_band: Map<u64, u64>,
+) {
+    let n_ref_bands = bands.len()
+    let nf = m.faces.len()
+    if n_ref_bands == 0 || nf == 0 { return }
+
+    let e_faces: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fl = f.len()
+        if fl < 3 { continue }
+        for i in 0..fl {
+            let u = f[i]; let v = f[(i + 1) % fl]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let lst: Vec<u64> = match e_faces.lookup(k) { .Some(l) => l, .None => [] }
+            lst.push(fi)
+            e_faces.insert(k, move lst)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for fi in 0..nf { visited.push(skip_face[fi]) }
+
+    let cos_min_dih = (32.0 * std.f64.PI / 180.0).cos()
+    let cos_max_dih = (2.0 * std.f64.PI / 180.0).cos()
+
+    for start_fi in 0..nf {
+        if m.faces[start_fi].len() != 4 || visited[start_fi] { continue }
+        for mode in 0..2u64 {
+            if visited[start_fi] { break }
+            let .Some(s0) = try_parse_quad_strip_mode(m.verts.view_of(), m.faces[start_fi].view_of(), mode == 1u64) else { continue }
+            let ax = s0.axis
+
+            // Find an existing proven non-cone cylinder band matching `s0`'s axis, planes & radius.
+            let matched_bi: i64 = -1i64
+            let match_flip_z = false
+            for bi in 0..n_ref_bands {
+                let cb = bands[bi]
+                if cb.is_cone { continue }
+                if v_dot(cb.axis, ax).abs() < 0.9999 { continue }
+                let zb_cb = v_dot(cb.bot_center, cb.axis)
+                let zt_cb = v_dot(cb.top_center, cb.axis)
+                let z_bl = v_dot(m.verts[s0.bl], cb.axis)
+                let z_tl = v_dot(m.verts[s0.tl], cb.axis)
+                let flip_z = if (z_bl - zb_cb).abs() <= 1e-3 && (z_tl - zt_cb).abs() <= 1e-3 {
+                    false
+                } else if (z_bl - zt_cb).abs() <= 1e-3 && (z_tl - zb_cb).abs() <= 1e-3 {
+                    true
+                } else {
+                    continue
+                }
+                let verts4: [u64; 4] = [s0.bl, s0.br, s0.tl, s0.tr]
+                let r_ok = true
+                for vi in verts4 {
+                    let rv = v_sub(m.verts[vi], cb.bot_center)
+                    let rp = v_sub(rv, v_scale(cb.axis, v_dot(rv, cb.axis)))
+                    if (v_len(rp) - cb.radius).abs() > 0.005 { r_ok = false; break }
+                }
+                if !r_ok { continue }
+                // Check consistent radial normal sign (`same_sense`).
+                let p_mid = v_scale(v_add(m.verts[s0.bl], m.verts[s0.br]), 0.5)
+                let rv_m = v_sub(p_mid, cb.bot_center)
+                let rp_m = v_sub(rv_m, v_scale(cb.axis, v_dot(rv_m, cb.axis)))
+                let rl_m = v_len(rp_m)
+                if rl_m < 1e-4 { continue }
+                let d_rad = v_dot(s0.normal, rp_m) / rl_m
+                if d_rad.abs() < 0.96 { continue }
+                if (d_rad > 0.0) != cb.same_sense { continue }
+                matched_bi = bi.to_i64()
+                match_flip_z = flip_z
+                break
+            }
+            if matched_bi < 0i64 { continue }
+            let ref_cb = bands[matched_bi.to_u64()]
+            let zb_ref = if match_flip_z { v_dot(ref_cb.top_center, ref_cb.axis) } else { v_dot(ref_cb.bot_center, ref_cb.axis) }
+            let zt_ref = if match_flip_z { v_dot(ref_cb.bot_center, ref_cb.axis) } else { v_dot(ref_cb.top_center, ref_cb.axis) }
+
+            // Walk right & left for up to 3 contiguous strips on the exact same cylinder.
+            let r_f: Vec<u64> = []
+            let r_bot: Vec<u64> = []
+            let r_top: Vec<u64> = []
+            let prev_fi = start_fi; let prev_s = s0
+            let seen_local: Set<u64> = Set.new()
+            seen_local.insert(start_fi)
+            for _step in 0..4u64 {
+                let ek = pack_edge_key(prev_s.br, prev_s.tr)
+                let .Some(inc) = e_faces.lookup(ek) else { break }
+                if inc.len() != 2 { break }
+                let next_fi = if inc[0] == prev_fi { inc[1] } else { inc[0] }
+                if seen_local.contains(next_fi) || m.faces[next_fi].len() != 4 || visited[next_fi] { break }
+                let .Some(ns) = match_quad_strip_along_axis(m.verts.view_of(), m.faces[next_fi].view_of(), ax) else { break }
+                if ns.bl != prev_s.br || ns.tl != prev_s.tr { break }
+                let d_dih = v_dot(prev_s.normal, ns.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { break }
+                if (v_dot(m.verts[ns.br], ref_cb.axis) - zb_ref).abs() > 1e-3 { break }
+                if (v_dot(m.verts[ns.tr], ref_cb.axis) - zt_ref).abs() > 1e-3 { break }
+                let rv_b = v_sub(m.verts[ns.br], ref_cb.bot_center)
+                let rp_b = v_sub(rv_b, v_scale(ref_cb.axis, v_dot(rv_b, ref_cb.axis)))
+                if (v_len(rp_b) - ref_cb.radius).abs() > 0.005 { break }
+                let rv_t = v_sub(m.verts[ns.tr], ref_cb.bot_center)
+                let rp_t = v_sub(rv_t, v_scale(ref_cb.axis, v_dot(rv_t, ref_cb.axis)))
+                if (v_len(rp_t) - ref_cb.radius).abs() > 0.005 { break }
+                seen_local.insert(next_fi)
+                r_f.push(next_fi); r_bot.push(ns.br); r_top.push(ns.tr)
+                prev_fi = next_fi; prev_s = ns
+            }
+            let l_f: Vec<u64> = []
+            let l_bot: Vec<u64> = []
+            let l_top: Vec<u64> = []
+            let lprev_fi = start_fi; let lprev_s = s0
+            for _step in 0..4u64 {
+                let ek = pack_edge_key(lprev_s.bl, lprev_s.tl)
+                let .Some(inc) = e_faces.lookup(ek) else { break }
+                if inc.len() != 2 { break }
+                let next_fi = if inc[0] == lprev_fi { inc[1] } else { inc[0] }
+                if seen_local.contains(next_fi) || m.faces[next_fi].len() != 4 || visited[next_fi] { break }
+                let .Some(ns) = match_quad_strip_along_axis(m.verts.view_of(), m.faces[next_fi].view_of(), ax) else { break }
+                if ns.br != lprev_s.bl || ns.tr != lprev_s.tl { break }
+                let d_dih = v_dot(ns.normal, lprev_s.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { break }
+                if (v_dot(m.verts[ns.bl], ref_cb.axis) - zb_ref).abs() > 1e-3 { break }
+                if (v_dot(m.verts[ns.tl], ref_cb.axis) - zt_ref).abs() > 1e-3 { break }
+                let rv_b = v_sub(m.verts[ns.bl], ref_cb.bot_center)
+                let rp_b = v_sub(rv_b, v_scale(ref_cb.axis, v_dot(rv_b, ref_cb.axis)))
+                if (v_len(rp_b) - ref_cb.radius).abs() > 0.005 { break }
+                let rv_t = v_sub(m.verts[ns.tl], ref_cb.bot_center)
+                let rp_t = v_sub(rv_t, v_scale(ref_cb.axis, v_dot(rv_t, ref_cb.axis)))
+                if (v_len(rp_t) - ref_cb.radius).abs() > 0.005 { break }
+                seen_local.insert(next_fi)
+                l_f.push(next_fi); l_bot.push(ns.bl); l_top.push(ns.tl)
+                lprev_fi = next_fi; lprev_s = ns
+            }
+
+            let n_st = l_f.len() + 1 + r_f.len()
+            if n_st < 2 || n_st > 3 { continue }
+            let chain_f: Vec<u64> = Vec.with_capacity(n_st)
+            let chain_bot: Vec<u64> = Vec.with_capacity(n_st + 1)
+            let chain_top: Vec<u64> = Vec.with_capacity(n_st + 1)
+            let li = l_f.len()
+            while li > 0 {
+                li -= 1
+                chain_f.push(l_f[li]); chain_bot.push(l_bot[li]); chain_top.push(l_top[li])
+            }
+            chain_f.push(start_fi)
+            chain_bot.push(s0.bl); chain_top.push(s0.tl)
+            chain_bot.push(s0.br); chain_top.push(s0.tr)
+            for ri in 0..r_f.len() {
+                chain_f.push(r_f[ri]); chain_bot.push(r_bot[ri]); chain_top.push(r_top[ri])
+            }
+
+            // Require clean 2-manifold rim edges compatible with any existing CIRCLE.
+            let b_center = if match_flip_z { ref_cb.top_center } else { ref_cb.bot_center }
+            let t_center = if match_flip_z { ref_cb.bot_center } else { ref_cb.top_center }
+            let rim_ok = true
+            for k in 0..n_st {
+                let kb = pack_edge_key(chain_bot[k], chain_bot[k + 1])
+                let kt = pack_edge_key(chain_top[k], chain_top[k + 1])
+                let inc_b = match e_faces.lookup(kb) { .Some(l) => l.len(), .None => 0u64 }
+                let inc_t = match e_faces.lookup(kt) { .Some(l) => l.len(), .None => 0u64 }
+                if inc_b != 2 || inc_t != 2 { rim_ok = false; break }
+                if rim_edge_band.lookup(kb) is .Some(enc) {
+                    if !band_rim_matches_circle(bands[enc / 2], (enc % 2) == 1, b_center, ref_cb.radius, ref_cb.axis) {
+                        rim_ok = false; break
+                    }
+                }
+                if rim_edge_band.lookup(kt) is .Some(enc) {
+                    if !band_rim_matches_circle(bands[enc / 2], (enc % 2) == 1, t_center, ref_cb.radius, ref_cb.axis) {
+                        rim_ok = false; break
+                    }
+                }
+            }
+            if !rim_ok { continue }
+
+            let band_idx = bands.len()
+            let fname = if chain_f[0] < m.face_names.len() { m.face_names[chain_f[0]].clone() } else { "" }
+            for k in 0..n_st {
+                let fi = chain_f[k]
+                visited[fi] = true
+                skip_face[fi] = true
+                if k > 0 {
+                    hidden_internal_edges.insert(pack_edge_key(chain_bot[k], chain_top[k]))
+                }
+                let kb = pack_edge_key(chain_bot[k], chain_bot[k + 1])
+                let kt = pack_edge_key(chain_top[k], chain_top[k + 1])
+                if rim_edge_band.lookup(kb).is_none() { rim_edge_band.insert(kb, band_idx * 2) }
+                if rim_edge_band.lookup(kt).is_none() { rim_edge_band.insert(kt, band_idx * 2 + 1) }
+            }
+            bands.push(MergedCylBand {
+                strip_faces: chain_f,
+                bot_verts: chain_bot,
+                top_verts: chain_top,
+                axis: ref_cb.axis,
+                bot_center: b_center,
+                top_center: t_center,
+                u_ref: ref_cb.u_ref,
+                v_ref: ref_cb.v_ref,
+                radius: ref_cb.radius,
+                same_sense: ref_cb.same_sense,
+                face_name: fname,
+                is_cone: false,
+                top_radius: ref_cb.radius,
+                semi_angle: 0.0,
+                is_open: true,
+                split_two: false,
+            })
+        }
+    }
+}
+
 priv struct MergedPlaneFace {
     outer_loop: Vec<u64>,
     hole_loops: Vec<Vec<u64>>,
@@ -3040,6 +3258,7 @@ pub fn write_manifold_mesh_to_step(
 
     let (cyl_bands, skip_face, hidden_edges, rim_edge_band) = detect_cylindrical_bands(m)
     detect_open_cylindrical_arcs(m, mut cyl_bands, mut skip_face, mut hidden_edges, mut rim_edge_band)
+    detect_short_coaxial_cylinder_arcs(m, mut cyl_bands, mut skip_face, mut hidden_edges, mut rim_edge_band)
     detect_conical_bands(m, mut cyl_bands, mut skip_face, mut hidden_edges, mut rim_edge_band)
     let merged_planes = detect_coplanar_planar_merges(m, mut skip_face, mut hidden_edges)
 
