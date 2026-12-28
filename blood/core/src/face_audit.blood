@@ -205,29 +205,140 @@ priv struct AuditTri {
     op_id: u32,
 }
 
+priv struct BvhNode {
+    mn_x: f64, mn_y: f64, mn_z: f64,
+    mx_x: f64, mx_y: f64, mx_z: f64,
+    left_or_start: u64,
+    right_or_count: u64,
+    is_leaf: bool,
+}
+
 pub struct AuditSolidIndex {
     tris: Vec<AuditTri> = [],
-    slabs: Vec<Vec<u64>> = [],
-    z_min: f64 = 0.0,
-    z_max: f64 = 0.0,
-    inv_dz: f64 = 1.0,
+    tri_order: Vec<u64> = [],
+    nodes: Vec<BvhNode> = [],
     bb_mn_x: f64 = 0.0, bb_mn_y: f64 = 0.0, bb_mn_z: f64 = 0.0,
     bb_mx_x: f64 = 0.0, bb_mx_y: f64 = 0.0, bb_mx_z: f64 = 0.0,
     solid_polys: u64 = 0,
     volume_mm3: f64 = 0.0,
 }
 
-priv const AUDIT_SLABS: u64 = 32
+priv fn finalize_bvh_index(
+    move tris: Vec<AuditTri>,
+    solid_polys: u64,
+    volume_mm3: f64,
+) -> AuditSolidIndex {
+    let nt = tris.len()
+    if nt == 0 {
+        return AuditSolidIndex { solid_polys, volume_mm3 }
+    }
+    let cxs: Vec<f64> = Vec.with_capacity(nt)
+    let cys: Vec<f64> = Vec.with_capacity(nt)
+    let czs: Vec<f64> = Vec.with_capacity(nt)
+    let tri_order: Vec<u64> = Vec.with_capacity(nt)
+    let bb_mn_x = tris[0].mn_x; let bb_mn_y = tris[0].mn_y; let bb_mn_z = tris[0].mn_z
+    let bb_mx_x = tris[0].mx_x; let bb_mx_y = tris[0].mx_y; let bb_mx_z = tris[0].mx_z
+    for ti in 0..nt {
+        let t = tris[ti]
+        cxs.push((t.ax + t.bx + t.cx) / 3.0)
+        cys.push((t.ay + t.by + t.cy) / 3.0)
+        czs.push((t.az + t.bz + t.cz) / 3.0)
+        tri_order.push(ti)
+        if t.mn_x < bb_mn_x { bb_mn_x = t.mn_x }
+        if t.mn_y < bb_mn_y { bb_mn_y = t.mn_y }
+        if t.mn_z < bb_mn_z { bb_mn_z = t.mn_z }
+        if t.mx_x > bb_mx_x { bb_mx_x = t.mx_x }
+        if t.mx_y > bb_mx_y { bb_mx_y = t.mx_y }
+        if t.mx_z > bb_mx_z { bb_mx_z = t.mx_z }
+    }
 
-priv fn slab_idx_clamped(z_min: f64, inv_dz: f64, z: f64) -> u64 {
-    let f = ((z - z_min) * inv_dz).floor()
-    if f <= 0.0 { 0u64 } else {
-        let u = f.to_u64()
-        if u >= AUDIT_SLABS { AUDIT_SLABS - 1 } else { u }
+    let nodes: Vec<BvhNode> = Vec.with_capacity(if nt > 32 { nt / 2 } else { 16 })
+    nodes.push(BvhNode {
+        mn_x: bb_mn_x, mn_y: bb_mn_y, mn_z: bb_mn_z,
+        mx_x: bb_mx_x, mx_y: bb_mx_y, mx_z: bb_mx_z,
+        left_or_start: 0u64, right_or_count: 0u64, is_leaf: true,
+    })
+    let stk_ni: Vec<u64> = [0u64]
+    let stk_lo: Vec<u64> = [0u64]
+    let stk_hi: Vec<u64> = [nt]
+
+    while !stk_ni.is_empty() {
+        let ni = stk_ni.pop() ?? 0u64
+        let lo = stk_lo.pop() ?? 0u64
+        let hi = stk_hi.pop() ?? 0u64
+        let count = hi - lo
+        let t0 = tris[tri_order[lo]]
+        let mn_x = t0.mn_x; let mn_y = t0.mn_y; let mn_z = t0.mn_z
+        let mx_x = t0.mx_x; let mx_y = t0.mx_y; let mx_z = t0.mx_z
+        let cmn_x = cxs[tri_order[lo]]; let cmx_x = cmn_x
+        let cmn_y = cys[tri_order[lo]]; let cmx_y = cmn_y
+        let cmn_z = czs[tri_order[lo]]; let cmx_z = cmn_z
+        for idx in (lo + 1)..hi {
+            let ti = tri_order[idx]
+            let t = tris[ti]
+            if t.mn_x < mn_x { mn_x = t.mn_x }
+            if t.mn_y < mn_y { mn_y = t.mn_y }
+            if t.mn_z < mn_z { mn_z = t.mn_z }
+            if t.mx_x > mx_x { mx_x = t.mx_x }
+            if t.mx_y > mx_y { mx_y = t.mx_y }
+            if t.mx_z > mx_z { mx_z = t.mx_z }
+            let cx = cxs[ti]; let cy = cys[ti]; let cz = czs[ti]
+            if cx < cmn_x { cmn_x = cx }
+            if cx > cmx_x { cmx_x = cx }
+            if cy < cmn_y { cmn_y = cy }
+            if cy > cmx_y { cmx_y = cy }
+            if cz < cmn_z { cmn_z = cz }
+            if cz > cmx_z { cmx_z = cz }
+        }
+        nodes[ni].mn_x = mn_x; nodes[ni].mn_y = mn_y; nodes[ni].mn_z = mn_z
+        nodes[ni].mx_x = mx_x; nodes[ni].mx_y = mx_y; nodes[ni].mx_z = mx_z
+        if count <= 8u64 {
+            nodes[ni].left_or_start = lo
+            nodes[ni].right_or_count = count
+            nodes[ni].is_leaf = true
+            continue
+        }
+        let ex = cmx_x - cmn_x
+        let ey = cmx_y - cmn_y
+        let ez = cmx_z - cmn_z
+        let axis: u8 = if ex >= ey && ex >= ez { 0u8 } else if ey >= ez { 1u8 } else { 2u8 }
+        let split_val = if axis == 0u8 { 0.5 * (cmn_x + cmx_x) } else if axis == 1u8 { 0.5 * (cmn_y + cmx_y) } else { 0.5 * (cmn_z + cmx_z) }
+        // In-place Hoare partition around centroid midpoint.
+        let left = lo
+        let right = hi
+        while left < right {
+            let ti = tri_order[left]
+            let cval = if axis == 0u8 { cxs[ti] } else if axis == 1u8 { cys[ti] } else { czs[ti] }
+            if cval < split_val {
+                left += 1
+            } else {
+                right -= 1
+                let tmp = tri_order[left]
+                tri_order[left] = tri_order[right]
+                tri_order[right] = tmp
+            }
+        }
+        let mid = if left == lo || left == hi { lo + count / 2u64 } else { left }
+        let li = nodes.len()
+        nodes.push(BvhNode { mn_x: 0.0, mn_y: 0.0, mn_z: 0.0, mx_x: 0.0, mx_y: 0.0, mx_z: 0.0, left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        let ri = nodes.len()
+        nodes.push(BvhNode { mn_x: 0.0, mn_y: 0.0, mn_z: 0.0, mx_x: 0.0, mx_y: 0.0, mx_z: 0.0, left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        nodes[ni].left_or_start = li
+        nodes[ni].right_or_count = ri
+        nodes[ni].is_leaf = false
+        stk_ni.push(li); stk_lo.push(lo); stk_hi.push(mid)
+        stk_ni.push(ri); stk_lo.push(mid); stk_hi.push(hi)
+    }
+
+    AuditSolidIndex {
+        tris, tri_order, nodes,
+        bb_mn_x, bb_mn_y, bb_mn_z,
+        bb_mx_x, bb_mx_y, bb_mx_z,
+        solid_polys, volume_mm3,
     }
 }
 
-/// Builds a reusable Z-slab spatial index over all triangulated faces of a `CsgSolid`.
+/// Builds a reusable 3D BVH index over all triangulated faces of a `CsgSolid`.
 pub fn build_audit_solid_index(solid: clearnc_core.cad_csg3d.CsgSolid) -> AuditSolidIndex {
     let vol = solid.volume_mm3()
     let np = solid.polys.len()
@@ -235,9 +346,6 @@ pub fn build_audit_solid_index(solid: clearnc_core.cad_csg3d.CsgSolid) -> AuditS
         return AuditSolidIndex { solid_polys: 0, volume_mm3: vol }
     }
     let tris: Vec<AuditTri> = Vec.with_capacity(np * 2)
-    let has_bb = false
-    let bb_mn_x: f64 = 0.0; let bb_mn_y: f64 = 0.0; let bb_mn_z: f64 = 0.0
-    let bb_mx_x: f64 = 0.0; let bb_mx_y: f64 = 0.0; let bb_mx_z: f64 = 0.0
     for p in solid.polys {
         let nv = p.verts.len()
         if nv < 3 { continue }
@@ -251,18 +359,6 @@ pub fn build_audit_solid_index(solid: clearnc_core.cad_csg3d.CsgSolid) -> AuditS
             let mx_x = v0.x.max(v1.x).max(v2.x)
             let mx_y = v0.y.max(v1.y).max(v2.y)
             let mx_z = v0.z.max(v1.z).max(v2.z)
-            if !has_bb {
-                bb_mn_x = mn_x; bb_mn_y = mn_y; bb_mn_z = mn_z
-                bb_mx_x = mx_x; bb_mx_y = mx_y; bb_mx_z = mx_z
-                has_bb = true
-            } else {
-                if mn_x < bb_mn_x { bb_mn_x = mn_x }
-                if mn_y < bb_mn_y { bb_mn_y = mn_y }
-                if mn_z < bb_mn_z { bb_mn_z = mn_z }
-                if mx_x > bb_mx_x { bb_mx_x = mx_x }
-                if mx_y > bb_mx_y { bb_mx_y = mx_y }
-                if mx_z > bb_mx_z { bb_mx_z = mx_z }
-            }
             tris.push(AuditTri {
                 ax: v0.x, ay: v0.y, az: v0.z,
                 bx: v1.x, by: v1.y, bz: v1.z,
@@ -272,30 +368,7 @@ pub fn build_audit_solid_index(solid: clearnc_core.cad_csg3d.CsgSolid) -> AuditS
             })
         }
     }
-    let nt = tris.len()
-    let slabs: Vec<Vec<u64>> = Vec.with_capacity(AUDIT_SLABS)
-    for _ in 0..AUDIT_SLABS { slabs.push([]) }
-    let z_pad: f64 = 1e-3
-    let z_min = bb_mn_z - z_pad
-    let z_max = bb_mx_z + z_pad
-    let span = (z_max - z_min).max(1e-6)
-    let inv_dz = AUDIT_SLABS.to_f64() / span
-    for ti in 0..nt {
-        let s0 = slab_idx_clamped(z_min, inv_dz, tris[ti].mn_z)
-        let s1 = slab_idx_clamped(z_min, inv_dz, tris[ti].mx_z)
-        for s in s0..=s1 {
-            slabs[s].push(ti)
-        }
-    }
-    AuditSolidIndex {
-        tris,
-        slabs,
-        z_min, z_max, inv_dz,
-        bb_mn_x, bb_mn_y, bb_mn_z,
-        bb_mx_x, bb_mx_y, bb_mx_z,
-        solid_polys: np,
-        volume_mm3: vol,
-    }
+    finalize_bvh_index(move tris, np, vol)
 }
 
 /// Exact squared Euclidean distance from point `p` to triangle `(a, b, c)` (Ericson Voronoi regions).
@@ -392,53 +465,73 @@ priv fn ray_hits_audit_tri(
     dist > 1e-9
 }
 
+priv fn node_aabb_dist2(px: f64, py: f64, pz: f64, n: BvhNode) -> f64 {
+    let dx = if px < n.mn_x { n.mn_x - px } else if px > n.mx_x { px - n.mx_x } else { 0.0 }
+    let dy = if py < n.mn_y { n.mn_y - py } else if py > n.mx_y { py - n.mx_y } else { 0.0 }
+    let dz = if pz < n.mn_z { n.mn_z - pz } else if pz > n.mx_z { pz - n.mx_z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn ray_hits_node_aabb(
+    ox: f64, oy: f64, oz: f64,
+    inv_dx: f64, inv_dy: f64, inv_dz: f64,
+    n: BvhNode,
+) -> bool {
+    let pad: f64 = 1e-4
+    let tx1 = (n.mn_x - pad - ox) * inv_dx
+    let tx2 = (n.mx_x + pad - ox) * inv_dx
+    let tmin = tx1.min(tx2)
+    let tmax = tx1.max(tx2)
+    let ty1 = (n.mn_y - pad - oy) * inv_dy
+    let ty2 = (n.mx_y + pad - oy) * inv_dy
+    tmin = tmin.max(ty1.min(ty2))
+    tmax = tmax.min(ty1.max(ty2))
+    if tmax < 0.0 || tmax < tmin { return false }
+    let tz1 = (n.mn_z - pad - oz) * inv_dz
+    let tz2 = (n.mx_z + pad - oz) * inv_dz
+    tmin = tmin.max(tz1.min(tz2))
+    tmax = tmax.min(tz1.max(tz2))
+    tmax >= 0.0 && tmax >= tmin
+}
+
 priv fn ray_inside_idx(
     idx: AuditSolidIndex,
     ox: f64, oy: f64, oz: f64,
     dx: f64, dy: f64, dz: f64,
     inv_dx: f64, inv_dy: f64, inv_dz: f64,
-    mut seen: Vec<u64>,
-    stamp: u64,
 ) -> bool {
+    if idx.nodes.is_empty() { return false }
     let pad: f64 = 1e-4
-    let tx1 = ((idx.bb_mn_x - pad) - ox) * inv_dx
-    let tx2 = ((idx.bb_mx_x + pad) - ox) * inv_dx
-    let tmin = tx1.min(tx2)
-    let tmax = tx1.max(tx2)
-    let ty1 = ((idx.bb_mn_y - pad) - oy) * inv_dy
-    let ty2 = ((idx.bb_mx_y + pad) - oy) * inv_dy
-    tmin = tmin.max(ty1.min(ty2))
-    tmax = tmax.min(ty1.max(ty2))
-    let tz1 = ((idx.bb_mn_z - pad) - oz) * inv_dz
-    let tz2 = ((idx.bb_mx_z + pad) - oz) * inv_dz
-    tmin = tmin.max(tz1.min(tz2))
-    tmax = tmax.min(tz1.max(tz2))
-    if tmax < 0.0 || tmax < tmin { return false }
-    let z_end = oz + dz * tmax
-    let s0 = slab_idx_clamped(idx.z_min, idx.inv_dz, oz.min(z_end) - pad)
-    let s1 = slab_idx_clamped(idx.z_min, idx.inv_dz, oz.max(z_end) + pad)
     let hits: u64 = 0
-    for s in s0..=s1 {
-        let b = idx.slabs[s]
-        for bi in 0..b.len() {
-            let ti = b[bi]
-            if seen[ti] == stamp { continue }
-            seen[ti] = stamp
-            let t = idx.tris[ti]
-            let rtx1 = (t.mn_x - pad - ox) * inv_dx
-            let rtx2 = (t.mx_x + pad - ox) * inv_dx
-            let rmn = rtx1.min(rtx2); let rmx = rtx1.max(rtx2)
-            let rty1 = (t.mn_y - pad - oy) * inv_dy
-            let rty2 = (t.mx_y + pad - oy) * inv_dy
-            rmn = rmn.max(rty1.min(rty2)); rmx = rmx.min(rty1.max(rty2))
-            if rmx < 0.0 || rmx < rmn { continue }
-            let rtz1 = (t.mn_z - pad - oz) * inv_dz
-            let rtz2 = (t.mx_z + pad - oz) * inv_dz
-            rmn = rmn.max(rtz1.min(rtz2)); rmx = rmx.min(rtz1.max(rtz2))
-            if rmx < 0.0 || rmx < rmn { continue }
-            if ray_hits_audit_tri(ox, oy, oz, dx, dy, dz, t) {
-                hits += 1
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = idx.nodes[ni]
+        if !ray_hits_node_aabb(ox, oy, oz, inv_dx, inv_dy, inv_dz, n) { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = idx.tris[idx.tri_order[k]]
+                let rtx1 = (t.mn_x - pad - ox) * inv_dx
+                let rtx2 = (t.mx_x + pad - ox) * inv_dx
+                let rmn = rtx1.min(rtx2); let rmx = rtx1.max(rtx2)
+                let rty1 = (t.mn_y - pad - oy) * inv_dy
+                let rty2 = (t.mx_y + pad - oy) * inv_dy
+                rmn = rmn.max(rty1.min(rty2)); rmx = rmx.min(rty1.max(rty2))
+                if rmx < 0.0 || rmx < rmn { continue }
+                let rtz1 = (t.mn_z - pad - oz) * inv_dz
+                let rtz2 = (t.mx_z + pad - oz) * inv_dz
+                rmn = rmn.max(rtz1.min(rtz2)); rmx = rmx.min(rtz1.max(rtz2))
+                if rmx < 0.0 || rmx < rmn { continue }
+                if ray_hits_audit_tri(ox, oy, oz, dx, dy, dz, t) {
+                    hits += 1
+                }
             }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
         }
     }
     (hits & 1u64) == 1u64
@@ -447,50 +540,45 @@ priv fn ray_inside_idx(
 priv fn closest_tri_to_point(
     idx: AuditSolidIndex,
     px: f64, py: f64, pz: f64,
-    search_r: f64,
-    mut seen: Vec<u64>,
-    stamp_base: u64,
+    early_exit_d2: f64,
 ) -> (f64, u32) {
-    let nt = idx.tris.len()
-    if nt == 0 { return (0.0, 0u32) }
+    if idx.nodes.is_empty() { return (0.0, 0u32) }
     let best_d2: f64 = 1e30
     let best_op: u32 = 0u32
-    let found = false
-    let radii: [f64; 4] = [0.25, 1.0, 4.0, search_r.max(4.0)]
-    for ri in 0..4u64 {
-        let r = radii[ri]
-        let r2 = r * r
-        let stamp = stamp_base + ri + 1
-        let s0 = slab_idx_clamped(idx.z_min, idx.inv_dz, pz - r)
-        let s1 = slab_idx_clamped(idx.z_min, idx.inv_dz, pz + r)
-        for s in s0..=s1 {
-            let b = idx.slabs[s]
-            for bi in 0..b.len() {
-                let ti = b[bi]
-                if seen[ti] == stamp { continue }
-                seen[ti] = stamp
-                let t = idx.tris[ti]
-                if aabb_dist2(px, py, pz, t) > best_d2.min(r2) { continue }
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = idx.nodes[ni]
+        if node_aabb_dist2(px, py, pz, n) >= best_d2 { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = idx.tris[idx.tri_order[k]]
+                if aabb_dist2(px, py, pz, t) >= best_d2 { continue }
                 let d2 = point_to_tri_dist2(px, py, pz, t)
                 if d2 < best_d2 {
                     best_d2 = d2
                     best_op = t.op_id
-                    found = true
+                    if early_exit_d2 >= 0.0 && best_d2 <= early_exit_d2 {
+                        return (best_d2.sqrt(), best_op)
+                    }
                 }
             }
-        }
-        if found && best_d2 <= r2 {
-            return (best_d2.sqrt(), best_op)
-        }
-    }
-    // Full fallback if point lies beyond `search_radius_mm` from every triangle.
-    for ti in 0..nt {
-        let t = idx.tris[ti]
-        if aabb_dist2(px, py, pz, t) > best_d2 { continue }
-        let d2 = point_to_tri_dist2(px, py, pz, t)
-        if d2 < best_d2 {
-            best_d2 = d2
-            best_op = t.op_id
+        } else {
+            let li = n.left_or_start
+            let ri = n.right_or_count
+            let dl = node_aabb_dist2(px, py, pz, idx.nodes[li])
+            let dr = node_aabb_dist2(px, py, pz, idx.nodes[ri])
+            // Visit nearest child first so `best_d2` shrinks immediately.
+            if dl < dr {
+                if dr < best_d2 { stk.push(ri) }
+                if dl < best_d2 { stk.push(li) }
+            } else {
+                if dl < best_d2 { stk.push(li) }
+                if dr < best_d2 { stk.push(ri) }
+            }
         }
     }
     (best_d2.sqrt(), best_op)
@@ -516,15 +604,12 @@ priv fn lookup_prov_by_id(prov: [AuditProvEntry], oid: u32) -> Option<AuditProvE
     .None
 }
 
-/// Builds an `AuditSolidIndex` from flat target triangle arrays (`[ax,ay,az,bx,by,bz,cx,cy,cz]`),
+/// Builds a 3D BVH index from flat target triangle arrays (`[ax,ay,az,bx,by,bz,cx,cy,cz]`),
 /// applying optional `stock_frame_to_cnc` transform.
 priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolidIndex {
     let nt_in = raw_tris.len()
     if nt_in == 0 { return AuditSolidIndex {} }
     let tris: Vec<AuditTri> = Vec.with_capacity(nt_in)
-    let has_bb = false
-    let bb_mn_x: f64 = 0.0; let bb_mn_y: f64 = 0.0; let bb_mn_z: f64 = 0.0
-    let bb_mx_x: f64 = 0.0; let bb_mx_y: f64 = 0.0; let bb_mx_z: f64 = 0.0
     for r in raw_tris {
         if r.len() < 9 { continue }
         let (ax, ay, az) = transform_pt_4x4(xform, r[0], r[1], r[2])
@@ -536,18 +621,6 @@ priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolid
         let mx_x = ax.max(bx).max(cx)
         let mx_y = ay.max(by).max(cy)
         let mx_z = az.max(bz).max(cz)
-        if !has_bb {
-            bb_mn_x = mn_x; bb_mn_y = mn_y; bb_mn_z = mn_z
-            bb_mx_x = mx_x; bb_mx_y = mx_y; bb_mx_z = mx_z
-            has_bb = true
-        } else {
-            if mn_x < bb_mn_x { bb_mn_x = mn_x }
-            if mn_y < bb_mn_y { bb_mn_y = mn_y }
-            if mn_z < bb_mn_z { bb_mn_z = mn_z }
-            if mx_x > bb_mx_x { bb_mx_x = mx_x }
-            if mx_y > bb_mx_y { bb_mx_y = mx_y }
-            if mx_z > bb_mx_z { bb_mx_z = mx_z }
-        }
         tris.push(AuditTri {
             ax, ay, az, bx, by, bz, cx, cy, cz,
             mn_x, mn_y, mn_z, mx_x, mx_y, mx_z,
@@ -555,24 +628,7 @@ priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolid
         })
     }
     let nt = tris.len()
-    let slabs: Vec<Vec<u64>> = Vec.with_capacity(AUDIT_SLABS)
-    for _ in 0..AUDIT_SLABS { slabs.push([]) }
-    let z_pad: f64 = 1e-3
-    let z_min = bb_mn_z - z_pad
-    let z_max = bb_mx_z + z_pad
-    let span = (z_max - z_min).max(1e-6)
-    let inv_dz = AUDIT_SLABS.to_f64() / span
-    for ti in 0..nt {
-        let s0 = slab_idx_clamped(z_min, inv_dz, tris[ti].mn_z)
-        let s1 = slab_idx_clamped(z_min, inv_dz, tris[ti].mx_z)
-        for s in s0..=s1 { slabs[s].push(ti) }
-    }
-    AuditSolidIndex {
-        tris, slabs, z_min, z_max, inv_dz,
-        bb_mn_x, bb_mn_y, bb_mn_z, bb_mx_x, bb_mx_y, bb_mx_z,
-        solid_polys: nt,
-        volume_mm3: 0.0,
-    }
+    finalize_bvh_index(move tris, nt, 0.0)
 }
 
 /// Reverse-side check: detects any machined triangle centroid lying strictly inside the target
@@ -583,15 +639,12 @@ priv fn detect_phantom_cuts(
     raw_target_tris: [Vec<f64>],
     xform: [f64],
     strict_g: f64,
-    search_r: f64,
+    _search_r: f64,
 ) -> Vec<PhantomCutFinding> {
     if raw_target_tris.is_empty() { return [] }
     let tidx = build_target_tri_index(raw_target_tris, xform)
-    let ntt = tidx.tris.len()
-    if ntt == 0 { return [] }
-    let seen: Vec<u64> = Vec.with_capacity(ntt)
-    for _ in 0..ntt { seen.push(0u64) }
-    let stamp: u64 = 0
+    if tidx.tris.is_empty() { return [] }
+    let cutoff_d2 = strict_g * strict_g
 
     let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
     let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
@@ -615,17 +668,15 @@ priv fn detect_phantom_cuts(
         {
             continue
         }
-        let (d, _) = closest_tri_to_point(tidx, px, py, pz, search_r, mut seen, stamp)
-        stamp += 5
+        let (d, _) = closest_tri_to_point(tidx, px, py, pz, cutoff_d2)
         if d <= strict_g { continue }
-        let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z, mut seen, stamp + 1)
-        let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z, mut seen, stamp + 2)
+        let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
+        let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
         let inside = if r0 == r1 {
             r0
         } else {
-            ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z, mut seen, stamp + 3)
+            ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
         }
-        stamp += 4
         if !inside { continue }
         let key = t.op_id.to_u64()
         let prev_g = op_max_g.lookup(key) ?? 0.0
@@ -675,11 +726,6 @@ pub fn audit_faces_with_index(
     flavor: str,
     req: FaceAuditRequest,
 ) -> FaceAuditResponse {
-    let nt = idx.tris.len()
-    let seen: Vec<u64> = Vec.with_capacity(nt)
-    for _ in 0..nt { seen.push(0u64) }
-    let stamp: u64 = 0
-
     // Precompute 3 nearly-horizontal skew irrational rays matching `cad_csg3d.blood`.
     let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
     let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
@@ -727,20 +773,18 @@ pub fn audit_faces_with_index(
             let p_raw = fi.pts[pi]
             if p_raw.len() < 3 { continue }
             let (px, py, pz) = transform_pt_4x4(req.stock_frame_to_cnc.view_of(), p_raw[0], p_raw[1], p_raw[2])
-            let (d, hit_op) = closest_tri_to_point(idx, px, py, pz, search_r, mut seen, stamp)
-            stamp += 5
+            let (d, hit_op) = closest_tri_to_point(idx, px, py, pz, -1.0)
             if d <= 1e-6 {
                 if nearest_op < 0i64 { nearest_op = hit_op.to_i64() }
                 continue
             }
-            let r0 = ray_inside_idx(idx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z, mut seen, stamp + 1)
-            let r1 = ray_inside_idx(idx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z, mut seen, stamp + 2)
+            let r0 = ray_inside_idx(idx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
+            let r1 = ray_inside_idx(idx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
             let inside = if r0 == r1 {
                 r0
             } else {
-                ray_inside_idx(idx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z, mut seen, stamp + 3)
+                ray_inside_idx(idx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
             }
-            stamp += 4
             if inside {
                 if d > max_l {
                     max_l = d
