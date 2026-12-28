@@ -3847,7 +3847,18 @@ priv fn remap_solid_op_ids(
         }
         polys.push(move np)
     }
-    clearnc_core.cad_csg3d.CsgSolid { polys }
+    let out_arcs: Vec<clearnc_core.cad_csg3d.ArcSurf> = Vec.with_capacity(solid.arcs.len())
+    for a in solid.arcs {
+        let oid = a.op_id.to_u64()
+        let new_oid = if oid > 0 && oid < id_map.len() { id_map[oid] } else { a.op_id }
+        out_arcs.push(clearnc_core.cad_csg3d.ArcSurf {
+            center: a.center,
+            axis: a.axis,
+            radius: a.radius,
+            op_id: new_oid,
+        })
+    }
+    clearnc_core.cad_csg3d.CsgSolid { polys, arcs: move out_arcs }
 }
 
 priv fn merge_setup_prov_lc(

@@ -1846,8 +1846,82 @@ priv struct GeneralCylFace {
     surf_group: u64,
 }
 
-/// Extracts strictly simple closed directed boundary loops from a subset of faces on one
-/// analytical cylinder `(c0, ax, r_cyl)`. Returns `.None` on any pinch/non-manifold edge.
+/// Splits a subset of face indices into edge-connected components within `sub`.
+priv fn split_face_subset_connected(m: ManifoldMesh, sub: [u64]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    if sub.is_empty() { return out }
+    let sub_set: Set<u64> = Set.new()
+    let e_faces: Map<u64, Vec<u64>> = Map.new()
+    for fi in sub {
+        sub_set.insert(fi)
+        let f = m.faces[fi]
+        let fl = f.len()
+        for i in 0..fl {
+            let u = f[i]; let v = f[(i + 1) % fl]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let lst: Vec<u64> = match e_faces.lookup(k) { .Some(l) => l, .None => [] }
+            lst.push(fi)
+            e_faces.insert(k, move lst)
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    for sfi in sub {
+        if seen.contains(sfi) { continue }
+        seen.insert(sfi)
+        let comp: Vec<u64> = [sfi]
+        let head: u64 = 0
+        while head < comp.len() {
+            let fi = comp[head]; head += 1
+            let f = m.faces[fi]
+            let fl = f.len()
+            for i in 0..fl {
+                let u = f[i]; let v = f[(i + 1) % fl]
+                if u == v { continue }
+                if e_faces.lookup(pack_edge_key(u, v)) is .Some(inc) {
+                    for ni in inc {
+                        if sub_set.contains(ni) && !seen.contains(ni) {
+                            seen.insert(ni)
+                            comp.push(ni)
+                        }
+                    }
+                }
+            }
+        }
+        out.push(move comp)
+    }
+    out
+}
+
+/// Computes unwrapped angular span (in radians) of a subset of faces on one cylinder.
+priv fn cyl_subset_angular_span(
+    m: ManifoldMesh,
+    sub: [u64],
+    c0: [f64; 3],
+    ax: [f64; 3],
+    u_ref: [f64; 3],
+    v_ref: [f64; 3],
+) -> f64 {
+    if sub.is_empty() { return 0.0 }
+    let ref_pt = m.verts[m.faces[sub[0]][0]]
+    let rr0 = v_sub(ref_pt, c0); let rp0 = v_sub(rr0, v_scale(ax, v_dot(rr0, ax)))
+    let a_anchor = v_dot(rp0, v_ref).atan2(v_dot(rp0, u_ref))
+    let min_a: f64 = 1e30
+    let max_a: f64 = -1e30
+    for fi in sub {
+        for vi in m.faces[fi] {
+            let rv = v_sub(m.verts[vi], c0); let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
+            let da = wrap_pi_se(v_dot(rp, v_ref).atan2(v_dot(rp, u_ref)) - a_anchor)
+            if da < min_a { min_a = da }
+            if da > max_a { max_a = da }
+        }
+    }
+    max_a - min_a
+}
+
+/// Extracts strictly simple closed directed boundary loops from ONE edge-connected subset of
+/// faces on one analytical cylinder `(c0, ax, r_cyl)`. Returns `.None` on disconnected subsets,
+/// pinch/non-manifold edges, or any non-interior / degenerate / same-orientation hole loop.
 priv fn extract_simple_cyl_loops(
     m: ManifoldMesh,
     sub_comp: [u64],
@@ -1858,6 +1932,8 @@ priv fn extract_simple_cyl_loops(
     r_cyl: f64,
 ) -> Option<(Vec<u64>, Vec<Vec<u64>>, Vec<u64>)> {
     if sub_comp.len() < 2 { return .None }
+    // Never treat multiple disconnected patches as one outer_loop + bogus hole_loop!
+    if split_face_subset_connected(m, sub_comp).len() != 1 { return .None }
     let dir_cnt: Map<u64, i64> = Map.new()
     let dir_list: Vec<(u64, u64)> = []
     for fi in sub_comp {
@@ -1918,31 +1994,63 @@ priv fn extract_simple_cyl_loops(
     if loops.len() == 1 {
         return .Some((loops[0].clone(), [], interior_edges))
     }
-    // Choose outer loop by largest absolute unwrapped cylindrical `(R * theta, z)` area.
+    // Anchor all loops relative to the first vertex of loop 0, unwrapping sequentially along each loop.
+    let rp0_a = v_sub(m.verts[loops[0][0]], c0)
+    let rpp0_a = v_sub(rp0_a, v_scale(ax, v_dot(rp0_a, ax)))
+    let a_base = v_dot(rpp0_a, v_ref).atan2(v_dot(rpp0_a, u_ref))
+    let lp_areas: Vec<f64> = Vec.with_capacity(loops.len())
+    let lp_umin: Vec<f64> = Vec.with_capacity(loops.len())
+    let lp_umax: Vec<f64> = Vec.with_capacity(loops.len())
+    let lp_zmin: Vec<f64> = Vec.with_capacity(loops.len())
+    let lp_zmax: Vec<f64> = Vec.with_capacity(loops.len())
     let best_i: u64 = 0
     let best_a: f64 = -1.0
     for li in 0..loops.len() {
         let lp = loops[li]
         let r0 = v_sub(m.verts[lp[0]], c0); let rp0 = v_sub(r0, v_scale(ax, v_dot(r0, ax)))
-        let a_ref = v_dot(rp0, v_ref).atan2(v_dot(rp0, u_ref))
+        let prev_ang = v_dot(rp0, v_ref).atan2(v_dot(rp0, u_ref))
+        let ang_u = wrap_pi_se(prev_ang - a_base)
         let us: Vec<f64> = Vec.with_capacity(lp.len())
         let zs: Vec<f64> = Vec.with_capacity(lp.len())
-        for vi in lp {
-            let rv = v_sub(m.verts[vi], c0); let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
+        let u_mn: f64 = 1e30; let u_mx: f64 = -1e30
+        let z_mn: f64 = 1e30; let z_mx: f64 = -1e30
+        for k in 0..lp.len() {
+            let rv = v_sub(m.verts[lp[k]], c0); let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
             let ang = v_dot(rp, v_ref).atan2(v_dot(rp, u_ref))
-            us.push(r_cyl * wrap_pi_se(ang - a_ref))
-            zs.push(v_dot(rv, ax))
+            if k > 0 {
+                ang_u += wrap_pi_se(ang - prev_ang)
+                prev_ang = ang
+            }
+            let u_val = r_cyl * ang_u
+            let z_val = v_dot(rv, ax)
+            if u_val < u_mn { u_mn = u_val }; if u_val > u_mx { u_mx = u_val }
+            if z_val < z_mn { z_mn = z_val }; if z_val > z_mx { z_mx = z_val }
+            us.push(u_val); zs.push(z_val)
         }
         let area2: f64 = 0.0
         for i in 0..lp.len() {
             let j = (i + 1) % lp.len()
             area2 += us[i] * zs[j] - us[j] * zs[i]
         }
+        lp_areas.push(area2)
+        lp_umin.push(u_mn); lp_umax.push(u_mx)
+        lp_zmin.push(z_mn); lp_zmax.push(z_mx)
         if area2.abs() > best_a { best_a = area2.abs(); best_i = li }
     }
+    let o_area2 = lp_areas[best_i]
+    let o_umin = lp_umin[best_i]; let o_umax = lp_umax[best_i]
+    let o_zmin = lp_zmin[best_i]; let o_zmax = lp_zmax[best_i]
+    if o_area2.abs() < 1e-4 { return .None }
     let holes: Vec<Vec<u64>> = []
     for li in 0..loops.len() {
-        if li != best_i { holes.push(loops[li].clone()) }
+        if li == best_i { continue }
+        let ha2 = lp_areas[li]
+        // Reject zero-area slivers, same-orientation loops, or any loop not strictly inside outer bounds.
+        if ha2.abs() < 1e-4 || ha2 * o_area2 >= 0.0 { return .None }
+        if lp_zmax[li] - lp_zmin[li] <= 1e-4 || lp_umax[li] - lp_umin[li] <= 1e-4 { return .None }
+        if lp_umin[li] <= o_umin + 1e-4 || lp_umax[li] >= o_umax - 1e-4 { return .None }
+        if lp_zmin[li] <= o_zmin + 1e-4 || lp_zmax[li] >= o_zmax - 1e-4 { return .None }
+        holes.push(loops[li].clone())
     }
     .Some((loops[best_i].clone(), holes, interior_edges))
 }
@@ -2232,6 +2340,7 @@ priv fn detect_provenance_cylindrical_bands(
                 }
                 if t_pool.len() != n_bot_e { band_ok = false }
                 if band_ok {
+                    let t_used: Set<u64> = Set.new()
                     for bv in bot_verts {
                         let rb = v_sub(m.verts[bv], c0); let rpb = v_sub(rb, v_scale(ax, v_dot(rb, ax)))
                         let ab = v_dot(rpb, v_ref).atan2(v_dot(rpb, u_ref))
@@ -2239,13 +2348,27 @@ priv fn detect_provenance_cylindrical_bands(
                         let best_da = 0.02
                         let found_t = false
                         for tv in t_pool {
+                            if t_used.contains(tv) { continue }
                             let rt = v_sub(m.verts[tv], c0); let rpt = v_sub(rt, v_scale(ax, v_dot(rt, ax)))
                             let at = v_dot(rpt, v_ref).atan2(v_dot(rpt, u_ref))
                             let da = wrap_pi_se(at - ab).abs()
                             if da < best_da { best_da = da; best_tv = tv; found_t = true }
                         }
                         if !found_t { band_ok = false; break }
+                        t_used.insert(best_tv)
                         top_verts.push(best_tv)
+                    }
+                    // Strictly verify every consecutive top rim pair exists in the opposite winding of `bot_verts`.
+                    if band_ok && top_verts.len() == n_bot_e {
+                        for k in 0..n_bot_e {
+                            let kn = (k + 1) % n_bot_e
+                            if bot_verts[k] == bot_verts[kn] || top_verts[k] == top_verts[kn] {
+                                band_ok = false; break
+                            }
+                            if match top_next.lookup(top_verts[kn]) { .Some(nx) => nx != top_verts[k], .None => true } {
+                                band_ok = false; break
+                            }
+                        }
                     }
                 }
             }
@@ -2299,7 +2422,9 @@ priv fn detect_provenance_cylindrical_bands(
                     }
                 }
             } else {
-                // Split into two hemispheres by face-centroid sign of `rp · u_ref`.
+                // Split into two hemispheres by face-centroid sign of `rp · u_ref`,
+                // then BFS-split each hemisphere into edge-connected components so
+                // disjoint patches never combine into one outer_loop + bogus hole_loop.
                 let half_a: Vec<u64> = []
                 let half_b: Vec<u64> = []
                 for fi in comp {
@@ -2311,26 +2436,25 @@ priv fn detect_provenance_cylindrical_bands(
                     let rp = v_sub(rv, v_scale(ax, v_dot(rv, ax)))
                     if v_dot(rp, u_ref) >= 0.0 { half_a.push(fi) } else { half_b.push(fi) }
                 }
-                if !half_a.is_empty() && !half_b.is_empty() {
-                    if extract_simple_cyl_loops(m, half_a.view_of(), g_c0, ax, u_ref, v_ref, r_cyl) is .Some((oa, ha, ia))
-                        && extract_simple_cyl_loops(m, half_b.view_of(), g_c0, ax, u_ref, v_ref, r_cyl) is .Some((ob, hb, ib))
-                    {
+                let max_span_rad = 178.0 * std.f64.PI / 180.0
+                let parts_a = split_face_subset_connected(m, half_a.view_of())
+                let parts_b = split_face_subset_connected(m, half_b.view_of())
+                let all_parts: Vec<Vec<u64>> = []
+                for pa in parts_a { all_parts.push(pa.clone()) }
+                for pb in parts_b { all_parts.push(pb.clone()) }
+                for part in all_parts {
+                    if part.len() < 2 { continue }
+                    if cyl_subset_angular_span(m, part.view_of(), c0, ax, u_ref, v_ref) > max_span_rad { continue }
+                    if extract_simple_cyl_loops(m, part.view_of(), g_c0, ax, u_ref, v_ref, r_cyl) is .Some((op, hp, ip)) {
                         let e_ok = true
-                        for ie in ia { if rim_edge_band.lookup(ie) is .Some(_) { e_ok = false; break } }
-                        if e_ok { for ie in ib { if rim_edge_band.lookup(ie) is .Some(_) { e_ok = false; break } } }
+                        for ie in ip { if rim_edge_band.lookup(ie) is .Some(_) { e_ok = false; break } }
                         if e_ok {
-                            for fi in comp { skip_face[fi] = true }
-                            for ie in ia { hidden_internal_edges.insert(ie) }
-                            for ie in ib { hidden_internal_edges.insert(ie) }
+                            for fi in part { skip_face[fi] = true }
+                            for ie in ip { hidden_internal_edges.insert(ie) }
                             gen_cyls.push(GeneralCylFace {
-                                outer_loop: oa, hole_loops: ha,
+                                outer_loop: op, hole_loops: hp,
                                 axis: ax, center: g_c0, u_ref, radius: r_cyl,
                                 same_sense: ss, face_name: fname.clone(), surf_group: surf_grp,
-                            })
-                            gen_cyls.push(GeneralCylFace {
-                                outer_loop: ob, hole_loops: hb,
-                                axis: ax, center: g_c0, u_ref, radius: r_cyl,
-                                same_sense: ss, face_name: fname, surf_group: surf_grp,
                             })
                         }
                     }
@@ -3848,6 +3972,264 @@ priv fn simplify_collinear_plane_edges(
     }
 }
 
+/// Second-pass closed 360-degree cylinder band detector run AFTER `detect_coplanar_planar_merges`
+/// and `simplify_collinear_plane_edges`, rescuing T-junction-split cylinder walls that entered as
+/// triangles and coalesced back into clean 4-vertex quad strips (e.g. outer rims & side holes).
+priv fn promote_plane_quad_bands_to_cylinders(
+    verts: [[f64; 3]],
+    gen_cyls: [GeneralCylFace],
+    mut all_planes: Vec<MergedPlaneFace>,
+    mut cyl_bands: Vec<MergedCylBand>,
+    mut rim_edge_band: Map<u64, u64>,
+) {
+    let np = all_planes.len()
+    if np < 8 { return }
+
+    let e_plane_faces: Map<u64, Vec<u64>> = Map.new()
+    let e_all_cnt: Map<u64, u64> = Map.new()
+    for pi in 0..np {
+        let pf = all_planes[pi]
+        let ol = pf.outer_loop
+        let m_ol = ol.len()
+        for i in 0..m_ol {
+            let u = ol[i]; let v = ol[(i + 1) % m_ol]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            if pf.hole_loops.is_empty() && m_ol == 4 {
+                let lst: Vec<u64> = match e_plane_faces.lookup(k) { .Some(l) => l, .None => [] }
+                lst.push(pi)
+                e_plane_faces.insert(k, move lst)
+            }
+        }
+        for hl in pf.hole_loops {
+            let mh = hl.len()
+            for i in 0..mh {
+                let u = hl[i]; let v = hl[(i + 1) % mh]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            }
+        }
+    }
+    for cb in cyl_bands {
+        if !cb.is_open {
+            let n_st = cb.bot_verts.len()
+            let half_m = n_st / 2
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(cb.bot_verts[k], cb.bot_verts[kn])
+                let kt = pack_edge_key(cb.top_verts[k], cb.top_verts[kn])
+                e_all_cnt.insert(kb, (e_all_cnt.lookup(kb) ?? 0u64) + 1)
+                e_all_cnt.insert(kt, (e_all_cnt.lookup(kt) ?? 0u64) + 1)
+            }
+            let ks0 = pack_edge_key(cb.bot_verts[0], cb.top_verts[0])
+            let ksh = pack_edge_key(cb.bot_verts[half_m], cb.top_verts[half_m])
+            e_all_cnt.insert(ks0, (e_all_cnt.lookup(ks0) ?? 0u64) + 2)
+            e_all_cnt.insert(ksh, (e_all_cnt.lookup(ksh) ?? 0u64) + 2)
+        } else {
+            let n_st = cb.bot_verts.len() - 1
+            for k in 0..n_st {
+                let kb = pack_edge_key(cb.bot_verts[k], cb.bot_verts[k + 1])
+                let kt = pack_edge_key(cb.top_verts[k], cb.top_verts[k + 1])
+                e_all_cnt.insert(kb, (e_all_cnt.lookup(kb) ?? 0u64) + 1)
+                e_all_cnt.insert(kt, (e_all_cnt.lookup(kt) ?? 0u64) + 1)
+            }
+            let ks0 = pack_edge_key(cb.bot_verts[0], cb.top_verts[0])
+            let kse = pack_edge_key(cb.bot_verts[n_st], cb.top_verts[n_st])
+            e_all_cnt.insert(ks0, (e_all_cnt.lookup(ks0) ?? 0u64) + 1)
+            e_all_cnt.insert(kse, (e_all_cnt.lookup(kse) ?? 0u64) + 1)
+            if cb.split_two {
+                let half_m = n_st / 2
+                let ksh = pack_edge_key(cb.bot_verts[half_m], cb.top_verts[half_m])
+                e_all_cnt.insert(ksh, (e_all_cnt.lookup(ksh) ?? 0u64) + 2)
+            }
+        }
+    }
+    for gc in gen_cyls {
+        let mo = gc.outer_loop.len()
+        for i in 0..mo {
+            let u = gc.outer_loop[i]; let v = gc.outer_loop[(i + 1) % mo]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+        }
+        for hl in gc.hole_loops {
+            let mh = hl.len()
+            for i in 0..mh {
+                let u = hl[i]; let v = hl[(i + 1) % mh]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                e_all_cnt.insert(k, (e_all_cnt.lookup(k) ?? 0u64) + 1)
+            }
+        }
+    }
+
+    let drop_plane: Vec<bool> = Vec.with_capacity(np)
+    for _ in 0..np { drop_plane.push(false) }
+
+    let cos_min_dih = (32.0 * std.f64.PI / 180.0).cos()
+    let cos_max_dih = (2.0 * std.f64.PI / 180.0).cos()
+    let promoted = false
+
+    for start_pi in 0..np {
+        if drop_plane[start_pi] { continue }
+        if !all_planes[start_pi].hole_loops.is_empty() || all_planes[start_pi].outer_loop.len() != 4 { continue }
+        for mode in 0..2u64 {
+            if drop_plane[start_pi] { break }
+            let .Some(s0) = try_parse_quad_strip_mode(verts, all_planes[start_pi].outer_loop.view_of(), mode == 1u64) else { continue }
+            let ax = s0.axis
+            let chain_p: Vec<u64> = [start_pi]
+            let chain_bot: Vec<u64> = [s0.bl, s0.br]
+            let chain_top: Vec<u64> = [s0.tl, s0.tr]
+            let prev_pi = start_pi
+            let prev_s = s0
+            let closed = false
+            let valid = true
+            let turn_sign: f64 = 0.0
+
+            for _step in 0..512u64 {
+                let ek = pack_edge_key(prev_s.br, prev_s.tr)
+                if (e_all_cnt.lookup(ek) ?? 0u64) != 2 { valid = false; break }
+                let .Some(inc) = e_plane_faces.lookup(ek) else { valid = false; break }
+                if inc.len() != 2 { valid = false; break }
+                let next_pi = if inc[0] == prev_pi { inc[1] } else { inc[0] }
+                if next_pi == start_pi {
+                    closed = true
+                    break
+                }
+                if drop_plane[next_pi] { valid = false; break }
+                let .Some(ns) = match_quad_strip_along_axis(verts, all_planes[next_pi].outer_loop.view_of(), ax) else {
+                    valid = false; break
+                }
+                if (ns.height - prev_s.height).abs() > 1e-3 { valid = false; break }
+                if (ns.chord - prev_s.chord).abs() > prev_s.chord * 0.05 + 1e-3 { valid = false; break }
+                if ns.bl != prev_s.br || ns.tl != prev_s.tr { valid = false; break }
+                let d_dih = v_dot(prev_s.normal, ns.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { valid = false; break }
+                let sgn = v_dot(v_cross(prev_s.normal, ns.normal), ax)
+                if sgn.abs() < 1e-4 { valid = false; break }
+                if turn_sign == 0.0 {
+                    turn_sign = sgn
+                } else if sgn * turn_sign < 0.0 {
+                    valid = false; break
+                }
+                chain_p.push(next_pi)
+                if ns.br != chain_bot[0] {
+                    chain_bot.push(ns.br)
+                    chain_top.push(ns.tr)
+                }
+                prev_pi = next_pi
+                prev_s = ns
+            }
+            if !valid || !closed || chain_p.len() < 8 { continue }
+            let n_st = chain_p.len()
+            if chain_bot.len() != n_st || chain_top.len() != n_st { continue }
+
+            let rim_ok = true
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                if rim_edge_band.lookup(kb).is_some() || rim_edge_band.lookup(kt).is_some() {
+                    rim_ok = false; break
+                }
+                if (e_all_cnt.lookup(kb) ?? 0u64) != 2 || (e_all_cnt.lookup(kt) ?? 0u64) != 2 {
+                    rim_ok = false; break
+                }
+            }
+            if !rim_ok { continue }
+
+            let u_ref = v_ortho_x(ax)
+            let v_ref = v_norm(v_cross(ax, u_ref))
+            let bot_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let top_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let z_bot_sum: f64 = 0.0
+            let z_top_sum: f64 = 0.0
+            for k in 0..n_st {
+                let pb = verts[chain_bot[k]]
+                let pt = verts[chain_top[k]]
+                bot_2d.push((v_dot(pb, u_ref), v_dot(pb, v_ref)))
+                top_2d.push((v_dot(pt, u_ref), v_dot(pt, v_ref)))
+                z_bot_sum += v_dot(pb, ax)
+                z_top_sum += v_dot(pt, ax)
+            }
+            let inv_nst = 1.0 / n_st.to_f64()
+            let z_bot = z_bot_sum * inv_nst
+            let z_top = z_top_sum * inv_nst
+            if (z_top - z_bot).abs() < 0.02 { continue }
+            let plane_ok = true
+            for k in 0..n_st {
+                if (v_dot(verts[chain_bot[k]], ax) - z_bot).abs() > 1e-3 { plane_ok = false; break }
+                if (v_dot(verts[chain_top[k]], ax) - z_top).abs() > 1e-3 { plane_ok = false; break }
+            }
+            if !plane_ok { continue }
+
+            let .Some((bcx, bcy, br, b_err)) = fit_circle_2d_kasa(bot_2d.view_of()) else { continue }
+            let .Some((tcx, tcy, tr, t_err)) = fit_circle_2d_kasa(top_2d.view_of()) else { continue }
+            if b_err > 0.02 || t_err > 0.02 { continue }
+            if (bcx - tcx).hypot(bcy - tcy) > 0.005 { continue }
+            if (br - tr).abs() > 0.005 { continue }
+            let cx = 0.5 * (bcx + tcx)
+            let cy = 0.5 * (bcy + tcy)
+            let radius = 0.5 * (br + tr)
+            let bot_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_bot))
+            let top_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_top))
+
+            let pos_cnt: u64 = 0
+            let neg_cnt: u64 = 0
+            for k in 0..n_st {
+                let p_mid = v_scale(v_add(verts[chain_bot[k]], verts[chain_bot[(k + 1) % n_st]]), 0.5)
+                let rad_v = v_sub(p_mid, bot_center)
+                let fn_k = face_normal_newell(verts, all_planes[chain_p[k]].outer_loop.view_of())
+                let d = v_dot(fn_k, rad_v)
+                if d > 0.0 { pos_cnt += 1 } else { neg_cnt += 1 }
+            }
+            if pos_cnt > 0 && neg_cnt > 0 { continue }
+            let same_sense = pos_cnt == n_st
+
+            let band_idx = cyl_bands.len()
+            let fname = all_planes[chain_p[0]].face_name.clone()
+            for k in 0..n_st {
+                let pi = chain_p[k]
+                drop_plane[pi] = true
+                let kn = (k + 1) % n_st
+                rim_edge_band.insert(pack_edge_key(chain_bot[k], chain_bot[kn]), band_idx * 2)
+                rim_edge_band.insert(pack_edge_key(chain_top[k], chain_top[kn]), band_idx * 2 + 1)
+            }
+            cyl_bands.push(MergedCylBand {
+                strip_faces: [],
+                bot_verts: chain_bot,
+                top_verts: chain_top,
+                axis: ax,
+                bot_center,
+                top_center,
+                u_ref,
+                v_ref,
+                radius,
+                same_sense,
+                face_name: fname,
+                is_cone: false,
+                top_radius: radius,
+                semi_angle: 0.0,
+                is_open: false,
+                split_two: true,
+            })
+            promoted = true
+        }
+    }
+
+    if promoted {
+        let kept: Vec<MergedPlaneFace> = Vec.with_capacity(np)
+        for pi in 0..np {
+            if !drop_plane[pi] {
+                kept.push(all_planes[pi].clone())
+            }
+        }
+        all_planes = move kept
+    }
+}
+
 /// Fails closed if any edge is free (`count == 1`) or sense-unbalanced (`fwd != rev`),
 /// or if signed volume is non-positive. Balanced pinch edges (`fwd == rev >= 2`) are emitted
 /// as cleanly paired distinct `EDGE_CURVE` entities (`1 x .T.` + `1 x .F.` each).
@@ -3907,6 +4289,7 @@ pub fn write_manifold_mesh_to_step(
         all_planes.push(mp.clone())
     }
     simplify_collinear_plane_edges(m.verts.view_of(), cyl_bands.view_of(), mut all_planes)
+    promote_plane_quad_bands_to_cylinders(m.verts.view_of(), gen_cyls.view_of(), mut all_planes, mut cyl_bands, mut rim_edge_band)
 
     // Build exact directed face loops for analytical cylinder/cone face(s) (1 or 2 per band).
     let cyl_half_loops: Vec<Vec<u64>> = Vec.with_capacity(cyl_bands.len() * 2)
@@ -4077,10 +4460,14 @@ pub fn write_manifold_mesh_to_step(
                 if rim_edge_band.lookup(k) is .Some(_) || gc_rim_circ.lookup(k) is .Some(_) { continue }
                 let zu = v_dot(m.verts[u], gc.axis)
                 let zv = v_dot(m.verts[v], gc.axis)
-                if (zu - zv).abs() > 2e-3 { continue }
+                if (zu - zv).abs() > 5e-4 { continue }
                 let ru = v_sub(m.verts[u], gc.center); let rpu = v_sub(ru, v_scale(gc.axis, v_dot(ru, gc.axis)))
                 let rv = v_sub(m.verts[v], gc.center); let rpv = v_sub(rv, v_scale(gc.axis, v_dot(rv, gc.axis)))
-                if (v_len(rpu) - gc.radius).abs() > 0.02 || (v_len(rpv) - gc.radius).abs() > 0.02 { continue }
+                if (v_len(rpu) - gc.radius).abs() > 0.0005 || (v_len(rpv) - gc.radius).abs() > 0.0005 { continue }
+                let v_ref_g = v_norm(v_cross(gc.axis, gc.u_ref))
+                let ang_u = v_dot(rpu, v_ref_g).atan2(v_dot(rpu, gc.u_ref))
+                let ang_v = v_dot(rpv, v_ref_g).atan2(v_dot(rpv, gc.u_ref))
+                if wrap_pi_se(ang_v - ang_u).abs() <= 1e-4 { continue }
                 let z_q = ((zu + zv) * 0.5 * 1000.0).round().to_i64()
                 let ckey = "${gc.surf_group}:$z_q"
                 let circ_id = match gc_circ_cache.lookup_str(ckey) {
@@ -4139,8 +4526,19 @@ pub fn write_manifold_mesh_to_step(
                         let ang_lo = v_dot(plo, cb.v_ref).atan2(v_dot(plo, cb.u_ref))
                         let ang_hi = v_dot(phi, cb.v_ref).atan2(v_dot(phi, cb.u_ref))
                         let d_ang = wrap_pi_se(ang_hi - ang_lo)
-                        let ec_sense = if d_ang >= 0.0 { ".T." } else { ".F." }
-                        w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$circ_id,$ec_sense)")
+                        if d_ang.abs() <= 1e-4 {
+                            let plo_w = m.verts[lo]
+                            let phi_w = m.verts[hi]
+                            let d = v_norm(v_sub(phi_w, plo_w))
+                            let orig = emit_pt(mut w, plo_w)
+                            let dir_id = emit_dir(mut w, d)
+                            let vec_id = w.emit("VECTOR('',#$dir_id,1.0)")
+                            let line_id = w.emit("LINE('',#$orig,#$vec_id)")
+                            w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$line_id,.T.)")
+                        } else {
+                            let ec_sense = if d_ang >= 0.0 { ".T." } else { ".F." }
+                            w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$circ_id,$ec_sense)")
+                        }
                     }
                     .None => {
                         match gc_rim_circ.lookup(key) {
@@ -4251,6 +4649,7 @@ pub fn write_manifold_mesh_to_step(
             for i in 0..lm {
                 let u = lp[i]
                 let v = lp[(i + 1) % lm]
+                if u == v { continue }
                 let key = pack_edge_key(u, v)
                 let is_fwd = u < v
                 let use_idx = if is_fwd {

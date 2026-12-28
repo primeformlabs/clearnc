@@ -448,8 +448,19 @@ priv fn bsp_insert(mut node: BspNode, polys: [CsgPoly], depth: u64) {
 pub fn CsgSolid.union(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     if a.polys.is_empty() { return b.clone() }
     if b.polys.is_empty() { return a.clone() }
+    let out_arcs: Vec<ArcSurf> = Vec.with_capacity(a.arcs.len() + b.arcs.len())
+    for ar in a.arcs { out_arcs.push(ar) }
+    let arc_off = out_arcs.len().to_u32()
+    let has_b_arcs = !b.arcs.is_empty()
+    if has_b_arcs { for ar in b.arcs { out_arcs.push(ar) } }
+    let b_remapped: Vec<CsgPoly> = Vec.with_capacity(b.polys.len())
+    for p in b.polys {
+        let cp = p.clone()
+        if has_b_arcs && cp.arc_id > 0u32 { cp.arc_id += arc_off }
+        b_remapped.push(move cp)
+    }
     let .Some(na_box) = bsp_build(a.polys.view_of(), 0) else { return b.clone() }
-    let .Some(nb_box) = bsp_build(b.polys.view_of(), 0) else { return a.clone() }
+    let .Some(nb_box) = bsp_build(b_remapped.view_of(), 0) else { return a.clone() }
     let na = na_box.take()
     let nb = nb_box.take()
     bsp_clip_to(mut na, nb)
@@ -462,7 +473,7 @@ pub fn CsgSolid.union(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     bsp_insert(mut na, b_polys.view_of(), 0)
     let out: Vec<CsgPoly> = []
     bsp_all_polys(na, mut out)
-    CsgSolid { polys: move out }
+    CsgSolid { polys: move out, arcs: move out_arcs }
 }
 
 /// CSG Difference (`a \ b`) via exact AABB-accelerated polyhedral boolean (zero BSP truncation).
@@ -473,8 +484,19 @@ pub fn CsgSolid.subtract(a: CsgSolid, b: CsgSolid) -> CsgSolid {
 /// CSG Intersection (`a ∩ b`).
 pub fn CsgSolid.intersect(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     if a.polys.is_empty() || b.polys.is_empty() { return CsgSolid {} }
+    let out_arcs: Vec<ArcSurf> = Vec.with_capacity(a.arcs.len() + b.arcs.len())
+    for ar in a.arcs { out_arcs.push(ar) }
+    let arc_off = out_arcs.len().to_u32()
+    let has_b_arcs = !b.arcs.is_empty()
+    if has_b_arcs { for ar in b.arcs { out_arcs.push(ar) } }
+    let b_remapped: Vec<CsgPoly> = Vec.with_capacity(b.polys.len())
+    for p in b.polys {
+        let cp = p.clone()
+        if has_b_arcs && cp.arc_id > 0u32 { cp.arc_id += arc_off }
+        b_remapped.push(move cp)
+    }
     let .Some(na_box) = bsp_build(a.polys.view_of(), 0) else { return CsgSolid {} }
-    let .Some(nb_box) = bsp_build(b.polys.view_of(), 0) else { return CsgSolid {} }
+    let .Some(nb_box) = bsp_build(b_remapped.view_of(), 0) else { return CsgSolid {} }
     let na = na_box.take()
     let nb = nb_box.take()
     bsp_invert(mut na)
@@ -488,7 +510,7 @@ pub fn CsgSolid.intersect(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     bsp_invert(mut na)
     let out: Vec<CsgPoly> = []
     bsp_all_polys(na, mut out)
-    CsgSolid { polys: move out }
+    CsgSolid { polys: move out, arcs: move out_arcs }
 }
 
 // ============================================================================
@@ -1194,7 +1216,7 @@ pub fn CsgSolid.clip_z(solid: CsgSolid, z_cut: f64, keep_above: bool, cap_tag: u
             }
         }
     }
-    CsgSolid { polys: move out }
+    CsgSolid { polys: move out, arcs: solid.arcs.clone() }
 }
 
 /// Exact signed volume of a `CsgSolid` in mm^3.
