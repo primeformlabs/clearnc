@@ -1218,3 +1218,41 @@ test "write_manifold_mesh_to_step collapses collinear boundary vertices on merge
     assert sum.vertices == 8
     assert (sum.volume_mm3 - 16000.0).abs() < 1e-2
 }
+
+test "write_manifold_mesh_to_step merges open partial cylindrical arcs on cross-drilled bore" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-30.0, -30.0, -15.0),
+        clearnc_core.cad_csg3d.Vec3.new(30.0, 30.0, 0.0),
+        0u8,
+    )
+    let main_bore = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+        12.0,
+        17.0,
+        36,
+        1u8,
+    )
+    // Two radial cross-bores split the main 360-deg bore into two ~150-deg open arcs!
+    let cross_x = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-31.0, 0.0, -7.5),
+        clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0),
+        3.0,
+        62.0,
+        16,
+        2u8,
+    )
+    let cut = stock.subtract_fast(main_bore).subtract_fast(cross_x)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let orig_f = mm.faces.len()
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "cross_bore_test", "cross_bore_test.step") else {
+        assert false
+        return
+    }
+    let cyl_n = sum.step_text.split("CYLINDRICAL_SURFACE(").len() - 1
+    let circ_n = sum.step_text.split("CIRCLE(").len() - 1
+    // Both ~150-deg split main bore arcs merge into analytical CYLINDRICAL_SURFACEs with CIRCLE rims!
+    assert cyl_n >= 2
+    assert circ_n >= 4
+    assert sum.faces < orig_f - 20
+}
