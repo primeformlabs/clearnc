@@ -4300,7 +4300,9 @@ priv fn seal_micro_free_loops(
         }
     }
     if sealed_bridge { return true }
-    if free_edges.len() < 2 { return false }
+    if free_edges.len() < 2 {
+        return seal_deficit_micro_cycle(verts.view_of(), mut faces, mut tags, mut op_ids)
+    }
     if free_edges.len() == 3 {
         let uniq: Vec<u64> = []
         for fe in free_edges {
@@ -4346,7 +4348,7 @@ priv fn seal_micro_free_loops(
         used.insert(ek0, true)
         let cur = first_next
         let closed = false
-        for _step in 0..16u64 {
+        for _step in 0..64u64 {
             if cur == start {
                 closed = true
                 break
@@ -4366,7 +4368,7 @@ priv fn seal_micro_free_loops(
             }
             if !picked { break }
         }
-        if lp.len() < 3 || lp.len() > 16 { continue }
+        if lp.len() < 3 || lp.len() > 64 { continue }
         if !closed {
             // Also seal microscopic open notches (V/U-notches, 2..=15 free edges) whose
             // open ends bridge an existing odd (`c >= 3`) edge (sub-micron grazing slit split
