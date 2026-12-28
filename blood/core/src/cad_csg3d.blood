@@ -3571,6 +3571,55 @@ pub fn subtract_island_in_work_plane_sub(
     }
 }
 
+/// Arc-provenance-preserving variant of `subtract_island_in_work_plane_sub`.
+/// Preserves exact `ArcSurf` provenance on simple non-pinched islands (`pa_outer_1`, `pa_outer_2`, etc.).
+pub fn subtract_island_with_arcs_in_work_plane_sub(
+    mut csub: CsgSubtractor,
+    raw_pts: [(f64, f64)],
+    raw_arcs: [clearnc_core.geom2d.ArcEdge2D],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+    op_id: u32,
+) {
+    if raw_arcs.len() != raw_pts.len() || raw_pts.len() < 3 {
+        subtract_island_in_work_plane_sub(mut csub, raw_pts, origin, u, v, w, z_top, z_bot, tag, op_id)
+        return
+    }
+    let d0 = dedup_no_rev_2d(raw_pts)
+    if d0.len() >= 3 && !has_pinch_vertex_2d(d0.view_of(), 1e-4) {
+        let isl = extrude_contour_with_arcs_in_work_plane(raw_pts, raw_arcs, origin, u, v, w, z_top, z_bot, tag).with_op_id(op_id)
+        if !isl.polys.is_empty() {
+            csub.subtract(isl)
+        }
+        return
+    }
+    subtract_island_in_work_plane_sub(mut csub, raw_pts, origin, u, v, w, z_top, z_bot, tag, op_id)
+}
+
+pub fn subtract_island_with_arcs_in_work_plane(
+    cutter: CsgSolid,
+    raw_pts: [(f64, f64)],
+    raw_arcs: [clearnc_core.geom2d.ArcEdge2D],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    if cutter.polys.is_empty() || raw_pts.len() < 3 { return cutter.clone() }
+    let csub = CsgSubtractor.new(cutter)
+    subtract_island_with_arcs_in_work_plane_sub(mut csub, raw_pts, raw_arcs, origin, u, v, w, z_top, z_bot, tag, op_id)
+    csub.finish()
+}
+
 pub fn subtract_island_in_work_plane(
     cutter: CsgSolid,
     raw_pts: [(f64, f64)],

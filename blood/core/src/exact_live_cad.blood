@@ -76,6 +76,7 @@ pub struct ExactLiveEvent {
     pub pts2d: Vec<(f64, f64)> = [],
     pub arc_edges: Vec<clearnc_core.geom2d.ArcEdge2D> = [],
     pub islands2d: Vec<Vec<(f64, f64)>> = [],
+    pub islands_arcs: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = [],
     pub meridian_od: Vec<(f64, f64, u8)> = [],
     pub meridian_od_ops: Vec<u32> = [],
     pub meridian_id: Vec<(f64, f64, u8)> = [],
@@ -586,6 +587,48 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
         }
     }
     out
+}
+
+priv fn eval_island_pts_with_arcs_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> (Vec<Vec<(f64, f64)>>, Vec<Vec<clearnc_core.geom2d.ArcEdge2D>>) {
+    let out: Vec<Vec<(f64, f64)>> = []
+    let out_a: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = []
+    let .Some(isl_val) = op.fields.get_view("islands") else { return (out, out_a) }
+    let names: Vec<str> = []
+    match isl_val {
+        .Str(s) | .Ident(s) => {
+            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+        }
+        .List(items) => {
+            for it in items {
+                if it.as_str() is .Some(s) {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+            }
+        }
+        _ => {}
+    }
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon_with_arcs(cont) is .Some((poly, earcs)) {
+                if poly.len() >= 3 {
+                    let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                    for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                    let xarcs: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(earcs.len())
+                    for ea in earcs {
+                        if ea.radius > 1e-4 && ea.group > 0u32 {
+                            let tc = op.transform.apply_xy(ea.cx, ea.cy)
+                            xarcs.push(clearnc_core.geom2d.ArcEdge2D { cx: tc.0, cy: tc.1, radius: ea.radius, group: ea.group })
+                        } else {
+                            xarcs.push(clearnc_core.geom2d.ArcEdge2D {})
+                        }
+                    }
+                    out.push(move pts)
+                    out_a.push(move xarcs)
+                }
+            }
+        }
+    }
+    (out, out_a)
 }
 
 priv fn eval_island_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<Vec<(f64, f64)>> {
@@ -1475,6 +1518,7 @@ pub fn build_exact_live_session_data(
                             } else {
                                 [(z_top, z_bot, z_flag)]
                             }
+                            let (isl_pts, isl_arcs) = eval_island_pts_with_arcs_lc(prog, op)
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_POCKET,
                                 tag: 1u8,
@@ -1485,7 +1529,8 @@ pub fn build_exact_live_session_data(
                                 p3: v,
                                 pts2d,
                                 arc_edges,
-                                islands2d: eval_island_pts_lc(prog, op),
+                                islands2d: isl_pts,
+                                islands_arcs: isl_arcs,
                                 meridian_od: pocket_meta,
                             })
                         }
@@ -2559,11 +2604,15 @@ priv fn apply_event_at_progress(
                 live_bot,
                 ev.tag,
             ).with_op_id(ev.op_id)
-            for isl_pts in ev.islands2d {
+            for ii in 0..ev.islands2d.len() {
+                let isl_pts = ev.islands2d[ii]
                 if isl_pts.len() >= 3 {
-                    cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
+                    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+                    let isl_a = if ii < ev.islands_arcs.len() { ev.islands_arcs[ii].view_of() } else { empty_a }
+                    cutter = clearnc_core.cad_csg3d.subtract_island_with_arcs_in_work_plane(
                         cutter,
                         isl_pts.view_of(),
+                        isl_a,
                         orig,
                         u,
                         v,
@@ -3989,10 +4038,13 @@ priv fn apply_event_to_sub_lc(
                 ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
             ).with_op_id(ev.op_id)
             let csub = clearnc_core.cad_csg3d.CsgSubtractor.new(cutter)
-            for isl_pts in ev.islands2d {
+            for ii in 0..ev.islands2d.len() {
+                let isl_pts = ev.islands2d[ii]
                 if isl_pts.len() >= 3 {
-                    clearnc_core.cad_csg3d.subtract_island_in_work_plane_sub(
-                        mut csub, isl_pts.view_of(), orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, ev.tag, ev.op_id,
+                    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+                    let isl_a = if ii < ev.islands_arcs.len() { ev.islands_arcs[ii].view_of() } else { empty_a }
+                    clearnc_core.cad_csg3d.subtract_island_with_arcs_in_work_plane_sub(
+                        mut csub, isl_pts.view_of(), isl_a, orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, ev.tag, ev.op_id,
                     )
                 }
             }
