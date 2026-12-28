@@ -43,8 +43,19 @@ pub fn BBox3.overlaps(a: BBox3, b: BBox3) -> bool {
         || a.max.z < b.min.z - 1e-6 || b.max.z < a.min.z - 1e-6)
 }
 
-/// Convex planar 3D polygon with plane `(normal, w)`, operation face tag, and provenance `op_id`
-/// (`0` = raw stock, `1..N` = 1-based ClearNC provenance entry ID of the last cutter touching it).
+/// Exact analytical cylindrical surface provenance preserved across 3D CSG splits & Booleans.
+/// `CsgPoly.arc_id` is `0` for planar faces and `1..N` (1-based index into `CsgSolid.arcs`).
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ArcSurf {
+    pub center: Vec3 = Vec3 {},
+    pub axis: Vec3 = Vec3 { z: 1.0 },
+    pub radius: f64 = 0.0,
+    pub op_id: u32 = 0u32,
+}
+
+/// Convex planar 3D polygon with plane `(normal, w)`, operation face tag, provenance `op_id`
+/// (`0` = raw stock, `1..N` = 1-based ClearNC provenance entry ID of the last cutter touching it),
+/// and optional analytical cylinder provenance `arc_id` (`0` = planar, `1..M` = index into `arcs`).
 @derive(Eq, Show, std.Json)
 pub struct CsgPoly {
     pub verts: Vec<Vec3> = [],
@@ -52,14 +63,16 @@ pub struct CsgPoly {
     pub w: f64 = 0.0,
     pub tag: u8 = 0u8,
     pub op_id: u32 = 0u32,
+    pub arc_id: u32 = 0u32,
 }
 
-pub fn CsgPoly.from_verts_with_plane_op(
+pub fn CsgPoly.from_verts_with_plane_op_arc(
     move verts: Vec<Vec3>,
     normal: Vec3,
     w: f64,
     tag: u8,
     op_id: u32,
+    arc_id: u32,
 ) -> Option<CsgPoly> {
     if verts.len() < 3 { return .None }
     let clean: Vec<Vec3> = Vec.with_capacity(verts.len())
@@ -79,7 +92,17 @@ pub fn CsgPoly.from_verts_with_plane_op(
         area2 += clean[k].sub(v0).cross(clean[k + 1].sub(v0)).dot(normal)
     }
     if area2.abs() < 2e-7 { return .None }
-    .Some(CsgPoly { verts: move clean, normal, w, tag, op_id })
+    .Some(CsgPoly { verts: move clean, normal, w, tag, op_id, arc_id })
+}
+
+pub fn CsgPoly.from_verts_with_plane_op(
+    move verts: Vec<Vec3>,
+    normal: Vec3,
+    w: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgPoly> {
+    CsgPoly.from_verts_with_plane_op_arc(move verts, normal, w, tag, op_id, 0u32)
 }
 
 pub fn CsgPoly.from_verts_with_plane(
@@ -91,33 +114,39 @@ pub fn CsgPoly.from_verts_with_plane(
     CsgPoly.from_verts_with_plane_op(move verts, normal, w, tag, 0u32)
 }
 
-pub fn CsgPoly.from_verts_op(move verts: Vec<Vec3>, tag: u8, op_id: u32) -> Option<CsgPoly> {
+pub fn CsgPoly.from_verts_op_arc(move verts: Vec<Vec3>, tag: u8, op_id: u32, arc_id: u32) -> Option<CsgPoly> {
     if verts.len() < 3 { return .None }
     let n = verts[1].sub(verts[0]).cross(verts[2].sub(verts[0]))
     let l = n.len()
     if l < 1e-10 { return .None }
     let unit = n.scale(1.0 / l)
     let w = unit.dot(verts[0])
-    CsgPoly.from_verts_with_plane_op(move verts, unit, w, tag, op_id)
+    CsgPoly.from_verts_with_plane_op_arc(move verts, unit, w, tag, op_id, arc_id)
+}
+
+pub fn CsgPoly.from_verts_op(move verts: Vec<Vec3>, tag: u8, op_id: u32) -> Option<CsgPoly> {
+    CsgPoly.from_verts_op_arc(move verts, tag, op_id, 0u32)
 }
 
 pub fn CsgPoly.from_verts(move verts: Vec<Vec3>, tag: u8) -> Option<CsgPoly> {
-    CsgPoly.from_verts_op(move verts, tag, 0u32)
+    CsgPoly.from_verts_op_arc(move verts, tag, 0u32, 0u32)
 }
 
 pub fn CsgPoly.flipped(p: CsgPoly) -> CsgPoly {
     let vs = p.verts.clone()
     vs.reverse()
-    CsgPoly { verts: vs, normal: p.normal.scale(-1.0), w: -p.w, tag: p.tag, op_id: p.op_id }
+    CsgPoly { verts: vs, normal: p.normal.scale(-1.0), w: -p.w, tag: p.tag, op_id: p.op_id, arc_id: p.arc_id }
 }
 
-/// 3D CSG solid represented as a closed set of convex `CsgPoly` faces.
+/// 3D CSG solid represented as a closed set of convex `CsgPoly` faces plus optional
+/// exact analytical cylindrical surface provenance table (`arcs`).
 @derive(Default, Eq, Show, std.Json)
 pub struct CsgSolid {
     pub polys: Vec<CsgPoly> = [],
+    pub arcs: Vec<ArcSurf> = [],
 }
 
-/// Returns a copy of `s` with provenance `op_id` stamped onto every polygon face.
+/// Returns a copy of `s` with provenance `op_id` stamped onto every polygon face and arc entry.
 pub fn CsgSolid.with_op_id(s: CsgSolid, op_id: u32) -> CsgSolid {
     let out: Vec<CsgPoly> = Vec.with_capacity(s.polys.len())
     for p in s.polys {
@@ -125,7 +154,11 @@ pub fn CsgSolid.with_op_id(s: CsgSolid, op_id: u32) -> CsgSolid {
         cp.op_id = op_id
         out.push(move cp)
     }
-    CsgSolid { polys: move out }
+    let out_arcs: Vec<ArcSurf> = Vec.with_capacity(s.arcs.len())
+    for a in s.arcs {
+        out_arcs.push(ArcSurf { center: a.center, axis: a.axis, radius: a.radius, op_id })
+    }
+    CsgSolid { polys: move out, arcs: move out_arcs }
 }
 
 /// Exportable CAD triangle + crease-edge mesh for 5-axis / Studio rendering.
@@ -265,10 +298,10 @@ priv fn split_poly_by_plane(
         }
     }
     if f_verts.len() >= 3 {
-        if CsgPoly.from_verts_with_plane_op(move f_verts, poly.normal, poly.w, poly.tag, poly.op_id) is .Some(fp) { front.push(move fp) }
+        if CsgPoly.from_verts_with_plane_op_arc(move f_verts, poly.normal, poly.w, poly.tag, poly.op_id, poly.arc_id) is .Some(fp) { front.push(move fp) }
     }
     if b_verts.len() >= 3 {
-        if CsgPoly.from_verts_with_plane_op(move b_verts, poly.normal, poly.w, poly.tag, poly.op_id) is .Some(bp) { back.push(move bp) }
+        if CsgPoly.from_verts_with_plane_op_arc(move b_verts, poly.normal, poly.w, poly.tag, poly.op_id, poly.arc_id) is .Some(bp) { back.push(move bp) }
     }
 }
 
@@ -560,13 +593,14 @@ pub fn cylinder_solid(start: Vec3, axis: Vec3, radius: f64, height: f64, segs: u
     let bot_rev = r0.clone()
     bot_rev.reverse()
     if CsgPoly.from_verts(move bot_rev, tag) is .Some(bp) { polys.push(move bp) }
+    let arcs: Vec<ArcSurf> = [ArcSurf { center: start, axis: ax, radius: r, op_id: 0u32 }]
     for k in 0..n {
         let kn = (k + 1) % n
-        if CsgPoly.from_verts([r0[k], r0[kn], r1[kn], r1[k]], tag) is .Some(sp) {
+        if CsgPoly.from_verts_op_arc([r0[k], r0[kn], r1[kn], r1[k]], tag, 0u32, 1u32) is .Some(sp) {
             polys.push(move sp)
         }
     }
-    CsgSolid { polys }
+    CsgSolid { polys, arcs }
 }
 
 /// Creates a hollow tube (outer cylinder minus inner bore).
@@ -2201,6 +2235,7 @@ priv fn point_in_bvh_exact(
 /// and zero `seen[]` stamp buffers — O(log N) overlap & ray-parity queries.
 pub struct CsgSubtractor {
     polys: Vec<CsgPoly>,
+    arcs: Vec<ArcSurf>,
     bbs: Vec<BBox3>,
     bbs_ray: Vec<BBox3>,
     alive: Vec<bool>,
@@ -2240,7 +2275,9 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
     let inv1 = Vec3.new(1.0 / d1.x, 1.0 / d1.y, 1.0 / d1.z)
     let inv2 = Vec3.new(1.0 / d2.x, 1.0 / d2.y, 1.0 / d2.z)
     CsgSubtractor {
-        polys, bbs, bbs_ray, alive,
+        polys,
+        arcs: base.arcs.clone(),
+        bbs, bbs_ray, alive,
         pending_ids: [],
         dead_count: 0u64,
         solid_bb, solid_bb_pad,
@@ -2274,7 +2311,7 @@ priv fn edge_dir_hash_csg(u: Vec3, v: Vec3) -> u64 {
 }
 
 priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64) -> Option<CsgPoly> {
-    if p.tag != q.tag || p.op_id != q.op_id { return .None }
+    if p.tag != q.tag || p.op_id != q.op_id || p.arc_id != q.arc_id { return .None }
     let pn = p.normal
     if pn.dot(q.normal) < 0.999999 { return .None }
     if (p.w - q.w).abs() > 1e-5 { return .None }
@@ -2322,7 +2359,7 @@ priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64)
         let turn = b.sub(a).cross(c.sub(b)).dot(pn)
         if turn < -1e-7 { return .None }
     }
-    let merged = CsgPoly { verts: move clean, normal: pn, w: p.w, tag: p.tag, op_id: p.op_id }
+    let merged = CsgPoly { verts: move clean, normal: pn, w: p.w, tag: p.tag, op_id: p.op_id, arc_id: p.arc_id }
     let target_area = poly_area_csg(p) + poly_area_csg(q)
     if (poly_area_csg(merged) - target_area).abs() > 1e-5 { return .None }
     .Some(move merged)
@@ -2443,6 +2480,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     let b_bb_pad = bbox_pad(b_bb, 1e-2)
     if !s.solid_bb_pad.overlaps(b_bb_pad) { return }
 
+    let arc_off: u32 = s.arcs.len().to_u32()
+    let has_b_arcs = !b.arcs.is_empty()
     let b_bbs: Vec<BBox3> = Vec.with_capacity(b.polys.len())
     let b_near: Vec<CsgPoly> = []
     let b_near_bbs: Vec<BBox3> = []
@@ -2450,11 +2489,18 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         let pb = p.bbox()
         b_bbs.push(bbox_pad(pb, 1e-4))
         if pb.overlaps(s.solid_bb_pad) {
-            b_near.push(p.clone())
+            let cp = p.clone()
+            if has_b_arcs && cp.arc_id > 0u32 { cp.arc_id += arc_off }
+            b_near.push(move cp)
             b_near_bbs.push(bbox_pad(pb, 1e-3))
         }
     }
     if b_near.is_empty() { return }
+    if has_b_arcs {
+        for ba in b.arcs {
+            s.arcs.push(ba)
+        }
+    }
 
     // Flush pending list into `s.bvh` before query if it grew large (keeps rays strictly O(log N)).
     if s.pending_ids.len() > 256 {
@@ -2638,7 +2684,7 @@ pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
     if out.len() > 16000 {
         out = merge_coplanar_convex_polys(move out, 3u64)
     }
-    CsgSolid { polys: move out }
+    CsgSolid { polys: move out, arcs: s.arcs.clone() }
 }
 
 /// Localized AABB-filtered CSG difference (`a \ b`), backed by `subtract_exact`.
@@ -2832,11 +2878,17 @@ pub fn transform_csg_solid(
         let wn_raw = u.scale(p.normal.x).add(v.scale(p.normal.y)).add(w.scale(p.normal.z))
         let wn = if flip { wn_raw.scale(-1.0).normalize() } else { wn_raw.normalize() }
         let ww = wn.dot(wv[0])
-        if CsgPoly.from_verts_with_plane_op(move wv, wn, ww, p.tag, p.op_id) is .Some(wp) {
+        if CsgPoly.from_verts_with_plane_op_arc(move wv, wn, ww, p.tag, p.op_id, p.arc_id) is .Some(wp) {
             out.push(move wp)
         }
     }
-    CsgSolid { polys: move out }
+    let out_arcs: Vec<ArcSurf> = Vec.with_capacity(s.arcs.len())
+    for a in s.arcs {
+        let wc = origin.add(u.scale(a.center.x)).add(v.scale(a.center.y)).add(w.scale(a.center.z))
+        let wa = u.scale(a.axis.x).add(v.scale(a.axis.y)).add(w.scale(a.axis.z)).normalize()
+        out_arcs.push(ArcSurf { center: wc, axis: wa, radius: a.radius, op_id: a.op_id })
+    }
+    CsgSolid { polys: move out, arcs: move out_arcs }
 }
 
 /// Builds a single closed, strictly watertight local hollow revolved annulus subtraction solid
@@ -3168,6 +3220,174 @@ priv fn try_build_prism_2d(
         polys.push(move sp)
     }
     .Some(CsgSolid { polys })
+}
+
+/// Extrudes a closed 2D contour polygon inside a tilted work plane `(origin, u, v, w)`
+/// carrying exact per-edge analytical cylinder provenance (`ArcEdge2D`) onto every curved side quad.
+/// Falls back cleanly to `extrude_contour_in_work_plane` when `raw_arcs` is empty or misaligned.
+pub fn extrude_contour_with_arcs_in_work_plane(
+    raw_pts: [(f64, f64)],
+    raw_arcs: [clearnc_core.geom2d.ArcEdge2D],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bottom: f64,
+    tag: u8,
+) -> CsgSolid {
+    if raw_arcs.len() != raw_pts.len() || raw_pts.len() < 3 {
+        return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+    }
+    let has_any_arc = false
+    for a in raw_arcs {
+        if a.radius > 1e-4 && a.group > 0u32 { has_any_arc = true; break }
+    }
+    if !has_any_arc {
+        return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+    }
+    let z_hi = z_top.max(z_bottom)
+    let z_lo = z_top.min(z_bottom)
+    if z_hi - z_lo < 1e-4 { return CsgSolid {} }
+
+    let pts: Vec<(f64, f64)> = []
+    let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = []
+    for i in 0..raw_pts.len() {
+        let p = raw_pts[i]
+        let ea = raw_arcs[i]
+        if !pts.is_empty() {
+            let last = pts[pts.len() - 1]
+            if (p.0 - last.0).abs() < 1e-4 && (p.1 - last.1).abs() < 1e-4 {
+                let li = earcs.len() - 1
+                earcs[li] = ea
+                continue
+            }
+        }
+        pts.push(p)
+        earcs.push(ea)
+    }
+    while pts.len() > 1 {
+        let first = pts[0]
+        let last = pts[pts.len() - 1]
+        if (first.0 - last.0).abs() < 1e-4 && (first.1 - last.1).abs() < 1e-4 {
+            let _ = pts.pop() ?? (0.0, 0.0)
+            let _ = earcs.pop() ?? clearnc_core.geom2d.ArcEdge2D {}
+        } else {
+            break
+        }
+    }
+    let n = pts.len()
+    if n < 3 || poly2d_signed_area(pts.view_of()).abs() < 1e-3 {
+        return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+    }
+    if poly2d_signed_area(pts.view_of()) < 0.0 {
+        pts.reverse()
+        let rev_ea: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(n)
+        for i in 0..n {
+            rev_ea.push(earcs[(n - 2 + n - i) % n])
+        }
+        earcs = move rev_ea
+    }
+    // Strip strictly forward-collinear vertices (within same arc group or straight) and
+    // 180-deg zero-thickness hairpin spikes — matching `dedup_clean_ccw_2d` identically while
+    // preserving exact edge-to-arc alignment and never collapsing an arc endpoint.
+    let cur_pts = move pts
+    let cur_ea = move earcs
+    for _pass in 0..64u64 {
+        let m = cur_pts.len()
+        if m < 3 { return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag) }
+        let next_pts: Vec<(f64, f64)> = Vec.with_capacity(m)
+        let next_ea: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(m)
+        let removed_any = false
+        let removed_hairpin = false
+        for i in 0..m {
+            let ip = (i + m - 1) % m
+            let prev = cur_pts[ip]
+            let cur = cur_pts[i]
+            let next = cur_pts[(i + 1) % m]
+            let ax = cur.0 - prev.0; let ay = cur.1 - prev.1
+            let bx = next.0 - cur.0; let by = next.1 - cur.1
+            let la = (ax * ax + ay * ay).sqrt()
+            let lb = (bx * bx + by * by).sqrt()
+            if la <= 1e-9 || lb <= 1e-9 {
+                removed_any = true
+                continue
+            }
+            let cross = ax * by - ay * bx
+            let dot = ax * bx + ay * by
+            let sin_ang = (cross / (la * lb)).abs()
+            let same_grp = cur_ea[ip].group == cur_ea[i].group
+            if same_grp && sin_ang < 1e-5 && dot > 0.0 {
+                removed_any = true
+                continue
+            }
+            if !removed_hairpin && dot < 0.0 && sin_ang < 1e-3 && (cross.abs() / la.max(lb)) < 0.002 {
+                removed_any = true
+                removed_hairpin = true
+                continue
+            }
+            next_pts.push(cur)
+            next_ea.push(cur_ea[i])
+        }
+        cur_pts = move next_pts
+        cur_ea = move next_ea
+        if !removed_any { break }
+    }
+    let pts = move cur_pts
+    let earcs = move cur_ea
+    let n = pts.len()
+    if n < 3 || poly2d_signed_area(pts.view_of()).abs() < 1e-3 {
+        return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+    }
+    let tris = triangulate_ccw_2d(pts.view_of())
+    if tris.len() + 2 != n {
+        return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+    }
+    let top_v: Vec<Vec3> = Vec.with_capacity(n)
+    let bot_v: Vec<Vec3> = Vec.with_capacity(n)
+    for p in pts {
+        let xy = origin.add(u.scale(p.0)).add(v.scale(p.1))
+        top_v.push(xy.add(w.scale(z_hi)))
+        bot_v.push(xy.add(w.scale(z_lo)))
+    }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(tris.len() * 2 + n)
+    for t in tris {
+        let .Some(tp) = CsgPoly.from_verts([top_v[t.0], top_v[t.1], top_v[t.2]], tag) else {
+            return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+        }
+        polys.push(move tp)
+        let .Some(bp) = CsgPoly.from_verts([bot_v[t.0], bot_v[t.2], bot_v[t.1]], tag) else {
+            return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+        }
+        polys.push(move bp)
+    }
+    let arcs: Vec<ArcSurf> = []
+    let grp_to_arc_id: Map<u64, u32> = Map.new()
+    let ax_w = w.normalize()
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ea = earcs[i]
+        let aid: u32 = if ea.radius > 1e-4 && ea.group > 0u32 {
+            let gk = ea.group.to_u64()
+            match grp_to_arc_id.lookup(gk) {
+                .Some(id) => id,
+                .None => {
+                    let c3 = origin.add(u.scale(ea.cx)).add(v.scale(ea.cy))
+                    arcs.push(ArcSurf { center: c3, axis: ax_w, radius: ea.radius, op_id: 0u32 })
+                    let nid = arcs.len().to_u32()
+                    grp_to_arc_id.insert(gk, nid)
+                    nid
+                }
+            }
+        } else {
+            0u32
+        }
+        let .Some(sp) = CsgPoly.from_verts_op_arc([bot_v[i], bot_v[j], top_v[j], top_v[i]], tag, 0u32, aid) else {
+            return extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_top, z_bottom, tag)
+        }
+        polys.push(move sp)
+    }
+    CsgSolid { polys, arcs }
 }
 
 /// Extrudes a closed 2D contour polygon inside a tilted work plane `(origin, u, v, w)`
@@ -5597,5 +5817,5 @@ pub fn prune_detached_islands(
             kept_polys.push(solid.polys[fi].clone())
         }
     }
-    (CsgSolid { polys: move kept_polys }, dropped)
+    (CsgSolid { polys: move kept_polys, arcs: solid.arcs.clone() }, dropped)
 }

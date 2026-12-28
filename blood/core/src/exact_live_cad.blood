@@ -74,6 +74,7 @@ pub struct ExactLiveEvent {
     pub p2: [f64; 3] = [0.0, 0.0, 0.0],
     pub p3: [f64; 3] = [0.0, 0.0, 0.0],
     pub pts2d: Vec<(f64, f64)> = [],
+    pub arc_edges: Vec<clearnc_core.geom2d.ArcEdge2D> = [],
     pub islands2d: Vec<Vec<(f64, f64)>> = [],
     pub meridian_od: Vec<(f64, f64, u8)> = [],
     pub meridian_od_ops: Vec<u32> = [],
@@ -504,6 +505,49 @@ priv fn eval_drill_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_cor
     let pts = clearnc_core.validator.resolve_op_points(op, prog)
     if pts.is_empty() { pts.push(op.transform.apply_xy(0.0, 0.0)) }
     pts
+}
+
+priv fn eval_contour_pts_with_arcs_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Option<(Vec<(f64, f64)>, Vec<clearnc_core.geom2d.ArcEdge2D>)> {
+    let names: Vec<str> = []
+    for key in ["boundary", "contour", "contours"] {
+        if op.fields.get_view(key) is .Some(v) {
+            match v {
+                .Str(s) | .Ident(s) => {
+                    if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                }
+                .List(items) => {
+                    for it in items {
+                        if it.as_str() is .Some(s) {
+                            if !s.is_empty() && !names.contains(s) { names.push(s.clone()) }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !names.is_empty() { break }
+    }
+    for cname in names {
+        if prog.contours.get_view(cname) is .Some(cont) {
+            if clearnc_core.geom2d.contour_to_polygon_with_arcs(cont) is .Some((poly, earcs)) {
+                if poly.len() >= 3 {
+                    let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                    for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
+                    let xarcs: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(earcs.len())
+                    for ea in earcs {
+                        if ea.radius > 1e-4 && ea.group > 0u32 {
+                            let tc = op.transform.apply_xy(ea.cx, ea.cy)
+                            xarcs.push(clearnc_core.geom2d.ArcEdge2D { cx: tc.0, cy: tc.1, radius: ea.radius, group: ea.group })
+                        } else {
+                            xarcs.push(clearnc_core.geom2d.ArcEdge2D {})
+                        }
+                    }
+                    return .Some((move pts, move xarcs))
+                }
+            }
+        }
+    }
+    .None
 }
 
 priv fn eval_contour_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Option<Vec<(f64, f64)>> {
@@ -1361,7 +1405,7 @@ pub fn build_exact_live_session_data(
                         })
                     }
                 } else if op.kind == "profile_outside" {
-                    if eval_contour_pts_lc(prog, op) is .Some(pts2d) {
+                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d, arc_edges)) {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? smax[2]) + op.transform.dz
@@ -1387,11 +1431,12 @@ pub fn build_exact_live_session_data(
                             p2: u,
                             p3: v,
                             pts2d,
+                            arc_edges,
                             meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
                         })
                     }
                 } else if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "slot" || op.kind == "profile_inside" {
-                    if eval_contour_pts_lc(prog, op) is .Some(pts2d) {
+                    if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d, arc_edges)) {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
@@ -1439,6 +1484,7 @@ pub fn build_exact_live_session_data(
                                 p2: u,
                                 p3: v,
                                 pts2d,
+                                arc_edges,
                                 islands2d: eval_island_pts_lc(prog, op),
                                 meridian_od: pocket_meta,
                             })
@@ -2502,8 +2548,9 @@ priv fn apply_event_at_progress(
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
-            let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+            let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
                 ev.pts2d.view_of(),
+                ev.arc_edges.view_of(),
                 orig,
                 u,
                 v,
@@ -2545,8 +2592,9 @@ priv fn apply_event_at_progress(
                 ev.op_id,
             )
         }
-        let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
+        let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
             ev.pts2d.view_of(),
+            ev.arc_edges.view_of(),
             orig,
             u,
             v,
@@ -2576,8 +2624,8 @@ priv fn apply_event_at_progress(
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, live_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
+        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         let ring = outer_slab.subtract(inner_kept)
         return cur.subtract_fast(ring)
@@ -3937,8 +3985,8 @@ priv fn apply_event_to_sub_lc(
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         if !ev.islands2d.is_empty() {
-            let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-                ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
+            let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
             ).with_op_id(ev.op_id)
             let csub = clearnc_core.cad_csg3d.CsgSubtractor.new(cutter)
             for isl_pts in ev.islands2d {
@@ -3957,8 +4005,8 @@ priv fn apply_event_to_sub_lc(
             )
             return true
         }
-        let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
+        let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
         sub.subtract(cutter)
         return true
@@ -3979,8 +4027,8 @@ priv fn apply_event_to_sub_lc(
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
+        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         sub.subtract(outer_slab.subtract(inner_kept))
         return true

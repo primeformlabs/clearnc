@@ -838,6 +838,352 @@ pub fn contour_is_polygonal(cont: clearnc_core.ir.EvaluatedContour) -> bool {
     false
 }
 
+/// Exact analytical 2D arc provenance for one contour edge `pts[i] -> pts[(i + 1) % n]`.
+/// `radius == 0.0` denotes a straight line edge; `group > 0` identifies all chord edges belonging
+/// to the same original analytical arc/circle segment.
+@derive(Copy, Default, Eq, Show, std.Json)
+pub struct ArcEdge2D {
+    pub cx: f64 = 0.0,
+    pub cy: f64 = 0.0,
+    pub radius: f64 = 0.0,
+    pub group: u32 = 0u32,
+}
+
+/// Converts any `EvaluatedContour` (`rect`, `circle`, `hex`, `polygon`, `polyline`, `slot`,
+/// or `start`/`line`/`arc` sequence) into a CCW closed 2D polygon plus per-edge exact arc provenance.
+pub fn contour_to_polygon_with_arcs(cont: clearnc_core.ir.EvaluatedContour) -> Option<(Vec<Vec2>, Vec<ArcEdge2D>)> {
+    for it in cont.items {
+        match it.kind {
+            "rect" => {
+                let (c, w, h) = if it.fields.get_view("from") is .Some(_) && it.fields.get_view("to") is .Some(_) {
+                    let a = eval_xy(it.fields, "from") ?? Vec2.zero()
+                    let b = eval_xy(it.fields, "to") ?? Vec2.new(40.0, 40.0)
+                    (Vec2.new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5), (b.x - a.x).abs().max(0.2), (b.y - a.y).abs().max(0.2))
+                } else {
+                    let cc = eval_xy(it.fields, "center") ?? Vec2.zero()
+                    let sz = eval_xy(it.fields, "size") ?? Vec2.new(40.0, 40.0)
+                    (cc, sz.x.max(0.2), sz.y.max(0.2))
+                }
+                let hx = (w / 2.0).max(0.1)
+                let hy = (h / 2.0).max(0.1)
+                let max_cr = (hx.min(hy) - 0.05).max(0.0)
+                let cr = eval_qty_or(it.fields, "corner_rad", 0.0).clamp(0.0, max_cr)
+                if cr > 0.25 {
+                    let pts: Vec<Vec2> = []
+                    let arcs: Vec<ArcEdge2D> = []
+                    let acxs: [f64; 4] = [c.x + hx - cr, c.x + hx - cr, c.x - hx + cr, c.x - hx + cr]
+                    let acys: [f64; 4] = [c.y - hy + cr, c.y + hy - cr, c.y + hy - cr, c.y - hy + cr]
+                    let a0s: [f64; 4] = [-std.f64.HALF_PI, 0.0, std.f64.HALF_PI, std.f64.PI]
+                    let a1s: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 1.5 * std.f64.PI]
+                    for c_idx in 0..4u64 {
+                        let acx = acxs[c_idx]
+                        let acy = acys[c_idx]
+                        let a0 = a0s[c_idx]
+                        let a1 = a1s[c_idx]
+                        let grp = (c_idx + 1).to_u32()
+                        for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+                            let a = a0 + (a1 - a0) * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+                            let np = Vec2.new(acx + cr * a.cos(), acy + cr * a.sin())
+                            let ea = if s < DEFAULT_CORNER_ARC_SEGS {
+                                ArcEdge2D { cx: acx, cy: acy, radius: cr, group: grp }
+                            } else {
+                                ArcEdge2D {}
+                            }
+                            if !pts.is_empty() && np.sub(pts[pts.len() - 1]).len() <= 1e-5 {
+                                let last = arcs.len() - 1
+                                arcs[last] = ea
+                                continue
+                            }
+                            pts.push(np)
+                            arcs.push(ea)
+                        }
+                    }
+                    if pts.len() >= 2 && pts[0].sub(pts[pts.len() - 1]).len() <= 1e-5 {
+                        let _ = pts.pop() ?? Vec2.zero()
+                        let _ = arcs.pop() ?? ArcEdge2D {}
+                    }
+                    if pts.len() >= 3 { return .Some((move pts, move arcs)) }
+                }
+                let rpts = rect_polygon(c.x, c.y, w, h, 0.0)
+                let rarcs: Vec<ArcEdge2D> = Vec.with_capacity(rpts.len())
+                for _ in 0..rpts.len() { rarcs.push(ArcEdge2D {}) }
+                return .Some((move rpts, move rarcs))
+            }
+            "circle" => {
+                let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                let dia: f64 = if it.fields.get_view("dia") is .Some(v) {
+                    v.as_f64() ?? 20.0
+                } else if it.fields.get_view("rad") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else if it.fields.get_view("radius") is .Some(v) {
+                    (v.as_f64() ?? 10.0) * 2.0
+                } else {
+                    20.0
+                }
+                let eff_dia = dia.max(0.2)
+                let rad = eff_dia * 0.5
+                let sag_n = arc_sagitta_segs(rad, std.f64.TAU, 0.015)
+                let n_segs = if sag_n > DEFAULT_CIRCLE_SEGS { sag_n } else { DEFAULT_CIRCLE_SEGS }
+                let pts = circle_polygon(c.x, c.y, eff_dia, n_segs)
+                let arcs: Vec<ArcEdge2D> = Vec.with_capacity(pts.len())
+                for _ in 0..pts.len() {
+                    arcs.push(ArcEdge2D { cx: c.x, cy: c.y, radius: rad, group: 1u32 })
+                }
+                return .Some((move pts, move arcs))
+            }
+            "slot" => {
+                let w = eval_qty_or(it.fields, "width", 10.0).max(0.5)
+                let r = w * 0.5
+                let (p0, p1): (Vec2, Vec2) = if eval_xy(it.fields, "from") is .Some(a) && eval_xy(it.fields, "to") is .Some(b) {
+                    (a, b)
+                } else {
+                    let c = eval_xy(it.fields, "center") ?? Vec2.zero()
+                    let len = (eval_qty_or(it.fields, "length", 30.0) - w).max(0.1)
+                    let ang0 = eval_qty_or(it.fields, "angle", 0.0) * std.f64.PI / 180.0
+                    let dx = 0.5 * len * ang0.cos()
+                    let dy = 0.5 * len * ang0.sin()
+                    (Vec2.new(c.x - dx, c.y - dy), Vec2.new(c.x + dx, c.y + dy))
+                }
+                let ang = (p1.y - p0.y).atan2(p1.x - p0.x)
+                let pts: Vec<Vec2> = []
+                let arcs: Vec<ArcEdge2D> = []
+                for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+                    let a = (ang - std.f64.HALF_PI) + std.f64.PI * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+                    let ea = if s < DEFAULT_CORNER_ARC_SEGS {
+                        ArcEdge2D { cx: p1.x, cy: p1.y, radius: r, group: 1u32 }
+                    } else {
+                        ArcEdge2D {}
+                    }
+                    pts.push(Vec2.new(p1.x + r * a.cos(), p1.y + r * a.sin()))
+                    arcs.push(ea)
+                }
+                for s in 0..=DEFAULT_CORNER_ARC_SEGS {
+                    let a = (ang + std.f64.HALF_PI) + std.f64.PI * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+                    let ea = if s < DEFAULT_CORNER_ARC_SEGS {
+                        ArcEdge2D { cx: p0.x, cy: p0.y, radius: r, group: 2u32 }
+                    } else {
+                        ArcEdge2D {}
+                    }
+                    pts.push(Vec2.new(p0.x + r * a.cos(), p0.y + r * a.sin()))
+                    arcs.push(ea)
+                }
+                if pts.len() >= 3 { return .Some((move pts, move arcs)) }
+            }
+            "hex" | "polygon" | "polyline" => {
+                if it.kind == "polygon" || it.kind == "polyline" {
+                    let raw_pts: Option<clearnc_core.ir.EvalVal> = match it.fields.lookup("points") {
+                        .Some(v) => .Some(v),
+                        .None => it.fields.lookup("vertices"),
+                    }
+                    let verts = parse_eval_vertices(raw_pts, it.fields.lookup("bulges"))
+                    if verts.len() >= 3 {
+                        let pts: Vec<Vec2> = []
+                        let arcs: Vec<ArcEdge2D> = []
+                        let next_grp: u32 = 1u32
+                        let vn = verts.len()
+                        for i in 0..vn {
+                            let v0 = verts[i]
+                            let v1 = verts[(i + 1) % vn]
+                            if v0.bulge.abs() > 1e-6 {
+                                let p0 = Vec2.new(v0.x, v0.y)
+                                let p1 = Vec2.new(v1.x, v1.y)
+                                let dx = p1.x - p0.x
+                                let dy = p1.y - p0.y
+                                let chord = (dx * dx + dy * dy).sqrt()
+                                let theta = 4.0 * v0.bulge.atan()
+                                let sin_half = (theta * 0.5).sin()
+                                let a_edge = if chord > 1e-9 && sin_half.abs() > 1e-9 {
+                                    let radius = (chord / (2.0 * sin_half)).abs()
+                                    let h = chord / (2.0 * (theta * 0.5).tan())
+                                    let mx = 0.5 * (p0.x + p1.x)
+                                    let my = 0.5 * (p0.y + p1.y)
+                                    let ux = dx / chord
+                                    let uy = dy / chord
+                                    let grp = next_grp
+                                    next_grp += 1u32
+                                    ArcEdge2D { cx: mx - uy * h, cy: my + ux * h, radius, group: grp }
+                                } else {
+                                    ArcEdge2D {}
+                                }
+                                let seg_pts = tessellate_arc_bulge(p0, p1, v0.bulge, DEFAULT_ARC_SEGS)
+                                for sp in seg_pts {
+                                    pts.push(sp)
+                                    arcs.push(a_edge)
+                                }
+                            } else {
+                                pts.push(Vec2.new(v0.x, v0.y))
+                                arcs.push(ArcEdge2D {})
+                            }
+                        }
+                        if pts.len() >= 3 {
+                            if polygon_signed_area(pts.view_of()) < 0.0 {
+                                let n = pts.len()
+                                pts.reverse()
+                                let rev_arcs: Vec<ArcEdge2D> = Vec.with_capacity(n)
+                                for i in 0..n {
+                                    rev_arcs.push(arcs[(n - 2 + n - i) % n])
+                                }
+                                return .Some((move pts, move rev_arcs))
+                            }
+                            return .Some((move pts, move arcs))
+                        }
+                    }
+                }
+                if contour_to_polygon(cont) is .Some(poly) {
+                    let arcs: Vec<ArcEdge2D> = Vec.with_capacity(poly.len())
+                    for _ in 0..poly.len() { arcs.push(ArcEdge2D {}) }
+                    return .Some((move poly, move arcs))
+                }
+                return .None
+            }
+            _ => {}
+        }
+    }
+
+    // Path-style contour: start / line / arc items with exact center/radius/group tracking.
+    let path_pts: Vec<Vec2> = []
+    let path_arcs: Vec<ArcEdge2D> = []
+    let prev: Option<Vec2> = .None
+    let next_grp: u32 = 1u32
+    for it in cont.items {
+        if !(it.kind == "start" || it.kind == "line" || it.kind == "arc") { continue }
+        let .Some(pt) = eval_xy(it.fields, "point") else { continue }
+        match it.kind {
+            "start" => {
+                path_pts.push(pt)
+                path_arcs.push(ArcEdge2D {})
+                prev = .Some(pt)
+            }
+            "line" => {
+                if !path_arcs.is_empty() {
+                    let li = path_arcs.len() - 1
+                    path_arcs[li] = ArcEdge2D {}
+                }
+                path_pts.push(pt)
+                path_arcs.push(ArcEdge2D {})
+                prev = .Some(pt)
+            }
+            "arc" => {
+                if prev is .Some(p0) {
+                    if it.fields.get_view("bulge") is .Some(bv) {
+                        if bv.as_f64() is .Some(b) {
+                            let dx = pt.x - p0.x
+                            let dy = pt.y - p0.y
+                            let chord = (dx * dx + dy * dy).sqrt()
+                            let theta = 4.0 * b.atan()
+                            let sin_half = (theta * 0.5).sin()
+                            let a_edge = if chord > 1e-9 && sin_half.abs() > 1e-9 {
+                                let radius = (chord / (2.0 * sin_half)).abs()
+                                let h = chord / (2.0 * (theta * 0.5).tan())
+                                let mx = 0.5 * (p0.x + pt.x)
+                                let my = 0.5 * (p0.y + pt.y)
+                                let ux = dx / chord
+                                let uy = dy / chord
+                                let grp = next_grp
+                                next_grp += 1u32
+                                ArcEdge2D { cx: mx - uy * h, cy: my + ux * h, radius, group: grp }
+                            } else {
+                                ArcEdge2D {}
+                            }
+                            if !path_arcs.is_empty() {
+                                let li = path_arcs.len() - 1
+                                path_arcs[li] = a_edge
+                            }
+                            let arc_pts = tessellate_arc_bulge(p0, pt, b, DEFAULT_ARC_SEGS)
+                            for k in 1..arc_pts.len() {
+                                path_pts.push(arc_pts[k])
+                                path_arcs.push(a_edge)
+                            }
+                            path_pts.push(pt)
+                            path_arcs.push(ArcEdge2D {})
+                        } else {
+                            path_pts.push(pt)
+                            path_arcs.push(ArcEdge2D {})
+                        }
+                    } else if it.fields.get_view("rad") is .Some(rv) {
+                        if rv.as_f64() is .Some(r) {
+                            let cw = match eval_str_opt(it.fields, "direction") {
+                                .Some(d) => d == "cw",
+                                .None => false,
+                            }
+                            let dx = pt.x - p0.x
+                            let dy = pt.y - p0.y
+                            let chord = (dx * dx + dy * dy).sqrt()
+                            let r_abs = r.abs()
+                            let a_edge = if chord > 1e-9 && r_abs >= chord * 0.5 - 1e-6 {
+                                let r_eff = r_abs.max(chord * 0.5)
+                                let h = (r_eff * r_eff - 0.25 * chord * chord).max(0.0).sqrt()
+                                let mx = 0.5 * (p0.x + pt.x)
+                                let my = 0.5 * (p0.y + pt.y)
+                                let ux = dx / chord
+                                let uy = dy / chord
+                                let left_center = (!cw && r > 0.0) || (cw && r < 0.0)
+                                let sign = if left_center { 1.0 } else { -1.0 }
+                                let grp = next_grp
+                                next_grp += 1u32
+                                ArcEdge2D { cx: mx - sign * uy * h, cy: my + sign * ux * h, radius: r_eff, group: grp }
+                            } else {
+                                ArcEdge2D {}
+                            }
+                            if !path_arcs.is_empty() {
+                                let li = path_arcs.len() - 1
+                                path_arcs[li] = a_edge
+                            }
+                            let arc_pts = tessellate_arc_rad(p0, pt, r, cw, DEFAULT_ARC_SEGS)
+                            for k in 1..arc_pts.len() {
+                                path_pts.push(arc_pts[k])
+                                path_arcs.push(a_edge)
+                            }
+                            path_pts.push(pt)
+                            path_arcs.push(ArcEdge2D {})
+                        } else {
+                            path_pts.push(pt)
+                            path_arcs.push(ArcEdge2D {})
+                        }
+                    } else {
+                        path_pts.push(pt)
+                        path_arcs.push(ArcEdge2D {})
+                    }
+                } else {
+                    path_pts.push(pt)
+                    path_arcs.push(ArcEdge2D {})
+                }
+                prev = .Some(pt)
+            }
+            _ => {}
+        }
+    }
+    // Dedup consecutive coincident points while preserving exact edge-to-arc pairing.
+    let c_pts: Vec<Vec2> = []
+    let c_arcs: Vec<ArcEdge2D> = []
+    for i in 0..path_pts.len() {
+        let p = path_pts[i]
+        let ea = path_arcs[i]
+        if !c_pts.is_empty() && p.sub(c_pts[c_pts.len() - 1]).len() <= 1e-5 {
+            let li = c_arcs.len() - 1
+            c_arcs[li] = ea
+            continue
+        }
+        c_pts.push(p)
+        c_arcs.push(ea)
+    }
+    while c_pts.len() > 1 && c_pts[0].sub(c_pts[c_pts.len() - 1]).len() <= 1e-5 {
+        let _ = c_pts.pop() ?? Vec2.zero()
+        let _ = c_arcs.pop() ?? ArcEdge2D {}
+    }
+    if c_pts.len() < 3 { return .None }
+    if polygon_signed_area(c_pts.view_of()) < 0.0 {
+        let n = c_pts.len()
+        c_pts.reverse()
+        let rev_arcs: Vec<ArcEdge2D> = Vec.with_capacity(n)
+        for i in 0..n {
+            rev_arcs.push(c_arcs[(n - 2 + n - i) % n])
+        }
+        return .Some((move c_pts, move rev_arcs))
+    }
+    .Some((move c_pts, move c_arcs))
+}
+
 /// Converts any `EvaluatedContour` (`rect`, `circle`, `hex`, `polygon`, `polyline`, `slot`,
 /// or `start`/`line`/`arc` sequence) into a CCW closed 2D polygon in contour-local coordinates.
 pub fn contour_to_polygon(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<Vec2>> {
