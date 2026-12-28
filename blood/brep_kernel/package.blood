@@ -1,0 +1,10 @@
+/// Pure, deterministic curved-surface B-Rep solid modeling & STEP AP214 kernel (caps: []).
+/// Provides exact analytic/NURBS surfaces, Shewchuk predicates, surface-surface intersection,
+/// 3D curved B-Rep Booleans (Cut/Fuse/Common), manifold validation, and 1:1 STEP export.
+Package {
+    name: "clearnc_brep"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: []
+}

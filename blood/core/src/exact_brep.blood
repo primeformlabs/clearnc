@@ -36,7 +36,7 @@ pub enum ExactSurface {
 }
 
 /// Exact 3D edge curve geometry shared by adjacent faces (`fwd == 1, rev == 1`).
-@derive(Eq, Show)
+@derive(Eq)
 pub enum ExactCurve3D {
     Line {
         origin: [f64; 3],
@@ -57,7 +57,7 @@ pub enum ExactCurve3D {
 }
 
 /// Topological edge connecting `v0 -> v1` along an exact 3D curve.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct ExactEdge {
     pub v0: u64 = 0u64,
     pub v1: u64 = 0u64,
@@ -183,47 +183,8 @@ priv fn v_ortho(n: [f64; 3]) -> [f64; 3] {
     v_norm(v_cross(r, n))
 }
 
-/// Evaluates normalized Cox-de Boor cubic B-spline basis functions on clamped knot vector.
-priv fn eval_cubic_basis(knots: [f64], n_ctrl: u64, u: f64) -> Vec<f64> {
-    let b: Vec<f64> = Vec.with_capacity(n_ctrl)
-    for _ in 0..n_ctrl { b.push(0.0) }
-    if u >= knots[n_ctrl] - 1e-15 {
-        b[n_ctrl - 1u64] = 1.0
-        return b
-    }
-    if u <= knots[3] + 1e-15 {
-        b[0] = 1.0
-        return b
-    }
-    let span: u64 = 3u64
-    for i in 3..n_ctrl {
-        if u >= knots[i] && u < knots[i + 1u64] {
-            span = i
-            break
-        }
-    }
-    let n0: [f64; 4] = [1.0, 0.0, 0.0, 0.0]
-    let left: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    let right: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
-    for j in 1..=3u64 {
-        left[j] = u - knots[span + 1u64 - j]
-        right[j] = knots[span + j] - u
-        let saved = 0.0
-        for r in 0..j {
-            let denom = right[r + 1u64] + left[j - r]
-            let temp = if denom.abs() > 1e-15 { n0[r] / denom } else { 0.0 }
-            n0[r] = saved + right[r + 1u64] * temp
-            saved = left[j - r] * temp
-        }
-        n0[j] = saved
-    }
-    for j in 0..=3u64 {
-        b[span - 3u64 + j] = n0[j]
-    }
-    b
-}
-
-/// Fits an exact C2 clamped cubic `BSpline3D` interpolating `pts` (Piegl-Tiller Eq. 9.8).
+/// Fits an exact C2 clamped cubic `BSpline3D` interpolating `pts` by delegating to the
+/// single shared Piegl-Tiller solver in `clearnc_core.brep_canonicalize` (`#1986`).
 pub fn fit_exact_cubic_bspline_3d(pts: [[f64; 3]]) -> ExactCurve3D {
     let m = pts.len()
     if m < 4u64 {
@@ -233,93 +194,15 @@ pub fn fit_exact_cubic_bspline_3d(pts: [[f64; 3]]) -> ExactCurve3D {
         let org = if m > 0u64 { pts[0] } else { z_org }
         return .Line { origin: org, dir }
     }
-    let params: Vec<f64> = Vec.with_capacity(m)
-    params.push(0.0)
-    let total_len = 0.0
-    for i in 1..m {
-        total_len += v_len(v_sub(pts[i], pts[i - 1u64]))
-        params.push(total_len)
-    }
-    if total_len <= 1e-12 {
-        return .Line { origin: pts[0], dir: [1.0, 0.0, 0.0] }
-    }
-    for i in 0..m { params[i] = params[i] / total_len }
-    params[m - 1u64] = 1.0
-
-    let full_knots: Vec<f64> = Vec.with_capacity(m + 4u64)
-    for _ in 0..4u64 { full_knots.push(0.0) }
-    for j in 1..(m - 3u64) {
-        let avg = (params[j] + params[j + 1u64] + params[j + 2u64]) / 3.0
-        full_knots.push(avg)
-    }
-    for _ in 0..4u64 { full_knots.push(1.0) }
-
-    // Solve dense M x M linear system with partial pivoting for exact interpolation.
-    let a: Vec<Vec<f64>> = Vec.with_capacity(m)
-    let bx: Vec<f64> = Vec.with_capacity(m)
-    let by: Vec<f64> = Vec.with_capacity(m)
-    let bz: Vec<f64> = Vec.with_capacity(m)
-    for i in 0..m {
-        a.push(eval_cubic_basis(full_knots.view_of(), m, params[i]))
-        bx.push(pts[i][0]); by.push(pts[i][1]); bz.push(pts[i][2])
-    }
-    for col in 0..m {
-        let piv = col
-        let best = a[col][col].abs()
-        for r in (col + 1u64)..m {
-            let v = a[r][col].abs()
-            if v > best { best = v; piv = r }
+    match clearnc_core.brep_canonicalize.fit_clamped_cubic_bspline_3d(pts) {
+        .Some(sp) => .BSpline3D {
+            degree: 3u64,
+            ctrl_pts: sp.ctrl,
+            knots: sp.uknots,
+            mults: sp.mults,
         }
-        if piv != col {
-            let tr = a[col].clone(); a[col] = a[piv].clone(); a[piv] = move tr
-            let tx = bx[col]; bx[col] = bx[piv]; bx[piv] = tx
-            let ty = by[col]; by[col] = by[piv]; by[piv] = ty
-            let tz = bz[col]; bz[col] = bz[piv]; bz[piv] = tz
-        }
-        let diag = a[col][col]
-        if diag.abs() < 1e-14 { continue }
-        for r in (col + 1u64)..m {
-            let f = a[r][col] / diag
-            if f.abs() < 1e-16 { continue }
-            for c in col..m { a[r][c] -= f * a[col][c] }
-            bx[r] -= f * bx[col]; by[r] -= f * by[col]; bz[r] -= f * bz[col]
-        }
+        .None => .Line { origin: pts[0], dir: v_norm(v_sub(pts[m - 1u64], pts[0])) }
     }
-    let cx: Vec<f64> = Vec.with_capacity(m)
-    let cy: Vec<f64> = Vec.with_capacity(m)
-    let cz: Vec<f64> = Vec.with_capacity(m)
-    for _ in 0..m { cx.push(0.0); cy.push(0.0); cz.push(0.0) }
-    let row = m
-    while row > 0u64 {
-        row -= 1u64
-        let sx = bx[row]; let sy = by[row]; let sz = bz[row]
-        for c in (row + 1u64)..m {
-            sx -= a[row][c] * cx[c]
-            sy -= a[row][c] * cy[c]
-            sz -= a[row][c] * cz[c]
-        }
-        let d = a[row][row]
-        if d.abs() > 1e-14 {
-            cx[row] = sx / d; cy[row] = sy / d; cz[row] = sz / d
-        }
-    }
-    let ctrl: Vec<[f64; 3]> = Vec.with_capacity(m)
-    for i in 0..m { ctrl.push([cx[i], cy[i], cz[i]]) }
-    // Pin exact endpoints to guarantee watertight vertex coincidence.
-    ctrl[0] = pts[0]
-    ctrl[m - 1u64] = pts[m - 1u64]
-
-    // Compress clamped knot vector into `(knots, mults)` for ISO 10303-21 AP214.
-    let u_knots: Vec<f64> = [0.0]
-    let u_mults: Vec<u64> = [4u64]
-    for j in 4..m {
-        u_knots.push(full_knots[j])
-        u_mults.push(1u64)
-    }
-    u_knots.push(1.0)
-    u_mults.push(4u64)
-
-    .BSpline3D { degree: 3u64, ctrl_pts: ctrl, knots: u_knots, mults: u_mults }
 }
 
 /// Evaluates a `BSpline3D` curve at parameter `u in [0, 1]`.
@@ -331,7 +214,7 @@ pub fn eval_bspline_3d(curve: ExactCurve3D, u: f64) -> [f64; 3] {
                 for _ in 0..mults[i] { full.push(knots[i]) }
             }
             let n = ctrl_pts.len()
-            let b = eval_cubic_basis(full.view_of(), n, u)
+            let b = clearnc_core.brep_canonicalize.eval_cubic_bspline_basis(full.view_of(), n, u)
             let px = 0.0; let py = 0.0; let pz = 0.0
             for i in 0..n {
                 px += b[i] * ctrl_pts[i][0]
@@ -1521,4 +1404,457 @@ pub fn classify_setup_for_exact_brep(
         fallback_events: fall,
         first_fallback_kind: first_fb,
     }
+}
+
+// ============================================================================
+// 9. Phase C1.2: General Multi-Cut `clearnc_brep` Execution Bridge
+// ============================================================================
+
+priv fn validate_closed_brep(
+    move raw: clearnc_brep.validate.UncheckedBrep,
+    stage: str,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    match clearnc_brep.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => {
+            if !v.is_manifold_closed {
+                return .Err("not closed 2-manifold at ${stage} (f=${v.snap.face_count()}, e=${v.snap.edge_count()})")
+            }
+            .Ok(move v)
+        }
+        .Err((bad, err)) => {
+            let bsnap = clearnc_brep.validate.UncheckedBrep.into_snapshot(move bad)
+            .Err("exact B-Rep validation failed at ${stage} (f=${bsnap.face_count()}, e=${bsnap.edge_count()}): ${err}")
+        }
+    }
+}
+
+/// Converts ClearNC's 2D contour `(pts2d, arc_edges)` back into an exact analytical
+/// `clearnc_brep.build.ProfileWire2` (`LineSeg2` + exact Law-1 `ArcSeg2` circular arcs!).
+pub fn contour_arcs_to_profile_wire(
+    pts: [(f64, f64)],
+    arcs: [clearnc_core.geom2d.ArcEdge2D],
+) -> Result<clearnc_brep.build.ProfileWire2, str> {
+    let n = pts.len()
+    if n < 3u64 {
+        return .Err("contour has fewer than 3 vertices")
+    }
+    let has_arcs = arcs.len() == n
+    // Fast path: full circle where every edge belongs to the same arc group.
+    if has_arcs && arcs[0].group > 0u32 && arcs[0].radius > 1e-4 {
+        let g0 = arcs[0].group
+        let all_same = true
+        for i in 1..n {
+            if arcs[i].group != g0 { all_same = false; break }
+        }
+        if all_same {
+            let c = clearnc_brep.geom.Pt2.new(arcs[0].cx, arcs[0].cy)
+            return match clearnc_brep.build.ProfileWire2.circle(c, arcs[0].radius) {
+                .Ok(w) => .Ok(w)
+                .Err(e) => .Err("circle wire failed: ${e}")
+            }
+        }
+    }
+
+    // Find a clean starting edge that is NOT in the middle of a contiguous arc group.
+    let start_i = 0u64
+    if has_arcs && arcs[0].group > 0u32 && arcs[n - 1u64].group == arcs[0].group {
+        for i in 1..n {
+            if arcs[i].group != arcs[i - 1u64].group {
+                start_i = i
+                break
+            }
+        }
+    }
+
+    let segs: Vec<clearnc_brep.build.ProfileSeg2> = []
+    let walked = 0u64
+    while walked < n {
+        let idx = (start_i + walked) % n
+        let a_info = if has_arcs { arcs[idx] } else { clearnc_core.geom2d.ArcEdge2D {} }
+        if a_info.group > 0u32 && a_info.radius > 1e-4 {
+            // Merge contiguous run of edges sharing the exact same arc group!
+            let run_len = 1u64
+            while walked + run_len < n {
+                let nxt = (start_i + walked + run_len) % n
+                if arcs[nxt].group != a_info.group { break }
+                run_len += 1u64
+            }
+            let p_start = pts[idx]
+            let p_end = pts[(start_i + walked + run_len) % n]
+            let cx = a_info.cx; let cy = a_info.cy; let r = a_info.radius
+            // Compute cumulative signed sweep angle across all sub-chords of this run so
+            // CW vs CCW direction and multi-quadrant spans are 100% unambiguous!
+            let a_cur = (p_start.1 - cy).atan2(p_start.0 - cx)
+            let a0 = a_cur
+            let total_da = 0.0
+            for k in 0..run_len {
+                let pa = pts[(start_i + walked + k) % n]
+                let pb = pts[(start_i + walked + k + 1u64) % n]
+                let aa = (pa.1 - cy).atan2(pa.0 - cx)
+                let ab = (pb.1 - cy).atan2(pb.0 - cx)
+                let d = ab - aa
+                while d > std.f64.PI { d -= std.f64.TAU }
+                while d <= -std.f64.PI { d += std.f64.TAU }
+                total_da += d
+            }
+            if total_da.abs() > 1e-4 {
+                // Verify start & end points lie close to the circle; otherwise emit exact chords.
+                let err0 = (((p_start.0 - cx) * (p_start.0 - cx) + (p_start.1 - cy) * (p_start.1 - cy)).sqrt() - r).abs()
+                let err1 = (((p_end.0 - cx) * (p_end.0 - cx) + (p_end.1 - cy) * (p_end.1 - cy)).sqrt() - r).abs()
+                if err0 < 0.02 && err1 < 0.02 {
+                    let c = clearnc_brep.geom.Pt2.new(cx, cy)
+                    let n_sub = if total_da.abs() > 2.6 { 2u64 } else { 1u64 }
+                    let step = total_da / n_sub.to_f64()
+                    for sk in 0..n_sub {
+                        let sa0 = a0 + step * sk.to_f64()
+                        let sa1 = a0 + step * (sk + 1u64).to_f64()
+                        segs.push(.ArcSeg2 { center: c, radius: r, a0: sa0, a1: sa1 })
+                    }
+                    walked += run_len
+                    continue
+                }
+            }
+            // Fallback to linear chords if arc metadata was degenerate
+            for k in 0..run_len {
+                let pa = pts[(start_i + walked + k) % n]
+                let pb = pts[(start_i + walked + k + 1u64) % n]
+                let dx = pb.0 - pa.0; let dy = pb.1 - pa.1
+                if dx * dx + dy * dy > 1e-10 {
+                    segs.push(.LineSeg2 {
+                        p0: clearnc_brep.geom.Pt2.new(pa.0, pa.1),
+                        p1: clearnc_brep.geom.Pt2.new(pb.0, pb.1),
+                    })
+                }
+            }
+            walked += run_len
+        } else {
+            let pa = pts[idx]
+            let pb = pts[(start_i + walked + 1u64) % n]
+            let dx = pb.0 - pa.0; let dy = pb.1 - pa.1
+            if dx * dx + dy * dy > 1e-10 {
+                segs.push(.LineSeg2 {
+                    p0: clearnc_brep.geom.Pt2.new(pa.0, pa.1),
+                    p1: clearnc_brep.geom.Pt2.new(pb.0, pb.1),
+                })
+            }
+            walked += 1u64
+        }
+    }
+    if segs.is_empty() {
+        return .Err("empty contour after cleaning")
+    }
+    .Ok(clearnc_brep.build.ProfileWire2 { segments: segs, closed: true })
+}
+
+priv fn make_work_plane_frame(
+    orig: [f64; 3],
+    u_raw: [f64; 3],
+    v_raw: [f64; 3],
+    w_raw: [f64; 3],
+    z_offset: f64,
+) -> Result<clearnc_brep.geom.Frame3, str> {
+    let u = v_norm(u_raw)
+    let w = v_norm(w_raw)
+    let v = v_norm(v_cross(w, u))
+    let p = v_add(orig, v_scale(w, z_offset))
+    // Keep right-handed frame matching ClearNC work plane `(u, v, w)`.
+    let v_dot_raw = v_dot(v, v_raw)
+    let v_use = if v_dot_raw < 0.0 { v_scale(v, -1.0) } else { v }
+    let w_use = v_norm(v_cross(u, v_use))
+    .Ok(clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(p[0], p[1], p[2]),
+        x_dir: clearnc_brep.geom.Vec3.new(u[0], u[1], u[2]),
+        y_dir: clearnc_brep.geom.Vec3.new(v_use[0], v_use[1], v_use[2]),
+        z_dir: clearnc_brep.geom.Vec3.new(w_use[0], w_use[1], w_use[2]),
+    })
+}
+
+priv fn build_initial_brep_for_setup(
+    su: clearnc_core.exact_live_cad.ExactLiveSetup,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let smin = su.stock_min
+    let smax = su.stock_max
+    let dz = (smax[2] - smin[2]).max(1.0)
+    if su.stock_form.contains("bar") || su.stock_form.contains("cyl") || su.stock_form.contains("tube") {
+        let stock_r = ((smax[0] - smin[0]).max(smax[1] - smin[1]) * 0.5).max(1.0)
+        let f = clearnc_brep.geom.Frame3 {
+            origin: clearnc_brep.geom.Pt3.new(0.0, 0.0, smin[2]),
+            x_dir: clearnc_brep.geom.Vec3.unit_x(),
+            y_dir: clearnc_brep.geom.Vec3.unit_y(),
+            z_dir: clearnc_brep.geom.Vec3.unit_z(),
+        }
+        let .Ok(raw) = clearnc_brep.build.make_cylinder(f, stock_r, dz, std.f64.TAU) else {
+            return .Err("make_cylinder stock failed")
+        }
+        validate_closed_brep(move raw, "stock_cyl", mut fuel)
+    } else {
+        let dx = (smax[0] - smin[0]).max(1.0)
+        let dy = (smax[1] - smin[1]).max(1.0)
+        let f = clearnc_brep.geom.Frame3 {
+            origin: clearnc_brep.geom.Pt3.new(smin[0], smin[1], smin[2]),
+            x_dir: clearnc_brep.geom.Vec3.unit_x(),
+            y_dir: clearnc_brep.geom.Vec3.unit_y(),
+            z_dir: clearnc_brep.geom.Vec3.unit_z(),
+        }
+        let .Ok(raw) = clearnc_brep.build.make_box(f, dx, dy, dz) else {
+            return .Err("make_box stock failed")
+        }
+        validate_closed_brep(move raw, "stock_box", mut fuel)
+    }
+}
+
+priv fn flip_carry_brep(
+    prev: clearnc_brep.validate.ValidatedBrep,
+    prev_min: [f64; 3],
+    prev_max: [f64; 3],
+    cur_min: [f64; 3],
+    cur_max: [f64; 3],
+    raw_flip: str,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let r = clearnc_core.datum_frame.flip_rotation_matrix(raw_flip)
+    // `r` maps new-setup local `s` -> prior-setup local `p = r * s`.
+    // Therefore `s = r^T * (p - p_ctr) + s_ctr` (rows of `r` are columns of `r^T`).
+    let rot = clearnc_brep.geom.Mat3 {
+        m00: r[0][0].to_f64(), m01: r[1][0].to_f64(), m02: r[2][0].to_f64(),
+        m10: r[0][1].to_f64(), m11: r[1][1].to_f64(), m12: r[2][1].to_f64(),
+        m20: r[0][2].to_f64(), m21: r[1][2].to_f64(), m22: r[2][2].to_f64(),
+    }
+    let px = (prev_min[0] + prev_max[0]) * 0.5
+    let py = (prev_min[1] + prev_max[1]) * 0.5
+    let pz = (prev_min[2] + prev_max[2]) * 0.5
+    let sx = (cur_min[0] + cur_max[0]) * 0.5
+    let sy = (cur_min[1] + cur_max[1]) * 0.5
+    let sz = (cur_min[2] + cur_max[2]) * 0.5
+    let rpx = rot.m00 * px + rot.m01 * py + rot.m02 * pz
+    let rpy = rot.m10 * px + rot.m11 * py + rot.m12 * pz
+    let rpz = rot.m20 * px + rot.m21 * py + rot.m22 * pz
+    let trsf = clearnc_brep.geom.RigidTrsf {
+        rot,
+        trans: clearnc_brep.geom.Vec3.new(sx - rpx, sy - rpy, sz - rpz),
+        scale: 1.0,
+        is_mirrored: false,
+    }
+    let .Ok(tsnap) = clearnc_brep.topo.transform_brep(prev.snap, trsf) else {
+        return .Err("transform_brep failed during carry_flip")
+    }
+    let raw = clearnc_brep.validate.UncheckedBrep.from_snapshot(move tsnap)
+    validate_closed_brep(move raw, "carry_flip", mut fuel)
+}
+
+priv fn brep_cut(
+    base: clearnc_brep.validate.ValidatedBrep,
+    cutter: clearnc_brep.validate.ValidatedBrep,
+    stage: str,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let .Ok(raw) = clearnc_brep.boolean3d.boolean_3d(base, cutter, .Cut, mut fuel) else {
+        return .Err("clearnc_brep.boolean_3d(.Cut) failed at ${stage}")
+    }
+    validate_closed_brep(move raw, "${stage}_cut", mut fuel)
+}
+
+/// Applies one atomic ClearNC `ExactLiveEvent` to a `clearnc_brep.validate.ValidatedBrep`.
+priv fn apply_event_exact_brep(
+    cur: clearnc_brep.validate.ValidatedBrep,
+    ev: clearnc_core.exact_live_cad.ExactLiveEvent,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let ek = ev.kind
+    if ek == clearnc_core.exact_live_cad.EV_CUTOFF {
+        let z0 = ev.p0[0].min(ev.p0[1])
+        let z1 = ev.p0[0].max(ev.p0[1])
+        let sr = (ev.p0[2].abs() + 10.0).max(50.0)
+        let is_rear = if ev.p1[0] > 0.5 { true } else if ev.p1[0] < -0.5 { false } else { z0 < -5.0 }
+        let (bz0, bz1) = if is_rear { (z0 - 10.0, z1) } else { (z0, z1 + 10.0) }
+        let f = clearnc_brep.geom.Frame3 {
+            origin: clearnc_brep.geom.Pt3.new(-sr, -sr, bz0),
+            x_dir: clearnc_brep.geom.Vec3.unit_x(),
+            y_dir: clearnc_brep.geom.Vec3.unit_y(),
+            z_dir: clearnc_brep.geom.Vec3.unit_z(),
+        }
+        let .Ok(raw) = clearnc_brep.build.make_box(f, 2.0 * sr, 2.0 * sr, (bz1 - bz0).max(0.1)) else {
+            return .Err("EV_CUTOFF make_box failed")
+        }
+        let slab = validate_closed_brep(move raw, "cutoff_slab", mut fuel)?
+        return brep_cut(cur, slab, "cutoff", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_DRILL {
+        let dir = v_norm(ev.p1)
+        let rad = ev.p2[0]
+        let full_d = ev.p2[1]
+        if rad <= 1e-4 || full_d <= 1e-4 { return .Ok(cur.clone()) }
+        let .Ok(f) = clearnc_brep.geom.Frame3.from_origin_z(
+            clearnc_brep.geom.Pt3.new(ev.p0[0], ev.p0[1], ev.p0[2]),
+            clearnc_brep.geom.Vec3.new(dir[0], dir[1], dir[2]),
+        ) else {
+            return .Err("EV_DRILL frame failed")
+        }
+        let .Ok(raw) = clearnc_brep.build.make_cylinder(f, rad, full_d, std.f64.TAU) else {
+            return .Err("EV_DRILL make_cylinder failed")
+        }
+        let cutter = validate_closed_brep(move raw, "drill_cyl", mut fuel)?
+        return brep_cut(cur, cutter, "drill", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_POCKET {
+        if ev.pts2d.len() < 3u64 || ev.meridian_od.is_empty() { return .Ok(cur.clone()) }
+        let z_top = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
+        let depth = (z_top + z_pad) - z_bot
+        if depth <= 1e-4 { return .Ok(cur.clone()) }
+        let frame = make_work_plane_frame(ev.p0, ev.p2, ev.p3, ev.p1, z_bot)?
+        let outer_w = contour_arcs_to_profile_wire(ev.pts2d.view_of(), ev.arc_edges.view_of())?
+        let hole_ws: Vec<clearnc_brep.build.ProfileWire2> = []
+        for ii in 0..ev.islands2d.len() {
+            let ipts = ev.islands2d[ii]
+            if ipts.len() >= 3u64 {
+                let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+                let iarcs = if ii < ev.islands_arcs.len() { ev.islands_arcs[ii].view_of() } else { empty_a }
+                let hw = contour_arcs_to_profile_wire(ipts.view_of(), iarcs)?
+                hole_ws.push(move hw)
+            }
+        }
+        let ext = frame.z_dir.scale(depth)
+        let .Ok(raw) = clearnc_brep.build.make_prism(frame, outer_w, hole_ws, ext) else {
+            return .Err("EV_POCKET make_prism failed")
+        }
+        let cutter = validate_closed_brep(move raw, "pocket_prism", mut fuel)?
+        return brep_cut(cur, cutter, "pocket", mut fuel)
+    }
+    if ek == clearnc_core.exact_live_cad.EV_PROFILE_OUTSIDE {
+        if ev.pts2d.len() < 3u64 || ev.meridian_od.is_empty() { return .Ok(cur.clone()) }
+        let z_top = ev.meridian_od[0].0
+        let z_bot = ev.meridian_od[0].1
+        let exact_z_top = ev.meridian_od[0].2 == 2u8
+        let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let depth = (z_top + z_pad) - z_bot
+        if depth <= 1e-4 { return .Ok(cur.clone()) }
+        let pad = if ev.meridian_od.len() >= 2u64 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        for pt in ev.pts2d {
+            let m = pt.0.abs().max(pt.1.abs()) + 50.0
+            if m > pad { pad = m }
+        }
+        let frame = make_work_plane_frame(ev.p0, ev.p2, ev.p3, ev.p1, z_bot)?
+        let .Ok(outer_rect) = clearnc_brep.build.ProfileWire2.rectangle(-pad, -pad, 2.0 * pad, 2.0 * pad) else {
+            return .Err("EV_PROFILE_OUTSIDE outer rectangle failed")
+        }
+        let inner_w = contour_arcs_to_profile_wire(ev.pts2d.view_of(), ev.arc_edges.view_of())?
+        let ext = frame.z_dir.scale(depth)
+        // Single exact prism with the kept part profile as an inner hole wire — ZERO extra Boolean!
+        let .Ok(raw) = clearnc_brep.build.make_prism(frame, outer_rect, [inner_w], ext) else {
+            return .Err("EV_PROFILE_OUTSIDE make_prism failed")
+        }
+        let ring_cutter = validate_closed_brep(move raw, "profile_ring", mut fuel)?
+        return brep_cut(cur, ring_cutter, "profile_outside", mut fuel)
+    }
+    .Err("event kind ${ek} requires CSG fallback in Phase C1.2")
+}
+
+priv fn eval_setup_exact_brep_chain(
+    sess: clearnc_core.exact_live_cad.ExactLiveSessionData,
+    si: u64,
+    depth: u64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    let su = sess.setups[si]
+    let elig = classify_setup_for_exact_brep(su)
+    if elig.route != ExactBrepRoute.ExactBrep {
+        return .Err("setup ${su.setup_index} contains fallback event kind ${elig.first_fallback_kind}")
+    }
+    let solid = if depth < 8u64 && su.carry_from_setup >= 1u64 && su.carry_from_setup <= si {
+        let prev_si = su.carry_from_setup - 1u64
+        let prev_su = sess.setups[prev_si]
+        let prev_solid = eval_setup_exact_brep_chain(sess, prev_si, depth + 1u64, mut fuel)?
+        flip_carry_brep(
+            prev_solid,
+            prev_su.stock_min,
+            prev_su.stock_max,
+            su.stock_min,
+            su.stock_max,
+            su.carry_flip,
+            mut fuel,
+        )?
+    } else {
+        build_initial_brep_for_setup(su, mut fuel)?
+    }
+    for ei in 0..su.events.len() {
+        solid = match apply_event_exact_brep(solid, su.events[ei], mut fuel) {
+            .Ok(ns) => ns,
+            .Err(msg) => {
+                return .Err("setup ${su.setup_index} ev[${ei}] (kind=${su.events[ei].kind}): ${msg}")
+            }
+        }
+    }
+    .Ok(solid)
+}
+
+/// Evaluates an entire ClearNC `ExactLiveSessionData` through the native curved-surface
+/// `clearnc_brep` Boolean kernel (`Plane + Cylinder + Cone`, exact analytic & NURBS SSI).
+pub fn eval_session_exact_brep(
+    sess: clearnc_core.exact_live_cad.ExactLiveSessionData,
+) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
+    if sess.setups.is_empty() {
+        return .Err("no setups in live session")
+    }
+    let fuel = clearnc_brep.error.CancelToken.default_budget()
+    eval_setup_exact_brep_chain(sess, sess.setups.len() - 1u64, 0u64, mut fuel)
+}
+
+/// Opt-in Phase C1.2 native curved-surface B-Rep STEP AP214 export (`--exact-brep`).
+/// Produces a 1:1 `MANIFOLD_SOLID_BREP` directly from `clearnc_brep` with ZERO faceted CSG
+/// and ZERO 9-stage post-hoc quad-band promotion.
+pub fn export_machined_step_exact_brep(
+    bundle: clearnc_core.pipeline.FullCompileBundle,
+) -> Result<clearnc_core.step_export.StepExportSummary, str> {
+    let .Some(prog) = bundle.expanded_program else {
+        return .Err("bundle missing expanded_program")
+    }
+    let .Some(sim) = bundle.simulation else {
+        return .Err("bundle missing simulation")
+    }
+    let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
+    let val = eval_session_exact_brep(sess)?
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        return .Err("compute_mass_properties failed on exact B-Rep")
+    }
+    let solid_name = match bundle.program_name {
+        .Some(n) => if n.is_empty() { "ClearNC_ExactBrep" } else { n }
+        .None => "ClearNC_ExactBrep"
+    }
+    let fcount = val.snap.face_count()
+    let ecount = val.snap.edge_count()
+    let vcount = val.snap.vertex_count()
+    let bb = match clearnc_brep.measure.compute_bbox(val, true) {
+        .Ok(b) => b,
+        .Err(_) => clearnc_brep.geom.BBox3.empty(),
+    }
+    let hdr = clearnc_brep.step_writer.ExportHeader {
+        file_name: "${solid_name}.step",
+        originating_system: "ClearNC ExactBrep Blood Kernel",
+        schema: .Ap214,
+    }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: solid_name.clone(),
+        brep: move val,
+        color_rgba: .None,
+        layer: "MACHINED_PART",
+    }
+    let .Ok(step_text) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        return .Err("clearnc_brep.step_writer.export_step_string failed")
+    }
+    .Ok(clearnc_core.step_export.StepExportSummary {
+        ok: true,
+        flavor: bundle.flavor.clone(),
+        faces: fcount,
+        edges: ecount,
+        vertices: vcount,
+        volume_mm3: mp.volume_mm3,
+        bbox_min_mm: [bb.min.x, bb.min.y, bb.min.z],
+        bbox_max_mm: [bb.max.x, bb.max.y, bb.max.z],
+        representation: "MANIFOLD_SOLID_BREP_EXACT",
+        step_text,
+    })
 }

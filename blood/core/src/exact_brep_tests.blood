@@ -136,3 +136,141 @@ test "exact_brep routing gate dispatches Plane+Cyl+Cone vs swept 5-axis fallback
     assert r2.eligible_events == 1u64 && r2.fallback_events == 1u64
     assert r2.first_fallback_kind == clearnc_core.exact_live_cad.EV_PATCH_GRID
 }
+
+test "exact_brep Phase C1.2 eval_session_exact_brep cuts block + pocket + drill via clearnc_brep" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [0.0, 0.0, -15.0],
+        stock_max: [40.0, 30.0, 0.0],
+        events: [
+            // Through-drill Ø8mm at (10, 15) from z=+2 down 20mm along -Z
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                p0: [10.0, 15.0, 2.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [4.0, 20.0, 32.0],
+            },
+            // Blind rectangular pocket [22, 34] x [8, 22] from z=0 down to z=-6
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(22.0, 8.0), (34.0, 8.0), (34.0, 22.0), (22.0, 22.0)],
+                meridian_od: [(0.0, -6.0, 0u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let want_v = 40.0 * 30.0 * 15.0 - std.f64.PI * 16.0 * 15.0 - 12.0 * 14.0 * 6.0
+    assert (mp.volume_mm3 - want_v).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c12_test.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C12Test", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("MANIFOLD_SOLID_BREP('C12Test'")
+    assert txt.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep Phase C1.2 face_mill slab + island outer tier on block" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-7.0, -25.0, -6.5],
+        stock_max: [7.0, 25.0, 0.0],
+        events: [
+            // ev[0]: face_mill slab wider than stock cutting z in [-1.0, 0.0]
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(-19.0, -37.0), (19.0, -37.0), (19.0, 37.0), (-19.0, 37.0)],
+                meridian_od: [(0.0, -1.0, 0u8)],
+            },
+            // ev[1]: outer tier slab with circular island Ø10 at (0, -18), z in [-2.0, -1.0]
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(-19.0, -37.0), (19.0, -37.0), (19.0, 37.0), (-19.0, 37.0)],
+                islands2d: [[(5.0, -18.0), (0.0, -13.0), (-5.0, -18.0), (0.0, -23.0)]],
+                islands_arcs: [[
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                ]],
+                meridian_od: [(-1.0, -2.0, 2u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert e == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+}
+
+test "exact_brep Phase C1.2 full ClearNC mill5 face_mill + island pocket" {
+    let src = "clearnc v1\nprogram \"MiniHumi\" { flavor: mill_5axis\n units: metric\n material: \"6061-T6\"\n }\nstock { form: block\n size: (14mm, 50mm, 6.5mm)\n }\ntools {\n  tool face_top { type: face_mill, dia: 12mm, flutes: 5, reach: 40mm }\n  tool em_3 { type: flat_end_mill, dia: 3mm, flutes: 3, flute_len: 9mm, reach: 15mm, center_cutting: true }\n}\ncontour pa_stock_pad { rect center: (0mm, 0mm), size: (38mm, 74mm), corner_rad: 0mm }\ncontour pa_outer_1 { circle center: (0mm, -18mm), dia: 10mm }\nsetup \"Op 1\" (axis: +Z) {\n  datum { work_offset: \"G54\"\n x_zero: stock_center\n y_zero: stock_center\n z_zero: stock_top\n }\n  step \"Face\" { face_mill { tool: face_top\n z_top: 0mm\n z_bottom: -1mm\n step_down: 1mm\n step_over: 70%\n speed: 4000 rpm\n feed: 1600 mm/min\n } }\n  step \"Outer\" { pocket { tool: em_3\n boundary: pa_stock_pad\n islands: [pa_outer_1]\n z_top: -1mm\n z_bottom: -2mm\n exact_z_top: true\n step_down: 1mm\n step_over: 55%\n speed: 12000 rpm\n feed: 800 mm/min\n } }\n}\n"
+    let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = p_opt else { assert false; return }
+    let .Some(sim) = clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog) else { assert false; return }
+    let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
+    let ev0 = sess.setups[0].events[0]
+    let ev1 = sess.setups[0].events[1]
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let i0n = if ev1.islands2d.is_empty() { 0u64 } else { ev1.islands2d[0].len() }
+            let ia0n = if ev1.islands_arcs.is_empty() { 0u64 } else { ev1.islands_arcs[0].len() }
+            let n_diff = 0u64
+            let n_zero = 0u64
+            for k in 0..ia0n {
+                let g = ev1.islands_arcs[0][k].group
+                if g == 0u32 { n_zero += 1u64 }
+                if g != ev1.islands_arcs[0][0].group { n_diff += 1u64 }
+            }
+            let ow_n = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(ev1.pts2d.view_of(), ev1.arc_edges.view_of()) {
+                .Ok(w) => w.segments.len(), .Err(_) => 999u64,
+            }
+            let iw_n = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(ev1.islands2d[0].view_of(), ev1.islands_arcs[0].view_of()) {
+                .Ok(w) => w.segments.len(), .Err(_) => 999u64,
+            }
+            let msg = "${e} | ow=${ow_n} iw=${iw_n} i0=${i0n} n_zero=${n_zero} n_diff=${n_diff} stock_z=${sess.setups[0].stock_min[2]}..${sess.setups[0].stock_max[2]}"
+            assert msg == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+}

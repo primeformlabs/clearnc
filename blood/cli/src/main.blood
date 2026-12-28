@@ -12,7 +12,7 @@ ClearNC Blood CLI (0.2.0)
 Usage:
   clearnc-blood validate <file> [--controller <id>] [--json]
   clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--emit-step <path.step>] [--emit-ipw-dir <dir>] [--resolution <res>] [--json] [--no-optimize]
-  clearnc-blood export-step <file> [--controller <id>] [--resolution <res>] [-o <out.step>] [--json]
+  clearnc-blood export-step <file> [--controller <id>] [--resolution <res>] [-o <out.step>] [--exact-brep] [--json]
   clearnc-blood audit-faces [<file>] --faces <faces.json> [--controller <id>] [--resolution <res>] [--save-csg <cache.json>] [--load-csg <cache.json>] [--json]
   clearnc-blood simulate <file> [--controller <id>] [--resolution low|standard|high|ultra] [--json]
   clearnc-blood certify <file> [--controller <id>] [--json]
@@ -51,6 +51,7 @@ priv struct ParsedFlags {
     json: bool = false,
     no_optimize: bool = false,
     no_macros: bool = false,
+    exact_brep: bool = false,
 }
 
 priv fn parse_u64_flag(raw: str) -> Option<u64> {
@@ -146,6 +147,9 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
         } else if a == "--no-macros" {
             f.no_macros = true
             i += 1
+        } else if a == "--exact-brep" {
+            f.exact_brep = true
+            i += 1
         } else if a.starts_with("-") {
             return .Err("Unknown flag '${a}'")
         } else {
@@ -163,6 +167,15 @@ priv fn ctrl_opt(raw: str) -> Option<str> {
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn write_stderr(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
         0
     } catch {
         std.sys.IoError { .. } => 1
@@ -387,11 +400,27 @@ priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                                 simulation: .Some(fast_sim),
                                 expanded_program: .Some(prog_fast),
                             }
-                            match clearnc_core.step_export.export_machined_step(light_bundle) {
-                                .Ok(s) => .Some(s),
-                                .Err(msg) => {
-                                    std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
-                                    return 1
+                            if flags.exact_brep {
+                                match clearnc_core.exact_brep.export_machined_step_exact_brep(light_bundle) {
+                                    .Ok(s) => .Some(s),
+                                    .Err(eb_err) => {
+                                        std.sys.Stdio.eprintln("[exact-brep] fallback to CsgSolid: ${eb_err}")
+                                        match clearnc_core.step_export.export_machined_step(light_bundle) {
+                                            .Ok(s) => .Some(s),
+                                            .Err(msg) => {
+                                                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                                return 1
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match clearnc_core.step_export.export_machined_step(light_bundle) {
+                                    .Ok(s) => .Some(s),
+                                    .Err(msg) => {
+                                        std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                        return 1
+                                    }
                                 }
                             }
                         }
@@ -419,11 +448,27 @@ priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                 clearnc_core.ir.Mill5PostOptions {},
                 clearnc_core.ir.MillTurnPostOptions {},
             )
-            match clearnc_core.step_export.export_machined_step(bundle) {
-                .Ok(s) => s,
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
-                    return 1
+            if flags.exact_brep {
+                match clearnc_core.exact_brep.export_machined_step_exact_brep(bundle) {
+                    .Ok(s) => s,
+                    .Err(eb_err) => {
+                        std.sys.Stdio.eprintln("[exact-brep] fallback to CsgSolid: ${eb_err}")
+                        match clearnc_core.step_export.export_machined_step(bundle) {
+                            .Ok(s) => s,
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                return 1
+                            }
+                        }
+                    }
+                }
+            } else {
+                match clearnc_core.step_export.export_machined_step(bundle) {
+                    .Ok(s) => s,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                        return 1
+                    }
                 }
             }
         }
@@ -444,6 +489,9 @@ priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                 return 1
             }
         }
+    }
+    for rbs in step_sum.rolled_back_stages {
+        let _ = write_stderr("warning: brep_canonicalize rolled back stage '${rbs}' (watertightness guard)\n")
     }
     if flags.json {
         let _ = write_stdout("${std.json.encode(step_sum)}\n")
