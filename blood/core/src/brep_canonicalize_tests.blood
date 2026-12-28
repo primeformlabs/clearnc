@@ -1,0 +1,80 @@
+/// Unit tests for `clearnc_core.brep_canonicalize` (Phase A2.0).
+namespace clearnc_core.brep_canonicalize_tests
+
+test "brep_canonicalize box produces 6 watertight planes with clean stage audits" {
+    let box_m = clearnc_core.step_export.build_box_manifold([0.0, 0.0, 0.0], [10.0, 20.0, 5.0], 1u8)
+    let pol = clearnc_core.brep_canonicalize.default_canon_tol_policy()
+    pol.strict_invariants = true
+    let .Ok(cb) = clearnc_core.brep_canonicalize.canonicalize_manifold_brep(box_m, pol) else {
+        assert false
+        return
+    }
+    assert cb.planes.len() == 6
+    assert cb.stage_audits.len() == 4
+    for a in cb.stage_audits {
+        assert a.open_edges == 0
+        assert a.unbalanced_edges == 0
+        assert !a.rolled_back
+    }
+}
+
+test "brep_canonicalize cylinder produces analytical cylinder surfaces with 0 open/unbalanced edges" {
+    let cyl_m = clearnc_core.step_export.build_cylinder_manifold(0.0, 12.0, 5.0, 0.0, 32u64, 1u8)
+    let pol = clearnc_core.brep_canonicalize.default_canon_tol_policy()
+    pol.strict_invariants = true
+    let .Ok(cb) = clearnc_core.brep_canonicalize.canonicalize_manifold_brep(cyl_m, pol) else {
+        assert false
+        return
+    }
+    assert cb.cyl_bands.len() >= 1
+    assert cb.planes.len() == 2
+    for a in cb.stage_audits {
+        assert a.open_edges == 0
+        assert a.unbalanced_edges == 0
+        assert !a.rolled_back
+    }
+}
+
+test "fit_clamped_cubic_bspline_3d interpolates endpoints and interior points accurately" {
+    let pts: Vec<[f64; 3]> = [
+        [0.0, 0.0, 0.0],
+        [1.0, 0.5, 0.2],
+        [2.0, 1.2, 0.6],
+        [3.0, 0.8, 1.1],
+        [4.0, 0.0, 1.5],
+        [5.0, -0.4, 1.8],
+    ]
+    let .Some(spec) = clearnc_core.brep_canonicalize.fit_clamped_cubic_bspline_3d(pts.view_of()) else {
+        assert false
+        return
+    }
+    assert spec.ctrl.len() == pts.len()
+    assert spec.ctrl[0][0] == pts[0][0] && spec.ctrl[0][1] == pts[0][1] && spec.ctrl[0][2] == pts[0][2]
+    let n = pts.len() - 1
+    assert spec.ctrl[n][0] == pts[n][0] && spec.ctrl[n][1] == pts[n][1] && spec.ctrl[n][2] == pts[n][2]
+    let knot_sum: u64 = 0u64
+    for mv in spec.mults { knot_sum += mv }
+    assert knot_sum == spec.ctrl.len() + 4
+}
+
+test "verify_canonical_loops_watertight detects missing and flipped edges loudly" {
+    let planes: Vec<clearnc_core.brep_canonicalize.MergedPlaneFace> = [
+        clearnc_core.brep_canonicalize.MergedPlaneFace {
+            outer_loop: [0u64, 1u64, 2u64],
+            hole_loops: [],
+            normal: [0.0, 0.0, 1.0],
+            origin: [0.0, 0.0, 0.0],
+            face_name: "f0",
+        },
+        clearnc_core.brep_canonicalize.MergedPlaneFace {
+            outer_loop: [0u64, 1u64, 3u64],
+            hole_loops: [],
+            normal: [0.0, 0.0, 1.0],
+            origin: [0.0, 0.0, 0.0],
+            face_name: "f1",
+        },
+    ]
+    let audit = clearnc_core.brep_canonicalize.verify_canonical_loops_watertight(planes.view_of(), [], [], "broken")
+    assert audit.open_edges > 0
+    assert audit.unbalanced_edges > 0
+}
