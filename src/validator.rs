@@ -210,7 +210,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "pocket" => Some(&[
             "tool", "tools", "optimize", "finish", "boundary", "boundaries", "contour", "contours", "order", "islands", "z_top", "z_bottom", "depth",
-            "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "max_engagement", "chip_thinning", "engagement_feed_opt",
+            "step_down", "equal_z_steps", "step_over", "strategy", "open_sides", "micro_lift", "retract_backoff", "max_engagement", "chip_thinning", "engagement_feed_opt",
             "entry", "leave_wall", "leave_floor", "plunge_feed",
             "comp_mode", "verify_size", "in_process_probe", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
@@ -3961,6 +3961,7 @@ fn validate_common_op(
         ("slow_feed_below", &[Dimension::Length, Dimension::Diameter][..], SignRule::NonNeg),
         ("step_over", &[Dimension::Percent, Dimension::Length][..], SignRule::Positive),
         ("micro_lift", &[Dimension::Length][..], SignRule::NonNeg),
+        ("retract_backoff", &[Dimension::Length][..], SignRule::NonNeg),
         ("max_engagement", &[Dimension::Angle, Dimension::Percent][..], SignRule::Positive),
         ("prev_tool_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
     ] {

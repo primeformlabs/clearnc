@@ -30,6 +30,7 @@ use crate::workholding_stages::StageClamp;
 
 /// Default floor micro-lift (mm) on open-air return chords when adaptive/trochoidal is active.
 pub const DEFAULT_MICRO_LIFT_MM: f64 = 0.2;
+pub const DEFAULT_WALL_BACKOFF_MM: f64 = 1.0;
 /// Maximum safe radial chip-thinning (RCT) feed multiplier.
 pub const MAX_RCT_FACTOR: f64 = 1.6;
 /// Tolerance (mm) for detecting that a pocket boundary reaches or crosses a stock X/Y face.
@@ -997,6 +998,7 @@ pub struct AdaptivePocketConfig {
     pub strategy: PocketStrategy,
     pub effective_ae_mm: f64,
     pub micro_lift_mm: f64,
+    pub wall_backoff_mm: f64,
     pub chip_thinning: bool,
     pub rct_factor: f64,
     pub max_feed_mm_min: f64,
@@ -1928,6 +1930,10 @@ pub(crate) fn resolve_adaptive_config(
         Some(q) if q.dimension == Dimension::Length => q.value.max(0.0),
         _ => DEFAULT_MICRO_LIFT_MM,
     };
+    let wall_backoff_mm = match op.fields.get("retract_backoff").and_then(EvalVal::as_qty) {
+        Some(q) if q.dimension == Dimension::Length => q.value.max(0.0),
+        _ => DEFAULT_WALL_BACKOFF_MM,
+    };
 
     // Radial chip-thinning (RCT): default true on adaptive/hem or auto-adaptive <= 20% D;
     // opt-in via `chip_thinning: true` on other modes; `chip_thinning: false` disables.
@@ -1964,6 +1970,7 @@ pub(crate) fn resolve_adaptive_config(
         strategy,
         effective_ae_mm,
         micro_lift_mm,
+        wall_backoff_mm,
         chip_thinning,
         rct_factor,
         max_feed_mm_min,
@@ -2042,6 +2049,80 @@ pub(crate) fn emit_micro_lift_return(
 /// Safe Z transfer above stock (`safe_link_z`) when a direct return chord would cross an island
 /// or concave wall.
 #[allow(clippy::too_many_arguments)]
+/// Pulls the cutter off any nearby pocket/island wall into cleared interior space before a rapid
+/// Z retract (`G00 Z...`), preventing tool deflection rubbing and chip pinching against walls.
+#[allow(clippy::too_many_arguments)]
+fn emit_wall_backoff_before_retract(
+    moves: &mut Vec<Move>,
+    base: &Move,
+    region: &PocketRegion<'_>,
+    cur: (f64, f64),
+    z_next: f64,
+    cfg: &AdaptivePocketConfig,
+    tool: &HashMap<String, EvalVal>,
+    active_clamps: &[StageClamp],
+) -> (f64, f64) {
+    let backoff = cfg.wall_backoff_mm;
+    if backoff <= 1e-4 {
+        return cur;
+    }
+    let c0 = region.clearance(cur);
+    if c0 >= backoff + 0.2 {
+        return cur;
+    }
+    let eps = 0.05;
+    let gx = region.clearance((cur.0 + eps, cur.1)) - region.clearance((cur.0 - eps, cur.1));
+    let gy = region.clearance((cur.0, cur.1 + eps)) - region.clearance((cur.0, cur.1 - eps));
+    let glen = gx.hypot(gy);
+
+    let mut dirs: Vec<(f64, f64)> = Vec::with_capacity(5);
+    if glen > 1e-6 {
+        dirs.push((gx / glen, gy / glen));
+    }
+    dirs.extend_from_slice(&[(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)]);
+
+    let mut best: Option<(f64, (f64, f64))> = None;
+    for &(dx, dy) in &dirs {
+        for scale in [1.0, 0.6, 0.35] {
+            let d = backoff * scale;
+            let cand = (
+                ((cur.0 + dx * d) * 1000.0).round() / 1000.0,
+                ((cur.1 + dy * d) * 1000.0).round() / 1000.0,
+            );
+            if !region.is_valid(cand)
+                || !region.segment_valid(cur, cand)
+                || segment_blocked_by_clamps(cur, cand, z_next, tool, active_clamps)
+            {
+                continue;
+            }
+            let c_cand = region.clearance(cand);
+            if c_cand > c0 + 0.05 {
+                if best.is_none_or(|(bc, _)| c_cand > bc) {
+                    best = Some((c_cand, cand));
+                }
+                break;
+            }
+        }
+    }
+
+    if let Some((_, cand)) = best {
+        let mut mv = Move {
+            kind: "linear".into(),
+            x: Some(cand.0),
+            y: Some(cand.1),
+            z: Some(z_next),
+            feed: Some(cfg.reposition_feed.min(3000.0)),
+            feed_mode: Some("mm_min".into()),
+            ..base.clone()
+        };
+        mv.meta = json!({ "wall_backoff": true });
+        moves.push(mv);
+        cand
+    } else {
+        cur
+    }
+}
+
 fn emit_safe_retract_transfer(
     moves: &mut Vec<Move>,
     base: &Move,
@@ -3428,6 +3509,16 @@ fn emit_directional_peel_slices(
                                 });
                                 grid.clear_segment(lane_pt, p_start, tr);
                             } else {
+                                emit_wall_backoff_before_retract(
+                                    moves,
+                                    base,
+                                    region,
+                                    prev,
+                                    z_next,
+                                    cfg,
+                                    tool,
+                                    active_clamps,
+                                );
                                 emit_safe_retract_transfer(
                                     moves,
                                     base,
@@ -4153,6 +4244,16 @@ fn compile_open_pocket_levels(
                     {
                         emit_micro_lift_return(moves, base, prev, wp.start, z_next, z_cap, cfg);
                     } else {
+                        emit_wall_backoff_before_retract(
+                            moves,
+                            base,
+                            &eff_region,
+                            prev,
+                            z_next,
+                            cfg,
+                            tool,
+                            active_clamps,
+                        );
                         emit_safe_retract_transfer(
                             moves,
                             base,
@@ -4180,6 +4281,16 @@ fn compile_open_pocket_levels(
                 {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
+                    emit_wall_backoff_before_retract(
+                        moves,
+                        base,
+                        &eff_region,
+                        prev,
+                        z_next,
+                        cfg,
+                        tool,
+                        active_clamps,
+                    );
                     emit_safe_retract_transfer(
                         moves,
                         base,
@@ -4225,6 +4336,18 @@ fn compile_open_pocket_levels(
                     "tool_rad": cad_tool_rad,
                     "open_sides": open_sides_list,
                 }),
+            );
+        }
+        if let Some(prev) = cur_pos {
+            let _ = emit_wall_backoff_before_retract(
+                moves,
+                base,
+                &eff_region,
+                prev,
+                z_next,
+                cfg,
+                tool,
+                active_clamps,
             );
         }
         moves.push(Move {
@@ -5281,6 +5404,16 @@ fn compile_general_adaptive_levels(
                 {
                     emit_micro_lift_return(moves, base, prev, near.start, z_next, z_cap, cfg);
                 } else {
+                    emit_wall_backoff_before_retract(
+                        moves,
+                        base,
+                        &region,
+                        prev,
+                        z_next,
+                        cfg,
+                        tool,
+                        active_clamps,
+                    );
                     emit_safe_retract_transfer(
                         moves,
                         base,
@@ -5321,6 +5454,18 @@ fn compile_general_adaptive_levels(
                     "floor_alw": r2(leave_f),
                     "tool_rad": r2(tr),
                 }),
+            );
+        }
+        if let Some(prev) = cur_pos {
+            let _ = emit_wall_backoff_before_retract(
+                moves,
+                base,
+                &region,
+                prev,
+                z_next,
+                cfg,
+                tool,
+                active_clamps,
             );
         }
         moves.push(Move {
