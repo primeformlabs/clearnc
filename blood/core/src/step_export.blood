@@ -1676,10 +1676,344 @@ pub fn keep_largest_component(m: ManifoldMesh) -> (ManifoldMesh, u64) {
     (out, keys.len() - 1)
 }
 
+priv struct QuadStripInfo {
+    bl: u64,
+    br: u64,
+    tr: u64,
+    tl: u64,
+    axis: [f64; 3],
+    normal: [f64; 3],
+    height: f64,
+    chord: f64,
+}
+
+priv struct MergedCylBand {
+    strip_faces: Vec<u64>,
+    bot_verts: Vec<u64>,
+    top_verts: Vec<u64>,
+    axis: [f64; 3],
+    bot_center: [f64; 3],
+    top_center: [f64; 3],
+    u_ref: [f64; 3],
+    v_ref: [f64; 3],
+    radius: f64,
+    same_sense: bool,
+    face_name: str,
+}
+
+priv fn canon_axis_se(a: [f64; 3]) -> [f64; 3] {
+    let n = v_norm(a)
+    if n[2].abs() >= 1e-4 {
+        if n[2] < 0.0 { [-n[0], -n[1], -n[2]] } else { n }
+    } else if n[1].abs() >= 1e-4 {
+        if n[1] < 0.0 { [-n[0], -n[1], -n[2]] } else { n }
+    } else if n[0] < 0.0 {
+        [-n[0], -n[1], -n[2]]
+    } else {
+        n
+    }
+}
+
+priv fn try_parse_quad_strip_mode(verts: [[f64; 3]], f: [u64], use_pairing_b: bool) -> Option<QuadStripInfo> {
+    if f.len() != 4 { return .None }
+    let v0 = f[0]; let v1 = f[1]; let v2 = f[2]; let v3 = f[3]
+    if v0 == v1 || v1 == v2 || v2 == v3 || v3 == v0 || v0 == v2 || v1 == v3 { return .None }
+    let p0 = verts[v0]; let p1 = verts[v1]; let p2 = verts[v2]; let p3 = verts[v3]
+    let e01 = v_sub(p1, p0); let e12 = v_sub(p2, p1); let e23 = v_sub(p3, p2); let e30 = v_sub(p0, p3)
+    let l01 = v_len(e01); let l12 = v_len(e12); let l23 = v_len(e23); let l30 = v_len(e30)
+    if l01 < 0.02 || l12 < 0.02 || l23 < 0.02 || l30 < 0.02 { return .None }
+    let n = face_normal_newell(verts, f)
+    if v_len(n) < 0.5 { return .None }
+    if !use_pairing_b {
+        // Pairing A: vertical = (1->2, 3->0), chord = (0->1, 2->3).
+        if (l12 - l30).abs() <= 1e-3 && (l01 - l23).abs() <= 1e-3 {
+            let a1 = v_scale(e12, 1.0 / l12)
+            let a2 = v_scale(e30, -1.0 / l30)
+            if v_dot(a1, a2) > 0.9995 {
+                let c1 = v_scale(e01, 1.0 / l01)
+                let c2 = v_scale(e23, -1.0 / l23)
+                if v_dot(c1, c2) > 0.999 && v_dot(a1, c1).abs() < 0.05 {
+                    let ax = canon_axis_se(a1)
+                    let (bl, br, tr, tl) = if v_dot(a1, ax) > 0.0 {
+                        (v0, v1, v2, v3)
+                    } else {
+                        (v2, v3, v0, v1)
+                    }
+                    return .Some(QuadStripInfo { bl, br, tr, tl, axis: ax, normal: n, height: l12, chord: l01 })
+                }
+            }
+        }
+    } else {
+        // Pairing B: vertical = (0->1, 2->3), chord = (1->2, 3->0).
+        if (l01 - l23).abs() <= 1e-3 && (l12 - l30).abs() <= 1e-3 {
+            let a1 = v_scale(e01, 1.0 / l01)
+            let a2 = v_scale(e23, -1.0 / l23)
+            if v_dot(a1, a2) > 0.9995 {
+                let c1 = v_scale(e12, 1.0 / l12)
+                let c2 = v_scale(e30, -1.0 / l30)
+                if v_dot(c1, c2) > 0.999 && v_dot(a1, c1).abs() < 0.05 {
+                    let ax = canon_axis_se(a1)
+                    let (bl, br, tr, tl) = if v_dot(a1, ax) > 0.0 {
+                        (v3, v0, v1, v2)
+                    } else {
+                        (v1, v2, v3, v0)
+                    }
+                    return .Some(QuadStripInfo { bl, br, tr, tl, axis: ax, normal: n, height: l01, chord: l12 })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn match_quad_strip_along_axis(verts: [[f64; 3]], f: [u64], ax: [f64; 3]) -> Option<QuadStripInfo> {
+    if try_parse_quad_strip_mode(verts, f, false) is .Some(sa) {
+        if v_dot(sa.axis, ax) > 0.9999 { return .Some(sa) }
+    }
+    if try_parse_quad_strip_mode(verts, f, true) is .Some(sb) {
+        if v_dot(sb.axis, ax) > 0.9999 { return .Some(sb) }
+    }
+    .None
+}
+
+priv fn fit_circle_2d_kasa(pts: [(f64, f64)]) -> Option<(f64, f64, f64, f64)> {
+    let n = pts.len()
+    if n < 6 { return .None }
+    let mx: f64 = 0.0; let my: f64 = 0.0
+    for p in pts { mx += p.0; my += p.1 }
+    let inv_n = 1.0 / n.to_f64()
+    mx *= inv_n; my *= inv_n
+    let sxx: f64 = 0.0; let syy: f64 = 0.0; let sxy: f64 = 0.0
+    let sxz: f64 = 0.0; let syz: f64 = 0.0
+    for p in pts {
+        let x = p.0 - mx
+        let y = p.1 - my
+        let z = x * x + y * y
+        sxx += x * x
+        syy += y * y
+        sxy += x * y
+        sxz += x * z
+        syz += y * z
+    }
+    let det = 4.0 * (sxx * syy - sxy * sxy)
+    if det.abs() < 1e-9 { return .None }
+    let ux = (2.0 * syy * sxz - 2.0 * sxy * syz) / det
+    let uy = (2.0 * sxx * syz - 2.0 * sxy * sxz) / det
+    let cx = mx + ux
+    let cy = my + uy
+    let r_sum: f64 = 0.0
+    for p in pts {
+        r_sum += (p.0 - cx).hypot(p.1 - cy)
+    }
+    let r = r_sum * inv_n
+    if !r.is_finite() || r < 0.05 { return .None }
+    let max_err: f64 = 0.0
+    for p in pts {
+        let e = ((p.0 - cx).hypot(p.1 - cy) - r).abs()
+        if e > max_err { max_err = e }
+    }
+    .Some((cx, cy, r, max_err))
+}
+
+priv fn wrap_pi_se(a: f64) -> f64 {
+    let x = a
+    while x > std.f64.PI { x -= 2.0 * std.f64.PI }
+    while x <= -std.f64.PI { x += 2.0 * std.f64.PI }
+    x
+}
+
+/// Detects clean closed 360-degree axial cylindrical strip bands (planar-capped drilled holes,
+/// counterbores, bosses, and turned OD/ID cylinders) in a closed 2-manifold mesh.
+/// Any cross-intersected, partial, non-circular, or pinch-edged band is left safely as `PLANE` faces.
+priv fn detect_cylindrical_bands(m: ManifoldMesh) -> (Vec<MergedCylBand>, Vec<bool>, Set<u64>, Map<u64, u64>) {
+    let nf = m.faces.len()
+    let skip_face: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { skip_face.push(false) }
+    let hidden_internal_edges: Set<u64> = Set.new()
+    let rim_edge_band: Map<u64, u64> = Map.new()
+    let bands: Vec<MergedCylBand> = []
+    if nf < 8 { return (bands, skip_face, hidden_internal_edges, rim_edge_band) }
+
+    // Map undirected edge key -> list of incident face indices.
+    let e_faces: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let f = m.faces[fi]
+        let fl = f.len()
+        if fl < 3 { continue }
+        for i in 0..fl {
+            let u = f[i]; let v = f[(i + 1) % fl]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let lst: Vec<u64> = match e_faces.lookup(k) { .Some(l) => l, .None => [] }
+            lst.push(fi)
+            e_faces.insert(k, move lst)
+        }
+    }
+
+    let visited: Vec<bool> = Vec.with_capacity(nf)
+    for _ in 0..nf { visited.push(false) }
+
+    let cos_min_dih = (32.0 * std.f64.PI / 180.0).cos()
+    let cos_max_dih = (2.0 * std.f64.PI / 180.0).cos()
+
+    for start_fi in 0..nf {
+        if m.faces[start_fi].len() != 4 || visited[start_fi] { continue }
+        for mode in 0..2u64 {
+            if visited[start_fi] { break }
+            let .Some(s0) = try_parse_quad_strip_mode(m.verts.view_of(), m.faces[start_fi].view_of(), mode == 1u64) else { continue }
+            let ax = s0.axis
+            let chain_f: Vec<u64> = [start_fi]
+            let chain_bot: Vec<u64> = [s0.bl, s0.br]
+            let chain_top: Vec<u64> = [s0.tl, s0.tr]
+            let prev_fi = start_fi
+            let prev_s = s0
+            let closed = false
+            let valid = true
+            let turn_sign: f64 = 0.0
+
+            // Walk strictly rightwards along shared vertical edge (prev_s.br, prev_s.tr).
+            for _step in 0..512u64 {
+                let ek = pack_edge_key(prev_s.br, prev_s.tr)
+                let .Some(inc) = e_faces.lookup(ek) else { valid = false; break }
+                if inc.len() != 2 { valid = false; break }
+                let next_fi = if inc[0] == prev_fi { inc[1] } else { inc[0] }
+                if next_fi == start_fi {
+                    closed = true
+                    break
+                }
+                if m.faces[next_fi].len() != 4 || visited[next_fi] { valid = false; break }
+                let .Some(ns) = match_quad_strip_along_axis(m.verts.view_of(), m.faces[next_fi].view_of(), ax) else {
+                    valid = false; break
+                }
+                if (ns.height - prev_s.height).abs() > 1e-3 { valid = false; break }
+                if (ns.chord - prev_s.chord).abs() > prev_s.chord * 0.05 + 1e-3 { valid = false; break }
+                // Must attach seamlessly at next strip's left edge (bl == prev.br && tl == prev.tr).
+                if ns.bl != prev_s.br || ns.tl != prev_s.tr { valid = false; break }
+                let d_dih = v_dot(prev_s.normal, ns.normal)
+                if d_dih < cos_min_dih || d_dih > cos_max_dih { valid = false; break }
+                let sgn = v_dot(v_cross(prev_s.normal, ns.normal), ax)
+                if sgn.abs() < 1e-4 { valid = false; break }
+                if turn_sign == 0.0 {
+                    turn_sign = sgn
+                } else if sgn * turn_sign < 0.0 {
+                    valid = false
+                    break
+                }
+                chain_f.push(next_fi)
+                if ns.br != chain_bot[0] {
+                    chain_bot.push(ns.br)
+                    chain_top.push(ns.tr)
+                }
+                prev_fi = next_fi
+                prev_s = ns
+            }
+            if !valid || !closed || chain_f.len() < 8 { continue }
+            let n_st = chain_f.len()
+            if chain_bot.len() != n_st || chain_top.len() != n_st { continue }
+
+            // Require strictly clean 2-manifold rim edges not already claimed by another band.
+            let rim_ok = true
+            for k in 0..n_st {
+                let kn = (k + 1) % n_st
+                let kb = pack_edge_key(chain_bot[k], chain_bot[kn])
+                let kt = pack_edge_key(chain_top[k], chain_top[kn])
+                if rim_edge_band.lookup(kb).is_some() || rim_edge_band.lookup(kt).is_some() {
+                    rim_ok = false; break
+                }
+                let inc_b = match e_faces.lookup(kb) { .Some(l) => l.len(), .None => 0u64 }
+                let inc_t = match e_faces.lookup(kt) { .Some(l) => l.len(), .None => 0u64 }
+                if inc_b != 2 || inc_t != 2 { rim_ok = false; break }
+            }
+            if !rim_ok { continue }
+
+            // Build orthonormal frame (u_ref, v_ref, ax) and verify exact circle fit on both rims.
+            let u_ref = v_ortho_x(ax)
+            let v_ref = v_norm(v_cross(ax, u_ref))
+            let bot_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let top_2d: Vec<(f64, f64)> = Vec.with_capacity(n_st)
+            let z_bot_sum: f64 = 0.0
+            let z_top_sum: f64 = 0.0
+            for k in 0..n_st {
+                let pb = m.verts[chain_bot[k]]
+                let pt = m.verts[chain_top[k]]
+                bot_2d.push((v_dot(pb, u_ref), v_dot(pb, v_ref)))
+                top_2d.push((v_dot(pt, u_ref), v_dot(pt, v_ref)))
+                z_bot_sum += v_dot(pb, ax)
+                z_top_sum += v_dot(pt, ax)
+            }
+            let inv_nst = 1.0 / n_st.to_f64()
+            let z_bot = z_bot_sum * inv_nst
+            let z_top = z_top_sum * inv_nst
+            if (z_top - z_bot).abs() < 0.02 { continue }
+            let plane_ok = true
+            for k in 0..n_st {
+                if (v_dot(m.verts[chain_bot[k]], ax) - z_bot).abs() > 1e-3 { plane_ok = false; break }
+                if (v_dot(m.verts[chain_top[k]], ax) - z_top).abs() > 1e-3 { plane_ok = false; break }
+            }
+            if !plane_ok { continue }
+
+            let .Some((bcx, bcy, br, b_err)) = fit_circle_2d_kasa(bot_2d.view_of()) else { continue }
+            let .Some((tcx, tcy, tr, t_err)) = fit_circle_2d_kasa(top_2d.view_of()) else { continue }
+            if b_err > 0.02 || t_err > 0.02 { continue }
+            if (bcx - tcx).hypot(bcy - tcy) > 0.005 { continue }
+            if (br - tr).abs() > 0.005 { continue }
+            let cx = 0.5 * (bcx + tcx)
+            let cy = 0.5 * (bcy + tcy)
+            let radius = 0.5 * (br + tr)
+            let bot_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_bot))
+            let top_center = v_add(v_add(v_scale(u_ref, cx), v_scale(v_ref, cy)), v_scale(ax, z_top))
+
+            // Determine outward radial sense (`same_sense = .T.` for boss/OD, `.F.` for hole/bore/ID).
+            let pos_cnt: u64 = 0
+            let neg_cnt: u64 = 0
+            for k in 0..n_st {
+                let p_mid = v_scale(v_add(m.verts[chain_bot[k]], m.verts[chain_bot[(k + 1) % n_st]]), 0.5)
+                let rad_v = v_sub(p_mid, bot_center)
+                let fn_k = face_normal_newell(m.verts.view_of(), m.faces[chain_f[k]].view_of())
+                let d = v_dot(fn_k, rad_v)
+                if d > 0.0 { pos_cnt += 1 } else { neg_cnt += 1 }
+            }
+            if pos_cnt > 0 && neg_cnt > 0 { continue }
+            let same_sense = pos_cnt == n_st
+
+            let band_idx = bands.len()
+            let half_m = n_st / 2
+            let fname = if chain_f[0] < m.face_names.len() { m.face_names[chain_f[0]].clone() } else { "" }
+            for k in 0..n_st {
+                let fi = chain_f[k]
+                visited[fi] = true
+                skip_face[fi] = true
+                if k != 0 && k != half_m {
+                    hidden_internal_edges.insert(pack_edge_key(chain_bot[k], chain_top[k]))
+                }
+                let kn = (k + 1) % n_st
+                rim_edge_band.insert(pack_edge_key(chain_bot[k], chain_bot[kn]), band_idx * 2)
+                rim_edge_band.insert(pack_edge_key(chain_top[k], chain_top[kn]), band_idx * 2 + 1)
+            }
+            bands.push(MergedCylBand {
+                strip_faces: chain_f,
+                bot_verts: chain_bot,
+                top_verts: chain_top,
+                axis: ax,
+                bot_center,
+                top_center,
+                u_ref,
+                v_ref,
+                radius,
+                same_sense,
+                face_name: fname,
+            })
+        }
+    }
+    (bands, skip_face, hidden_internal_edges, rim_edge_band)
+}
+
 /// Fails closed if any edge is free (`count == 1`) or sense-unbalanced (`fwd != rev`),
 /// or if signed volume is non-positive. Balanced pinch edges (`fwd == rev >= 2`) are emitted
 /// as cleanly paired distinct `EDGE_CURVE` entities (`1 x .T.` + `1 x .F.` each).
 /// Enforces single connected shell (drops any detached floating metal islands).
+/// Clean closed 360-degree planar-capped axial cylindrical bands are merged into analytical
+/// `CYLINDRICAL_SURFACE` half-faces with exact `CIRCLE` rim edges and 2 seam `LINE`s.
 pub fn write_manifold_mesh_to_step(
     mesh: ManifoldMesh,
     flavor: str,
@@ -1702,6 +2036,8 @@ pub fn write_manifold_mesh_to_step(
     let (bmin, bmax) = m.bbox()
     let esc_solid = escape_step_str(solid_name)
     let esc_file = escape_step_str(file_name)
+
+    let (cyl_bands, skip_face, hidden_edges, rim_edge_band) = detect_cylindrical_bands(m)
 
     let w = Part21Emitter {
         next_id: 1,
@@ -1738,19 +2074,33 @@ pub fn write_manifold_mesh_to_step(
         v_ids.push(w.emit("VERTEX_POINT('',#$cp)"))
     }
 
-    // 2. Paired EDGE_CURVE entities (each EDGE_CURVE carries exact 1 `.T.` + 1 `.F.` half-edge;
-    //    balanced pinch edges `fwd == rev >= 2` get distinct `EDGE_CURVE` entities per pair).
+    // 1b. Pre-emit analytical AXIS2_PLACEMENT_3D, CIRCLE rims, and CYLINDRICAL_SURFACEs for merged bands.
+    let band_bot_circ: Vec<u64> = Vec.with_capacity(cyl_bands.len())
+    let band_top_circ: Vec<u64> = Vec.with_capacity(cyl_bands.len())
+    let band_cyl_surf: Vec<u64> = Vec.with_capacity(cyl_bands.len())
+    for cb in cyl_bands {
+        let b_ax = emit_axis2(mut w, cb.bot_center, cb.axis, cb.u_ref)
+        let t_ax = emit_axis2(mut w, cb.top_center, cb.axis, cb.u_ref)
+        let r_s = format_step_real(cb.radius)
+        band_bot_circ.push(w.emit("CIRCLE('',#$b_ax,$r_s)"))
+        band_top_circ.push(w.emit("CIRCLE('',#$t_ax,$r_s)"))
+        band_cyl_surf.push(w.emit("CYLINDRICAL_SURFACE('',#$b_ax,$r_s)"))
+    }
+
+    // 2. Paired EDGE_CURVE entities (skip removed internal cylinder seams; upgrade rim edges to CIRCLE).
     let edge_lists: Map<u64, Vec<u64>> = Map.new()
     let fwd_seen: Map<u64, u64> = Map.new()
     let rev_seen: Map<u64, u64> = Map.new()
     let e_ids: Vec<u64> = Vec.with_capacity(edge_count)
-    for f in m.faces {
+    for fi in 0..m.faces.len() {
+        let f = m.faces[fi]
         let flen = f.len()
         for i in 0..flen {
             let u = f[i]
             let v = f[(i + 1) % flen]
             if u == v { continue }
             let key = pack_edge_key(u, v)
+            if hidden_edges.contains(key) { continue }
             let is_fwd = u < v
             let seen_idx = if is_fwd {
                 let s = match fwd_seen.lookup(key) { .Some(c) => c, .None => 0u64 }
@@ -1765,14 +2115,32 @@ pub fn write_manifold_mesh_to_step(
             while list.len() <= seen_idx {
                 let lo = min_u64(u, v)
                 let hi = max_u64(u, v)
-                let plo = m.verts[lo]
-                let phi = m.verts[hi]
-                let d = v_norm(v_sub(phi, plo))
-                let orig = emit_pt(mut w, plo)
-                let dir_id = emit_dir(mut w, d)
-                let vec_id = w.emit("VECTOR('',#$dir_id,1.0)")
-                let line_id = w.emit("LINE('',#$orig,#$vec_id)")
-                let ec_id = w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$line_id,.T.)")
+                let ec_id = match rim_edge_band.lookup(key) {
+                    .Some(encoded) => {
+                        let bidx = encoded / 2
+                        let is_top_rim = (encoded % 2) == 1
+                        let cb = cyl_bands[bidx]
+                        let circ_id = if is_top_rim { band_top_circ[bidx] } else { band_bot_circ[bidx] }
+                        let center = if is_top_rim { cb.top_center } else { cb.bot_center }
+                        let plo = v_sub(m.verts[lo], center)
+                        let phi = v_sub(m.verts[hi], center)
+                        let ang_lo = v_dot(plo, cb.v_ref).atan2(v_dot(plo, cb.u_ref))
+                        let ang_hi = v_dot(phi, cb.v_ref).atan2(v_dot(phi, cb.u_ref))
+                        let d_ang = wrap_pi_se(ang_hi - ang_lo)
+                        let ec_sense = if d_ang >= 0.0 { ".T." } else { ".F." }
+                        w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$circ_id,$ec_sense)")
+                    }
+                    .None => {
+                        let plo = m.verts[lo]
+                        let phi = m.verts[hi]
+                        let d = v_norm(v_sub(phi, plo))
+                        let orig = emit_pt(mut w, plo)
+                        let dir_id = emit_dir(mut w, d)
+                        let vec_id = w.emit("VECTOR('',#$dir_id,1.0)")
+                        let line_id = w.emit("LINE('',#$orig,#$vec_id)")
+                        w.emit("EDGE_CURVE('',#${v_ids[lo]},#${v_ids[hi]},#$line_id,.T.)")
+                    }
+                }
                 list.push(ec_id)
                 e_ids.push(ec_id)
             }
@@ -1780,11 +2148,12 @@ pub fn write_manifold_mesh_to_step(
         }
     }
 
-    // 3. ADVANCED_FACE entities with PLANE surface and outward CCW loop winding (`same_sense = .T.`)
+    // 3. ADVANCED_FACE entities: unmerged PLANE faces + merged CYLINDRICAL_SURFACE half-faces.
     let fwd_use: Map<u64, u64> = Map.new()
     let rev_use: Map<u64, u64> = Map.new()
     let f_ids: Vec<u64> = Vec.with_capacity(m.faces.len())
     for fi in 0..m.faces.len() {
+        if skip_face[fi] { continue }
         let f = m.faces[fi]
         let flen = f.len()
         if flen < 3 { continue }
@@ -1822,6 +2191,94 @@ pub fn write_manifold_mesh_to_step(
         let pl_id = w.emit("PLANE('',#$ax_id)")
         let esc_fname = if fi < m.face_names.len() { escape_step_str(m.face_names[fi]) } else { "" }
         f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$pl_id,.T.)"))
+    }
+
+    // 3b. Emit 2 analytical CYLINDRICAL_SURFACE half-faces per merged 360-deg band!
+    for bidx in 0..cyl_bands.len() {
+        let cb = cyl_bands[bidx]
+        let n_st = cb.bot_verts.len()
+        let half_m = n_st / 2
+        let cyl_id = band_cyl_surf[bidx]
+        let ss_str = if cb.same_sense { ".T." } else { ".F." }
+        let esc_fname = escape_step_str(cb.face_name)
+        for half in 0..2u64 {
+            let k_start = if half == 0u64 { 0u64 } else { half_m }
+            let k_end = if half == 0u64 { half_m } else { n_st }
+            let oe_ids: Vec<u64> = Vec.with_capacity((k_end - k_start) * 2 + 2)
+            // Bottom rim forward: bot[k_start] -> ... -> bot[k_end % n_st]
+            for k in k_start..k_end {
+                let u = cb.bot_verts[k]
+                let v = cb.bot_verts[(k + 1) % n_st]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl bot edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            // Right seam upward: bot[k_end % n_st] -> top[k_end % n_st]
+            {
+                let u = cb.bot_verts[k_end % n_st]
+                let v = cb.top_verts[k_end % n_st]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl seam edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            // Top rim reverse: top[k_end % n_st] -> ... -> top[k_start]
+            let kt = k_end
+            while kt > k_start {
+                kt -= 1
+                let u = cb.top_verts[(kt + 1) % n_st]
+                let v = cb.top_verts[kt]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl top edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            // Left seam downward: top[k_start] -> bot[k_start]
+            {
+                let u = cb.top_verts[k_start]
+                let v = cb.bot_verts[k_start]
+                let key = pack_edge_key(u, v)
+                let is_fwd = u < v
+                let use_idx = if is_fwd {
+                    let s = match fwd_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    fwd_use.insert(key, s + 1); s
+                } else {
+                    let s = match rev_use.lookup(key) { .Some(c) => c, .None => 0u64 }
+                    rev_use.insert(key, s + 1); s
+                }
+                let .Some(list) = edge_lists.lookup(key) else { return .Err("internal error: missing cyl seam edge") }
+                let ori = if is_fwd { ".T." } else { ".F." }
+                oe_ids.push(w.emit("ORIENTED_EDGE('',*,*,#${list[use_idx]},$ori)"))
+            }
+            let el_id = w.emit("EDGE_LOOP('',${fmt_ref_list(oe_ids.view_of())})")
+            let fob_id = w.emit("FACE_OUTER_BOUND('',#$el_id,.T.)")
+            f_ids.push(w.emit("ADVANCED_FACE('$esc_fname',(#$fob_id),#$cyl_id,$ss_str)"))
+        }
     }
 
     let cs_id = w.emit("CLOSED_SHELL('',${fmt_ref_list(f_ids.view_of())})")

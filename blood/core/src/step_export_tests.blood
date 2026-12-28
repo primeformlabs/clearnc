@@ -1005,3 +1005,47 @@ test "build_swarf_strip_cutter_solid builds single closed watertight manifold lo
     assert fe == 0
     assert (mvol - vol).abs() < 1.0
 }
+
+test "write_manifold_mesh_to_step merges 360-deg axial bore and boss into CYLINDRICAL_SURFACE + CIRCLE" {
+    // Turned hollow cylinder: both OD (boss, .T.) and ID (bore, .F.) merge cleanly!
+    let od: Vec<(f64, f64, u8)> = [(-20.0, 20.0, 1u8), (0.0, 20.0, 1u8)]
+    let id: Vec<(f64, f64, u8)> = [(-20.0, 10.0, 2u8), (0.0, 10.0, 2u8)]
+    let tube = clearnc_core.cad_csg3d.revolved_profile_to_csg(od.view_of(), id.view_of(), 48, .None)
+    let tmm = clearnc_core.step_export.csg_solid_to_manifold(tube)
+    let .Ok(tsum) = clearnc_core.step_export.write_manifold_mesh_to_step(tmm, "lathe", "tube_test", "tube_test.step") else {
+        assert false
+        return
+    }
+    let tcyl_n = tsum.step_text.split("CYLINDRICAL_SURFACE(").len() - 1
+    assert tcyl_n == 2
+    assert tsum.step_text.contains("CIRCLE(")
+    assert tsum.faces < 110
+
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-25.0, -25.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(25.0, 25.0, 0.0),
+        0u8,
+    )
+    let hole = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+        8.0,
+        12.0,
+        32,
+        2u8,
+    )
+    let cut = stock.subtract_fast(hole)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(cut)
+    let orig_f = mm.faces.len()
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_3axis", "cyl_hole_test", "cyl_hole_test.step") else {
+        assert false
+        return
+    }
+    assert sum.step_text.contains("MANIFOLD_SOLID_BREP(")
+    assert sum.step_text.contains("CLOSED_SHELL(")
+    let cyl_n = sum.step_text.split("CYLINDRICAL_SURFACE(").len() - 1
+    assert cyl_n == 1
+    assert sum.step_text.contains("CIRCLE(")
+    // Exact 32 flat hole strips merged into 2 CYLINDRICAL_SURFACE half-faces (-30 faces)!
+    assert sum.faces == orig_f - 30
+}
