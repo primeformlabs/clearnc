@@ -3628,14 +3628,7 @@ pub fn export_machined_step_from_sim(
             48,
         )
     } else if sim.flavor == "mill_5axis" || sim.flavor == "mill_turn" {
-        let .Some(m5) = su.mill5 else {
-            return .Err("missing 3D volumetric simulation data for ${sim.flavor}")
-        }
-        let bits = clearnc_core.volumetric_mill3.decode_base64(m5.final_voxels_b64)
-        let smin: [f64; 3] = [m5.stock_min.x, m5.stock_min.y, m5.stock_min.z]
-        let smax: [f64; 3] = [m5.stock_max.x, m5.stock_max.y, m5.stock_max.z]
-        let cap = if max_axis == 0 { 80 } else { max_axis }
-        build_smooth_isosurface_mt6(bits.view_of(), m5.nx, m5.ny, m5.nz, smin, smax, cap, 4)
+        return .Err("exact B-Rep STEP export required for ${sim.flavor}: MT6 voxel export route removed")
     } else {
         let .Some(md) = su.mill else {
             return .Err("missing milling simulation data")
@@ -3818,6 +3811,84 @@ pub fn export_ipw_stages(
     .Ok(out)
 }
 
+priv fn format_non_manifold_err(stage: str, mm: ManifoldMesh, csg_polys: u64, csg_vol: f64) -> str {
+    let (bok, bue, bnm, bfe, mvol) = check_balanced_closed(mm)
+    let ec: Map<u64, u64> = Map.new()
+    let ef: Map<u64, u32> = Map.new()
+    let er: Map<u64, u32> = Map.new()
+    for f in mm.faces {
+        let flen = f.len()
+        for i in 0..flen {
+            let ea = f[i]
+            let eb = f[(i + 1) % flen]
+            let lo = if ea < eb { ea } else { eb }
+            let hi = if ea > eb { ea } else { eb }
+            let k = (lo << 32u64) | (hi & 0xFFFFFFFFu64)
+            ec.insert(k, (ec.lookup(k) ?? 0u64) + 1)
+            if ea < eb { ef.insert(k, (ef.lookup(k) ?? 0u32) + 1u32) }
+            else { er.insert(k, (er.lookup(k) ?? 0u32) + 1u32) }
+        }
+    }
+    let c1: u64 = 0; let c3: u64 = 0; let c4: u64 = 0; let c4_ub: u64 = 0; let c5: u64 = 0; let c5_ub: u64 = 0
+    let sample_c1: str = ""
+    let sample_ub: str = ""
+    ec.for_each { k, cnt =>
+        let fc = ef.lookup(k) ?? 0u32
+        let rc = er.lookup(k) ?? 0u32
+        if cnt == 1 {
+            c1 += 1
+            if c1 <= 12 {
+                let va = k >> 32u64
+                let vb = k & 0xFFFFFFFFu64
+                let pa = mm.verts[va]; let pb = mm.verts[vb]
+                let el = v_len(v_sub(pb, pa))
+                let dir = if fc > rc { "+" } else { "-" }
+                sample_c1 = "${sample_c1} [${dir} len=${el} (${pa[0]},${pa[1]},${pa[2]})->(${pb[0]},${pb[1]},${pb[2]})]"
+            }
+        } else if cnt == 2 && fc != rc {
+            let va = k >> 32u64
+            let vb = k & 0xFFFFFFFFu64
+            let pa = mm.verts[va]; let pb = mm.verts[vb]
+            let el = v_len(v_sub(pb, pa))
+            sample_ub = "${sample_ub} [c2 ${fc}/${rc} len=${el} (${pa[0]},${pa[1]},${pa[2]})->(${pb[0]},${pb[1]},${pb[2]})]"
+        } else if cnt == 3 {
+            c3 += 1
+            if c3 <= 6 {
+                let va = k >> 32u64
+                let vb = k & 0xFFFFFFFFu64
+                let pa = mm.verts[va]; let pb = mm.verts[vb]
+                let el = v_len(v_sub(pb, pa))
+                sample_ub = "${sample_ub} [c3 ${fc}/${rc} len=${el} (${pa[0]},${pa[1]},${pa[2]})->(${pb[0]},${pb[1]},${pb[2]})]"
+            }
+        } else if cnt == 4 {
+            c4 += 1
+            if fc != rc {
+                c4_ub += 1
+                if c4_ub <= 4 {
+                    let va = k >> 32u64
+                    let vb = k & 0xFFFFFFFFu64
+                    let pa = mm.verts[va]; let pb = mm.verts[vb]
+                    let el = v_len(v_sub(pb, pa))
+                    sample_ub = "${sample_ub} [c4 ${fc}/${rc} len=${el} (${pa[0]},${pa[1]},${pa[2]})->(${pb[0]},${pb[1]},${pb[2]})]"
+                }
+            }
+        } else if cnt > 4 {
+            c5 += 1
+            if fc != rc {
+                c5_ub += 1
+                if c5_ub <= 6 {
+                    let va = k >> 32u64
+                    let vb = k & 0xFFFFFFFFu64
+                    let pa = mm.verts[va]; let pb = mm.verts[vb]
+                    let el = v_len(v_sub(pb, pa))
+                    sample_ub = "${sample_ub} [c${cnt} ${fc}/${rc} len=${el} (${pa[0]},${pa[1]},${pa[2]})->(${pb[0]},${pb[1]},${pb[2]})]"
+                }
+            }
+        }
+    }
+    "exact B-Rep STEP export failed (${stage}): voxel/MT6 fallback removed; bal_ok=${bok} fe=${bfe} unbal=${bnm} bue=${bue} (c1=${c1} c3=${c3} c4=${c4}(ub=${c4_ub}) c5+=${c5}(ub=${c5_ub})) csg_polys=${csg_polys} csg_vol=${csg_vol} mm_verts=${mm.verts.len()} mm_faces=${mm.faces.len()} mvol=${mvol} c1:${sample_c1} ub:${sample_ub}"
+}
+
 /// Exports the final as-machined 3D solid from a compiled `FullCompileBundle` into AP214 STEP.
 pub fn export_machined_step(
     bundle: clearnc_core.pipeline.FullCompileBundle,
@@ -3871,15 +3942,10 @@ pub fn export_machined_step(
                     if lok2 && lnm2 == 0 && lfe2 == 0 && lvol2 > 1e-3 {
                         return write_manifold_mesh_to_step(lmm2, sim.flavor, name, file_name)
                     }
-                    // Rung 3: never fall back to islands-blind voxel sim when `live_solid` is valid!
-                    // Voxelize `live_solid` directly via Z-bucketed X-scanline parity -> closed MT6 shell.
-                    if !live_solid.polys.is_empty() && live_solid.volume_mm3() > 1e-3 {
-                        let vmm = voxelize_csg_solid_to_mt6(live_solid, 96)
-                        let (vok, _, vnm, vfe, vvol) = check_balanced_closed(vmm)
-                        if vok && vnm == 0 && vfe == 0 && vvol > 1e-3 {
-                            return write_manifold_mesh_to_step(vmm, sim.flavor, name, file_name)
-                        }
-                    }
+                    // NO voxel/MT6 fallback: fail loudly with exact non-manifold diagnostics so root causes get fixed!
+                    let d1 = format_non_manifold_err("r1_1e-4", lmm, live_solid.polys.len(), live_solid.volume_mm3())
+                    let d2 = format_non_manifold_err("r2_5e-4", lmm2, live_solid.polys.len(), live_solid.volume_mm3())
+                    return .Err("${d1}\n  | ${d2}")
                 }
             }
             let csg_solid = if sim.flavor == "mill_turn" {
@@ -3887,28 +3953,32 @@ pub fn export_machined_step(
             } else {
                 build_mill5_final_csg_with_carry(prog, sim, sim.setups.len() - 1, true)
             }
-        // Revolved turning meridian: keep exact pure-revolved check before calling expensive fallback.
-        if !csg_solid.polys.is_empty() {
-            let mm = csg_solid_to_manifold(csg_solid)
-            let (ok, _, nm, fe, vol) = check_balanced_closed(mm)
-            if ok && nm == 0 && fe == 0 && vol > 1e-3 {
-                return write_manifold_mesh_to_step(mm, sim.flavor, name, file_name)
-            }
-            if sim.flavor == "mill_5axis" {
-                let sharp_solid = build_mill5_final_csg_with_carry(prog, sim, sim.setups.len() - 1, false)
-                if !sharp_solid.polys.is_empty() {
-                    let smm = csg_solid_to_manifold(sharp_solid)
-                    let (sok, _, snm, sfe, svol) = check_balanced_closed(smm)
-                    if sok && snm == 0 && sfe == 0 && svol > 1e-3 {
-                        return write_manifold_mesh_to_step(smm, sim.flavor, name, file_name)
+            if !csg_solid.polys.is_empty() {
+                let mm = csg_solid_to_manifold(csg_solid)
+                let (ok, _, nm, fe, vol) = check_balanced_closed(mm)
+                if ok && nm == 0 && fe == 0 && vol > 1e-3 {
+                    return write_manifold_mesh_to_step(mm, sim.flavor, name, file_name)
+                }
+                if sim.flavor == "mill_5axis" {
+                    let sharp_solid = build_mill5_final_csg_with_carry(prog, sim, sim.setups.len() - 1, false)
+                    if !sharp_solid.polys.is_empty() {
+                        let smm = csg_solid_to_manifold(sharp_solid)
+                        let (sok, _, snm, sfe, svol) = check_balanced_closed(smm)
+                        if sok && snm == 0 && sfe == 0 && svol > 1e-3 {
+                            return write_manifold_mesh_to_step(smm, sim.flavor, name, file_name)
+                        }
                     }
                 }
+                return .Err(format_non_manifold_err("fallback_csg", mm, csg_solid.polys.len(), csg_solid.volume_mm3()))
             }
-        }
+            return .Err("exact B-Rep STEP export failed (${sim.flavor}): empty CSG solid (voxel/MT6 fallback removed)")
         }
     }
 
-    export_machined_step_from_sim(sim, name, 80)
+    if sim.flavor == "lathe" {
+        return export_machined_step_from_sim(sim, name, 80)
+    }
+    .Err("exact B-Rep STEP export failed (${sim.flavor}): missing expanded program or simulation setups (voxel/MT6 fallback removed)")
 }
 
 // ============================================================================
@@ -5834,12 +5904,665 @@ pub fn csg_solid_to_manifold_with_tol(
     let pf = pruned.faces
     let pt = pruned.tags
     let po = pruned.op_ids
-    for _sp in 0..128u64 {
-        if !seal_micro_free_loops(mut pv, mut pf, mut pt, mut po) { break }
+    for _round_i in 0..3u64 {
+        let flips_i = repair_flipped_unbalanced_faces(mut pf)
+        let seals_i: u64 = 0
+        for _sp in 0..128u64 {
+            if !seal_micro_free_loops(mut pv, mut pf, mut pt, mut po) { break }
+            seals_i += 1
+        }
+        let flips_after = repair_flipped_unbalanced_faces(mut pf)
+        let (dv, df, dt, d_o, d_chg) = dedup_coplanar_same_sense_overlaps(move pv, move pf, move pt, move po, 3e-4, weld_tol.min(5e-5), tj_tol_in.max(1e-6))
+        pv = move dv
+        pf = move df
+        pt = move dt
+        po = move d_o
+        if !d_chg && flips_i == 0 && flips_after == 0 && seals_i == 0 {
+            break
+        }
+        if d_chg {
+            let (cf, ct, co) = cancel_opposite_faces_se(pv.view_of(), pf.view_of(), pt.view_of(), po.view_of())
+            let (pf2, pt2, po2) = prune_dangling_fin_tris(pv.view_of(), cf.view_of(), ct.view_of(), co.view_of())
+            pf = move pf2
+            pt = move pt2
+            po = move po2
+        }
     }
-    let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: pruned.face_names }
+    let out = ManifoldMesh { verts: pv, faces: pf, tags: pt, op_ids: po, face_names: [] }
     out.ensure_outward_winding()
     out
+}
+
+/// Strictly orientation-only repair: flips any face whose boundary edges are strictly
+/// unbalanced in the same direction so flipping strictly reduces `sum(|fwd - rev|)` across
+/// every affected edge. Zero geometry change, zero hole bridging, 0 ms on clean solids.
+priv fn repair_flipped_unbalanced_faces(mut faces: Vec<Vec<u64>>) -> u64 {
+    let nf = faces.len()
+    if nf == 0 { return 0 }
+    let ef: Map<u64, i64> = Map.new()
+    let er: Map<u64, i64> = Map.new()
+    for f in faces {
+        let m = f.len()
+        for i in 0..m {
+            let u = f[i]; let v = f[(i + 1) % m]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            if u < v { ef.insert(k, (ef.lookup(k) ?? 0i64) + 1i64) }
+            else { er.insert(k, (er.lookup(k) ?? 0i64) + 1i64) }
+        }
+    }
+    // Check if there are any unbalanced non-free edges (`c >= 2 && fwd != rev`).
+    let bad_f_cnt: u64 = 0
+    let kfs = ef.keys_view()
+    for i in 0..kfs.len() {
+        let k = kfs[i]
+        let fc = ef.lookup(k) ?? 0i64
+        let rc = er.lookup(k) ?? 0i64
+        if fc + rc >= 2i64 && fc != rc { bad_f_cnt += 1 }
+    }
+    if bad_f_cnt == 0 {
+        let krs = er.keys_view()
+        for i in 0..krs.len() {
+            let k = krs[i]
+            let fc = ef.lookup(k) ?? 0i64
+            let rc = er.lookup(k) ?? 0i64
+            if fc == 0i64 && rc >= 2i64 { bad_f_cnt += 1; break }
+        }
+    }
+    if bad_f_cnt == 0 { return 0 }
+
+    let total_flips: u64 = 0
+    for _pass in 0..8u64 {
+        let flipped_pass: u64 = 0
+        for fi in 0..nf {
+            let m = faces[fi].len()
+            if m < 3 { continue }
+            let delta_l1: i64 = 0i64
+            let any_bad = false
+            for i in 0..m {
+                let u = faces[fi][i]; let v = faces[fi][(i + 1) % m]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                let fc = ef.lookup(k) ?? 0i64
+                let rc = er.lookup(k) ?? 0i64
+                if fc + rc < 2i64 { continue }
+                let old_abs = (fc - rc).abs()
+                let (nfc, nrc): (i64, i64) = if u < v { (fc - 1i64, rc + 1i64) } else { (fc + 1i64, rc - 1i64) }
+                let new_abs = (nfc - nrc).abs()
+                delta_l1 += new_abs - old_abs
+                if new_abs < old_abs { any_bad = true }
+            }
+            if any_bad && delta_l1 < 0i64 {
+                // Verify we never break an already-balanced edge (`fc == rc`).
+                let breaks_bal = false
+                for i in 0..m {
+                    let u = faces[fi][i]; let v = faces[fi][(i + 1) % m]
+                    if u == v { continue }
+                    let k = pack_edge_key(u, v)
+                    let fc = ef.lookup(k) ?? 0i64
+                    let rc = er.lookup(k) ?? 0i64
+                    if fc == rc { breaks_bal = true; break }
+                }
+                if !breaks_bal {
+                    for i in 0..m {
+                        let u = faces[fi][i]; let v = faces[fi][(i + 1) % m]
+                        if u == v { continue }
+                        let k = pack_edge_key(u, v)
+                        let fc = ef.lookup(k) ?? 0i64
+                        let rc = er.lookup(k) ?? 0i64
+                        if u < v {
+                            ef.insert(k, fc - 1i64)
+                            er.insert(k, rc + 1i64)
+                        } else {
+                            ef.insert(k, fc + 1i64)
+                            er.insert(k, rc - 1i64)
+                        }
+                    }
+                    faces[fi].reverse()
+                    flipped_pass += 1
+                    total_flips += 1
+                }
+            }
+        }
+        if flipped_pass == 0 { break }
+    }
+    // Second stage: flip small connected inverted patches (<= 16 faces sharing clean 1/1 interior
+    // edges) whose OUTER perimeter consists solely of unbalanced edges (`fc != rc`), strictly
+    // reducing `sum(|fwd - rev|)` without ever breaking a single balanced edge!
+    let has_ub_edge: Map<u64, bool> = Map.new()
+    for fi in 0..nf {
+        let f = faces[fi]
+        let m = f.len()
+        for i in 0..m {
+            let u = f[i]; let v = f[(i + 1) % m]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let fc = ef.lookup(k) ?? 0i64
+            let rc = er.lookup(k) ?? 0i64
+            if fc + rc >= 2i64 && fc != rc {
+                has_ub_edge.insert(fi, true)
+                break
+            }
+        }
+    }
+    let patch_visited: Map<u64, bool> = Map.new()
+    let ub_fids = has_ub_edge.keys_view()
+    // Build edge->faces map for clean 1/1 edges ONLY when unbalanced edges exist (rare!).
+    let all_e2f: Map<u64, Vec<u64>> = Map.new()
+    for fi in 0..nf {
+        let f = faces[fi]
+        let m = f.len()
+        for i in 0..m {
+            let u = f[i]; let v = f[(i + 1) % m]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            let fc = ef.lookup(k) ?? 0i64
+            let rc = er.lookup(k) ?? 0i64
+            if fc == 1i64 && rc == 1i64 {
+                let lst: Vec<u64> = match all_e2f.lookup(k) { .Some(l) => l, .None => [] }
+                lst.push(fi)
+                all_e2f.insert(k, move lst)
+            }
+        }
+    }
+    for si in 0..ub_fids.len() {
+        let seed = ub_fids[si]
+        if patch_visited.lookup(seed) is .Some(_) { continue }
+        let q: Vec<u64> = [seed]
+        let in_patch: Map<u64, bool> = Map.new()
+        in_patch.insert(seed, true)
+        let qi: u64 = 0
+        let too_big = false
+        while qi < q.len() {
+            let cur = q[qi]
+            qi += 1
+            let f = faces[cur]
+            let m = f.len()
+            for i in 0..m {
+                let u = f[i]; let v = f[(i + 1) % m]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                let fc = ef.lookup(k) ?? 0i64
+                let rc = er.lookup(k) ?? 0i64
+                // Cross ONLY clean balanced 1/1 interior edges so flipping the entire patch
+                // leaves every interior edge balanced (1/1 -> 1/1)!
+                if fc == 1i64 && rc == 1i64 {
+                    if all_e2f.lookup(k) is .Some(nbrs) {
+                        for nb in nbrs {
+                            if nb == cur || (in_patch.lookup(nb) is .Some(_)) { continue }
+                            if q.len() >= 16 { too_big = true; break }
+                            in_patch.insert(nb, true)
+                            q.push(nb)
+                        }
+                    }
+                }
+                if too_big { break }
+            }
+            if too_big { break }
+        }
+        if too_big || q.is_empty() { continue }
+        // Compute net change in (fc - rc) for every boundary edge crossed by flipping `q`.
+        let net_d: Map<u64, i64> = Map.new()
+        let b_edges: Vec<u64> = []
+        for pfi in q {
+            let f = faces[pfi]
+            let m = f.len()
+            for i in 0..m {
+                let u = f[i]; let v = f[(i + 1) % m]
+                if u == v { continue }
+                let k = pack_edge_key(u, v)
+                let delta_f: i64 = if u < v { -2i64 } else { 2i64 }
+                match net_d.lookup(k) {
+                    .Some(prev) => { net_d.insert(k, prev + delta_f) }
+                    .None => { net_d.insert(k, delta_f); b_edges.push(k) }
+                }
+            }
+        }
+        let dl1: i64 = 0i64
+        let breaks_bal = false
+        for k in b_edges {
+            let df = net_d.lookup(k) ?? 0i64
+            if df == 0i64 { continue }
+            let fc = ef.lookup(k) ?? 0i64
+            let rc = er.lookup(k) ?? 0i64
+            if fc == rc { breaks_bal = true; break }
+            let old_abs = (fc - rc).abs()
+            let new_abs = (fc - rc + df).abs()
+            dl1 += new_abs - old_abs
+        }
+        if !breaks_bal && dl1 < 0i64 {
+            for pfi in q {
+                patch_visited.insert(pfi, true)
+                let m = faces[pfi].len()
+                for i in 0..m {
+                    let u = faces[pfi][i]; let v = faces[pfi][(i + 1) % m]
+                    if u == v { continue }
+                    let k = pack_edge_key(u, v)
+                    let fc = ef.lookup(k) ?? 0i64
+                    let rc = er.lookup(k) ?? 0i64
+                    if u < v {
+                        ef.insert(k, fc - 1i64)
+                        er.insert(k, rc + 1i64)
+                    } else {
+                        ef.insert(k, fc + 1i64)
+                        er.insert(k, rc - 1i64)
+                    }
+                }
+                faces[pfi].reverse()
+                total_flips += 1
+            }
+        }
+    }
+    total_flips
+}
+
+priv fn poly3d_area_se(pts: [[f64; 3]]) -> f64 {
+    let n = pts.len()
+    if n < 3 { return 0.0 }
+    let acc: [f64; 3] = [0.0, 0.0, 0.0]
+    let p0 = pts[0]
+    for i in 1..(n - 1) {
+        acc = v_add(acc, v_cross(v_sub(pts[i], p0), v_sub(pts[i + 1], p0)))
+    }
+    v_len(acc) * 0.5
+}
+
+priv fn is_convex_plane_poly_se(pts: [[f64; 3]], n_plane: [f64; 3]) -> bool {
+    let m = pts.len()
+    if m < 3 { return false }
+    for i in 0..m {
+        let a = pts[i]
+        let b = pts[(i + 1) % m]
+        let c = pts[(i + 2) % m]
+        if v_dot(v_cross(v_sub(b, a), v_sub(c, b)), n_plane) < -1e-7 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn clip_poly_halfspace_se(
+    pts: [[f64; 3]],
+    edge_p: [f64; 3],
+    in_dir: [f64; 3],
+) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
+    let ins: Vec<[f64; 3]> = []
+    let outs: Vec<[f64; 3]> = []
+    let m = pts.len()
+    if m < 3 { return (ins, outs) }
+    let eps = 1e-9
+    for i in 0..m {
+        let cur = pts[i]
+        let nxt = pts[(i + 1) % m]
+        let dc = v_dot(v_sub(cur, edge_p), in_dir)
+        let dn = v_dot(v_sub(nxt, edge_p), in_dir)
+        let c_in = dc >= -eps
+        let n_in = dn >= -eps
+        let c_out = dc <= eps
+        let n_out = dn <= eps
+        if c_in { ins.push(cur) }
+        if c_out { outs.push(cur) }
+        if (dc > eps && dn < -eps) || (dc < -eps && dn > eps) {
+            let t = dc / (dc - dn)
+            let inter: [f64; 3] = [
+                cur[0] + t * (nxt[0] - cur[0]),
+                cur[1] + t * (nxt[1] - cur[1]),
+                cur[2] + t * (nxt[2] - cur[2]),
+            ]
+            ins.push(inter)
+            outs.push(inter)
+        }
+        let _ = n_in; let _ = n_out
+    }
+    (ins, outs)
+}
+
+/// Computes `G \ F` on a shared plane (`n_plane`) when `F` and `G` are convex coplanar polygons.
+/// Returns `.None` when there is zero interior overlap (`area(G ∩ F) < 1e-6 mm^2`).
+priv fn split_out_coplanar_overlap_se(
+    g_pts: [[f64; 3]],
+    f_pts: [[f64; 3]],
+    n_plane: [f64; 3],
+) -> Option<Vec<Vec<[f64; 3]>>> {
+    let rem: Vec<[f64; 3]> = []
+    for p in g_pts { rem.push(p) }
+    let out_pieces: Vec<Vec<[f64; 3]>> = []
+    let fm = f_pts.len()
+    for i in 0..fm {
+        let a = f_pts[i]
+        let b = f_pts[(i + 1) % fm]
+        let edge = v_sub(b, a)
+        if v_len(edge) < 1e-7 { continue }
+        let in_dir = v_norm(v_cross(n_plane, edge))
+        if v_len(in_dir) < 0.5 { continue }
+        let (ins, outs) = clip_poly_halfspace_se(rem.view_of(), a, in_dir)
+        if outs.len() >= 3 && poly3d_area_se(outs.view_of()) >= 1e-7 {
+            out_pieces.push(move outs)
+        }
+        if ins.len() < 3 || poly3d_area_se(ins.view_of()) < 1e-6 {
+            return .None
+        }
+        rem = move ins
+    }
+    if poly3d_area_se(rem.view_of()) < 1e-4 {
+        return .None
+    }
+    .Some(move out_pieces)
+}
+
+/// Deduplicates exact coplanar same-sense overlapping faces touching open/unbalanced edges
+/// (`c1` or `fwd != rev`) by subtracting `G \ F` via exact Sutherland–Hodgman clipping on the
+/// shared plane, then re-splitting T-junctions only on affected faces. Zero hole bridging,
+/// zero volume change, zero overhead on already-watertight solids.
+priv fn dedup_coplanar_same_sense_overlaps(
+    move verts: Vec<[f64; 3]>,
+    move faces: Vec<Vec<u64>>,
+    move tags: Vec<u8>,
+    move op_ids: Vec<u32>,
+    plane_tol: f64,
+    weld_tol: f64,
+    tj_tol: f64,
+) -> (Vec<[f64; 3]>, Vec<Vec<u64>>, Vec<u8>, Vec<u32>, bool) {
+    let nf0 = faces.len()
+    if nf0 < 2 { return (verts, faces, tags, op_ids, false) }
+    // Quick check: collect all faces touching any open or unbalanced edge.
+    let ef: Map<u64, u32> = Map.new()
+    let er: Map<u64, u32> = Map.new()
+    for f in faces {
+        let m = f.len()
+        for i in 0..m {
+            let u = f[i]; let v = f[(i + 1) % m]
+            if u == v { continue }
+            let k = pack_edge_key(u, v)
+            if u < v { ef.insert(k, (ef.lookup(k) ?? 0u32) + 1u32) }
+            else { er.insert(k, (er.lookup(k) ?? 0u32) + 1u32) }
+        }
+    }
+    let bad_edge: Map<u64, bool> = Map.new()
+    let bad_e_cnt: u64 = 0
+    let kf = ef.keys_view()
+    for i in 0..kf.len() {
+        let k = kf[i]
+        let fc = ef.lookup(k) ?? 0u32
+        let rc = er.lookup(k) ?? 0u32
+        if fc != rc {
+            bad_edge.insert(k, true)
+            bad_e_cnt += 1
+        }
+    }
+    let kr = er.keys_view()
+    for i in 0..kr.len() {
+        let k = kr[i]
+        if (ef.lookup(k) ?? 0u32) == 0u32 && (er.lookup(k) ?? 0u32) > 0u32 {
+            bad_edge.insert(k, true)
+            bad_e_cnt += 1
+        }
+    }
+    if bad_e_cnt == 0 || bad_e_cnt > 12000 {
+        return (verts, faces, tags, op_ids, false)
+    }
+
+    // Collect candidate bad faces and their padded bboxes.
+    let bad_fids: Vec<u64> = []
+    let min_x: Vec<f64> = []; let max_x: Vec<f64> = []
+    let min_y: Vec<f64> = []; let max_y: Vec<f64> = []
+    let min_z: Vec<f64> = []; let max_z: Vec<f64> = []
+    let norms: Vec<[f64; 3]> = []
+    let is_bad_v: Map<u64, bool> = Map.new()
+    for fi in 0..nf0 {
+        let f = faces[fi]
+        let m = f.len()
+        let hit = false
+        for i in 0..m {
+            let k = pack_edge_key(f[i], f[(i + 1) % m])
+            if bad_edge.lookup(k) is .Some(_) { hit = true; break }
+        }
+        if !hit { continue }
+        for vi in f { is_bad_v.insert(vi, true) }
+        bad_fids.push(fi)
+    }
+    if bad_fids.is_empty() { return (verts, faces, tags, op_ids, false) }
+
+    // Build overall bad AABB to gather nearby coplanar neighbor faces (including ones whose
+    // outer edges are clean c2 while containing a bad face strictly in their interior).
+    let bmin_x = 1e30; let bmax_x = -1e30
+    let bmin_y = 1e30; let bmax_y = -1e30
+    let bmin_z = 1e30; let bmax_z = -1e30
+    let pad = plane_tol + 1e-3
+    for bi in 0..bad_fids.len() {
+        let f = faces[bad_fids[bi]]
+        for vi in f {
+            let p = verts[vi]
+            if p[0] < bmin_x { bmin_x = p[0] }
+            if p[0] > bmax_x { bmax_x = p[0] }
+            if p[1] < bmin_y { bmin_y = p[1] }
+            if p[1] > bmax_y { bmax_y = p[1] }
+            if p[2] < bmin_z { bmin_z = p[2] }
+            if p[2] > bmax_z { bmax_z = p[2] }
+        }
+    }
+    bmin_x -= pad; bmax_x += pad
+    bmin_y -= pad; bmax_y += pad
+    bmin_z -= pad; bmax_z += pad
+
+    // Restrict candidates strictly to `bad_fids` (faces already touching open/unbalanced edges)
+    // so clean 2-manifold neighbor walls are NEVER split or mutated!
+    let cand_fids: Vec<u64> = []
+    let cand_seen: Map<u64, bool> = Map.new()
+    for fi in bad_fids {
+        cand_seen.insert(fi, true)
+        cand_fids.push(fi)
+    }
+
+    let n_cand = cand_fids.len()
+    if n_cand < 2 || n_cand > 2048 {
+        return (verts, faces, tags, op_ids, false)
+    }
+    // Snapshot candidate polygons as 3D point lists.
+    let c_pts: Vec<Vec<[f64; 3]>> = Vec.with_capacity(n_cand)
+    let c_tag: Vec<u8> = Vec.with_capacity(n_cand)
+    let c_oid: Vec<u32> = Vec.with_capacity(n_cand)
+    let c_alive: Vec<bool> = Vec.with_capacity(n_cand)
+    for ci in 0..n_cand {
+        let fi = cand_fids[ci]
+        let f = faces[fi]
+        let pts: Vec<[f64; 3]> = Vec.with_capacity(f.len())
+        let x0 = 1e30; let x1 = -1e30
+        let y0 = 1e30; let y1 = -1e30
+        let z0 = 1e30; let z1 = -1e30
+        for vi in f {
+            let p = verts[vi]
+            pts.push(p)
+            if p[0] < x0 { x0 = p[0] }; if p[0] > x1 { x1 = p[0] }
+            if p[1] < y0 { y0 = p[1] }; if p[1] > y1 { y1 = p[1] }
+            if p[2] < z0 { z0 = p[2] }; if p[2] > z1 { z1 = p[2] }
+        }
+        let nrm = face_normal_newell(verts.view_of(), f.view_of())
+        c_pts.push(move pts)
+        c_tag.push(tags[fi])
+        c_oid.push(if fi < op_ids.len() { op_ids[fi] } else { 0u32 })
+        c_alive.push(true)
+        min_x.push(x0 - pad); max_x.push(x1 + pad)
+        min_y.push(y0 - pad); max_y.push(y1 + pad)
+        min_z.push(z0 - pad); max_z.push(z1 + pad)
+        norms.push(nrm)
+    }
+
+    let any_changed = false
+    let n_cop: u64 = 0
+    let n_bbox: u64 = 0
+    let n_dot: u64 = 0
+    let n_nonconv: u64 = 0
+    let n_split: u64 = 0
+    for _pass in 0..4u64 {
+        let changed = false
+        let cur_n = c_pts.len()
+        for ci in 0..cur_n {
+            if !c_alive[ci] { continue }
+            let nf = norms[ci]
+            if v_len(nf) < 0.5 { continue }
+            let fp = c_pts[ci].clone()
+            if !is_convex_plane_poly_se(fp.view_of(), nf) { n_nonconv += 1; continue }
+            let f0 = fp[0]
+            for gi in 0..cur_n {
+                if gi == ci || !c_alive[gi] { continue }
+                if max_x[ci] < min_x[gi] || max_x[gi] < min_x[ci] { continue }
+                if max_y[ci] < min_y[gi] || max_y[gi] < min_y[ci] { continue }
+                if max_z[ci] < min_z[gi] || max_z[gi] < min_z[ci] { continue }
+                n_bbox += 1
+                let ng = norms[gi]
+                if v_dot(nf, ng) < 0.99999 { continue }
+                n_dot += 1
+                let gp = c_pts[gi].clone()
+                if !is_convex_plane_poly_se(gp.view_of(), nf) { continue }
+                let coplanar = true
+                for p in gp {
+                    if v_dot(v_sub(p, f0), nf).abs() > plane_tol { coplanar = false; break }
+                }
+                if !coplanar { continue }
+                n_cop += 1
+                if split_out_coplanar_overlap_se(gp.view_of(), fp.view_of(), nf) is .Some(rem_pieces) {
+                    // Reject any numerical glitch that fails exact area conservation on the plane.
+                    let g_area = poly3d_area_se(gp.view_of())
+                    let sum_rp: f64 = 0.0
+                    for rp in rem_pieces { sum_rp += poly3d_area_se(rp.view_of()) }
+                    if sum_rp > g_area + 1e-4 { continue }
+                    n_split += 1
+                    c_alive[gi] = false
+                    let gt = c_tag[gi]
+                    let go = c_oid[gi]
+                    for rp in rem_pieces {
+                        if poly3d_area_se(rp.view_of()) < 1e-6 { continue }
+                        let rx0 = 1e30; let rx1 = -1e30
+                        let ry0 = 1e30; let ry1 = -1e30
+                        let rz0 = 1e30; let rz1 = -1e30
+                        for p in rp {
+                            if p[0] < rx0 { rx0 = p[0] }; if p[0] > rx1 { rx1 = p[0] }
+                            if p[1] < ry0 { ry0 = p[1] }; if p[1] > ry1 { ry1 = p[1] }
+                            if p[2] < rz0 { rz0 = p[2] }; if p[2] > rz1 { rz1 = p[2] }
+                        }
+                        c_pts.push(rp.clone())
+                        c_tag.push(gt)
+                        c_oid.push(go)
+                        c_alive.push(true)
+                        min_x.push(rx0 - pad); max_x.push(rx1 + pad)
+                        min_y.push(ry0 - pad); max_y.push(ry1 + pad)
+                        min_z.push(rz0 - pad); max_z.push(rz1 + pad)
+                        norms.push(ng)
+                    }
+                    changed = true
+                    any_changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+    if !any_changed {
+        return (verts, faces, tags, op_ids, false)
+    }
+
+    // Weld all surviving candidate vertices against existing candidate vertices (or add new).
+    let w_tol = weld_tol.max(1e-6)
+    let w_tol2 = w_tol * w_tol
+    let c_vpool: Vec<u64> = []
+    let c_vseen: Map<u64, bool> = Map.new()
+    for fi in cand_fids {
+        for vi in faces[fi] {
+            if c_vseen.lookup(vi) is .None {
+                c_vseen.insert(vi, true)
+                c_vpool.push(vi)
+            }
+        }
+    }
+    // Build replacement face list: drop original cand_fids, append live c_pts welded to `verts`.
+    let out_f: Vec<Vec<u64>> = Vec.with_capacity(faces.len())
+    let out_t: Vec<u8> = Vec.with_capacity(faces.len())
+    let out_o: Vec<u32> = Vec.with_capacity(faces.len())
+    for fi in 0..nf0 {
+        if cand_seen.lookup(fi) is .Some(_) { continue }
+        out_f.push(faces[fi].clone())
+        out_t.push(tags[fi])
+        out_o.push(if fi < op_ids.len() { op_ids[fi] } else { 0u32 })
+    }
+    let start_new_fi = out_f.len()
+    for ci in 0..c_pts.len() {
+        if !c_alive[ci] { continue }
+        let fv: Vec<u64> = []
+        for p in c_pts[ci] {
+            let found = false
+            let best_id: u64 = 0
+            let best_d2 = w_tol2
+            for vid in c_vpool {
+                let pv = verts[vid]
+                let dx = pv[0] - p[0]; let dy = pv[1] - p[1]; let dz = pv[2] - p[2]
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 <= best_d2 { best_d2 = d2; best_id = vid; found = true }
+            }
+            let vid = if found {
+                best_id
+            } else {
+                let id = verts.len()
+                verts.push(p)
+                c_vpool.push(id)
+                id
+            }
+            if fv.is_empty() || fv[fv.len() - 1] != vid { fv.push(vid) }
+        }
+        if fv.len() >= 2 && fv[0] == fv[fv.len() - 1] { let _ = fv.pop() ?? 0 }
+        if fv.len() < 3 { continue }
+        out_f.push(move fv)
+        out_t.push(c_tag[ci])
+        out_o.push(c_oid[ci])
+    }
+    // Re-run local T-junction splitting on the modified candidate faces against `c_vpool`.
+    let tj2 = tj_tol * tj_tol
+    let final_f: Vec<Vec<u64>> = Vec.with_capacity(out_f.len())
+    let final_t: Vec<u8> = Vec.with_capacity(out_f.len())
+    let final_o: Vec<u32> = Vec.with_capacity(out_f.len())
+    for fi in 0..start_new_fi {
+        final_f.push(out_f[fi].clone())
+        final_t.push(out_t[fi])
+        final_o.push(out_o[fi])
+    }
+    for fi in start_new_fi..out_f.len() {
+        let f = out_f[fi]
+        let m = f.len()
+        let sf: Vec<u64> = []
+        for i in 0..m {
+            let u = f[i]; let v = f[(i + 1) % m]
+            if sf.is_empty() || sf[sf.len() - 1] != u { sf.push(u) }
+            let pu = verts[u]; let pv = verts[v]
+            let dx = pv[0] - pu[0]; let dy = pv[1] - pu[1]; let dz = pv[2] - pu[2]
+            let len2 = dx * dx + dy * dy + dz * dz
+            if len2 < 1e-8 { continue }
+            let mids: Vec<(f64, u64)> = []
+            for wi in c_vpool {
+                if wi == u || wi == v { continue }
+                let pw = verts[wi]
+                let wx = pw[0] - pu[0]; let wy = pw[1] - pu[1]; let wz = pw[2] - pu[2]
+                let t = (wx * dx + wy * dy + wz * dz) / len2
+                if t <= 1e-6 || t >= 1.0 - 1e-6 { continue }
+                let px = wx - t * dx; let py = wy - t * dy; let pz = wz - t * dz
+                if px * px + py * py + pz * pz <= tj2 { mids.push((t, wi)) }
+            }
+            if !mids.is_empty() {
+                for a in 1..mids.len() {
+                    let key = mids[a]; let b = a
+                    while b > 0 && mids[b - 1].0 > key.0 { mids[b] = mids[b - 1]; b -= 1 }
+                    mids[b] = key
+                }
+                for mm in mids {
+                    if sf[sf.len() - 1] != mm.1 { sf.push(mm.1) }
+                }
+            }
+        }
+        while sf.len() >= 2 && sf[0] == sf[sf.len() - 1] { let _ = sf.pop() ?? 0 }
+        if sf.len() < 3 { continue }
+        final_f.push(move sf)
+        final_t.push(out_t[fi])
+        final_o.push(out_o[fi])
+    }
+    (verts, final_f, final_t, final_o, true)
 }
 
 /// Exact Z-bucketed X-scanline parity voxelizer converting any valid `CsgSolid` directly into
@@ -6091,8 +6814,9 @@ priv fn seal_deficit_micro_cycle(
     // When `c1_starts` is empty (`fe == 0`), fall back to pure odd/over-shared (`c >= 3`)
     // unbalanced deficit cycles under the same strict `0.05 mm^2` area ceiling so sub-micron
     // weld-mismatch needle/slit slivers seal without ever bridging real features.
-    let pure_ub_mode = c1_starts.is_empty()
-    let starts: Vec<(u64, u64)> = if pure_ub_mode { ub_starts } else { c1_starts }
+    let starts: Vec<(u64, u64)> = []
+    for s in c1_starts { starts.push(s) }
+    for s in ub_starts { starts.push(s) }
     let max_area: f64 = 0.05
     if starts.is_empty() { return false }
 
@@ -6144,14 +6868,30 @@ priv fn seal_deficit_micro_cycle(
                 cyc.push(rev_path[k])
             }
             if cyc.len() >= 3 && cyc.len() <= 32 {
+                let area_acc: [f64; 3] = [0.0, 0.0, 0.0]
                 let total_area: f64 = 0.0
                 let p0 = verts[cyc[0]]
                 for i in 1..(cyc.len() - 1) {
                     let pa = verts[cyc[i]]
                     let pb = verts[cyc[i + 1]]
-                    total_area += v_len(v_cross(v_sub(pa, p0), v_sub(pb, p0))) * 0.5
+                    let cr = v_cross(v_sub(pa, p0), v_sub(pb, p0))
+                    area_acc = v_add(area_acc, cr)
+                    total_area += v_len(cr) * 0.5
                 }
-                if total_area < max_area {
+                let allow_flat_win = false
+                if total_area >= max_area && total_area < 0.5 && cyc.len() <= 12 {
+                    let nlen = v_len(area_acc)
+                    if nlen > 1e-9 {
+                        let nu: [f64; 3] = [area_acc[0] / nlen, area_acc[1] / nlen, area_acc[2] / nlen]
+                        let max_d: f64 = 0.0
+                        for vi in cyc {
+                            let d = v_dot(v_sub(verts[vi], p0), nu).abs()
+                            if d > max_d { max_d = d }
+                        }
+                        if max_d < 1e-4 { allow_flat_win = true }
+                    }
+                }
+                if total_area < max_area || allow_flat_win {
                     for i in 1..(cyc.len() - 1) {
                         faces.push([cyc[0], cyc[i], cyc[i + 1]])
                         tags.push(1u8)

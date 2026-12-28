@@ -389,7 +389,10 @@ priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                             }
                             match clearnc_core.step_export.export_machined_step(light_bundle) {
                                 .Ok(s) => .Some(s),
-                                .Err(_) => .None,
+                                .Err(msg) => {
+                                    std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                    return 1
+                                }
                             }
                         }
                         .None => .None,

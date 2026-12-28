@@ -2491,7 +2491,7 @@ priv fn apply_event_at_progress(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
-        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 0.005 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
@@ -2564,10 +2564,10 @@ priv fn apply_event_at_progress(
             (-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad),
         ]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 1.5, live_bot, ev.tag,
+            outer_pts.view_of(), orig, u, v, w, z_top + 0.005, live_bot, ev.tag,
         ).with_op_id(ev.op_id)
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + 2.0, live_bot - 0.5, ev.tag,
+            ev.pts2d.view_of(), orig, u, v, w, z_top + 0.5, live_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         let ring = outer_slab.subtract(inner_kept)
         return cur.subtract_fast(ring)
@@ -3924,7 +3924,7 @@ priv fn apply_event_to_sub_lc(
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_top = ev.meridian_od[0].0
         let z_bot = ev.meridian_od[0].1
-        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
+        let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 0.005 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         if !ev.islands2d.is_empty() {
             let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
@@ -3964,10 +3964,10 @@ priv fn apply_event_to_sub_lc(
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, ev.tag,
+            outer_pts.view_of(), orig, u, v, w, z_top + 0.005, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            ev.pts2d.view_of(), orig, u, v, w, z_top + 2.0, z_bot - 0.5, ev.tag,
+            ev.pts2d.view_of(), orig, u, v, w, z_top + 0.5, z_bot - 0.5, ev.tag,
         ).with_op_id(ev.op_id)
         sub.subtract(outer_slab.subtract(inner_kept))
         return true
