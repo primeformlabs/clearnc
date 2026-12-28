@@ -1700,9 +1700,16 @@ pub fn apply_cutter_radius_with_arcs(
             out_arcs.push(cur_arc)
             continue
         }
-        // Never emit a fake chord-clamped fillet at a line-arc junction (e.g. R=1.503 clamped to a
-        // 1.65mm tessellation chord of an R=42 arc, which also creates sub-micron seam slivers).
-        if (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < cutter_r * 0.98 {
+        // Never emit a fake chord-clamped micro-fillet at a line-arc junction (e.g. clamped to a
+        // tiny tessellation chord of a large arc). On keep-out islands (`is_outer_part`), never
+        // drop a real large-cutter fillet down to a razor-sharp 0.000mm corner; only skip genuine
+        // sub-0.25mm micro-artifacts.
+        if !is_outer_part && (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < cutter_r * 0.98 {
+            out_pts_v.push(pts[i])
+            out_arcs.push(cur_arc)
+            continue
+        }
+        if is_outer_part && (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < 0.25 {
             out_pts_v.push(pts[i])
             out_arcs.push(cur_arc)
             continue

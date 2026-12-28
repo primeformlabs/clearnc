@@ -188,3 +188,39 @@ test "outward offset_polygon handles narrow needle-spike corners with zero quart
         }
     }
 }
+
+test "apply_cutter_radius_with_arcs keeps real large-cutter fillet on island line-arc junction" {
+    // Keep-out island with a 3.6mm straight ear wall meeting an R=51mm arc (short chord ~2.4mm)
+    // at ~90 deg. A D10 (R=5.0mm) cutter must NOT collapse to a 0.000mm razor-sharp corner.
+    let pts: [(f64, f64)] = [
+        (37.7960, 34.2413),
+        (40.4022, 36.7263),
+        (36.7263, 40.4022),
+        (34.2413, 37.7960),
+        (32.5, 39.25),
+        (30.6, 40.6),
+        (25.0, 44.4),
+        (0.0, 0.0),
+    ]
+    let arcs: [ArcEdge2D] = [
+        ArcEdge2D {},
+        ArcEdge2D {},
+        ArcEdge2D {},
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D {},
+        ArcEdge2D {},
+    ]
+    let orig_v: Vec<Vec2> = []
+    for p in pts { orig_v.push(Vec2.new(p.0, p.1)) }
+    let orig_area = polygon_signed_area(orig_v.view_of())
+    let .Some((out_p, _)) = apply_cutter_radius_with_arcs(pts, arcs, 5.0, true) else {
+        assert false; return
+    }
+    let out_v: Vec<Vec2> = []
+    for p in out_p { out_v.push(Vec2.new(p.0, p.1)) }
+    let new_area = polygon_signed_area(out_v.view_of())
+    assert out_p.len() > pts.len()
+    assert new_area > orig_area + 0.1
+}
