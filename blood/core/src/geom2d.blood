@@ -1616,6 +1616,7 @@ pub fn apply_cutter_radius_with_arcs(
     let do_fillet: Vec<bool> = Vec.with_capacity(n)
     let d_req: Vec<f64> = Vec.with_capacity(n)
     let tan_half: Vec<f64> = Vec.with_capacity(n)
+    let is_sharp_corner: Vec<bool> = Vec.with_capacity(n)
     let any_fillet = false
     for i in 0..n {
         let prev_e = (i + n - 1) % n
@@ -1624,35 +1625,35 @@ pub fn apply_cutter_radius_with_arcs(
         let cross = t_in.cross(t_out)
         let obstructed = if is_outer_part { cross < -1e-4 } else { cross > 1e-4 }
         if !obstructed || e_lens[prev_e] < 1e-4 || e_lens[i] < 1e-4 {
-            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); is_sharp_corner.push(false); continue
         }
-        // Skip vertices already smoothly blended by an existing arc >= cutter_r.
+        // Never insert corner fillets between consecutive chords of the SAME smooth arc
+        // (even if radius < cutter_r — otherwise scalloped micro-fillets & 0.01mm stubs
+        // get injected along every tessellation vertex of the arc).
         let a_prev = arcs[prev_e]
         let a_curr = arcs[i]
         let same_arc = a_prev.group == a_curr.group
             || ((a_prev.cx - a_curr.cx).abs() < 1e-3
                 && (a_prev.cy - a_curr.cy).abs() < 1e-3
                 && (a_prev.radius - a_curr.radius).abs() < 1e-3)
-        let smooth_ok = (a_prev.group > 0u32 && a_prev.radius >= cutter_r - 1e-4)
-            && (a_curr.group > 0u32 && a_curr.radius >= cutter_r - 1e-4)
-            && same_arc
-        if smooth_ok {
-            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+        if a_prev.group > 0u32 && a_curr.group > 0u32 && same_arc {
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); is_sharp_corner.push(false); continue
         }
         let cos_int = t_in.scale(-1.0).dot(t_out).clamp(-1.0, 1.0)
         let theta = cos_int.acos()
         // Ignore nearly collinear bends (`> 174 deg`) and ultra-sharp spikes (`< 2 deg`).
         if theta > 174.0 * std.f64.PI / 180.0 || theta < 2.0 * std.f64.PI / 180.0 {
-            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); is_sharp_corner.push(false); continue
         }
         let th = (theta * 0.5).tan()
         if th < 1e-4 {
-            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); continue
+            do_fillet.push(false); d_req.push(0.0); tan_half.push(1.0); is_sharp_corner.push(false); continue
         }
         let d_raw = cutter_r / th
         do_fillet.push(true)
         d_req.push(d_raw)
         tan_half.push(th)
+        is_sharp_corner.push(theta <= 150.0 * std.f64.PI / 180.0)
         any_fillet = true
     }
 
@@ -1701,18 +1702,20 @@ pub fn apply_cutter_radius_with_arcs(
             continue
         }
         // Never emit a fake chord-clamped micro-fillet at a line-arc junction (e.g. clamped to a
-        // tiny tessellation chord of a large arc). On keep-out islands (`is_outer_part`), never
-        // drop a real large-cutter fillet down to a razor-sharp 0.000mm corner; only skip genuine
-        // sub-0.25mm micro-artifacts.
+        // tiny tessellation chord of a large arc). On keep-out islands (`is_outer_part`), keep
+        // genuinely sharp large-cutter corner fillets (never dropping to 0.000mm), while still
+        // skipping smooth/tangent transitions (> 150 deg) and sub-0.25mm micro-artifacts.
         if !is_outer_part && (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < cutter_r * 0.98 {
             out_pts_v.push(pts[i])
             out_arcs.push(cur_arc)
             continue
         }
-        if is_outer_part && (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < 0.25 {
-            out_pts_v.push(pts[i])
-            out_arcs.push(cur_arc)
-            continue
+        if is_outer_part && (arcs[prev_e].group > 0u32 || cur_arc.group > 0u32) && r_eff < cutter_r * 0.98 {
+            if !is_sharp_corner[i] || r_eff < 0.25 {
+                out_pts_v.push(pts[i])
+                out_arcs.push(cur_arc)
+                continue
+            }
         }
         let t_in = e_dirs[prev_e]
         let t_out = e_dirs[i]

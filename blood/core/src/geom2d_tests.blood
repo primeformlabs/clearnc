@@ -224,3 +224,31 @@ test "apply_cutter_radius_with_arcs keeps real large-cutter fillet on island lin
     assert out_p.len() > pts.len()
     assert new_area > orig_area + 0.1
 }
+
+test "apply_cutter_radius_with_arcs never scallops chords within the same smooth concave arc" {
+    // Keep-out island containing a concave R=2.0mm arc (< cutter_r=5.0mm) tessellated into chords:
+    // consecutive chords sharing the same ArcEdge2D.group must remain untouched (no micro-fillets).
+    let pts: Vec<(f64, f64)> = []
+    let arcs: Vec<ArcEdge2D> = []
+    let n_arc = 8u64
+    let r = 2.0
+    for k in 0..=n_arc {
+        let a = std.f64.PI * (k.to_f64() / n_arc.to_f64())
+        pts.push((r * a.cos(), 10.0 - r * a.sin()))
+        arcs.push(if k < n_arc { ArcEdge2D { cx: 0.0, cy: 10.0, radius: r, group: 1u32 } } else { ArcEdge2D {} })
+    }
+    pts.push((-10.0, 10.0)); arcs.push(ArcEdge2D {})
+    pts.push((-10.0, 0.0)); arcs.push(ArcEdge2D {})
+    pts.push((10.0, 0.0)); arcs.push(ArcEdge2D {})
+    pts.push((10.0, 10.0)); arcs.push(ArcEdge2D {})
+    let .Some((out_p, out_a)) = apply_cutter_radius_with_arcs(pts.view_of(), arcs.view_of(), 5.0, true) else {
+        assert false; return
+    }
+    let grp1_cnt = 0u64
+    for ea in out_a {
+        if ea.group == 1u32 { grp1_cnt += 1u64 }
+    }
+    // Every chord of group 1 must stay intact (zero scalloped micro-fillets inserted inside the arc).
+    assert grp1_cnt == n_arc
+    assert out_p.len() >= pts.len()
+}
