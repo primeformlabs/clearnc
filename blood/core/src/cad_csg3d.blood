@@ -3396,6 +3396,81 @@ priv fn miter_offset_same_len_ccw(pts_ccw: [(f64, f64)], delta: f64) -> Option<V
     .Some(out)
 }
 
+/// Subtracts an analytical variable-angle chamfer/countersink bevel along `raw_pts` at elevation
+/// `z_face` with radial width `size` and tool half-angle `half_angle_rad` (`pi/4` = 45 deg bevel,
+/// `pi/6` = 60 deg included countersink, `50 deg` = 100 deg included countersink).
+/// Axial depth is `size / tan(half_angle_rad)` clamped safely to `[15 deg, 75 deg]`.
+pub fn subtract_chamfer_edge_break_angled(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    size: f64,
+    half_angle_rad: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sz = size.abs()
+    if sz < 0.02 || cur.polys.is_empty() { return cur.clone() }
+    let pts = dedup_clean_ccw_2d(raw_pts)
+    if pts.len() < 3 { return cur.clone() }
+    let ha_lo = 15.0 * std.f64.PI / 180.0
+    let ha_hi = 75.0 * std.f64.PI / 180.0
+    let ha = if half_angle_rad > 0.05 { half_angle_rad.clamp(ha_lo, ha_hi) } else { std.f64.PI * 0.25 }
+    let tan_a = ha.tan()
+    let dz = sz / tan_a
+    let eps = 0.05
+    let dr_eps = eps * tan_a
+    if side == "inside" {
+        let .Some(top_ring) = miter_offset_same_len_ccw(pts.view_of(), sz + dr_eps) else { return cur.clone() }
+        let .Some(bot_ring) = miter_offset_same_len_ccw(pts.view_of(), -dr_eps) else { return cur.clone() }
+        let .Some(cutter) = build_frustum_same_len_in_work_plane(
+            top_ring.view_of(),
+            bot_ring.view_of(),
+            origin,
+            u,
+            v,
+            w,
+            z_face + eps,
+            z_face - dz - eps,
+            tag,
+        ) else { return cur.clone() }
+        return cur.subtract_fast(cutter.with_op_id(op_id))
+    }
+    // Outside edge break: outer slab MINUS inner frustum removes the outer top corner at exact `half_angle_rad`!
+    let .Some(in_top) = miter_offset_same_len_ccw(pts.view_of(), -sz - dr_eps) else { return cur.clone() }
+    let .Some(out_bot) = miter_offset_same_len_ccw(pts.view_of(), dr_eps) else { return cur.clone() }
+    let .Some(out_slab_ring) = miter_offset_same_len_ccw(pts.view_of(), sz + dr_eps + 0.5) else { return cur.clone() }
+    let .Some(keep_frustum) = build_frustum_same_len_in_work_plane(
+        in_top.view_of(),
+        out_bot.view_of(),
+        origin,
+        u,
+        v,
+        w,
+        z_face + eps,
+        z_face - dz - eps,
+        tag,
+    ) else { return cur.clone() }
+    let outer_slab = extrude_contour_in_work_plane(
+        out_slab_ring.view_of(),
+        origin,
+        u,
+        v,
+        w,
+        z_face + eps,
+        z_face - dz - eps,
+        tag,
+    )
+    if outer_slab.polys.is_empty() { return cur.clone() }
+    let bevel_cutter = outer_slab.subtract(keep_frustum).with_op_id(op_id)
+    cur.subtract_fast(bevel_cutter)
+}
+
 /// Subtracts an analytical 45-degree chamfer bevel along `raw_pts` at elevation `z_face` with
 /// width & depth `size` (`side == "inside"` for pocket/hole lips, `"outside"` for outer edges).
 pub fn subtract_chamfer_edge_break(
@@ -3411,54 +3486,9 @@ pub fn subtract_chamfer_edge_break(
     tag: u8,
     op_id: u32,
 ) -> CsgSolid {
-    let sz = size.abs()
-    if sz < 0.02 || cur.polys.is_empty() { return cur.clone() }
-    let pts = dedup_clean_ccw_2d(raw_pts)
-    if pts.len() < 3 { return cur.clone() }
-    let eps = 0.05
-    if side == "inside" {
-        let .Some(top_ring) = miter_offset_same_len_ccw(pts.view_of(), sz) else { return cur.clone() }
-        let .Some(bot_ring) = miter_offset_same_len_ccw(pts.view_of(), -eps) else { return cur.clone() }
-        let .Some(cutter) = build_frustum_same_len_in_work_plane(
-            top_ring.view_of(),
-            bot_ring.view_of(),
-            origin,
-            u,
-            v,
-            w,
-            z_face + eps,
-            z_face - sz - eps,
-            tag,
-        ) else { return cur.clone() }
-        return cur.subtract_fast(cutter.with_op_id(op_id))
-    }
-    // Outside edge break: outer slab MINUS inner 45-deg frustum removes the outer top corner!
-    let .Some(in_top) = miter_offset_same_len_ccw(pts.view_of(), -sz) else { return cur.clone() }
-    let .Some(out_slab_ring) = miter_offset_same_len_ccw(pts.view_of(), sz + eps + 0.5) else { return cur.clone() }
-    let .Some(keep_frustum) = build_frustum_same_len_in_work_plane(
-        in_top.view_of(),
-        pts.view_of(),
-        origin,
-        u,
-        v,
-        w,
-        z_face + eps,
-        z_face - sz - eps,
-        tag,
-    ) else { return cur.clone() }
-    let outer_slab = extrude_contour_in_work_plane(
-        out_slab_ring.view_of(),
-        origin,
-        u,
-        v,
-        w,
-        z_face + eps,
-        z_face - sz - eps,
-        tag,
+    subtract_chamfer_edge_break_angled(
+        cur, raw_pts, side, z_face, size, std.f64.PI * 0.25, origin, u, v, w, tag, op_id,
     )
-    if outer_slab.polys.is_empty() { return cur.clone() }
-    let bevel_cutter = outer_slab.subtract(keep_frustum).with_op_id(op_id)
-    cur.subtract_fast(bevel_cutter)
 }
 
 /// Subtracts a multi-facet analytical circular edge fillet (corner-rounding blend) of radius `rad`

@@ -2611,6 +2611,14 @@ priv fn apply_live_mill_op_to_csg_ex(
         }
         let is_fillet = (map_str_se(op.fields, "kind") ?? "") == "fillet"
             || ttype_eb == "corner_round" || ttype_eb == "corner_rounding_mill"
+        let raw_inc_deg: f64 = match map_f64_se(op.fields, "angle") {
+            .Some(a) => a,
+            .None => match prog.tools.get_view(eb_tool) {
+                .Some(td) => map_f64_se(td.fields, "angle") ?? 90.0,
+                .None => 90.0,
+            },
+        }
+        let half_angle_rad = (raw_inc_deg * 0.5).clamp(15.0, 75.0) * std.f64.PI / 180.0
         let next_s = cur.clone()
         for pts2d in clist {
             next_s = if is_fillet {
@@ -2618,8 +2626,8 @@ priv fn apply_live_mill_op_to_csg_ex(
                     next_s, pts2d.view_of(), side_str, z_face, sz, 6u64, orig, u, v, w, 1u8, 0u32,
                 )
             } else {
-                clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
-                    next_s, pts2d.view_of(), side_str, z_face, sz, orig, u, v, w, 1u8, 0u32,
+                clearnc_core.cad_csg3d.subtract_chamfer_edge_break_angled(
+                    next_s, pts2d.view_of(), side_str, z_face, sz, half_angle_rad, orig, u, v, w, 1u8, 0u32,
                 )
             }
         }

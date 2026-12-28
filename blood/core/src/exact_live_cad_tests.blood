@@ -542,6 +542,41 @@ test "edge_break 45-degree chamfer CSG removes exact outside and inside bevel vo
     assert vol_in > vol_out - pkt_vol - 40.0
 }
 
+test "variable-angle chamfer/countersink (60deg, 90deg, 100deg) scales depth by 1/tan(half_angle)" {
+    let blk = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -12.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    )
+    let outer: Vec<(f64, f64)> = [(-20.0, -20.0), (20.0, -20.0), (20.0, 20.0), (-20.0, 20.0)]
+    let orig = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let u = clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0)
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let w = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0)
+    let base_vol = 40.0 * 40.0 * 12.0
+
+    let ch90 = clearnc_core.cad_csg3d.subtract_chamfer_edge_break_angled(
+        blk, outer.view_of(), "outside", 0.0, 2.0, 45.0 * std.f64.PI / 180.0, orig, u, v, w, 1u8, 1u32,
+    )
+    let ch60 = clearnc_core.cad_csg3d.subtract_chamfer_edge_break_angled(
+        blk, outer.view_of(), "outside", 0.0, 2.0, 30.0 * std.f64.PI / 180.0, orig, u, v, w, 1u8, 1u32,
+    )
+    let ch100 = clearnc_core.cad_csg3d.subtract_chamfer_edge_break_angled(
+        blk, outer.view_of(), "outside", 0.0, 2.0, 50.0 * std.f64.PI / 180.0, orig, u, v, w, 1u8, 1u32,
+    )
+    let (ok60, _, nm60, fe60, v60) = clearnc_core.step_export.check_balanced_closed(clearnc_core.step_export.csg_solid_to_manifold(ch60))
+    let (ok90, _, nm90, fe90, v90) = clearnc_core.step_export.check_balanced_closed(clearnc_core.step_export.csg_solid_to_manifold(ch90))
+    let (ok100, _, nm100, fe100, v100) = clearnc_core.step_export.check_balanced_closed(clearnc_core.step_export.csg_solid_to_manifold(ch100))
+    assert ok60 && nm60 == 0 && fe60 == 0
+    assert ok90 && nm90 == 0 && fe90 == 0
+    assert ok100 && nm100 == 0 && fe100 == 0
+    let rem60 = base_vol - v60
+    let rem90 = base_vol - v90
+    let rem100 = base_vol - v100
+    assert (rem60 / rem90 - 1.73205).abs() < 0.02
+    assert (rem100 / rem90 - 0.83910).abs() < 0.02
+}
+
 test "t_slot and engrave (text + contour) produce exact watertight STEP and micro-mills keep sub-1mm stepover" {
     let src = """
 clearnc v1

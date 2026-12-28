@@ -1456,6 +1456,19 @@ pub fn build_exact_live_session_data(
                         } else {
                             if side_str == "inside" { 1u8 } else { 0u8 }
                         }
+                        let raw_inc_deg: f64 = match map_f64_lc(op.fields, "angle") {
+                            .Some(a) => a,
+                            .None => match prog.tools.get_view(op_tn) {
+                                .Some(td) => map_f64_lc(td.fields, "angle") ?? 90.0,
+                                .None => 90.0,
+                            },
+                        }
+                        let half_angle_rad = (raw_inc_deg * 0.5).clamp(15.0, 75.0) * std.f64.PI / 180.0
+                        let ch_meta: Vec<(f64, f64, u8)> = if !is_fillet && (half_angle_rad - std.f64.PI * 0.25).abs() > 1e-4 {
+                            [(z_face, sz, side_flag), (half_angle_rad, 0.0, 0u8)]
+                        } else {
+                            [(z_face, sz, side_flag)]
+                        }
                         if sz >= 0.02 {
                             for pts2d in clist {
                                 step_evs.push(ExactLiveEvent {
@@ -1467,7 +1480,7 @@ pub fn build_exact_live_session_data(
                                     p2: u,
                                     p3: v,
                                     pts2d: pts2d.clone(),
-                                    meridian_od: [(z_face, sz, side_flag)],
+                                    meridian_od: ch_meta.clone(),
                                 })
                             }
                         }
@@ -2325,12 +2338,18 @@ priv fn apply_event_at_progress(
             )
         }
         let side_str: str = if flag == 1u8 { "inside" } else { "outside" }
-        return clearnc_core.cad_csg3d.subtract_chamfer_edge_break(
+        let half_angle_rad: f64 = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 0.05 {
+            ev.meridian_od[1].0
+        } else {
+            std.f64.PI * 0.25
+        }
+        return clearnc_core.cad_csg3d.subtract_chamfer_edge_break_angled(
             cur,
             ev.pts2d.view_of(),
             side_str,
             z_face,
             sz * t.clamp(0.0, 1.0),
+            half_angle_rad,
             orig,
             u,
             v,
