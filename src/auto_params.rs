@@ -1281,7 +1281,7 @@ pub fn apply_milling_auto_params(
                     } else if is_low_ae_hem {
                         let hem_cap = (flute_len * 0.92).min(tdia * 2.2);
                         ap_max = ap_max.max(hem_cap);
-                    } else if matches!(kind.as_str(), "profile_outside" | "pocket" | "slot" | "keyway")
+                    } else if matches!(kind.as_str(), "profile_outside" | "profile_inside" | "pocket" | "slot" | "keyway")
                         && ae_mm > tdia * 0.18
                     {
                         let is_full_slot = ae_mm >= tdia * 0.85;
@@ -1329,6 +1329,16 @@ pub fn apply_milling_auto_params(
                     }
                     if env.work_hardening && ae_mm > tdia * 0.22 {
                         ap_max = ap_max.min((tdia * 0.45).max(ap_min));
+                    }
+                    if env.work_hardening
+                        && is_solid_em
+                        && tdia <= 8.0 + 1e-6
+                        && kind == "profile_inside"
+                        && prior_inside_ae.is_none_or(|ae| ae > tdia * 0.15)
+                    {
+                        let small_em_cap = (tdia * 0.65).max(ap_min);
+                        ap_max = ap_max.min(small_em_cap);
+                        ap_min = ap_min.min(ap_max);
                     }
                     if env.work_hardening
                         && matches!(kind.as_str(), "pocket" | "slot")
