@@ -574,12 +574,12 @@ pub fn adaptive_hole_segs(radius_mm: f64) -> u64 {
     adaptive_circle_segs(radius_mm, 0.015, 24, 64)
 }
 
-/// Adaptive segment count for revolved turned OD/ID cylinders (`tol = 0.015 mm`,
-/// clamped to `64..=128`). Guarantees `< 0.020 mm` chord sagitta for all `D <= 132 mm` (matching
-/// strict gouge tolerance) and `<= 5.625 deg` per facet while keeping boolean intersections
-/// robustly watertight and STEP exports compact.
+/// Adaptive segment count for revolved turned OD/ID cylinders (`tol = 0.008 mm`,
+/// clamped to `64..=512`). Guarantees `<= 0.008 mm` chord sagitta across turned diameters up to
+/// `D ~ 660 mm` (2.5x margin below the `0.020 mm` strict gouge tolerance) and `<= 5.625 deg` per
+/// facet while keeping boolean intersections watertight and STEP exports compact.
 pub fn adaptive_revolve_segs(radius_mm: f64) -> u64 {
-    adaptive_circle_segs(radius_mm, 0.015, 64, 128)
+    adaptive_circle_segs(radius_mm, 0.008, 64, 512)
 }
 
 /// Creates a CSG cylinder along `axis` starting at `start` with length `height` and `radius`.

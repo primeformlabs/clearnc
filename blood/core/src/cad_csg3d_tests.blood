@@ -69,18 +69,21 @@ test "adaptive circle tessellation yields smooth >= 24-seg holes and <= 0.05 mm 
     assert n16 >= 32
     assert (360.0 / n16.to_f64()) <= 11.25
 
-    // Revolved OD/ID cylinders use 64..128 segments (< 5.625 deg per facet) and < 0.020 mm up to D132 mm
+    // Revolved OD/ID cylinders use 64..512 segments (< 5.625 deg per facet) and <= 0.008 mm sagitta
     let n_rev27 = adaptive_revolve_segs(27.45)
-    assert n_rev27 >= 64 && n_rev27 <= 128
-    assert 27.45 * (1.0 - (std.f64.PI / n_rev27.to_f64()).cos()) < 0.02
+    assert n_rev27 >= 64 && n_rev27 <= 512
+    assert 27.45 * (1.0 - (std.f64.PI / n_rev27.to_f64()).cos()) <= 0.0085
     let n_rev40 = adaptive_revolve_segs(40.0)
-    assert n_rev40 >= 64 && n_rev40 <= 128
-    assert 40.0 * (1.0 - (std.f64.PI / n_rev40.to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 128
-    assert 50.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(50.0).to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(66.0) >= 64 && adaptive_revolve_segs(66.0) <= 128
-    assert 66.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(66.0).to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(100.0) >= 64 && adaptive_revolve_segs(100.0) <= 128
+    assert n_rev40 >= 64 && n_rev40 <= 512
+    assert 40.0 * (1.0 - (std.f64.PI / n_rev40.to_f64()).cos()) <= 0.0085
+    assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 512
+    assert 50.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(50.0).to_f64()).cos()) <= 0.0085
+    let n_rev66 = adaptive_revolve_segs(66.675)
+    assert n_rev66 > 128 && n_rev66 <= 512
+    assert 66.675 * (1.0 - (std.f64.PI / n_rev66.to_f64()).cos()) <= 0.0085
+    let n_rev100 = adaptive_revolve_segs(100.0)
+    assert n_rev100 > 128 && n_rev100 <= 512
+    assert 100.0 * (1.0 - (std.f64.PI / n_rev100.to_f64()).cos()) <= 0.0085
 
     // cylinder_solid with segs=0 uses adaptive_hole_segs: D16.2mm has n16 side quads + 2 caps
     let cyl = cylinder_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), 8.1, 10.0, 0, 2u8)
