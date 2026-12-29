@@ -2994,12 +2994,15 @@ fn resolve_coord_origin(
         return (0.0, 0.0);
     }
     for k in fields.keys() {
+        if k.starts_with('_') {
+            continue;
+        }
         if !matches!(k.as_str(), "origin" | "size") {
             report.add_error(
                 "CNC-U00",
                 "unknown_coords_field",
                 format!("Unknown field '{k}' in `coords` block. Expected 'origin' or 'size'."),
-                Some(span),
+                Some(field_span(fields, k).unwrap_or(span)),
                 None,
                 None,
                 None,
