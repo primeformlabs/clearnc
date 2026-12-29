@@ -322,7 +322,7 @@ pub fn render_guide(topic_opt: Option<&str>) -> Result<String, String> {
              \x20 datum { z_zero: finished_front_face }\n\
              \x20 safety { safe_index: (dia 160mm, z 40mm), clearance_z: 2mm, max_spindle: 3200 rpm }\n\
              \x20 step \"Face & Turn OD\" {\n\
-             \x20   face        { tool: t_rough, from_dia: 52mm, to_dia: -1.6mm, from_z: 1.0mm, to_z: 0mm }\n\
+             \x20   face        { tool: t_rough, from_z: 1.0mm, to_z: 0mm }\n\
              \x20   turn_rough  { tool: t_rough, profile: shaft_od, leave_dia: 0.4mm, leave_z: 0.1mm }\n\
              \x20   turn_finish { tool: t_finish, profile: shaft_od }\n\
              \x20 }\n\
@@ -534,4 +534,167 @@ pub fn compact_compile_json(res: &CompileResult) -> serde_json::Value {
         "gcode": res.gcode,
         "tool_setup_gcode": res.tool_setup_gcode,
     })
+}
+
+/// Render the compact `<!-- BEGIN GENERATED: clearnc-ops -->` Markdown block embedded inside `skills/clearnc/SKILL.md`.
+pub fn generate_skill_ops_block() -> String {
+    let schema = build_schema();
+    let mut out = String::from("<!-- BEGIN GENERATED: clearnc-ops -->\n");
+    out.push_str("**Units:** `");
+    out.push_str(&schema.units.join("`, `"));
+    out.push_str("`  \n");
+
+    out.push_str("**Blocks:** `");
+    let block_names: Vec<&str> = schema.blocks.iter().map(|b| b.name.as_str()).collect();
+    out.push_str(&block_names.join("`, `"));
+    out.push_str("`\n\n");
+
+    for flavor in ["mill_3axis", "lathe", "mill_5axis", "mill_turn"] {
+        let mut items = Vec::new();
+        for o in schema.operations.iter().filter(|o| o.flavor == flavor) {
+            let req_params: Vec<&str> = o
+                .params
+                .iter()
+                .filter(|p| p.required)
+                .map(|p| p.name.as_str())
+                .collect();
+            if req_params.is_empty() {
+                items.push(format!("`{}`", o.name));
+            } else {
+                items.push(format!("`{}({})`", o.name, req_params.join(", ")));
+            }
+        }
+        out.push_str(&format!("- **`{flavor}`**: {}\n", items.join(" · ")));
+    }
+    out.push_str(
+        "\n*(Run `clearnc show <op_or_block>` or see `references/operations.md` for all optional parameters & defaults.)*\n",
+    );
+    out.push_str("<!-- END GENERATED: clearnc-ops -->");
+    out
+}
+
+/// Render `skills/clearnc/references/operations.md` directly from `schema::build_schema()`.
+pub fn generate_operations_reference_md() -> String {
+    let schema = build_schema();
+    let mut out = String::from(
+        "# ClearNC v1 Complete Operation & Block Reference\n\n\
+         > Auto-generated from `src/schema.rs` (`build_schema()`). Do not hand-edit — run `cargo test --test skill_and_docs_drift`.\n\n",
+    );
+    for flavor in ["mill_3axis", "lathe", "mill_5axis", "mill_turn"] {
+        out.push_str(&format!("## Flavor: `{flavor}`\n\n"));
+        for o in schema.operations.iter().filter(|o| o.flavor == flavor) {
+            out.push_str(&format!("### `{}` ({})\n\n{}\n\n", o.name, o.category, o.summary));
+            out.push_str("| Parameter | Type / Unit | Required | Default | Description |\n");
+            out.push_str("|---|---|---|---|---|\n");
+            for p in &o.params {
+                let req = if p.required { "yes" } else { "no" };
+                let def = p.default_value.as_deref().unwrap_or("—");
+                let choices = if p.choices.is_empty() {
+                    String::new()
+                } else {
+                    format!(" *(choices: `{}`)*", p.choices.join("`, `"))
+                };
+                out.push_str(&format!(
+                    "| `{}` | `{}` | {} | `{}` | {}{} |\n",
+                    p.name,
+                    p.unit_type.replace('|', "\\|"),
+                    req,
+                    def.replace('|', "\\|"),
+                    p.description.replace('|', "\\|"),
+                    choices.replace('|', "\\|")
+                ));
+            }
+            out.push('\n');
+        }
+    }
+    out.push_str("## Top-Level & Setup Blocks\n\n");
+    for b in &schema.blocks {
+        out.push_str(&format!("### `{}`\n\n{}\n\n", b.name, b.summary));
+        out.push_str("| Field | Type / Unit | Default | Description |\n");
+        out.push_str("|---|---|---|---|\n");
+        for p in &b.params {
+            let def = p.default_value.as_deref().unwrap_or("—");
+            out.push_str(&format!(
+                "| `{}` | `{}` | `{}` | {} |\n",
+                p.name,
+                p.unit_type.replace('|', "\\|"),
+                def.replace('|', "\\|"),
+                p.description.replace('|', "\\|")
+            ));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Render `skills/clearnc/references/errors.md` directly from `diagnostic_catalog()`.
+pub fn generate_errors_reference_md() -> String {
+    let mut out = String::from(
+        "# ClearNC Diagnostic Catalog & Canonical Fixes\n\n\
+         > Auto-generated from `src/agent_cli.rs` (`diagnostic_catalog()`). Query any code offline via `clearnc explain <CODE>`.\n\n\
+         | Code | Family | Title | Raised When | Canonical Fix |\n\
+         |---|---|---|---|---|\n",
+    );
+    for e in diagnostic_catalog() {
+        out.push_str(&format!(
+            "| `{}` | {} | **{}** | {} | {} |\n",
+            e.code,
+            e.family,
+            e.title,
+            e.raised_when.replace('|', "\\|"),
+            e.canonical_fix.replace('|', "\\|")
+        ));
+    }
+    out
+}
+
+/// Render `web/llms-full.txt` combining `skills/clearnc/SKILL.md` + `traps.md` + `errors.md` + `operations.md` + `machines.md`.
+pub fn generate_llms_full_txt(skill_md: &str, traps_md: &str) -> String {
+    // Strip YAML frontmatter from SKILL.md for clean standalone Markdown consumption
+    let body = if let Some(rest) = skill_md.strip_prefix("---\n") {
+        rest.split_once("\n---\n")
+            .map(|(_, after)| after.trim_start())
+            .unwrap_or(skill_md)
+    } else if let Some(rest) = skill_md.strip_prefix("---\r\n") {
+        rest.split_once("\r\n---\r\n")
+            .map(|(_, after)| after.trim_start())
+            .unwrap_or(skill_md)
+    } else {
+        skill_md
+    };
+    format!(
+        "{}\n\n---\n\n{}\n\n---\n\n{}\n\n---\n\n{}\n\n---\n\n{}",
+        body.trim_end(),
+        traps_md.trim_end(),
+        generate_errors_reference_md().trim_end(),
+        generate_operations_reference_md().trim_end(),
+        generate_machines_reference_md().trim_end(),
+    )
+}
+
+/// Render `skills/clearnc/references/machines.md` directly from `schema::build_schema().machines`.
+pub fn generate_machines_reference_md() -> String {
+    let schema = build_schema();
+    let mut out = String::from(
+        "# ClearNC Built-In Machine & Controller Profiles\n\n\
+         > Auto-generated from `src/machines/`. Query live via `clearnc machines --flavor <flavor>` or `clearnc show <machine_id>`.\n\n\
+         | Machine ID | Flavor | Dialect | OEM & Model | Max RPM | Envelope (X×Y×Z mm) | Ext |\n\
+         |---|---|---|---|---:|---|---|\n",
+    );
+    for m in &schema.machines {
+        out.push_str(&format!(
+            "| `{}` | `{}` | `{}` | {} {} | {} | {:.0}×{:.0}×{:.0} | `{}` |\n",
+            m.id,
+            m.flavor,
+            m.dialect.as_str(),
+            m.manufacturer,
+            m.model,
+            m.kinematics.max_spindle_rpm,
+            m.kinematics.x_travel_mm,
+            m.kinematics.y_travel_mm,
+            m.kinematics.z_travel_mm,
+            m.file_extension
+        ));
+    }
+    out
 }
