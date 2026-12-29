@@ -3092,6 +3092,74 @@ priv fn pt_in_tri_2d(p: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64))
 }
 
 /// Simple deterministic ear-clipping triangulation of a CCW simple 2D polygon.
+priv fn tri_area2_ok_2d(pts: [(f64, f64)], tris: [(u64, u64, u64)], min_area2: f64) -> bool {
+    for t in tris {
+        let a = pts[t.0]; let b = pts[t.1]; let c = pts[t.2]
+        let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+        if cross < min_area2 { return false }
+    }
+    true
+}
+
+priv fn triangulate_ccw_2d_best_ear(pts: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
+    let tris: Vec<(u64, u64, u64)> = []
+    let n = pts.len()
+    if n < 3 { return tris }
+    let rem: Vec<u64> = []
+    for i in 0..n { rem.push(i) }
+    let guard: u64 = n * n + 16
+    while rem.len() > 3 && guard > 0 {
+        guard -= 1
+        let m = rem.len()
+        let best_q: f64 = -1.0
+        let best_i: u64 = 0
+        let found = false
+        let best_t: (u64, u64, u64) = (0u64, 0u64, 0u64)
+        for i in 0..m {
+            let ip = (i + m - 1) % m
+            let inext = (i + 1) % m
+            let ia = rem[ip]; let ib = rem[i]; let ic = rem[inext]
+            let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
+            let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+            if cross <= 3e-7 { continue }
+            let inside_any = false
+            for j in 0..m {
+                if j == ip || j == i || j == inext { continue }
+                let rp = pts[rem[j]]
+                if ((rp.0 - a.0) * (rp.0 - a.0) + (rp.1 - a.1) * (rp.1 - a.1)) < 1e-10 { continue }
+                if ((rp.0 - b.0) * (rp.0 - b.0) + (rp.1 - b.1) * (rp.1 - b.1)) < 1e-10 { continue }
+                if ((rp.0 - c.0) * (rp.0 - c.0) + (rp.1 - c.1) * (rp.1 - c.1)) < 1e-10 { continue }
+                if pt_in_tri_2d(rp, a, b, c) {
+                    inside_any = true
+                    break
+                }
+            }
+            if inside_any { continue }
+            let ab2 = (b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)
+            let bc2 = (c.0 - b.0) * (c.0 - b.0) + (c.1 - b.1) * (c.1 - b.1)
+            let ca2 = (a.0 - c.0) * (a.0 - c.0) + (a.1 - c.1) * (a.1 - c.1)
+            let q = cross / (ab2 + bc2 + ca2 + 1e-30)
+            if !found || q > best_q {
+                found = true
+                best_q = q
+                best_i = i
+                best_t = (ia, ib, ic)
+            }
+        }
+        if !found { break }
+        tris.push(best_t)
+        let next_rem: Vec<u64> = []
+        for j in 0..m {
+            if j != best_i { next_rem.push(rem[j]) }
+        }
+        rem = move next_rem
+    }
+    if rem.len() == 3 {
+        tris.push((rem[0], rem[1], rem[2]))
+    }
+    tris
+}
+
 priv fn triangulate_ccw_2d(pts: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
     let tris: Vec<(u64, u64, u64)> = []
     let n = pts.len()
@@ -3138,6 +3206,14 @@ priv fn triangulate_ccw_2d(pts: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
     }
     if rem.len() == 3 {
         tris.push((rem[0], rem[1], rem[2]))
+    }
+    // Retry with best-conditioned ear selection whenever greedy order stalls or leaves a
+    // near-degenerate sliver triangle below `CsgPoly.from_verts_with_plane_op_arc`'s 2e-7 floor.
+    if tris.len() + 2 != n || !tri_area2_ok_2d(pts, tris.view_of(), 2e-7) {
+        let best = triangulate_ccw_2d_best_ear(pts)
+        if best.len() + 2 == n && tri_area2_ok_2d(pts, best.view_of(), 2e-7) {
+            return best
+        }
     }
     tris
 }

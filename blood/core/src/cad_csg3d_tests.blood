@@ -658,3 +658,67 @@ test "CsgSubtractor matches sequential subtract_exact across overlapping pockets
     assert ok && nm == 0 && fe == 0
     assert (vol - ref_s.volume_mm3()).abs() < 1e-4
 }
+
+test "extrude_contour_with_arcs is invariant across all cyclic rotations with reflex start vertex" {
+    let base: Vec<(f64, f64)> = [
+        (-26.911, 5.500),
+        (-27.423, 5.500),
+        (-27.440, 5.382),
+        (-27.425, -5.500),
+        (-14.128, -5.500),
+        (-14.128, -3.000),
+        (-13.575, -2.611),
+        (-13.336, -2.433),
+        (-13.102, -2.250),
+        (-12.875, -2.062),
+        (-12.655, -1.870),
+        (-12.443, -1.673),
+        (-12.239, -1.474),
+        (-12.045, -1.272),
+        (-11.861, -1.067),
+        (-11.687, -0.862),
+        (-11.524, -0.656),
+        (-11.371, -0.450),
+        (-11.230, -0.246),
+        (-11.101, -0.043),
+        (-10.984, 0.158),
+        (-10.875, 0.361),
+        (-10.517, 1.066),
+        (-10.532, 2.640),
+        (-10.518, 4.922),
+        (-10.521, 4.965),
+        (-10.565, 5.367),
+        (-10.557, 5.498),
+        (-10.559, 5.515),
+    ]
+    let n = base.len()
+    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+    let orig = Vec3.new(0.0, 0.0, -6.5)
+    let u = Vec3.new(0.0, -1.0, 0.0)
+    let v = Vec3.new(0.0, 0.0, 1.0)
+    let w = Vec3.new(-1.0, 0.0, 0.0)
+    let ref_vol: f64 = 0.0
+    for k in 0..n {
+        let rot: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for i in 0..n {
+            rot.push(base[(k + i) % n])
+        }
+        let .Some((fp, fa)) = clearnc_core.geom2d.apply_cutter_radius_with_arcs(
+            rot.view_of(), empty_a, 0.75, true,
+        ) else {
+            assert false
+            return
+        }
+        let solid = extrude_contour_with_arcs_in_work_plane(
+            fp.view_of(), fa.view_of(), orig, u, v, w, 13.008, 9.5, 1u8,
+        )
+        let vol = solid.volume_mm3()
+        assert !solid.polys.is_empty()
+        assert vol > 500.0
+        if k == 0 {
+            ref_vol = vol
+        } else {
+            assert (vol - ref_vol).abs() < 1e-2
+        }
+    }
+}
