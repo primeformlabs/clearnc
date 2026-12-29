@@ -1531,11 +1531,18 @@ priv fn try_ssi_parallel_cylinder_cone(
     let z_pad = std.f64.max(tol * 10.0, 2e-3)
     let z_lo = z_bb_lo - z_pad
     let z_hi = z_bb_hi + z_pad
+    let exact_rs: Vec<f64> = []
     if dom_cone_opt is .Some(dk) {
         let za = dk.v_min * ca
         let zb = dk.v_max * ca
-        let dz_lo = std.f64.min(za, zb) - z_pad
-        let dz_hi = std.f64.max(za, zb) + z_pad
+        let z_dom_lo = std.f64.min(za, zb)
+        let z_dom_hi = std.f64.max(za, zb)
+        let r_dom_lo = ref_radius + k * z_dom_lo
+        let r_dom_hi = ref_radius + k * z_dom_hi
+        if r_dom_lo > 0.0 { exact_rs.push(r_dom_lo) }
+        if r_dom_hi > 0.0 { exact_rs.push(r_dom_hi) }
+        let dz_lo = z_dom_lo - z_pad
+        let dz_hi = z_dom_hi + z_pad
         if dz_lo > z_lo { z_lo = dz_lo }
         if dz_hi < z_hi { z_hi = dz_hi }
     }
@@ -1564,6 +1571,18 @@ priv fn try_ssi_parallel_cylinder_cone(
     let th_lo = if hits_lo { std.f64.clamp(cos_lo, -1.0, 1.0).acos() } else { std.f64.PI }
     let th_hi = if hits_hi { std.f64.clamp(cos_hi, -1.0, 1.0).acos() } else { 0.0 }
 
+    let exact_thetas: Vec<f64> = []
+    for ri in 0..exact_rs.len() {
+        let rr = exact_rs[ri]
+        let c_ex = (rr * rr - d * d - cyl_r * cyl_r) / denom
+        if c_ex >= -1.0 && c_ex <= 1.0 {
+            let th_ex = std.f64.clamp(c_ex, -1.0, 1.0).acos()
+            exact_thetas.push(th_ex)
+            exact_thetas.push(-th_ex)
+            exact_thetas.push(std.f64.TAU - th_ex)
+        }
+    }
+
     let intervals: Vec<(f64, f64, bool)> = []
     if !hits_lo && !hits_hi {
         intervals.push((0.0, std.f64.TAU, true))
@@ -1582,9 +1601,34 @@ priv fn try_ssi_parallel_cylinder_cone(
     let n_samp: u64 = 48u64
     for iv_i in 0..intervals.len() {
         let (t0, t1, is_closed) = intervals[iv_i]
-        let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n_samp + 1u64)
+        let thetas: Vec<f64> = Vec.with_capacity(n_samp + 1u64 + exact_thetas.len())
         for s in 0..=n_samp {
-            let th = t0 + (s.to_f64() / n_samp.to_f64()) * (t1 - t0)
+            thetas.push(t0 + (s.to_f64() / n_samp.to_f64()) * (t1 - t0))
+        }
+        // Insert exact un-padded cone-domain boundary angles so the interpolating NURBS passes
+        // through the cone's exact rim intersection (zero cubic-spline sagitta at near-tangent rims!).
+        for ei in 0..exact_thetas.len() {
+            let te = exact_thetas[ei]
+            if te > t0 + 1e-12 && te < t1 - 1e-12 {
+                thetas.push(te)
+            }
+        }
+        // Sort and deduplicate `thetas`.
+        for i in 1..thetas.len() {
+            let key = thetas[i]
+            let j = i
+            while j > 0 && thetas[j - 1u64] > key {
+                thetas[j] = thetas[j - 1u64]
+                j -= 1u64
+            }
+            thetas[j] = key
+        }
+        let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(thetas.len())
+        let prev_th = -1e30
+        for s in 0..thetas.len() {
+            let th = thetas[s]
+            if s > 0 && (th - prev_th).abs() <= 1e-11 { continue }
+            prev_th = th
             let ang = phi + th
             let (sn, cs) = ang.sin_cos()
             let lx = cx + cyl_r * cs

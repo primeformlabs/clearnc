@@ -1754,3 +1754,145 @@ test "boolean3d_wave10_nurbs_nurbs_overlapping_patch_cuts" {
     assert n_ns >= 2u64
     assert mp2.volume_mm3 > 2000.0 && mp2.volume_mm3 < mp1.volume_mm3 - 50.0
 }
+
+test "boolean3d_wave10b_near_tangent_cone_cylinder_and_coplanar_sliver" {
+    // Shallow turned cone (R=24.895 at z=-0.93 to R=24.900 at z=-9.89) meeting a cylinder
+    // R=24.900 (z=-9.89..-10.0) and coplanar flange R=26.0 (z=-10.0..-12.0), cut by a vertical
+    // cylinder (r=1.0000048, d+r=24.900002 — only 2e-6mm past R=24.9!) ending coplanar at z=-10.0.
+    // Verifies exact un-padded cone rim interpolation in `try_ssi_parallel_cylinder_cone` AND
+    // symmetric `strict_out` coplanar sliver classification on cutter B's bottom cap.
+    let rz_pts: Vec<clearnc_brep.geom.Pt2> = [
+        clearnc_brep.geom.Pt2.new(0.0, 0.0),
+        clearnc_brep.geom.Pt2.new(24.895, 0.0),
+        clearnc_brep.geom.Pt2.new(24.895, -0.93),
+        clearnc_brep.geom.Pt2.new(24.900, -9.89),
+        clearnc_brep.geom.Pt2.new(24.900, -10.0),
+        clearnc_brep.geom.Pt2.new(26.0, -10.0),
+        clearnc_brep.geom.Pt2.new(26.0, -12.0),
+        clearnc_brep.geom.Pt2.new(0.0, -12.0),
+    ]
+    let .Ok(wire) = clearnc_brep.build.ProfileWire2.from_polygon(rz_pts.view_of()) else { assert false; return }
+    let .Ok(raw_stock) = clearnc_brep.build.make_revol(
+        clearnc_brep.geom.Pt3.origin(), clearnc_brep.geom.Vec3.unit_z(), wire, std.f64.TAU,
+    ) else { assert false; return }
+    let stock = validate_closed_full(move raw_stock)
+    let cyl = make_cyl_z(23.593294122254, 3.816587324261, -10.0, 1.0000048004226971, 11.0)
+    let (res, mp) = run_bool_and_validate(stock, cyl, .Cut)
+    assert res.is_manifold_closed
+    assert mp.volume_mm3 > 20000.0 && mp.volume_mm3 < 24000.0
+}
+
+test "boolean3d_wave10b_heightfield_grazing_side_wall" {
+    // Reproduces heightfield patch cutters whose sculpted bottom NurbsSurf grazes an existing
+    // planar/cylindrical stock face within <= SEW_TOL_MM along a side wall (exact 0.0 & 30nm).
+    let block = make_box_at(-20.0, -20.0, -20.0, 40.0, 20.0, 20.0)
+    // Variant A: y_NS dips to -1.5 on x < 0, and stays at exact y = 0.0 along z = -10.0 for x >= 0
+    // while dipping to -0.15 above z = -10.0 (matching a side-wall boundary lying on stock face!).
+    let nr = 5u64
+    let nc = 5u64
+    let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -10.0 + 20.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let z = 2.0 - 12.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let dip = if x < 0.0 { -1.5 * (-x / 10.0) } else { 0.0 }
+            let y = dip - 0.15 * ((z + 10.0) / 12.0) * ((z + 10.0) / 12.0)
+            pts.push(clearnc_brep.geom.Pt3.new(x, -z, y))
+        }
+    }
+    let .Ok(raw_cut) = clearnc_brep.build.make_heightfield_patch_cutter(
+        clearnc_brep.geom.Pt3.new(0.0, 0.0, 0.0),
+        clearnc_brep.geom.Vec3.unit_x(),
+        clearnc_brep.geom.Vec3.unit_z().neg(),
+        clearnc_brep.geom.Vec3.unit_y(),
+        nr, nc, pts.view_of(), 5.0, 0.005,
+    ) else { assert false; return }
+    let cutter = validate_closed_full(move raw_cut)
+    let (res, mp) = run_bool_and_validate(block, cutter, .Cut)
+    assert res.is_manifold_closed
+    assert mp.volume_mm3 > 15000.0 && mp.volume_mm3 < 16000.0
+}
+
+test "boolean3d_wave10b_heightfield_grazing_cylinder_side_wall" {
+    // Variant B: cylinder R=32 cut radially by a heightfield patch whose z=-4.0 bottom edge
+    // grazes the R=32 cylindrical stock face while dipping inside R<32 above z=-4.0.
+    let nr = 5u64
+    let nc = 5u64
+    let cyl_stock = make_cyl_z(0.0, 0.0, -10.0, 32.0, 10.0)
+    let pts_c: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let cy = -6.0 + 12.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let cz = 1.0 - 5.0 * (j.to_f64() / (nc - 1u64).to_f64()) // z in [-4.0, 1.0]
+            let r_cyl = (32.0 * 32.0 - cy * cy).sqrt()
+            let t_z = (cz + 4.0) / 5.0
+            // At z = -4.0 (t_z = 0), x_out = r_cyl (EXACTLY on the R=32 cylinder!); above, dips in!
+            let x_out = r_cyl - 2.0 * t_z * t_z
+            pts_c.push(clearnc_brep.geom.Pt3.new(cy, -cz, x_out))
+        }
+    }
+    let .Ok(raw_cut_c) = clearnc_brep.build.make_heightfield_patch_cutter(
+        clearnc_brep.geom.Pt3.new(0.0, 0.0, 0.0),
+        clearnc_brep.geom.Vec3.unit_y(),
+        clearnc_brep.geom.Vec3.unit_z().neg(),
+        clearnc_brep.geom.Vec3.unit_x().neg(),
+        nr, nc, pts_c.view_of(), 36.0, 0.005,
+    ) else { assert false; return }
+    let cutter_c = validate_closed_full(move raw_cut_c)
+    let (res_c, mp_c) = run_bool_and_validate(cyl_stock, cutter_c, .Cut)
+    assert res_c.is_manifold_closed
+    assert mp_c.volume_mm3 > 31000.0 && mp_c.volume_mm3 < 32200.0
+}
+
+test "boolean3d_wave10b_grazed_hole_rejects_phantom_interior_face" {
+    // A planar outer square containing a 32-gon circular hole whose rightmost vertex lies
+    // exactly on a vertical cutter line x = 28.0: verifies length-weighted collar voting in
+    // `split_uv_face_by_polylines` never emits the hole's empty interior as a solid sub-face.
+    let outer: Vec<clearnc_brep.geom.Pt2> = [
+        clearnc_brep.geom.Pt2.new(0.0, -25.0),
+        clearnc_brep.geom.Pt2.new(40.0, -25.0),
+        clearnc_brep.geom.Pt2.new(40.0, 25.0),
+        clearnc_brep.geom.Pt2.new(0.0, 25.0),
+    ]
+    let hole: Vec<clearnc_brep.geom.Pt2> = []
+    let n_h = 32u64
+    for k in 0..n_h {
+        let th = -std.f64.TAU * (k.to_f64() / n_h.to_f64())
+        hole.push(clearnc_brep.geom.Pt2.new(25.0 + 3.0 * th.cos(), -10.0 + 3.0 * th.sin()))
+    }
+    let cut: Vec<clearnc_brep.geom.Pt2> = [
+        clearnc_brep.geom.Pt2.new(28.0, -25.0),
+        clearnc_brep.geom.Pt2.new(28.0, 25.0),
+    ]
+    let .Ok(regs) = clearnc_brep.section_bool2d.split_uv_face_by_polylines(outer, [hole], [cut]) else {
+        assert false; return
+    }
+    // Must split into exactly 2 solid sub-faces (left x in [0,28] minus hole, right x in [28,40])
+    // and NEVER a 3rd phantom face covering the hole interior!
+    assert regs.len() == 2u64
+}
+
+test "boolean3d_wave10b_thin_concentric_annular_ring_bore" {
+    // Turned flange with outer rim R=31.03mm bored coaxially to R=31.00mm (0.03mm radial ring
+    // width — strictly narrower than the 64-gon chord sagitta 0.037mm!): verifies exact
+    // analytical circle containment in `try_split_plane_with_analytic_circles` AND exact
+    // circular-annulus witness probing in `find_subface_witness_uv`.
+    let rz_pts: Vec<clearnc_brep.geom.Pt2> = [
+        clearnc_brep.geom.Pt2.new(0.0, 0.0),
+        clearnc_brep.geom.Pt2.new(31.03, 0.0),
+        clearnc_brep.geom.Pt2.new(31.03, -2.0),
+        clearnc_brep.geom.Pt2.new(40.0, -2.0),
+        clearnc_brep.geom.Pt2.new(40.0, -10.0),
+        clearnc_brep.geom.Pt2.new(0.0, -10.0),
+    ]
+    let .Ok(wire) = clearnc_brep.build.ProfileWire2.from_polygon(rz_pts.view_of()) else { assert false; return }
+    let .Ok(raw_stock) = clearnc_brep.build.make_revol(
+        clearnc_brep.geom.Pt3.origin(), clearnc_brep.geom.Vec3.unit_z(), wire, std.f64.TAU,
+    ) else { assert false; return }
+    let stock = validate_closed_full(move raw_stock)
+    let bore = make_cyl_z(0.0, 0.0, -6.0, 31.0, 7.0)
+    let (res, mp) = run_bool_and_validate(stock, bore, .Cut)
+    assert res.is_manifold_closed
+    let want_v = std.f64.PI * (31.03 * 31.03 * 2.0 + 40.0 * 40.0 * 8.0 - 31.0 * 31.0 * 6.0)
+    assert approx(mp.volume_mm3, want_v, 1.0)
+}

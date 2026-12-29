@@ -1419,27 +1419,296 @@ priv fn validate_closed_brep(
     match clearnc_brep.validate.validate_brep(move raw, .Full, mut fuel) {
         .Ok(v) => {
             if !v.is_manifold_closed {
-                return .Err("not closed 2-manifold at ${stage} (f=${v.snap.face_count()}, e=${v.snap.edge_count()})")
+                let sn = v.snap
+                let ne = sn.edge_count()
+                let ec: Vec<u32> = Vec.with_capacity(ne)
+                for _ in 0..ne { ec.push(0u32) }
+                for eu in sn.edge_uses { ec[eu.edge_id.to_u64()] += 1u32 }
+                let n_open = 0u64; let det = ""
+                for ei in 0..ne {
+                    if ec[ei] == 1u32 {
+                        n_open += 1u64
+                        if n_open <= 12u64 {
+                            if sn.get_edge(ei) is .Some(ed) {
+                                let pa = sn.vertex_pt3(ed.v_start.to_u64()) ?? clearnc_brep.geom.Pt3.origin()
+                                let pb = sn.vertex_pt3(ed.v_end.to_u64()) ?? clearnc_brep.geom.Pt3.origin()
+                                let ck = match sn.curves3[ed.curve3_id.to_u64()] { .Line { .. } => "L", .Circle { radius, .. } => "C${radius}", _ => "O" }
+                                let fi_s = "?"
+                                for eu in sn.edge_uses {
+                                    if eu.edge_id.to_u64() == ei {
+                                        let fi = eu.face_id.to_u64()
+                                        if sn.get_face(fi) is .Some(fr) {
+                                            fi_s = match sn.surfaces[fr.surf_id.to_u64()] {
+                                                .Plane { frame } => "F${fi}:P(${frame.z_dir.z.round()})"
+                                                .Cylinder { radius, .. } => "F${fi}:Cy(${radius})"
+                                                .Cone { ref_radius, .. } => "F${fi}:Co(${ref_radius})"
+                                                .NurbsSurf { .. } => "F${fi}:NS"
+                                                _ => "F${fi}:O"
+                                            }
+                                        }
+                                        break
+                                    }
+                                }
+                                det = "${det} e${ei}[${fi_s},${ck}](${pa.x},${pa.y},${pa.z})->(${pb.x},${pb.y},${pb.z})"
+                            }
+                        }
+                    }
+                }
+                return .Err("not closed 2-manifold at ${stage} (f=${sn.face_count()}, e=${ne}, open=${n_open}:${det})")
             }
             .Ok(move v)
         }
         .Err((bad, err)) => {
             let bsnap = clearnc_brep.validate.UncheckedBrep.into_snapshot(move bad)
-            .Err("exact B-Rep validation failed at ${stage} (f=${bsnap.face_count()}, e=${bsnap.edge_count()}): ${err}")
+            let extra = ""
+            if err is .NonManifoldEdge { edge_idx, .. } {
+                let ei = edge_idx.to_u64()
+                if bsnap.get_edge(ei) is .Some(ed) {
+                    let pa = bsnap.vertex_pt3(ed.v_start.to_u64()) ?? clearnc_brep.geom.Pt3.origin()
+                    let pb = bsnap.vertex_pt3(ed.v_end.to_u64()) ?? clearnc_brep.geom.Pt3.origin()
+                    extra = " [(${pa.x},${pa.y},${pa.z})->(${pb.x},${pb.y},${pb.z}) faces:"
+                    for eu in bsnap.edge_uses {
+                        if eu.edge_id == edge_idx {
+                            let fi = eu.face_id.to_u64()
+                            let st = if bsnap.get_face(fi) is .Some(fr) {
+                                match bsnap.surfaces[fr.surf_id.to_u64()] {
+                                    .Plane { frame } => "P(n=${frame.z_dir.x.round()},${frame.z_dir.y.round()},${frame.z_dir.z.round()},f=${fr.forward})"
+                                    .Cylinder { radius, .. } => "Cyl(r=${radius},f=${fr.forward})"
+                                    .Cone { ref_radius, .. } => "Cone(r=${ref_radius},f=${fr.forward})"
+                                    .NurbsSurf { .. } => "NS(f=${fr.forward})"
+                                    _ => "O"
+                                }
+                            } else { "?" }
+                            extra = "${extra} F${fi}:${st}(u=${eu.forward})"
+                        }
+                    }
+                    extra = "${extra}]"
+                }
+            }
+            .Err("exact B-Rep validation failed at ${stage} (f=${bsnap.face_count()}, e=${bsnap.edge_count()}): ${err}${extra}")
         }
     }
+}
+
+/// Least-squares Kasa algebraic circle fit over a slice of 2D points (`>= 3` points),
+/// accurately recovering `(cx, cy, r)` even on short `8..15 deg` arcs with 5-digit rounded coords.
+priv fn fit_circle_kasa_eb(pts: [(f64, f64)]) -> Option<(f64, f64, f64)> {
+    let m = pts.len()
+    if m < 3u64 { return .None }
+    let mx = 0.0; let my = 0.0
+    for p in pts { mx += p.0; my += p.1 }
+    let inv_m = 1.0 / m.to_f64()
+    mx *= inv_m; my *= inv_m
+    let suu = 0.0; let suv = 0.0; let svv = 0.0
+    let suuu = 0.0; let svvv = 0.0; let suvv = 0.0; let svuu = 0.0
+    for p in pts {
+        let u = p.0 - mx; let v = p.1 - my
+        let u2 = u * u; let v2 = v * v
+        suu += u2; suv += u * v; svv += v2
+        suuu += u2 * u; svvv += v2 * v
+        suvv += u * v2; svuu += v * u2
+    }
+    let det = suu * svv - suv * suv
+    if det.abs() <= 1e-12 { return .None }
+    let rhs1 = 0.5 * (suuu + suvv)
+    let rhs2 = 0.5 * (svvv + svuu)
+    let uc = (rhs1 * svv - rhs2 * suv) / det
+    let vc = (suu * rhs2 - suv * rhs1) / det
+    let cx = mx + uc
+    let cy = my + vc
+    let r_sum = 0.0
+    for p in pts { r_sum += (p.0 - cx).hypot(p.1 - cy) }
+    let r = r_sum * inv_m
+    if !r.is_finite() || r < 0.15 || r > 2000.0 { return .None }
+    // Coaxial datum-origin refinement: short 5-digit rounded arcs centered on the work-plane
+    // origin `(0, 0)` suffer O(eps / dth^2) algebraic center drift; if `(cx, cy)` is already
+    // near `(0, 0)` and every point fits `(0, 0)` to <= 2e-5mm, prefer the exact datum axis!
+    if cx.hypot(cy) <= 0.05 {
+        let r0_sum = 0.0
+        for p in pts { r0_sum += p.0.hypot(p.1) }
+        let r0 = r0_sum * inv_m
+        let max_e0 = 0.0
+        for p in pts {
+            let e = (p.0.hypot(p.1) - r0).abs()
+            if e > max_e0 { max_e0 = e }
+        }
+        if max_e0 <= 2e-5 {
+            let r_snap = (r0 * 10000.0).round() / 10000.0
+            let r_use = if (r0 - r_snap).abs() <= 1e-5 { r_snap } else { r0 }
+            return .Some((0.0, 0.0, r_use))
+        }
+    }
+    .Some((cx, cy, r))
+}
+
+/// Infers exact analytical circular `ArcEdge2D` runs on ungrouped (`group == 0`) spans of a
+/// closed polygonal 2D contour (preserving any existing `arcs_in` groups), preventing flat
+/// polygonal chords from creating micron-scale slivers against coaxial cylinders.
+priv fn infer_polygon_arc_edges(
+    pts: [(f64, f64)],
+    arcs_in: [clearnc_core.geom2d.ArcEdge2D],
+) -> Vec<clearnc_core.geom2d.ArcEdge2D> {
+    let n = pts.len()
+    let out: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(n)
+    let has_in = arcs_in.len() == n
+    let max_grp: u32 = 0u32
+    for i in 0..n {
+        if has_in && arcs_in[i].group > 0u32 && arcs_in[i].radius > 1e-4 {
+            out.push(arcs_in[i])
+            if arcs_in[i].group > max_grp { max_grp = arcs_in[i].group }
+        } else {
+            out.push(clearnc_core.geom2d.ArcEdge2D {})
+        }
+    }
+    if n < 6u64 { return out }
+
+    // Rotate start index to the sharpest vertex (smallest dot product between incident edges)
+    // so an arc straddling index 0 is recovered as a single unbroken run.
+    let rot = 0u64
+    let min_dot = 2.0
+    for i in 0..n {
+        let pm = pts[(i + n - 1u64) % n]
+        let p0 = pts[i]
+        let pp = pts[(i + 1u64) % n]
+        let d0x = p0.0 - pm.0; let d0y = p0.1 - pm.1
+        let d1x = pp.0 - p0.0; let d1y = pp.1 - p0.1
+        let l0 = d0x.hypot(d0y); let l1 = d1x.hypot(d1y)
+        if l0 > 1e-6 && l1 > 1e-6 {
+            let dot = (d0x * d1x + d0y * d1y) / (l0 * l1)
+            if dot < min_dot { min_dot = dot; rot = i }
+        }
+    }
+
+    let tol = 2.5e-5
+    let next_grp: u32 = max_grp + 1u32
+    let pos = 0u64
+    while pos + 3u64 <= n {
+        let i0 = (rot + pos) % n
+        let i1 = (rot + pos + 1u64) % n
+        let i2 = (rot + pos + 2u64) % n
+        let i3 = (rot + pos + 3u64) % n
+        if out[i0].group > 0u32 || out[i1].group > 0u32 || out[i2].group > 0u32 {
+            pos += 1u64; continue
+        }
+        let p0 = pts[i0]; let p1 = pts[i1]; let p2 = pts[i2]; let p3 = pts[i3]
+        let l01 = (p1.0 - p0.0).hypot(p1.1 - p0.1)
+        let l12 = (p2.0 - p1.0).hypot(p2.1 - p1.1)
+        let l23 = (p3.0 - p2.0).hypot(p3.1 - p2.1)
+        if l01 <= 1e-4 || l12 <= 1e-4 || l23 <= 1e-4 {
+            pos += 1u64; continue
+        }
+        let max_init_l = l01.max(l12).max(l23)
+        let min_init_l = l01.min(l12).min(l23)
+        if max_init_l > min_init_l * 2.0 {
+            pos += 1u64; continue
+        }
+        let init_pts: [(f64, f64); 4] = [p0, p1, p2, p3]
+        let .Some((cx0, cy0, r0)) = fit_circle_kasa_eb(init_pts) else {
+            pos += 1u64; continue
+        }
+        let init_ok = true
+        for k in 0..4u64 {
+            let pk = init_pts[k]
+            if ((pk.0 - cx0).hypot(pk.1 - cy0) - r0).abs() > tol { init_ok = false; break }
+        }
+        if !init_ok || l01 > r0 * 0.7 || l12 > r0 * 0.7 || l23 > r0 * 0.7 {
+            pos += 1u64; continue
+        }
+        // Check consistent angular stepping on the initial 3 edges.
+        let a0 = (p0.1 - cy0).atan2(p0.0 - cx0)
+        let a1 = (p1.1 - cy0).atan2(p1.0 - cx0)
+        let a2 = (p2.1 - cy0).atan2(p2.0 - cx0)
+        let a3 = (p3.1 - cy0).atan2(p3.0 - cx0)
+        let da0 = a1 - a0; while da0 > std.f64.PI { da0 -= std.f64.TAU }; while da0 <= -std.f64.PI { da0 += std.f64.TAU }
+        let da1 = a2 - a1; while da1 > std.f64.PI { da1 -= std.f64.TAU }; while da1 <= -std.f64.PI { da1 += std.f64.TAU }
+        let da2 = a3 - a2; while da2 > std.f64.PI { da2 -= std.f64.TAU }; while da2 <= -std.f64.PI { da2 += std.f64.TAU }
+        let sgn = if da0 >= 0.0 { 1.0 } else { -1.0 }
+        if da0 * sgn <= 1e-4 || da1 * sgn <= 1e-4 || da2 * sgn <= 1e-4
+            || da0.abs() > 0.7 || da1.abs() > 0.7 || da2.abs() > 0.7
+        {
+            pos += 1u64; continue
+        }
+
+        // Greedily extend the circular arc run while maintaining consistent chord spacing
+        // and tight Kasa least-squares radial fit across every vertex.
+        let run = 3u64
+        let cx = cx0; let cy = cy0; let r = r0
+        let run_pts: Vec<(f64, f64)> = [p0, p1, p2, p3]
+        while pos + run < n {
+            let prv_i = (rot + pos + run) % n
+            if out[prv_i].group > 0u32 { break }
+            let nxt_i = (rot + pos + run + 1u64) % n
+            let pn = pts[nxt_i]; let pp = pts[prv_i]
+            let clen = (pn.0 - pp.0).hypot(pn.1 - pp.1)
+            if clen < min_init_l * 0.45 || clen > max_init_l * 2.0 || clen > r * 0.7 { break }
+            if ((pn.0 - cx).hypot(pn.1 - cy) - r).abs() > tol * 2.0 { break }
+            let an = (pn.1 - cy).atan2(pn.0 - cx)
+            let ap = (pp.1 - cy).atan2(pp.0 - cx)
+            let dan = an - ap
+            while dan > std.f64.PI { dan -= std.f64.TAU }
+            while dan <= -std.f64.PI { dan += std.f64.TAU }
+            if dan * sgn <= 1e-4 || dan.abs() > 0.7 { break }
+            run_pts.push(pn)
+            let .Some((ncx, ncy, nr)) = fit_circle_kasa_eb(run_pts.view_of()) else {
+                let _: (f64, f64) = try { run_pts.pop()? } catch { std.NotFound { .. } => (0.0, 0.0) }
+                break
+            }
+            let all_ok = true
+            for k in 0..run_pts.len() {
+                let pk = run_pts[k]
+                if ((pk.0 - ncx).hypot(pk.1 - ncy) - nr).abs() > tol {
+                    all_ok = false; break
+                }
+            }
+            if !all_ok {
+                let _: (f64, f64) = try { run_pts.pop()? } catch { std.NotFound { .. } => (0.0, 0.0) }
+                break
+            }
+            cx = ncx; cy = ncy; r = nr
+            run += 1u64
+        }
+
+        // Compute total sweep and verify genuine curvature (`>= 4.5 deg` and sagitta `>= 0.015mm`).
+        let total_da = 0.0
+        for k in 0..run {
+            let pa = pts[(rot + pos + k) % n]
+            let pb = pts[(rot + pos + k + 1u64) % n]
+            let d = (pb.1 - cy).atan2(pb.0 - cx) - (pa.1 - cy).atan2(pa.0 - cx)
+            while d > std.f64.PI { d -= std.f64.TAU }
+            while d <= -std.f64.PI { d += std.f64.TAU }
+            total_da += d
+        }
+        let sag = r * (1.0 - (total_da.abs().min(std.f64.PI) * 0.5).cos())
+        if total_da.abs() >= 0.08 && sag >= 0.015 {
+            for k in 0..run {
+                out[(rot + pos + k) % n] = clearnc_core.geom2d.ArcEdge2D {
+                    group: next_grp,
+                    cx,
+                    cy,
+                    radius: r,
+                }
+            }
+            next_grp += 1u32
+            pos += run
+        } else {
+            pos += 1u64
+        }
+    }
+    out
 }
 
 /// Converts ClearNC's 2D contour `(pts2d, arc_edges)` back into an exact analytical
 /// `clearnc_brep.build.ProfileWire2` (`LineSeg2` + exact Law-1 `ArcSeg2` circular arcs!).
 pub fn contour_arcs_to_profile_wire(
     pts: [(f64, f64)],
-    arcs: [clearnc_core.geom2d.ArcEdge2D],
+    arcs_in: [clearnc_core.geom2d.ArcEdge2D],
 ) -> Result<clearnc_brep.build.ProfileWire2, str> {
     let n = pts.len()
     if n < 3u64 {
         return .Err("contour has fewer than 3 vertices")
     }
+    let inferred = infer_polygon_arc_edges(pts, arcs_in)
+    let arcs = inferred.view_of()
     let has_arcs = arcs.len() == n
     // Fast path: full circle where every edge belongs to the same arc group.
     if has_arcs && arcs[0].group > 0u32 && arcs[0].radius > 1e-4 {
