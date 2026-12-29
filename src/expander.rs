@@ -213,6 +213,37 @@ struct EvalErr {
     span: SourceSpan,
 }
 
+impl ExpandedProgram {
+    /// Strip internal `_span` / `_span_*` validation-only keys after static validation
+    /// so downstream optimizer, multi-stage cloning, compiler, and WASM simulation
+    /// hash maps stay completely lean.
+    pub fn strip_span_metadata(&mut self) {
+        let strip_map = |m: &mut HashMap<String, EvalVal>| {
+            m.retain(|k, _| k != "_span" && !k.starts_with("_span_"));
+        };
+        strip_map(&mut self.machine);
+        strip_map(&mut self.stock);
+        for tf in self.tools.values_mut() {
+            strip_map(tf);
+        }
+        for c in self.contours.values_mut() {
+            for it in &mut c.items {
+                strip_map(&mut it.fields);
+            }
+        }
+        for su in &mut self.setups {
+            strip_map(&mut su.workholding);
+            strip_map(&mut su.datum);
+            strip_map(&mut su.safety);
+            for st in &mut su.steps {
+                for op in &mut st.ops {
+                    strip_map(&mut op.fields);
+                }
+            }
+        }
+    }
+}
+
 pub fn expand_program(ast: &ProgramAst, report: &mut ValidationReport) -> ExpandedProgram {
     let mut macros = HashMap::new();
     for m in &ast.macros {

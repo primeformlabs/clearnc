@@ -225,6 +225,7 @@ fn validate_ast_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
     (report, expanded, auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 
@@ -308,6 +309,7 @@ pub fn validate_source_for_controller(
     let _ = multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
     let _ = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
     (report, Some(expanded))
 }
 
@@ -342,6 +344,7 @@ fn validate_source_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
     (report, Some(expanded), auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 
