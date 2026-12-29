@@ -641,7 +641,7 @@ test "compile_millturn internal 26x helical_channel spline simulates, certifies,
     stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
     tools {
       tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
-      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+      tool em4     { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 26mm, reach: 46mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
     }
     profile part_od (side: od) {
       start dia 200mm, z 0mm
@@ -701,7 +701,7 @@ test "compile_millturn curved profiled internal 26x helical_channel removes less
     stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
     tools {
       tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
-      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 16mm, reach: 28mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
     }
     profile part_od (side: od) {
       start dia 200mm, z 0mm
@@ -736,7 +736,7 @@ test "compile_millturn curved profiled internal 26x helical_channel removes less
     stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
     tools {
       tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
-      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 16mm, reach: 28mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
     }
     profile part_od (side: od) {
       start dia 200mm, z 0mm
@@ -1058,7 +1058,7 @@ test "compile_millturn internal undercut bore (D148.44 -> D170 -> D151.50 -> D10
     tools {
       tool od_t   { type: od_turn, hand: right }
       tool bore_t { type: id_bore, min_bore: 60mm, max_reach: 120mm }
-      tool em4    { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+      tool em4    { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 16mm, reach: 28mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
     }
     profile part_od (side: od) {
       start dia 200mm, z 0mm

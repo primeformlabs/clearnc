@@ -518,4 +518,106 @@ test "off-center tight boss (l_bracket) and multi-stage workholding (mocha01) va
     assert rep2.ok()
 }
 
+test "law3 milling end mill rigidity limits reject slender tools and exempt drills" {
+    // 1. Valid rigid milling end mills right at 5xD flute / 8xD reach + 12xD twist drill.
+    let ok_src = """
+        clearnc v1
+        program "RigidToolsOk" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (100mm, 100mm, 30mm) }
+        tools {
+          tool em6  { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 30mm, reach: 48mm, center_cutting: true }
+          tool bm4  { type: ball_end_mill, dia: 4mm, flutes: 2, flute_len: 20mm, reach: 32mm, center_cutting: true }
+          tool dr5  { type: twist_drill,   dia: 5mm, flutes: 2, flute_len: 50mm, reach: 60mm }
+        }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "Drill" {
+            drill { tool: dr5, at: [(0mm, 0mm)], z_top: 0mm, depth: 20mm, speed: 3000 rpm, feed: 300 mm/min }
+          }
+        }
+    """
+    let (ok_exp, ok_er) = clearnc_core.expander.parse_and_expand(ok_src)
+    assert ok_er.ok()
+    let .Some(ok_p) = ok_exp else { assert false; return }
+    let ok_rep = validate_expanded(ok_p, .None)
+    assert !has_code(ok_rep, "CNC-U15")
+
+    // 2. Reject flute_len > 5xD + 0.5, reach > 8xD + 0.5, and flute_len > reach.
+    let bad_src = """
+        clearnc v1
+        program "SlenderToolsBad" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (100mm, 100mm, 30mm) }
+        tools {
+          tool em_flute { type: flat_end_mill, dia: 2.5mm, flutes: 3, flute_len: 15mm, reach: 18mm, center_cutting: true }
+          tool bm_reach { type: ball_end_mill, dia: 2.0mm, flutes: 2, flute_len: 8mm,  reach: 20mm, center_cutting: true }
+          tool bn_reach { type: bull_end_mill, dia: 4.0mm, flutes: 4, flute_len: 12mm, reach: 40mm, corner_rad: 0.5mm }
+          tool em_order { type: flat_end_mill, dia: 6.0mm, flutes: 3, flute_len: 20mm, reach: 15mm, center_cutting: true }
+        }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "Empty" {}
+        }
+    """
+    let (bad_exp, bad_er) = clearnc_core.expander.parse_and_expand(bad_src)
+    assert bad_er.ok()
+    let .Some(bad_p) = bad_exp else { assert false; return }
+    let bad_rep = validate_expanded(bad_p, .None)
+    assert !bad_rep.ok()
+    let u15_rigidity: u64 = 0
+    let u15_order: u64 = 0
+    for d in bad_rep.diagnostics {
+        if d.code == "CNC-U15" && d.rule == "tool_rigidity_exceeded" { u15_rigidity += 1 }
+        if d.code == "CNC-U15" && d.rule == "tool_flute_exceeds_reach" { u15_order += 1 }
+    }
+    assert u15_rigidity == 3
+    assert u15_order == 1
+}
+
+priv fn mk_relieved_neck_src(step_clause: str, depth_mm: str) -> str {
+    """
+        clearnc v1
+        program "RelievedNeck" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (100mm, 100mm, 60mm) }
+        tools {
+          tool em5 { type: flat_end_mill, dia: 5mm, flutes: 3, flute_len: 25mm, reach: 40mm, center_cutting: true }
+        }
+        contour p { rect center: (0mm, 0mm), size: (20mm, 20mm) }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "DeepPocket" {
+            pocket { tool: em5, boundary: p, z_top: 0mm, z_bottom: -${depth_mm}mm, ${step_clause} speed: 8000 rpm, feed: 800 mm/min }
+          }
+        }
+    """
+}
+
+test "relieved-neck Option A allows stepped cut_depth <= reach when step_down <= flute_len" {
+    // 1. depth=35mm (7xD <= reach=40mm), step_down=5mm (<= flute_len=25mm) -> PASS
+    let (p1, er1) = clearnc_core.expander.parse_and_expand(mk_relieved_neck_src("step_down: 5mm,", "35"))
+    assert er1.ok()
+    let .Some(ep1) = p1 else { assert false; return }
+    assert validate_expanded(ep1, .None).ok()
+
+    // 2. depth=35mm, step_down=28mm (> flute_len=25mm) -> CNC-M05 mill_flute_length error
+    let (p2, er2) = clearnc_core.expander.parse_and_expand(mk_relieved_neck_src("step_down: 28mm,", "35"))
+    assert er2.ok()
+    let .Some(ep2) = p2 else { assert false; return }
+    assert has_rule(validate_expanded(ep2, .None), "CNC-M05", "mill_flute_length")
+
+    // 3. depth=35mm, no step_down (single-pass plunge > flute_len=25mm) -> CNC-M05 mill_flute_length error
+    let (p3, er3) = clearnc_core.expander.parse_and_expand(mk_relieved_neck_src("", "35"))
+    assert er3.ok()
+    let .Some(ep3) = p3 else { assert false; return }
+    assert has_rule(validate_expanded(ep3, .None), "CNC-M05", "mill_flute_length")
+
+    // 4. depth=45mm (> reach=40mm), step_down=5mm -> CNC-M05 error
+    let (p4, er4) = clearnc_core.expander.parse_and_expand(mk_relieved_neck_src("step_down: 5mm,", "45"))
+    assert er4.ok()
+    let .Some(ep4) = p4 else { assert false; return }
+    assert has_rule(validate_expanded(ep4, .None), "CNC-M05", "mill_flute_length")
+}
+
 

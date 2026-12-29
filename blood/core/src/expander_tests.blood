@@ -646,3 +646,32 @@ setup "Op1" {
     }
     assert seen.len() == 16
 }
+
+test "duplicate contour declaration emits CNC-U16 instead of silently overwriting" {
+    let dup_src = """
+clearnc v1
+program "DupContourTest" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 20mm) }
+tools {
+  tool em4 { type: flat_end_mill, dia: 4mm, flutes: 3, flute_len: 12mm, reach: 20mm, center_cutting: true }
+}
+contour pf_canon_1 { circle center: (0mm, 0mm), dia: 6mm }
+contour pf_canon_1 { circle center: (0mm, 0mm), dia: 10mm }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" {
+    pocket { tool: em4, boundary: pf_canon_1, z_top: 0mm, z_bottom: -5mm, step_down: 2.5mm, speed: 8000 rpm, feed: 600 mm/min }
+  }
+}
+"""
+    let (_, rep) = parse_and_expand(dup_src)
+    assert !rep.ok()
+    let found = false
+    for d in rep.diagnostics {
+        if d.code == "CNC-U16" && d.rule == "duplicate_contour" {
+            found = true
+        }
+    }
+    assert found
+}

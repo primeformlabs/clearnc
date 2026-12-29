@@ -569,3 +569,52 @@ test "exact_brep Wave 10A EV_PATCH_GRID Tier 2 smooth cubic NurbsSurf emits B_SP
     assert txt.contains("B_SPLINE_SURFACE_WITH_KNOTS")
     assert txt.contains("CYLINDRICAL_SURFACE")
 }
+
+test "exact_brep Wave 10B coaxial polygon arc inference and non-circular guard" {
+    // 1. 5-digit rounded scalloped ring polygon centered on (0,0) with outer R=29.3 and inner R=24.9:
+    //    verifies Kasa datum-origin snapping recovers exact coaxial `.ArcSeg2` runs!
+    let pts: Vec<(f64, f64)> = []
+    for k in 0..9u64 {
+        let ang = -0.30 + 0.60 * (k.to_f64() / 8.0)
+        let x = (29.3 * ang.cos() * 100000.0).round() / 100000.0
+        let y = (29.3 * ang.sin() * 100000.0).round() / 100000.0
+        pts.push((x, y))
+    }
+    for k in 0..7u64 {
+        let ang = 0.30 - 0.60 * (k.to_f64() / 6.0)
+        let x = (24.9 * ang.cos() * 100000.0).round() / 100000.0
+        let y = (24.9 * ang.sin() * 100000.0).round() / 100000.0
+        pts.push((x, y))
+    }
+    let empty_arcs: [clearnc_core.geom2d.ArcEdge2D] = []
+    let .Ok(wire) = clearnc_core.exact_brep.contour_arcs_to_profile_wire(pts.view_of(), empty_arcs) else {
+        assert false; return
+    }
+    let saw_outer = false
+    let saw_inner = false
+    for seg in wire.segments {
+        if seg is .ArcSeg2 { center, radius, .. } {
+            if center.x.abs() < 1e-6 && center.y.abs() < 1e-6 && (radius - 29.3).abs() < 1e-4 { saw_outer = true }
+            if center.x.abs() < 1e-6 && center.y.abs() < 1e-6 && (radius - 24.9).abs() < 1e-4 { saw_inner = true }
+        }
+    }
+    assert saw_outer
+    assert saw_inner
+
+    // 2. Non-circular lobed epitrochoid contour (varying curvature): must NOT falsely promote to ArcSeg2.
+    let epi: Vec<(f64, f64)> = []
+    let n_epi = 48u64
+    for k in 0..n_epi {
+        let th = std.f64.TAU * (k.to_f64() / n_epi.to_f64())
+        let r = 20.0 + 3.5 * (5.0 * th).cos()
+        epi.push((r * th.cos(), r * th.sin()))
+    }
+    let .Ok(ewire) = clearnc_core.exact_brep.contour_arcs_to_profile_wire(epi.view_of(), empty_arcs) else {
+        assert false; return
+    }
+    let n_epi_arcs = 0u64
+    for seg in ewire.segments {
+        if seg is .ArcSeg2 { .. } { n_epi_arcs += 1u64 }
+    }
+    assert n_epi_arcs == 0u64
+}

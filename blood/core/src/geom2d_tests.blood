@@ -252,3 +252,23 @@ test "apply_cutter_radius_with_arcs never scallops chords within the same smooth
     assert grp1_cnt == n_arc
     assert out_p.len() >= pts.len()
 }
+
+test "large-radius circle and arc tessellation keeps inscribed chord sagitta <= 0.0045mm" {
+    let r1 = 69.55805
+    let n1 = arc_sagitta_segs(r1, std.f64.TAU, 0.015)
+    let sag1 = r1 * (1.0 - (std.f64.PI / n1.to_f64()).cos())
+    assert n1 > 128u64
+    assert sag1 <= 0.0045
+
+    let r2 = 100.42
+    let n2 = arc_sagitta_segs(r2, std.f64.TAU, 0.015)
+    let sag2 = r2 * (1.0 - (std.f64.PI / n2.to_f64()).cos())
+    assert n2 > 128u64
+    assert sag2 <= 0.0045
+
+    let r3 = 75.94
+    let pts3 = tessellate_arc_rad(Vec2.new(r3, 0.0), Vec2.new(-r3, 0.0), r3, false, 16u64)
+    assert pts3.len() > 96u64
+    let sag3 = r3 * (1.0 - (std.f64.PI / (2.0 * pts3.len().to_f64())).cos())
+    assert sag3 <= 0.0045
+}

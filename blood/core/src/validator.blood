@@ -393,6 +393,59 @@ priv fn validate_tools(
                         )
                     }
                 }
+                let is_milling_end_mill = ttype == "flat_end_mill"
+                    || ttype == "ball_end_mill"
+                    || ttype == "bull_end_mill"
+                    || ttype == "bull_nose_end_mill"
+                    || ttype == "roughing_end_mill"
+                    || ttype == "chamfer_mill"
+                if is_milling_end_mill {
+                    if field_f64(tdef.fields, "dia") is .Some(d) && d > 0.0 {
+                        let fl_opt = field_f64(tdef.fields, "flute_len")
+                        let r_opt = field_f64(tdef.fields, "reach")
+                        if fl_opt is .Some(fl) && fl > 0.0 {
+                            let max_fl = 5.0 * d
+                            if fl > max_fl + 0.5 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_rigidity_exceeded",
+                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds physical rigidity limit 5xD (${max_fl}mm + 0.5mm tol) for D=${d}mm.",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Use a larger rigid diameter (dia >= flute_len / 5) or reduce flute_len."),
+                                )
+                            }
+                        }
+                        if r_opt is .Some(r) && r > 0.0 {
+                            let max_r = 8.0 * d
+                            if r > max_r + 0.5 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_rigidity_exceeded",
+                                    "Milling end mill '${tname}' reach (${r}mm) exceeds physical rigidity limit 8xD (${max_r}mm + 0.5mm tol) for D=${d}mm.",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Use a larger rigid diameter (dia >= reach / 8) or reduce reach."),
+                                )
+                            }
+                        }
+                        if fl_opt is .Some(fl) && r_opt is .Some(r) && fl > 0.0 && r > 0.0 {
+                            if fl > r + 1e-6 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_flute_exceeds_reach",
+                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds reach (${r}mm).",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Ensure flute_len <= reach."),
+                                )
+                            }
+                        }
+                    }
+                }
                 if ttype == "rigid_tap" || ttype == "tap" {
                     if field_str(tdef.fields, "spec") is .Some(sp) {
                         if parse_tap_spec(sp).is_none() {
@@ -1151,16 +1204,34 @@ priv fn validate_mill3_setup(
                     let check_flute = kind == "pocket" || kind == "rest_pocket"
                         || kind == "profile_outside" || kind == "profile_inside"
                         || kind == "slot"
-                    if check_flute && cut_depth > flen + 1e-6 {
-                        report.add_error(
-                            "CNC-M05",
-                            "mill_flute_length",
-                            "Operation '${kind}' cut depth (${cut_depth}mm) exceeds tool '${tool_name}' flute_len (${flen}mm).",
-                            .Some(op.span),
-                            .Some(s_title.clone()),
-                            .Some(st_title.clone()),
-                            .Some("Use a tool with flute_len >= ${cut_depth}mm or reduced shank."),
-                        )
+                    if check_flute {
+                        let reach_ok = match field_f64(tdef.fields, "reach") {
+                            .Some(r_lim) => cut_depth <= r_lim + 1e-6,
+                            .None => false,
+                        }
+                        if field_f64(op.fields, "step_down") is .Some(sd) && sd > 0.0 && reach_ok {
+                            if sd > flen + 1e-6 {
+                                report.add_error(
+                                    "CNC-M05",
+                                    "mill_flute_length",
+                                    "Operation '${kind}' step_down (${sd}mm) exceeds tool '${tool_name}' flute_len (${flen}mm) on relieved-neck cut (depth=${cut_depth}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Reduce step_down <= flute_len (${flen}mm) or use a tool with longer flutes."),
+                                )
+                            }
+                        } else if cut_depth > flen + 1e-6 {
+                            report.add_error(
+                                "CNC-M05",
+                                "mill_flute_length",
+                                "Operation '${kind}' cut depth (${cut_depth}mm) exceeds tool '${tool_name}' flute_len (${flen}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Use a tool with flute_len >= ${cut_depth}mm, or step_down <= flute_len with reach >= ${cut_depth}mm."),
+                            )
+                        }
                     }
                 }
                 // CNC-M12: holder diameter clearance check when holder_dia is declared.

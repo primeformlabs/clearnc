@@ -913,6 +913,29 @@ priv fn extract_piece_loop_uv_pts_full(
                         raw_seg.push(p_hi)
                     }
                     if raw_seg.len() >= 2 {
+                        // Anchor degree-1 pcurve endpoints to the canonical shared 3D topological
+                        // vertices (`e.p_start` / `e.p_end`) on analytic surfaces so sequential
+                        // booleans never drift off welded neighbor vertices from prior cuts!
+                        let is_ana = match surf { .Plane { .. } | .Cylinder { .. } | .Cone { .. } => true, _ => false }
+                        if is_ana && !e.closed {
+                            let m_last = raw_seg.len() - 1u64
+                            if clearnc_brep.curves_surfs.inverse_surface_uv(surf, e.p_start) is .Ok(uvs0) {
+                                let uvs = uvs0
+                                if u_per { uvs.x = wrap_to_ref(uvs.x, raw_seg[0].x) }
+                                if v_per { uvs.y = wrap_to_ref(uvs.y, raw_seg[0].y) }
+                                if clearnc_brep.curves_surfs.eval_surface_point(surf, raw_seg[0].x, raw_seg[0].y, []) is .Ok(p0_old) {
+                                    if p0_old.distance(e.p_start) <= 5e-4 { raw_seg[0] = uvs }
+                                }
+                            }
+                            if clearnc_brep.curves_surfs.inverse_surface_uv(surf, e.p_end) is .Ok(uve0) {
+                                let uve = uve0
+                                if u_per { uve.x = wrap_to_ref(uve.x, raw_seg[m_last].x) }
+                                if v_per { uve.y = wrap_to_ref(uve.y, raw_seg[m_last].y) }
+                                if clearnc_brep.curves_surfs.eval_surface_point(surf, raw_seg[m_last].x, raw_seg[m_last].y, []) is .Ok(p1_old) {
+                                    if p1_old.distance(e.p_end) <= 5e-4 { raw_seg[m_last] = uve }
+                                }
+                            }
+                        }
                         let m_seg = raw_seg.len()
                         let prev_in_edge = clearnc_brep.geom.Pt2.origin()
                         for s in 0..m_seg {
@@ -1402,23 +1425,51 @@ priv fn try_split_plane_with_analytic_circles(
             false
         }
         if matches_existing { continue }
-        // Check circle is strictly inside outer loop (not touching boundary).
+        // Check circle is strictly inside outer loop (use exact analytical circle test when
+        // outer loop is a single closed Circle so narrow concentric rings like 31.00..31.03mm
+        // never fail the 64-gon inradius sagitta check!).
+        let outer_circle_opt: Option<(clearnc_brep.geom.Pt2, f64)> = if orig_outer.edges.len() == 1 && orig_outer.edges[0].closed {
+            if orig_outer.edges[0].curve3 is .Circle { frame: of, radius: orad } {
+                match circle3_in_plane(plane, of, orad, COPLANAR_TOL) {
+                    .Some((oc, _, or2, _)) => .Some((oc, or2))
+                    .None => .None
+                }
+            } else { .None }
+        } else { .None }
         let c_pts = sample_circle2_pts(center, r, 64)
-        let ok_in = for p in c_pts {
-            if !(point_in_loop_2d(p, outer_uv.view_of(), 1e-6) is .Inside) { break false }
-            if min_dist_to_loop_2d(p, outer_uv.view_of()) <= 1e-4 { break false }
+        let ok_in = if outer_circle_opt is .Some((oc, orad)) {
+            center.distance(oc) + r < orad - 1e-4
         } else {
-            true
-        }
-        if !ok_in { return .None }
-        // Check circle is disjoint from existing holes.
-        for hi in 0..existing_holes_uv.len() {
-            let h_uv = existing_holes_uv[hi].view_of()
-            let ok_h = for p in c_pts {
-                if !(point_in_loop_2d(p, h_uv, 1e-6) is .Outside) { break false }
-                if min_dist_to_loop_2d(p, h_uv) <= 1e-4 { break false }
+            for p in c_pts {
+                if !(point_in_loop_2d(p, outer_uv.view_of(), 1e-6) is .Inside) { break false }
+                if min_dist_to_loop_2d(p, outer_uv.view_of()) <= 1e-4 { break false }
             } else {
                 true
+            }
+        }
+        if !ok_in { return .None }
+        // Check circle is disjoint from (or strictly encloses) existing holes.
+        for hi in 0..existing_holes_uv.len() {
+            let h_lp = fp.loops[hi + 1u64]
+            let h_circ_opt: Option<(clearnc_brep.geom.Pt2, f64)> = if h_lp.edges.len() == 1 && h_lp.edges[0].closed {
+                if h_lp.edges[0].curve3 is .Circle { frame: hf, radius: hrad } {
+                    match circle3_in_plane(plane, hf, hrad, COPLANAR_TOL) {
+                        .Some((hc, _, hr2, _)) => .Some((hc, hr2))
+                        .None => .None
+                    }
+                } else { .None }
+            } else { .None }
+            let ok_h = if h_circ_opt is .Some((hc, hrad)) {
+                let d_ch = center.distance(hc)
+                d_ch > r + hrad + 1e-4 || d_ch + hrad < r - 1e-4
+            } else {
+                let h_uv = existing_holes_uv[hi].view_of()
+                for p in c_pts {
+                    if !(point_in_loop_2d(p, h_uv, 1e-6) is .Outside) { break false }
+                    if min_dist_to_loop_2d(p, h_uv) <= 1e-4 { break false }
+                } else {
+                    true
+                }
             }
             if !ok_h { return .None }
         }
@@ -3880,6 +3931,68 @@ priv fn extract_plane_loop_uv_canonical(
                 }
             }
         }
+        if !added_canon && (e.curve3 is .Nurbs3 { .. }) && !plane_circles.is_empty() {
+            // If a planar face's `Nurbs3` boundary edge (e.g. sculpted heightfield patch rim)
+            // traces a coaxial `plane_circles[ci]` within `3e-4mm`, sample it on the EXACT same
+            // canonical angular grid as `plane_circles[ci]` so coarse circle chords never slice
+            // phantom lens slivers across the NURBS rim!
+            let t_a = if e.forward { e.t_min } else { e.t_max }
+            let t_b = if e.forward { e.t_max } else { e.t_min }
+            let samp2: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(9u64)
+            let samp_ok = true
+            for si in 0..9u64 {
+                let ts = t_a + (si.to_f64() / 8.0) * (t_b - t_a)
+                if clearnc_brep.curves_surfs.eval_curve3_point(e.curve3, ts) is .Ok(p3) {
+                    let lp3 = plane.to_local_point(p3)
+                    if lp3.z.abs() > 2e-3 { samp_ok = false; break }
+                    samp2.push(clearnc_brep.geom.Pt2.new(lp3.x, lp3.y))
+                } else {
+                    samp_ok = false; break
+                }
+            }
+            if samp_ok && samp2.len() == 9u64 {
+                for ci in 0..plane_circles.len() {
+                    let pc = plane_circles[ci]
+                    let max_dr = 0.0
+                    let a_prev = std.f64.atan2(samp2[0].y - pc.center.y, samp2[0].x - pc.center.x)
+                    let a_start = a_prev
+                    let sum_da = 0.0
+                    let mono_pos = true
+                    let mono_neg = true
+                    for si in 0..9u64 {
+                        let dr = (samp2[si].distance(pc.center) - pc.radius).abs()
+                        if dr > max_dr { max_dr = dr }
+                        if si > 0u64 {
+                            let ai = std.f64.atan2(samp2[si].y - pc.center.y, samp2[si].x - pc.center.x)
+                            let da = ai - a_prev
+                            if da > std.f64.PI { da -= std.f64.TAU } else if da < -std.f64.PI { da += std.f64.TAU }
+                            if da < -1e-6 { mono_pos = false }
+                            if da > 1e-6 { mono_neg = false }
+                            sum_da += da
+                            a_prev = ai
+                        }
+                    }
+                    if max_dr <= 3e-4 && (mono_pos || mono_neg) && sum_da.abs() > 1e-4 {
+                        let a_end = a_start + sum_da
+                        this_ci = .Some(ci)
+                        let arc_pts = sample_canonical_plane_circle_arc(
+                            pc.center, pc.radius, pc.center, pc.radius,
+                            a_start, a_end, special_angles[ci].view_of(), cc_angles[ci].view_of(),
+                        )
+                        if pts.is_empty() {
+                            for k in 0..arc_pts.len() { pts.push(arc_pts[k]) }
+                        } else {
+                            if pts[pts.len() - 1].distance(arc_pts[0]) <= 3e-4 {
+                                pts[pts.len() - 1] = arc_pts[0]
+                            }
+                            for k in 1..arc_pts.len() { pts.push(arc_pts[k]) }
+                        }
+                        added_canon = true
+                        break
+                    }
+                }
+            }
+        }
         if is_first_edge {
             first_was_shifted = this_shifted
             first_ci = this_ci
@@ -4748,6 +4861,53 @@ priv fn split_face_general_uv(
                     }
                 }
             }
+            // 5. Exact circle-NURBS endpoint & crossing angles from `face_nurbs_polys`
+            //    (e.g. sculpted heightfield patch walls meeting cylindrical stock) so circle
+            //    chords refine to sub-sew-tolerance sagitta near every NURBS intersection!
+            for np_i in 0..face_nurbs_polys.len() {
+                let poly3 = face_nurbs_polys[np_i].view_of()
+                let m = poly3.len()
+                if m < 2u64 { continue }
+                for pci in 0..plane_circles.len() {
+                    let c = plane_circles[pci].center
+                    let r = plane_circles[pci].radius
+                    let max_sag = 0.003 * r
+                    let lp0 = pf.to_local_point(poly3[0])
+                    let prev_q = clearnc_brep.geom.Pt2.new(lp0.x, lp0.y)
+                    let prev_d = prev_q.distance(c) - r
+                    if lp0.z.abs() <= 0.02 && prev_d.abs() <= 0.02 {
+                        let ang0 = std.f64.atan2(prev_q.y - c.y, prev_q.x - c.x)
+                        push_unique_angle(mut circle_special_angles[pci], ang0)
+                        push_unique_angle(mut circle_cc_angles[pci], ang0)
+                    }
+                    for si in 1..m {
+                        let lpi = pf.to_local_point(poly3[si])
+                        let qi = clearnc_brep.geom.Pt2.new(lpi.x, lpi.y)
+                        let di = qi.distance(c) - r
+                        if lpi.z.abs() <= 0.02 {
+                            if (prev_d <= 0.0 && di >= 0.0) || (prev_d >= 0.0 && di <= 0.0) {
+                                let denom = (di - prev_d).abs()
+                                let frac = if denom > 1e-14 { prev_d.abs() / denom } else { 0.5 }
+                                let qx = prev_q.x + frac * (qi.x - prev_q.x)
+                                let qy = prev_q.y + frac * (qi.y - prev_q.y)
+                                let ang_x = std.f64.atan2(qy - c.y, qx - c.x)
+                                push_unique_angle(mut circle_special_angles[pci], ang_x)
+                                push_unique_angle(mut circle_cc_angles[pci], ang_x)
+                            } else if di.abs() <= max_sag {
+                                let ang_g = std.f64.atan2(qi.y - c.y, qi.x - c.x)
+                                push_unique_angle(mut circle_cc_angles[pci], ang_g)
+                            }
+                            if si == m - 1u64 && di.abs() <= 0.02 {
+                                let ang1 = std.f64.atan2(qi.y - c.y, qi.x - c.x)
+                                push_unique_angle(mut circle_special_angles[pci], ang1)
+                                push_unique_angle(mut circle_cc_angles[pci], ang1)
+                            }
+                        }
+                        prev_q = qi
+                        prev_d = di
+                    }
+                }
+            }
         }
     }
 
@@ -5135,6 +5295,43 @@ priv fn find_subface_witness_uv(fp: FacePiece) -> Result<clearnc_brep.geom.Pt2, 
         if holes_uv.is_empty() {
             return .Ok(center)
         }
+        // Exact analytical probe when all holes are single closed Circle2 loops (handles ultra-thin
+        // turned/bored annular rings like 31.00..31.03mm where a 64-gon inradius < inner radius!).
+        let hole_circs: Vec<(clearnc_brep.geom.Pt2, f64)> = []
+        let all_circ_holes = true
+        let max_hole_r = 0.0
+        for li in 1..fp.loops.len() {
+            let hl = fp.loops[li]
+            if hl.edges.len() == 1 && hl.edges[0].closed && hl.edges[0].pcurve is .Circle2 { center: hc, radius: hr, .. } {
+                hole_circs.push((hc, hr))
+                let reach = center.distance(hc) + hr
+                if reach < radius && reach > max_hole_r { max_hole_r = reach }
+            } else {
+                all_circ_holes = false
+                break
+            }
+        }
+        if all_circ_holes && !hole_circs.is_empty() {
+            let cand_rs: Vec<f64> = []
+            if max_hole_r > 0.0 && max_hole_r < radius - 1e-6 {
+                cand_rs.push(0.5 * (max_hole_r + radius))
+            }
+            let r_fracs_a: [f64; 10] = [0.9995, 0.999, 0.995, 0.99, 0.97, 0.92, 0.80, 0.65, 0.45, 0.25]
+            for k in 0..10u64 { cand_rs.push(radius * r_fracs_a[k]) }
+            for ri in 0..cand_rs.len() {
+                let rr = cand_rs[ri]
+                for a_i in 0..8u64 {
+                    let ang = 0.37 + a_i.to_f64() * 0.7853981633974483
+                    let cand = clearnc_brep.geom.Pt2.new(center.x + rr * ang.cos(), center.y + rr * ang.sin())
+                    if cand.distance(center) >= radius - 1e-7 { continue }
+                    let ok = for hi in 0..hole_circs.len() {
+                        let (hc, hr) = hole_circs[hi]
+                        if cand.distance(hc) <= hr + 1e-7 { break false }
+                    } else { true }
+                    if ok { return .Ok(cand) }
+                }
+            }
+        }
         let r_fracs: [f64; 14] = [0.999, 0.995, 0.99, 0.98, 0.96, 0.92, 0.85, 0.75, 0.65, 0.55, 0.45, 0.35, 0.25, 0.15]
         for k in 0..14u64 {
             let r_frac = r_fracs[k]
@@ -5340,10 +5537,11 @@ priv fn classify_subface(
             let props = clearnc_brep.eval.eval_surface_d2(fp.surf, uv_w.x, uv_w.y, [])?
             let n_self = if fp.forward { props.normal } else { props.normal.neg() }
             if other_parallel_normal_at_boundary_point(other, other_bbs, p_w, n_self, mut fuel)? is .Some((n_other, strict_out, par_d)) {
-                if strict_out && is_a && (fp.surf is .Plane { .. }) {
+                if strict_out && (fp.surf is .Plane { .. }) {
                     // `p_w` is strictly outside the coplanar face's 2D UV domain (merely grazing
-                    // its boundary edge within 1e-4mm). If both sides along `n_self` lie strictly
-                    // inside `other`, `p_w` is genuinely `.Inside` `other` (not coplanar!).
+                    // its boundary edge within 1e-4mm). Probe both sides along `n_self` so
+                    // razor-thin planar slivers on either solid A or cutter B are classified by
+                    // true solid containment rather than misclassified as coplanar.
                     let eps_probe = std.f64.max(5e-5, par_d + 5e-5)
                     let c_plus = clearnc_brep.query.classify_point_in_solid_with_bbs(
                         other, other_solid_bb, other_bbs, other_edge_bbs,
@@ -5355,6 +5553,9 @@ priv fn classify_subface(
                     )?
                     if c_plus is .Inside && c_minus is .Inside {
                         return .Ok(.Inside)
+                    }
+                    if c_plus is .Outside && c_minus is .Outside {
+                        return .Ok(.Outside)
                     }
                 }
                 if n_self.dot(n_other) >= 0.0 {
