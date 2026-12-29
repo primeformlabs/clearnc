@@ -2529,9 +2529,9 @@ priv fn compact_subtractor(mut s: CsgSubtractor) {
         if !s.alive[k] { continue }
         np.push(s.polys[k].clone())
     }
-    if np.len() > 16000 {
-        np = merge_coplanar_convex_polys(move np, 2u64)
-    }
+    // Do NOT run global greedy `merge_coplanar_convex_polys` mid-subtraction:
+    // re-merging unrelated faces amplifies coplanar ray-parity flips on later ops.
+    // Final compaction still runs once in `CsgSubtractor.finish()`.
     let mlen = np.len()
     let nb: Vec<BBox3> = Vec.with_capacity(mlen)
     let nbr: Vec<BBox3> = Vec.with_capacity(mlen)
