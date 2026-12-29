@@ -12,7 +12,7 @@ ClearNC ships **four production flavors**, all compiled, simulated, G-code-verif
 
 - **`lathe`** — Axisymmetric turning with explicit `dia` + `z` coordinates, CSS with mandatory `max_spindle`, `safe_index` turret retracts, chuck/tailstock keep-out checks, local turned-OD groove depth checks, OD/ID rough/finish, grooving, synchronized threading, centerline drilling/boring, and part-off. Targets **Syntec 22TA**, **Fanuc ISO turning**, and DN Solutions / Okuma / Mazak / Haas class turning centres.
 - **`mill_3axis`** — 3-Axis Cartesian milling across multi-setup programs, climb-preserving `mirror_x`/`mirror_y`, `bolt_circle`, `grid`, `rotate`, facing, level roughing, pocketing with islands, rest-machining, profiling, slotting, hole cycles + rigid tapping, edge breaks, 3D surface finishing, and explicit workholding transitions (`clamp_swap`, `reclamp`, `locate_datum`). Targets **Mitsubishi M80**, **Fanuc ISO milling**, Haas, Okuma, Makino, DMG MORI and more.
-- **`mill_5axis`** — Full 5-axis milling with `work_plane`, `tool_axis`, and `swarf`, rotary-axis limit and orientation guards (`CNC-5X*`), and 5-sided machining on trunnion / head-table machines.
+- **`mill_5axis`** — Full 5-axis milling with 3+2 `work_plane` and simultaneous RTCP `sampled_5axis` (`G43.4` / `TRAORI`), rotary-axis limit and orientation guards (`CNC-5X*`), and 5-sided machining on trunnion / head-table machines.
 - **`mill_turn`** — Mill-turn (Integrex-class) programs combining C-axis/Y-axis milling and turning on one machine with mill-turn safety guards (`CNC-MT*`).
 
 **55 machine profiles across 17 OEMs** (Haas, DMG MORI, Okuma, Mazak, Makino, DN Solutions, Fanuc, Siemens, Mitsubishi, Syntec, Hermle, Brother, Matsuura, Jyoti, BFW, LMW, ACE, …), each with its own controller dialect, travel limits and post-processor.
@@ -61,6 +61,47 @@ ClearNC ships **four production flavors**, all compiled, simulated, G-code-verif
   - Studio is an installable, fully offline **PWA** (service worker + web manifest) with a touch-first mobile layout; everything — compiler, simulator, 3D viewer — runs from `web/clearnc.wasm` with no network.
   - A Capacitor wrapper (`mobile/capacitor/`) packages Studio into a universal, air-gapped, **signed Android `.apk`** published with every release.
 - **Self-Hostable Team Workspaces** (`deploy/node-team/`): a zero-dependency Node.js server (Nginx + systemd) providing accounts / optional Microsoft Entra ID SSO, multi-tenant teams and invite links, shared folders, file version history with 1-click restore, live WebSocket sync, edit locks and 4-tier RBAC. **Company-Scoped Tools & Setup Sync** keeps each company's shop tool cribs and setup presets in sync live across all of its members (Viewers get read-only protection) without touching personal local presets. A Cloudflare Workers variant in `deploy/cloudflare-team/` shares the same protocol, RBAC contract and parity test suite.
+
+## Example ClearNC Program (`.cnc`) & AI-Agent Onboarding
+
+ClearNC supports **Intent-Only mode**: specify geometry, tooling, and workholding with explicit physical units, and ClearNC derives material-safe speeds, feeds, step-downs, and tool order automatically while verifying 0 collisions in 3D:
+
+```clearnc
+clearnc v1
+
+program "Bracket_Op1" {
+  flavor: mill_3axis
+  units: metric
+  material: "AL6061-T6" (95 HB)
+}
+
+stock { form: block, size: (100mm, 80mm, 25mm) }
+
+tools {
+  tool em10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 26mm, reach: 34mm, shank_dia: 10mm, holder_dia: 32mm, center_cutting: true, material: coated_carbide }
+}
+
+contour cav { rect center: (0mm, 0mm), size: (60mm, 44mm), corner_rad: 6mm }
+
+setup "Op 1 - Top Side" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -18mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2.0mm, cut_direction: climb }
+  defaults { coolant: flood }
+
+  step "Rough & finish pocket" {
+    pocket         { tool: em10, boundary: cav, z_top: 0mm, z_bottom: -10mm, leave_wall: 0.2mm }
+    profile_inside { tool: em10, contour:  cav, z_top: 0mm, z_bottom: -10mm, comp_mode: wear }
+  }
+}
+```
+
+### AI Agent Onboarding (1-Line Prompt)
+Point Claude Code, Cursor, Codex, Antigravity, or any LLM agent at ClearNC with:
+> `"Read skills/clearnc/SKILL.md (or https://primeformlabs.github.io/clearnc/llms.txt) and use clearnc check --json / clearnc compile --compact --json to write and verify ClearNC programs."`
+
+- **Agent Skill & References:** [`skills/clearnc/SKILL.md`](skills/clearnc/SKILL.md) · [`AGENTS.md`](AGENTS.md)
+- **Web LLM Context & Live JSON Schema:** [`web/llms.txt`](web/llms.txt) · [`web/llms-full.txt`](web/llms-full.txt) · [`web/schema.json`](web/schema.json) · [Interactive Tutorial](https://primeformlabs.github.io/clearnc/tutorial.html)
 
 ## Quickstart
 

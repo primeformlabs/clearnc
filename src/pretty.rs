@@ -179,6 +179,8 @@ pub fn format_program(ast: &ProgramAst) -> String {
                             "point" => {}
                             "rad" => out.push_str(&format!(", rad {}", fmt_expr(v))),
                             "bulge" => out.push_str(&format!(", bulge {}", fmt_expr(v))),
+                            "fillet" => out.push_str(&format!(", fillet: {}", fmt_expr(v))),
+                            "chamfer" => out.push_str(&format!(", chamfer: {}", fmt_expr(v))),
                             "direction" => out.push_str(&format!(" {}", fmt_expr(v))),
                             _ => {}
                         }

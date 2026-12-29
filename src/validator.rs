@@ -34,7 +34,7 @@ const MILL5_OPS: &[&str] = &[
     "profile_outside", "profile_inside", "slot", "t_slot", "engrave",
     "spot_drill", "drill", "countersink", "ream", "bore", "circle_mill", "tap", "thread_mill",
     "edge_break", "surface_finish", "sampled_surface", "raw_toolpath",
-    "dwell", "optional_stop", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool",
+    "dwell", "optional_stop", "clamp_swap", "datum_pickup", "reclamp", "locate_datum", "check_tool", "probe_adjust",
     "sampled_5axis",
 ];
 
@@ -111,7 +111,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
 const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "parallels", "risers", "supports", "grip_z", "grip_len",
-    "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out",
+    "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out", "clamps",
     "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
@@ -167,21 +167,21 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         "tailstock" => Some(&["action", "center_z", "mode", "pre_centered"]),
         "dwell" => Some(&["seconds", "dwell", "stages", "skip_stages"]),
         "center_drill" | "spot_drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_start", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "countersink" => Some(&[
-            "tool", "at", "z_top", "z_face", "z_bottom", "depth",
+            "tool", "at", "z_top", "z_start", "z_face", "z_bottom", "depth",
             "dia", "csk_dia", "hole_dia", "tip_offset", "passes", "max_step", "angle", "comp_mode",
             "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "drill" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "depth_ref", "max_drill_tip_z", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_start", "z_bottom", "depth", "depth_ref", "max_drill_tip_z", "peck", "peck_mode", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "ream" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
+            "tool", "at", "z_top", "z_start", "z_bottom", "depth", "order", "speed", "feed", "coolant", "datum_tag", "datum_tags",
             "stages", "skip_stages",
         ]),
         "bore" | "circle_mill" => Some(&[
@@ -194,7 +194,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
             "stages", "skip_stages",
         ]),
         "tap" => Some(&[
-            "tool", "at", "z_top", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
+            "tool", "at", "z_top", "z_start", "z_bottom", "depth", "through", "spec", "order", "speed", "feed", "coolant",
             "datum_tag", "datum_tags", "stages", "skip_stages",
         ]),
         "thread_mill" => Some(&[
@@ -324,8 +324,8 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
         "drill" => Some(&["twist_drill", "center_drill", "spot_drill", "indexable_drill", "u_drill"]),
         "countersink" => Some(&["countersink", "spot_drill", "chamfer_mill"]),
         "ream" => Some(&["reamer"]),
-        "bore" => Some(&["bore_head", "flat_end_mill", "bull_nose_end_mill", "id_bore"]),
-        "circle_mill" => Some(&["flat_end_mill", "bull_nose_end_mill"]),
+        "bore" => Some(&["bore_head", "flat_end_mill", "bull_nose_end_mill", "bullnose_end_mill", "id_bore"]),
+        "circle_mill" => Some(&["flat_end_mill", "bull_nose_end_mill", "bullnose_end_mill"]),
         "tap" => Some(&["rigid_tap", "tap"]),
         "thread_mill" => Some(&["thread_mill"]),
         "face_mill" => Some(&[
@@ -340,14 +340,14 @@ fn allowed_tool_types_for_op(op_kind: &str, op: &ExpandedOp) -> Option<&'static 
             Some(&["flat_end_mill", "roughing_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill"])
         }
         "surface_finish" | "sampled_surface" | "sampled_5axis" => {
-            Some(&["ball_end_mill", "flat_end_mill", "bull_nose_end_mill"])
+            Some(&["ball_end_mill", "flat_end_mill", "bull_nose_end_mill", "bullnose_end_mill"])
         }
         "edge_break" => Some(&["chamfer_mill", "spot_drill", "ball_end_mill", "flat_end_mill"]),
         "engrave" => Some(&["engraver", "spot_drill", "chamfer_mill", "ball_end_mill"]),
         "t_slot" => Some(&["t_slot_cutter", "keyseat_cutter"]),
         "raw_toolpath" => Some(&[
             "od_turn", "id_bore", "od_groove", "id_groove", "face_groove", "od_thread", "id_thread", "part_off",
-            "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "chamfer_mill",
+            "face_mill", "flat_end_mill", "ball_end_mill", "bull_nose_end_mill", "bullnose_end_mill", "chamfer_mill",
             "engraver", "t_slot_cutter", "keyseat_cutter",
             "spot_drill", "center_drill", "twist_drill", "indexable_drill", "u_drill",
             "countersink", "rigid_tap", "tap", "thread_mill", "reamer", "bore_head",
@@ -560,7 +560,7 @@ pub(crate) fn is_helical_bore_op(
         return false;
     }
     let tool_type = tool.get("type").and_then(EvalVal::as_str).unwrap_or("");
-    if !matches!(tool_type, "flat_end_mill" | "bull_nose_end_mill") {
+    if !matches!(tool_type, "flat_end_mill" | "bull_nose_end_mill" | "bullnose_end_mill") {
         return false;
     }
     op.fields.contains_key("dia")
@@ -2261,6 +2261,83 @@ fn check_qty_unit_and_sign(
     Some(q.value)
 }
 
+fn levenshtein_ascii(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut prev: Vec<usize> = (0..=bb.len()).collect();
+    let mut curr = vec![0usize; bb.len() + 1];
+    for (i, &ca) in ab.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bb.iter().enumerate() {
+            let cost = usize::from(!ca.eq_ignore_ascii_case(&cb));
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bb.len()]
+}
+
+fn closest_allowed_keys<'a>(query: &str, allowed: &[&'a str], max_results: usize) -> Vec<&'a str> {
+    let max_dist = match query.len() {
+        0..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    };
+    let mut hits: Vec<(usize, &'a str)> = allowed
+        .iter()
+        .copied()
+        .filter_map(|cand| {
+            let d = levenshtein_ascii(query, cand);
+            (d <= max_dist).then_some((d, cand))
+        })
+        .collect();
+    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+    hits.into_iter().take(max_results).map(|(_, s)| s).collect()
+}
+
+fn synonym_key_hint(context_label: &str, key: &str, allowed: &[&str]) -> Option<String> {
+    match key {
+        "doc" | "depth_of_cut" if allowed.contains(&"step_down") => {
+            return Some("Use `step_down:` on milling operations (`doc:` is used on lathe turning ops).".into());
+        }
+        "step_down" if allowed.contains(&"doc") => {
+            return Some("Use `doc:` on lathe turning operations (`step_down:` is used on milling ops).".into());
+        }
+        "boundary" | "boundaries" if allowed.contains(&"contour") => {
+            return Some("Use `contour:` (or `contours: [...]`) on profile and chamfer operations.".into());
+        }
+        "z_top" | "z_bottom" | "depth" if allowed.contains(&"from_z") && allowed.contains(&"to_z") => {
+            return Some("Facing operations use `from_z:` and `to_z:` (e.g. `from_z: 1.5mm, to_z: 0mm`).".into());
+        }
+        "depth" if context_label == "operation 'edge_break'" => {
+            return Some("Chamfer `edge_break` uses `size:` (e.g. `size: 0.5mm`) and `z_face:`.".into());
+        }
+        "point_angle" | "tip_angle" if allowed.contains(&"angle") => {
+            return Some("Use `angle:` for drill, spot-drill, or chamfer included tip angle (e.g. `angle: 118deg`).".into());
+        }
+        "jaw_grip_length" if allowed.contains(&"grip_len") => {
+            return Some("Use `grip_len:` for chuck jaw grip length (e.g. `grip_len: 25mm`).".into());
+        }
+        "sub_chuck" if allowed.contains(&"sub_spindle") => {
+            return Some("Use `sub_spindle:` and `sub_jaw_face_z:` for sub-spindle workholding.".into());
+        }
+        _ => {}
+    }
+    let near = closest_allowed_keys(key, allowed, 3);
+    if !near.is_empty() {
+        let quoted: Vec<String> = near.iter().map(|s| format!("`{s}`")).collect();
+        return Some(format!("Did you mean {}?", quoted.join(", ")));
+    }
+    if allowed.len() <= 14 {
+        Some(format!("Allowed keys in {context_label}: {}.", allowed.join(", ")))
+    } else {
+        Some(format!(
+            "Check spelling; allowed keys in {context_label} include: {}, ...",
+            allowed[..12].join(", ")
+        ))
+    }
+}
+
 fn check_unknown_keys(
     fields: &HashMap<String, EvalVal>,
     allowed: &[&str],
@@ -2277,14 +2354,16 @@ fn check_unknown_keys(
             continue;
         }
         if !allowed.contains(&k.as_str()) {
+            let eff_span = crate::expander::field_span(fields, k).or(span);
+            let hint = synonym_key_hint(context_label, k, allowed);
             report.add_error(
                 "CNC-U00",
                 "unknown_parameter",
                 format!("Unknown parameter '{k}' in {context_label}."),
-                span,
+                eff_span,
                 s_title,
                 st_title,
-                Some("Check spelling and remove unrecognized keys."),
+                hint.as_deref(),
             );
         }
     }
@@ -2306,6 +2385,37 @@ fn validate_op_unknown_keys(
             Some(st_title),
             report,
         );
+    }
+    // Guard against conflicting explicit `depth` and `z_bottom` on the same operation
+    if let (Some(d_q), Some(zb_q)) = (
+        op.fields.get("depth").and_then(EvalVal::as_qty),
+        op.fields.get("z_bottom").and_then(EvalVal::as_qty),
+    ) {
+        if d_q.dimension == Dimension::Length && zb_q.dimension == Dimension::Length {
+            let zt = op
+                .fields
+                .get("z_top")
+                .or_else(|| op.fields.get("z_start"))
+                .and_then(EvalVal::as_qty)
+                .filter(|q| q.dimension == Dimension::Length)
+                .map(|q| q.value)
+                .unwrap_or(0.0);
+            let implied_zb = zt - d_q.value.abs();
+            if (implied_zb - zb_q.value).abs() > 1e-3 {
+                report.add_error(
+                    "CNC-U12",
+                    "conflicting_depth_and_z_bottom",
+                    format!(
+                        "Operation '{}' specifies conflicting `depth: {:.3}mm` (implies z_bottom {:.3}mm from z_top {:.3}mm) and `z_bottom: {:.3}mm`.",
+                        op.kind, d_q.value, implied_zb, zt, zb_q.value
+                    ),
+                    crate::expander::field_span(&op.fields, "z_bottom").or(Some(op.span)),
+                    Some(s_title),
+                    Some(st_title),
+                    Some("Specify either `depth` or `z_bottom` (not conflicting values)."),
+                );
+            }
+        }
     }
 }
 
@@ -9603,7 +9713,7 @@ fn check_xy_datum(
                             Some(setup.span),
                             Some(setup.title.as_str()),
                             None,
-                            Some("Declare the referenced contour in the program (e.g. `contour outer_rect { rect { ... } }`) and match its name in `datum { part_ref: outer_rect }`."),
+                            Some("Declare the referenced contour in the program (e.g. `contour outer_rect { rect center: (0mm, 0mm), size: (80mm, 50mm) }`) and match its name in `datum { part_ref: outer_rect }`."),
                         );
                     }
                 }
@@ -14567,7 +14677,60 @@ fn validate_stock_forms(prog: &ExpandedProgram, report: &mut ValidationReport) {
                 }
             }
         }
-        _ => {}
+        "block" | "rectangular_block" => {
+            if !prog.stock.contains_key("from_program") {
+                match prog.stock.get("size") {
+                    Some(EvalVal::Tuple(t)) if t.len() == 3 => {}
+                    Some(_) => {
+                        report.add_error(
+                            "CNC-U00",
+                            "invalid_block_stock_size",
+                            "Block stock `size` must be a 3-tuple `(width, depth, height)` (e.g. `size: (100mm, 80mm, 25mm)`).",
+                            crate::expander::field_span(&prog.stock, "size"),
+                            None,
+                            None,
+                            Some("Provide all three X, Y, Z stock dimensions: `stock { form: block, size: (100mm, 80mm, 25mm) }`."),
+                        );
+                    }
+                    None => {
+                        report.add_error(
+                            "CNC-U00",
+                            "missing_block_stock_size",
+                            format!("Block stock (`form: {form}`) requires `size: (X, Y, Z)`."),
+                            crate::expander::field_span(&prog.stock, "form"),
+                            None,
+                            None,
+                            Some("Write `stock { form: block, size: (100mm, 80mm, 25mm) }`."),
+                        );
+                    }
+                }
+            }
+        }
+        "" | "round_bar" | "bar" | "round" | "disk"
+        | "tubular" | "pipe" | "hollow_bar" | "polygon" | "extruded" => {}
+        other => {
+            const VALID_FORMS: &[&str] = &[
+                "block", "plate_blank", "dovetail_block", "polygon",
+                "round_bar", "cylinder", "round_blank", "tube", "hex_bar", "revolved",
+            ];
+            let near = closest_allowed_keys(other, VALID_FORMS, 2);
+            let hint = if matches!(other, "billet" | "plate" | "cube" | "box" | "sheet") {
+                "Use `form: block` (or `form: plate_blank`) with `size: (X, Y, Z)`.".to_string()
+            } else if !near.is_empty() {
+                format!("Did you mean `form: {}`? Valid stock forms: {}.", near[0], VALID_FORMS.join(", "))
+            } else {
+                format!("Valid stock forms: {}.", VALID_FORMS.join(", "))
+            };
+            report.add_error(
+                "CNC-U00",
+                "unknown_stock_form",
+                format!("Unknown stock form '{other}'."),
+                crate::expander::field_span(&prog.stock, "form"),
+                None,
+                None,
+                Some(&hint),
+            );
+        }
     }
 }
 

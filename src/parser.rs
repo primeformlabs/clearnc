@@ -14,17 +14,41 @@ pub struct ParseError {
 }
 
 pub fn parse(source: &str) -> Result<ProgramAst, ParseError> {
-    let tokens = tokenize(source).map_err(|e| ParseError {
-        message: e.message,
-        span: e.span,
+    parse_with_hint(source).map_err(|(e, _)| e)
+}
+
+pub fn parse_with_hint(source: &str) -> Result<ProgramAst, (ParseError, Option<String>)> {
+    let tokens = tokenize(source).map_err(|e| {
+        let hint = if e.message.contains("'.'") {
+            Some("Write leading zeros on decimals (e.g. `0.5mm` instead of `.5mm`).".into())
+        } else if e.message.contains("'°'") {
+            Some("Write angles with the `deg` unit suffix (e.g. `90deg` instead of `90°`).".into())
+        } else {
+            None
+        };
+        (
+            ParseError {
+                message: e.message,
+                span: e.span,
+            },
+            hint,
+        )
     })?;
-    let mut parser = Parser { tokens, pos: 0 };
-    parser.parse_program()
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        hint: None,
+    };
+    match parser.parse_program() {
+        Ok(ast) => Ok(ast),
+        Err(e) => Err((e, parser.hint)),
+    }
 }
 
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    hint: Option<String>,
 }
 
 impl Parser {
@@ -100,7 +124,16 @@ impl Parser {
             spec_version = self.expect(TokenKind::Ident)?.value;
         }
 
-        let prog_tok = self.expect_ident("program")?;
+        let prog_tok = match self.expect_ident("program") {
+            Ok(t) => t,
+            Err(e) => {
+                self.hint = Some(
+                    "Start every ClearNC file with `clearnc v1` followed by `program \"PartName\" { flavor: mill_3axis, units: metric, material: \"AL6061-T6\" }` before `params`, `stock`, or `tools`."
+                        .into(),
+                );
+                return Err(e);
+            }
+        };
         let name = self.expect(TokenKind::Str)?.value;
         self.expect(TokenKind::LBrace)?;
 
@@ -159,6 +192,9 @@ impl Parser {
                     let _ = self.expect(TokenKind::Str)?;
                 }
                 other => {
+                    self.hint = Some(
+                        "Allowed `program` header fields: `flavor`, `units`, `material`, `author`, `tool_order`, `part_number`, `revision`, `notes`.".into(),
+                    );
                     return Err(ParseError {
                         message: format!("Unknown program header field '{other}'"),
                         span: k.span,
@@ -228,6 +264,13 @@ impl Parser {
                     });
                 }
                 other => {
+                    self.hint = Some(match other {
+                        "tool" => "Wrap tool declarations inside `tools { tool my_tool { ... } }`.".into(),
+                        "contours" => "Declare each contour directly at top level: `contour my_shape { ... }` (not wrapped in `contours { ... }`).".into(),
+                        "profiles" => "Declare each profile directly at top level: `profile my_prof (side: od) { ... }`.".into(),
+                        "setups" => "Declare each setup directly at top level: `setup \"Op 1\" { ... }`.".into(),
+                        _ => "Valid top-level blocks: `params`, `assert`, `coords`, `safety`, `defaults`, `machine`, `stock`, `tools`, `profile`, `contour`, `points`, `macro`, `setup`.".into(),
+                    });
                     return Err(ParseError {
                         message: format!("Unknown top-level block '{other}'"),
                         span: tok.span,
@@ -267,6 +310,11 @@ impl Parser {
         self.expect(TokenKind::LBrace)?;
         while self.match_kind(TokenKind::RBrace).is_none() {
             let name = self.expect(TokenKind::Ident)?.value;
+            if self.peek(0).kind == TokenKind::Colon {
+                self.hint = Some(format!(
+                    "Inside `params {{ ... }}`, assign parameters with `=`: `{name} = 10mm` (use `:` inside setup and operation blocks)."
+                ));
+            }
             self.expect(TokenKind::Eq)?;
             let expr = self.parse_expr()?;
             out.push((name, expr));
@@ -297,6 +345,11 @@ impl Parser {
         let mut fields = Vec::new();
         while self.match_kind(TokenKind::RBrace).is_none() {
             let key = self.expect(TokenKind::Ident)?.value;
+            if self.peek(0).kind == TokenKind::Eq {
+                self.hint = Some(format!(
+                    "Use `:` for block and operation fields: `{key}: ...` (`=` is only used inside `params {{ ... }}`)."
+                ));
+            }
             self.expect(TokenKind::Colon)?;
             let val = self.parse_expr()?;
             fields.push((key, val));
@@ -472,6 +525,10 @@ impl Parser {
                         fillet = Some(self.parse_expr()?);
                     }
                     "rad" => {
+                        if self.peek(1).kind == TokenKind::Colon {
+                            self.advance();
+                            self.advance();
+                        }
                         radius = Some(self.parse_expr()?);
                     }
                     "rx" => {
@@ -565,6 +622,27 @@ impl Parser {
             let mut fields = Vec::new();
             match k_tok.value.as_str() {
                 "rect" | "circle" | "slot" | "polygon" | "polyline" => {
+                    if matches!(self.peek(0).kind, TokenKind::LBrace | TokenKind::LParen) {
+                        let bad = self.peek(0).clone();
+                        let example = match k_tok.value.as_str() {
+                            "rect" => "rect center: (0mm, 0mm), size: (60mm, 40mm), corner_rad: 5mm",
+                            "circle" => "circle center: (0mm, 0mm), dia: 20mm",
+                            "slot" => "slot from: (-20mm, 0mm), to: (20mm, 0mm), width: 12mm",
+                            "polygon" => "polygon points: [(-20mm, -10mm), (20mm, -10mm), (20mm, 10mm)]",
+                            _ => "polyline points: [(0mm, 0mm), (20mm, 0mm)]",
+                        };
+                        self.hint = Some(format!(
+                            "Contour `{}` takes inline `key: value` fields without `{}` — write `{example}`.",
+                            k_tok.value, bad.value
+                        ));
+                        return Err(ParseError {
+                            message: format!(
+                                "Unexpected '{}' after contour '{}'; expected `key: value` fields",
+                                bad.value, k_tok.value
+                            ),
+                            span: bad.span,
+                        });
+                    }
                     while self.peek(0).kind == TokenKind::Ident && self.peek(1).kind == TokenKind::Colon {
                         let fk = self.advance().value;
                         self.advance();
@@ -573,7 +651,17 @@ impl Parser {
                     }
                 }
                 "start" | "line" | "arc" => {
-                    self.match_ident("to");
+                    if self.match_ident("to").is_some() && self.peek(0).kind == TokenKind::Colon {
+                        let col_tok = self.peek(0).clone();
+                        self.hint = Some(format!(
+                            "Write `{} to (x, y)` or `{} (x, y)` without a colon after `to`.",
+                            k_tok.value, k_tok.value
+                        ));
+                        return Err(ParseError {
+                            message: format!("Unexpected ':' after `{} to`", k_tok.value),
+                            span: col_tok.span,
+                        });
+                    }
                     fields.push(("point".into(), self.parse_expr()?));
                     loop {
                         if self.match_kind(TokenKind::Comma).is_some() {
@@ -614,6 +702,9 @@ impl Parser {
                     }
                 }
                 other => {
+                    self.hint = Some(
+                        "Valid `contour` items: `rect`, `circle`, `slot`, `polygon`, `polyline`, or path commands `start (x, y)`, `line (x, y)`, `arc (x, y), rad: R cw|ccw`.".into(),
+                    );
                     return Err(ParseError {
                         message: format!("Unknown contour item '{other}'"),
                         span: k_tok.span,
@@ -907,6 +998,22 @@ impl Parser {
                     });
                 }
                 other => {
+                    let looks_like_op = matches!(
+                        other,
+                        "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
+                            | "slot" | "t_slot" | "engrave" | "spot_drill" | "center_drill" | "drill"
+                            | "countersink" | "ream" | "bore" | "circle_mill" | "tap" | "thread_mill"
+                            | "edge_break" | "level_rough" | "surface_finish" | "face" | "turn_rough"
+                            | "turn_finish" | "bore_rough" | "bore_finish" | "groove" | "thread"
+                            | "part_off" | "corner_break" | "knurl" | "sampled_5axis"
+                    );
+                    self.hint = Some(if looks_like_op {
+                        format!(
+                            "Wrap operations inside a `step`: `step \"Step 1\" {{ {other} {{ ... }} }}`."
+                        )
+                    } else {
+                        "Allowed sections inside `setup`: `workholding`, `datum`, `safety`, `defaults`, `step`, `work_plane`.".into()
+                    });
                     return Err(ParseError {
                         message: format!("Unknown setup section '{other}'"),
                         span: sec.span,

@@ -4,7 +4,7 @@
  */
 
 export const KEYWORDS = new Set([
-  'clearnc', 'v1', 'program', 'params', 'stock', 'tools', 'tool',
+  'clearnc', 'v1', 'program', 'params', 'coords', 'defaults', 'stock', 'tools', 'tool',
   'profile', 'contour', 'points', 'macro', 'setup', 'step',
   'workholding', 'datum', 'safety', 'apply', 'repeat', 'times', 'as',
   'for', 'in', 'assert',
@@ -21,7 +21,7 @@ export const KEYWORDS = new Set([
   'dowel_pins', 'soft_jaw_pocket', 'surface', 'shelf',
   'fresh_faced_top', 'parallels_plus_height', 'subplate_face',
   // 5-axis machining, kinematics, stock forms & workholding
-  'machine', 'work_plane', 'tool_axis', 'rtcp',
+  'machine', 'work_plane', 'rtcp',
   'dovetail_vise', 'five_axis_vise', 'riser', 'pyramid', 'zero_point_chuck',
   'tube', 'cylinder', 'dovetail_block', 'near_net_shape', 'hex_bar', 'collet_hex',
   'across_flats', 'across_corners',
@@ -35,12 +35,14 @@ export const KEYWORDS = new Set([
 
 export const OPERATIONS = new Set([
   'face', 'back_face', 'turn_rough', 'turn_finish', 'bore_rough', 'bore_finish',
-  'groove', 'thread', 'center_drill', 'drill', 'ream', 'tap',
-  'corner_break', 'part_off', 'part_transfer',
+  'groove', 'thread', 'knurl', 'center_drill', 'drill', 'ream', 'tap',
+  'corner_break', 'part_off', 'tailstock', 'bar_stop', 'part_transfer',
   'face_mill', 'level_rough', 'pocket', 'rest_pocket',
-  'profile_outside', 'profile_inside', 'slot', 'spot_drill',
-  'countersink', 'bore', 'edge_break', 'surface_finish', 'sampled_5axis', 'clamp_swap',
-  'datum_pickup', 'reclamp', 'locate_datum',
+  'profile_outside', 'profile_inside', 'slot', 't_slot', 'engrave',
+  'spot_drill', 'countersink', 'bore', 'circle_mill', 'thread_mill',
+  'edge_break', 'surface_finish', 'sampled_surface', 'raw_toolpath',
+  'sampled_5axis', 'dwell', 'optional_stop', 'clamp_swap',
+  'datum_pickup', 'reclamp', 'locate_datum', 'check_tool', 'probe_adjust',
 ]);
 
 export const BOOLEANS = new Set(['true', 'false']);

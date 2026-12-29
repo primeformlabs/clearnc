@@ -1,0 +1,55 @@
+# ClearNC
+
+> ClearNC (`v0.30.2`) is a human-readable, deterministic, crash-verified CNC programming language (`.cnc` -> controller-native G-code) across 3-axis milling (`mill_3axis`), 2-axis turning (`lathe`), 5-axis milling (`mill_5axis`), and mill-turn (`mill_turn`) for 55 built-in CNC machines.
+
+## Fast Agent Workflow
+
+1. Fast check (`~15–40 ms` JSON with line/col spans, fix hints & auto-derived speeds/feeds):
+   `clearnc check part.cnc --controller mitsubishi_m80 --json` (or `-` for stdin)
+2. Compact compile + 3D crash simulation + closed-loop G-code verification (`~10 KB` JSON):
+   `clearnc compile part.cnc --controller mitsubishi_m80 --compact --json`
+3. Formal G-code safety certification:
+   `clearnc certify part.cnc --controller mitsubishi_m80 --json`
+4. Offline symbol & error lookup:
+   `clearnc show <op|block|machine_id>`, `clearnc explain <CNC-CODE>`, `clearnc machines`, `clearnc guide <topic>`
+5. Built-in stdio MCP server:
+   `clearnc mcp`
+
+## Canonical Quickstart (`.cnc`)
+
+```clearnc
+clearnc v1
+
+program "Quickstart_Pocket" {
+  flavor: mill_3axis
+  units: metric
+  material: "AL6061-T6" (95 HB)
+}
+
+stock { form: block, size: (100mm, 80mm, 25mm) }
+
+tools {
+  tool em10 { pocket: 1, type: flat_end_mill, dia: 10mm, flutes: 3, flute_len: 26mm, reach: 34mm, shank_dia: 10mm, holder_dia: 32mm, center_cutting: true, material: coated_carbide }
+}
+
+contour cav { rect center: (0mm, 0mm), size: (60mm, 44mm), corner_rad: 6mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, jaw_top_z: -18mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2.0mm, cut_direction: climb }
+  defaults { coolant: flood }
+
+  step "Rough & finish pocket" {
+    pocket         { tool: em10, boundary: cav, z_top: 0mm, z_bottom: -10mm, leave_wall: 0.2mm }
+    profile_inside { tool: em10, contour:  cav, z_top: 0mm, z_bottom: -10mm, comp_mode: wear }
+  }
+}
+```
+
+## Documentation & Machine-Readable Endpoints
+
+- [Complete LLM Language, Operations, Machines & Errors Guide](https://primeformlabs.github.io/clearnc/llms-full.txt): Single-file Markdown reference for all 4 flavors, canonical syntax rules, operations, machines, and diagnostics.
+- [Machine-Readable Language & Machine Schema](https://primeformlabs.github.io/clearnc/schema.json): Complete JSON schema of operations, blocks, parameters, units, and 55 CNC machine profiles.
+- [ClearNC Web Studio](https://primeformlabs.github.io/clearnc/studio.html): Zero-backend in-browser WASM IDE & 3D exact solid simulator.
+- [Interactive Tutorial & Language Docs](https://primeformlabs.github.io/clearnc/tutorial.html): Step-by-step ClearNC language walkthrough.

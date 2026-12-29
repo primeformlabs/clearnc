@@ -4419,7 +4419,10 @@ fn compile_narrow_slot_trochoidal_levels(
             .apply_xy(ts.cx + s * ts.ux + t * vx, ts.cy + s * ts.uy + t * vy)
     };
     let step_s = cfg.effective_ae_mm.min(tdia * 0.25).max(0.4);
-    let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(0.25, 1.0);
+    // Issue #46 Item #8: Low-ae trochoidal narrow-slot peeling (`step_s <= 16% D`)
+    // should not crawl at 25% feed (`F360 -> F90`); keep a 0.50 floor.
+    let peel_floor = if step_s <= tdia * 0.16 + 1e-6 { 0.50 } else { 0.35 };
+    let peel_scale = (ts.r_peel / (ts.r_peel + tr)).clamp(peel_floor, 1.0);
     let peel_arc_feed = if peel_scale < 0.92 {
         ((cfg.linear_cut_feed * peel_scale).min(cfg.max_feed_mm_min) * 10.0).round() / 10.0
     } else {
@@ -4499,7 +4502,7 @@ fn compile_narrow_slot_trochoidal_levels(
         // 2. Concentrically open entry circle up to full peel radius r_peel
         let mut cur_r = (opened_r + step_s).min(ts.r_peel);
         loop {
-            let r_scale = (cur_r / (cur_r + tr)).clamp(0.25, 1.0);
+            let r_scale = (cur_r / (cur_r + tr)).clamp(peel_floor, 1.0);
             let r_feed = if r_scale < 0.92 {
                 ((cfg.linear_cut_feed * r_scale).min(cfg.max_feed_mm_min) * 10.0).round() / 10.0
             } else {
@@ -4557,13 +4560,24 @@ fn compile_narrow_slot_trochoidal_levels(
             }
         }
 
-        // 5. Final perimeter wall cleanup pass
+        // 5. Final perimeter wall cleanup pass (end caps already cleared by center-out trochoidal peels,
+        //    so enforce at least `peel_arc_feed` on the spring-cleanup end-cap arcs).
         let mut at: Option<(f64, f64)> = Some(cur_pos);
         if pocket_comp_mode == MillCompMode::Cam {
             if let Some(outer_ring) = rings.last() {
                 let near_wall = outer_ring.starting_nearest(cur_pos);
                 emit_micro_lift_return(moves, base, cur_pos, near_wall.start, z_next, z_cap, cfg);
+                let cleanup_start = moves.len();
                 emit_contour_path_moves_scaled(moves, &near_wall, z_next, cfg.linear_cut_feed, concave_arc, base);
+                for mv in &mut moves[cleanup_start..] {
+                    if matches!(mv.kind.as_str(), "arc_cw" | "arc_ccw") {
+                        if let Some(f) = mv.feed.as_mut() {
+                            if *f < peel_arc_feed {
+                                *f = peel_arc_feed;
+                            }
+                        }
+                    }
+                }
             }
         } else {
             let finish_paths: Vec<ContourPath2D> =

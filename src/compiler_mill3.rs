@@ -596,7 +596,12 @@ fn compile_mill3_inner(
         for st in &setup.steps {
             for op in &st.ops {
                 if matches!(op.kind.as_str(), "pocket" | "rest_pocket") {
-                    if let Some(bname) = op.fields.get("boundary").and_then(EvalVal::as_str) {
+                    if let Some(bname) = op
+                        .fields
+                        .get("boundary")
+                        .or_else(|| op.fields.get("contour"))
+                        .and_then(EvalVal::as_str)
+                    {
                         if let Some(EvalVal::List(isl_list)) = op.fields.get("islands") {
                             let names: Vec<String> = isl_list
                                 .iter()
@@ -3845,6 +3850,7 @@ fn compile_mill3_inner(
                         if let Some(cont) = op
                             .fields
                             .get("boundary")
+                            .or_else(|| op.fields.get("contour"))
                             .and_then(EvalVal::as_str)
                             .and_then(|n| prog.contours.get(n))
                         {
@@ -5647,7 +5653,9 @@ fn compile_mill3_inner(
                             prof_hem_cfg.map_or(plunge_feed.max(400.0), |c| c.reentry_feed);
                         let crc_code = if eff_cut_dir == "conventional" { "G42" } else { "G41" };
                         let (z_top, z_bot, step_down, inside, offset, leave_w, leave_f) = if op.kind == "edge_break" {
-                            let zf = q_or(op.fields.get("z_face"), 0.0);
+                            let zf = q_opt(op.fields.get("z_face"))
+                                .or_else(|| q_opt(op.fields.get("z_top")))
+                                .unwrap_or(0.0);
                             let sz = q_or(op.fields.get("size"), 0.5);
                             // Same cone model the validator checks the tip against: the tip runs
                             // `tip_offset` below the chamfer, the flank meets the wall at `z_face - size`.
@@ -8594,7 +8602,9 @@ fn compile_mill3_inner(
                             );
                         } else if !pts.is_empty() {
                             let z_top = q_or(op.fields.get("z_top"), 0.0);
-                            let depth = q_or(op.fields.get("depth"), 10.0);
+                            let depth = q_opt(op.fields.get("depth"))
+                                .or_else(|| q_opt(op.fields.get("z_bottom")).map(|zb| (z_top - zb).abs()))
+                                .unwrap_or(10.0);
                             let raw_peck = q_or(op.fields.get("peck"), 0.0);
                             let dwell_s = q_or(op.fields.get("dwell"), 0.0);
                             let rpm = resolved_rpm.unwrap_or(800.0);

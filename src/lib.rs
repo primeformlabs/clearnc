@@ -4,6 +4,8 @@
 #![cfg_attr(not(all(feature = "wasm", target_arch = "wasm32")), forbid(unsafe_code))]
 
 pub mod adaptive_mill;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agent_cli;
 pub mod ast;
 pub mod auto_params;
 pub mod builder;
@@ -35,6 +37,8 @@ pub mod lathe_opt;
 pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp;
 pub mod motion;
 pub mod multi_tool_planner;
 pub mod op2_stock_clip;
@@ -221,6 +225,7 @@ fn validate_ast_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
     (report, expanded, auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 
@@ -228,12 +233,84 @@ pub fn validate_source(source: &str) -> (ValidationReport, Option<ExpandedProgra
     validate_source_for_controller(source, None)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FastCheckReport {
+    pub ok: bool,
+    pub program_name: Option<String>,
+    pub flavor: Option<String>,
+    pub controller: Option<String>,
+    pub validation: ValidationReport,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auto_derived_ops: Vec<AutoDerivedOp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub multi_tool_plans: Vec<MultiToolPlanSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_health: Option<ProcessHealthReport>,
+}
+
+pub fn check_source_fast(source: &str, controller: Option<&str>) -> FastCheckReport {
+    let mut report = ValidationReport::default();
+    let ast = match parser::parse_with_hint(source) {
+        Ok(a) => a,
+        Err((e, hint)) => {
+            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, hint.as_deref());
+            return FastCheckReport {
+                ok: false,
+                program_name: None,
+                flavor: None,
+                controller: controller.map(str::to_string),
+                validation: report,
+                auto_derived_ops: Vec::new(),
+                multi_tool_plans: Vec::new(),
+                process_health: None,
+            };
+        }
+    };
+    let mut expanded = expander::expand_program(&ast, &mut report);
+    let machine = controller.and_then(machines::resolve_machine_with_custom);
+    let multi_tool_plans =
+        multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
+    let auto_derived_ops = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
+    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    let process_health = Some(process_health::evaluate_process_health(
+        &expanded,
+        machine.as_ref(),
+        None,
+    ));
+    FastCheckReport {
+        ok: report.ok(),
+        program_name: Some(expanded.name),
+        flavor: Some(expanded.flavor),
+        controller: machine
+            .as_ref()
+            .map(|m| m.id.clone())
+            .or_else(|| controller.map(str::to_string)),
+        validation: report,
+        auto_derived_ops,
+        multi_tool_plans,
+        process_health,
+    }
+}
+
 pub fn validate_source_for_controller(
     source: &str,
     controller: Option<&str>,
 ) -> (ValidationReport, Option<ExpandedProgram>) {
-    let (report, expanded, _, _, _) = validate_source_for_controller_with_auto(source, controller);
-    (report, expanded)
+    let mut report = ValidationReport::default();
+    let ast = match parser::parse_with_hint(source) {
+        Ok(a) => a,
+        Err((e, hint)) => {
+            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, hint.as_deref());
+            return (report, None);
+        }
+    };
+    let mut expanded = expander::expand_program(&ast, &mut report);
+    let machine = controller.and_then(machines::resolve_machine_with_custom);
+    let _ = multi_tool_planner::plan_multi_tool_ops(&mut expanded, machine.as_ref(), &mut report);
+    let _ = auto_params::apply_auto_params(&mut expanded, machine.as_ref());
+    validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
+    (report, Some(expanded))
 }
 
 fn validate_source_for_controller_with_auto(
@@ -247,10 +324,10 @@ fn validate_source_for_controller_with_auto(
     Vec<MultiToolPlanSummary>,
 ) {
     let mut report = ValidationReport::default();
-    let ast = match parse(source) {
+    let ast = match parser::parse_with_hint(source) {
         Ok(a) => a,
-        Err(e) => {
-            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
+        Err((e, hint)) => {
+            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, hint.as_deref());
             return (report, None, Vec::new(), None, Vec::new());
         }
     };
@@ -267,6 +344,7 @@ fn validate_source_for_controller_with_auto(
         Some(&auto_ops),
     );
     validator::validate_program_for_machine(&expanded, machine.as_ref(), &mut report);
+    expanded.strip_span_metadata();
     (report, Some(expanded), auto_ops, Some(defaults_audit), multi_tool_plans)
 }
 

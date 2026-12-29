@@ -2146,7 +2146,19 @@ pub fn compile_lathe_with_options(
                         }
                     }
                     "center_drill" | "drill" | "ream" | "tap" => {
-                        let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                        let hole_z_top = q_or(op.fields.get("z_top"), 0.0);
+                        let depth_opt = op
+                            .fields
+                            .get("depth")
+                            .and_then(EvalVal::as_qty)
+                            .map(|q| q.value)
+                            .or_else(|| {
+                                op.fields
+                                    .get("z_bottom")
+                                    .and_then(EvalVal::as_qty)
+                                    .map(|q| (hole_z_top - q.value).abs())
+                            });
+                        let Some(depth) = depth_opt else {
                             continue;
                         };
                         let raw_peck = q_or(op.fields.get("peck"), 0.0);
