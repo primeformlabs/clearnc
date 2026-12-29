@@ -31,12 +31,14 @@ use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
 use crate::{
     compile_program_with_config_and_pickup, simulate_source_with_pickup_mode_and_plans,
-    validate_source,
+    validate_source_for_controller,
 };
 
 #[derive(Debug, Clone, Deserialize)]
 struct ValidateReq {
     source: String,
+    #[serde(default)]
+    controller: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,7 +142,7 @@ pub fn schema_json() -> Result<Vec<u8>, String> {
 pub fn validate_json(input: &[u8]) -> Result<Vec<u8>, String> {
     let req: ValidateReq =
         serde_json::from_slice(input).map_err(|e| format!("Invalid validate JSON: {e}"))?;
-    let (report, expanded_opt) = validate_source(&req.source);
+    let (report, expanded_opt) = validate_source_for_controller(&req.source, req.controller.as_deref());
     let (program_name, flavor, setups) = match expanded_opt {
         Some(exp) => {
             let setups = exp

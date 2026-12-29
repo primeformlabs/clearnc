@@ -124,7 +124,16 @@ impl Parser {
             spec_version = self.expect(TokenKind::Ident)?.value;
         }
 
-        let prog_tok = self.expect_ident("program")?;
+        let prog_tok = match self.expect_ident("program") {
+            Ok(t) => t,
+            Err(e) => {
+                self.hint = Some(
+                    "Start every ClearNC file with `clearnc v1` followed by `program \"PartName\" { flavor: mill_3axis, units: metric, material: \"AL6061-T6\" }` before `params`, `stock`, or `tools`."
+                        .into(),
+                );
+                return Err(e);
+            }
+        };
         let name = self.expect(TokenKind::Str)?.value;
         self.expect(TokenKind::LBrace)?;
 

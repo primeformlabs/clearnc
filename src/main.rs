@@ -2,26 +2,53 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clearnc::agent_cli::{
+    compact_compile_json, explain_diagnostic, list_machines, render_guide, show_symbol,
+};
 use clearnc::certify::{
     certify_program, format_human_certificate, CertifyExecOptions, CertifyRequest,
 };
 use clearnc::schema::build_schema;
 #[cfg(feature = "serve")]
 use clearnc::serve::{load_examples, resolve_examples_dir, serve, ServerConfig};
-use clearnc::{compile_program_full, simulate_source_full, validate_source_for_controller, CompiledGcode};
+use clearnc::{
+    check_source_fast, compile_program_full, format_program, parse, simulate_source_full,
+    CompiledGcode,
+};
+
+fn read_input_source(file_arg: &str) -> Result<String, String> {
+    if file_arg == "-" {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("Failed to read stdin: {e}"))?;
+        Ok(buf)
+    } else {
+        fs::read_to_string(file_arg).map_err(|e| format!("Failed to read {file_arg}: {e}"))
+    }
+}
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n\
-         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc> [--controller|--machine NAME] [--machine-file FILE] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
+        "ClearNC v{} — Human-Readable, Crash-Verified CNC Compiler\n\n\
+         Usage:\n\
+         \x20 clearnc check <file.cnc|-> [--controller|--machine ID] [--machine-file FILE] [--json]\n\
+         \x20 clearnc <validate|compile|certify|inspect|trace|simulate> <file.cnc|-> [--controller|--machine ID] [--machine-file FILE] [--out|-o FILE] [--compact] [--engine auto|lean4|rust] [--certifier PATH] [--line N] [--strict] [--prove] [--safe-restart] [--setup-card] [--tool-setup] [--resolution standard|high|ultra] [--json]\n\
+         \x20 clearnc fmt <file.cnc|-> [--check] [--write]\n\
+         \x20 clearnc guide [list|quickstart|mill3|lathe|mill5|millturn|contours|intent-only]\n\
+         \x20 clearnc show <op|block|machine_id> [--json]\n\
+         \x20 clearnc explain <CNC-CODE|list> [--json]\n\
+         \x20 clearnc machines [--flavor mill_3axis|lathe|mill_5axis|mill_turn] [--dialect ID] [--json]\n\
          \x20 clearnc verify-nc <file.nc> --controller <id> --tools <tools.json> --stock <stock.json> [--fixtures <fixtures.json>] [--work-offsets <offsets.json>] [--flavor mill_3axis|lathe] [--resolution standard|high|ultra] [--json]\n\
-         \x20 clearnc setup-card <file.cnc> [--format md|json|text] [--machine|--controller NAME] [--prove] [--safe-restart]\n\
+         \x20 clearnc setup-card <file.cnc|-> [--format md|json|text] [--machine|--controller ID] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
          \x20 clearnc examples-json [--examples-dir examples]\n\
-         \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]"
+         \x20 clearnc serve [--port 4710] [--web-dir web] [--examples-dir examples] [--host 127.0.0.1]",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
@@ -45,6 +72,7 @@ fn run_certify(
     source: &str,
     controller: Option<&str>,
     certifier_opt: Option<&str>,
+    certify_engine: Option<&str>,
     optimize_override: Option<bool>,
     resolution: Option<&str>,
     mill3_post: Option<clearnc::motion::Mill3PostOptions>,
@@ -64,12 +92,25 @@ fn run_certify(
         pickup_mode: None,
         gcode_override: None,
     };
+    let env_req_lean = env::var("CLEARNC_REQUIRE_LEAN4")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let engine = certify_engine.unwrap_or(if certifier_opt.is_some() || env_req_lean {
+        "lean4"
+    } else {
+        "auto"
+    });
+    let (force_wasm_engine, require_lean4_binary) = match engine {
+        "rust" | "wasm" => (true, false),
+        "lean4" => (false, true),
+        _ => (false, false),
+    };
     let report = certify_program(
         &req,
         &CertifyExecOptions {
             explicit_certifier_bin: certifier_opt.map(str::to_string),
-            force_wasm_engine: false,
-            require_lean4_binary: true,
+            force_wasm_engine,
+            require_lean4_binary,
         },
     );
     if as_json {
@@ -103,6 +144,147 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+    if matches!(cmd, "--help" | "-h" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+    if matches!(cmd, "--version" | "-V" | "version") {
+        println!("clearnc {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
+    if cmd == "guide" {
+        let topic = args.get(1).map(String::as_str).filter(|s| !s.starts_with('-'));
+        return match render_guide(topic) {
+            Ok(txt) => {
+                print!("{txt}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cmd == "show" {
+        let as_json = args.iter().skip(1).any(|a| a == "--json");
+        let Some(target) = args.iter().skip(1).find(|a| !a.starts_with('-')) else {
+            eprintln!("Usage: clearnc show <op|block|machine_id> [--json]");
+            return ExitCode::FAILURE;
+        };
+        return match show_symbol(target, as_json) {
+            Ok(txt) => {
+                println!("{}", txt.trim_end());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cmd == "explain" {
+        let as_json = args.iter().skip(1).any(|a| a == "--json");
+        let target = args
+            .iter()
+            .skip(1)
+            .find(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .unwrap_or("list");
+        return match explain_diagnostic(target, as_json) {
+            Ok(txt) => {
+                println!("{}", txt.trim_end());
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cmd == "machines" {
+        let mut fl: Option<&str> = None;
+        let mut dl: Option<&str> = None;
+        let mut as_json = false;
+        let mut j = 1;
+        while j < args.len() {
+            if args[j] == "--flavor" && j + 1 < args.len() {
+                fl = Some(&args[j + 1]);
+                j += 2;
+            } else if args[j] == "--dialect" && j + 1 < args.len() {
+                dl = Some(&args[j + 1]);
+                j += 2;
+            } else if args[j] == "--json" {
+                as_json = true;
+                j += 1;
+            } else {
+                eprintln!("Unknown machines option '{}'", args[j]);
+                return ExitCode::FAILURE;
+            }
+        }
+        print!("{}", list_machines(fl, dl, as_json));
+        return ExitCode::SUCCESS;
+    }
+
+    if matches!(cmd, "fmt" | "format") {
+        let mut check_only = false;
+        let mut write_in_place = false;
+        let mut target_file: Option<&str> = None;
+        for a in args.iter().skip(1) {
+            match a.as_str() {
+                "--check" => check_only = true,
+                "--write" | "-w" => write_in_place = true,
+                "--help" | "-h" => {
+                    eprintln!("Usage: clearnc fmt <file.cnc|-> [--check] [--write]");
+                    return ExitCode::SUCCESS;
+                }
+                s if s.starts_with("--") => {
+                    eprintln!("Unknown fmt option '{s}'");
+                    return ExitCode::FAILURE;
+                }
+                s => target_file = Some(s),
+            }
+        }
+        let Some(f) = target_file else {
+            eprintln!("Usage: clearnc fmt <file.cnc|-> [--check] [--write]");
+            return ExitCode::FAILURE;
+        };
+        let src = match read_input_source(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let ast = match parse(&src) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("[ERROR CNC-SYN] (line {}:{}): {}", e.span.line, e.span.column, e.message);
+                return ExitCode::FAILURE;
+            }
+        };
+        let formatted = format_program(&ast);
+        if check_only {
+            return if formatted == src {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("{f} would be reformatted by `clearnc fmt --write`");
+                ExitCode::FAILURE
+            };
+        }
+        if write_in_place && f != "-" {
+            if let Err(e) = fs::write(f, &formatted) {
+                eprintln!("Failed to write {f}: {e}");
+                return ExitCode::FAILURE;
+            }
+        } else {
+            print!("{formatted}");
+        }
+        return ExitCode::SUCCESS;
+    }
 
     if cmd == "schema" {
         let schema = build_schema();
@@ -226,6 +408,9 @@ fn main() -> ExitCode {
     let mut work_offsets_json_path: Option<&str> = None;
     let mut flavor_opt: Option<&str> = None;
     let mut machine_file: Option<&str> = None;
+    let mut out_path: Option<&str> = None;
+    let mut compact_json = false;
+    let mut certify_engine: Option<&str> = None;
     let mut i = 1;
     while i < args.len() {
         if (args[i] == "--controller" || args[i] == "--machine") && i + 1 < args.len() {
@@ -349,8 +534,23 @@ fn main() -> ExitCode {
         } else if args[i] == "--batched" {
             optimize_override = Some(true);
             i += 1;
+        } else if args[i] == "--compact" {
+            compact_json = true;
+            i += 1;
+        } else if (args[i] == "--out" || args[i] == "-o") && i + 1 < args.len() {
+            out_path = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--engine" && i + 1 < args.len() {
+            certify_engine = Some(args[i + 1].as_str());
+            i += 2;
+        } else if args[i] == "--help" || args[i] == "-h" {
+            print_usage();
+            return ExitCode::SUCCESS;
+        } else if args[i].starts_with("--") {
+            eprintln!("Unknown option '{}' for `clearnc {cmd}`. Run `clearnc --help` for usage.", args[i]);
+            return ExitCode::FAILURE;
         } else {
-            if file_opt.is_none() && !args[i].starts_with("--") {
+            if file_opt.is_none() {
                 file_opt = Some(args[i].as_str());
             }
             i += 1;
@@ -361,10 +561,10 @@ fn main() -> ExitCode {
         print_usage();
         return ExitCode::FAILURE;
     };
-    let source = match fs::read_to_string(file) {
+    let source = match read_input_source(file) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("Failed to read {file}: {e}");
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
     };
@@ -389,11 +589,15 @@ fn main() -> ExitCode {
     let controller = controller.or(custom_machine_id.as_deref());
 
     match cmd {
-        "validate" => {
-            // Same machine-aware checks `compile --controller` runs (spindle, travel, dialect limits).
-            let (report, _) = validate_source_for_controller(&source, controller);
-            println!("{}", report.format_human());
-            if report.ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
+        "check" | "validate" => {
+            // Fast sub-50ms machine-aware static validation + auto-derived params + static process health.
+            let rep = check_source_fast(&source, controller);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
+            } else {
+                println!("{}", rep.validation.format_human());
+            }
+            if rep.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         "simulate" => {
             let (report, sim_opt, exp_opt, opt_summary) =
@@ -480,13 +684,47 @@ fn main() -> ExitCode {
             } else {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
             };
+            if let Some(out_file) = out_path {
+                if res.ok {
+                    let mut out_buf = String::new();
+                    match &res.gcode {
+                        Some(CompiledGcode::Single(nc)) => out_buf.push_str(nc),
+                        Some(CompiledGcode::Setups(map)) => {
+                            if map.len() == 1 {
+                                if let Some(nc) = map.values().next() {
+                                    out_buf.push_str(nc);
+                                }
+                            } else {
+                                for (k, nc) in map {
+                                    out_buf.push_str(&format!("(=== {k} ===)\n{nc}\n"));
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    if let Err(e) = fs::write(out_file, &out_buf) {
+                        eprintln!("Failed to write output G-code to {out_file}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                if compact_json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&compact_compile_json(&res)).unwrap_or_default()
+                    );
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+                }
                 return if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
             }
             if !res.ok {
                 eprintln!("{}", res.validation.format_human());
                 return ExitCode::FAILURE;
+            }
+            if out_path.is_some() {
+                return ExitCode::SUCCESS;
             }
             match res.gcode {
                 Some(CompiledGcode::Single(nc)) => print!("{nc}"),
@@ -565,7 +803,7 @@ fn main() -> ExitCode {
             } else {
                 None
             };
-            run_certify(&source, controller, certifier, optimize_override, resolution, m3_post, as_json)
+            run_certify(&source, controller, certifier, certify_engine, optimize_override, resolution, m3_post, as_json)
         }
         "inspect" => {
             let res = if only_stage.is_some()
@@ -593,19 +831,11 @@ fn main() -> ExitCode {
                 compile_program_full(&source, controller, None, None, optimize_override, resolution)
             };
             if as_json {
-                let payload = serde_json::json!({
-                    "ok": res.ok,
-                    "program_name": res.program_name,
-                    "flavor": res.flavor,
-                    "controller": res.controller,
-                    "estimated_cycle_seconds": res.estimated_cycle_seconds,
-                    "optimization": res.optimization,
-                    "gcode_verification": res.gcode_verification,
-                    "process_health": res.process_health,
-                    "setup_card": res.setup_card,
-                    "source_map": res.source_map,
-                    "validation": res.validation,
-                });
+                let mut payload = compact_compile_json(&res);
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("gcode");
+                    obj.remove("tool_setup_gcode");
+                }
                 println!("{}", serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".into()));
                 return if res.ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
             }
@@ -667,10 +897,14 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             if let Some(hit) = res.source_map.and_then(|s| s.step_for_gcode_line(ln).cloned()) {
-                println!(
-                    "G-code line {ln} -> Setup {} ({}) -> Step {}: {} (ClearNC line {})",
-                    hit.setup_index, hit.setup_title, hit.step_index, hit.step_title, hit.source_line
-                );
+                if as_json {
+                    println!("{}", serde_json::to_string_pretty(&hit).unwrap_or_default());
+                } else {
+                    println!(
+                        "G-code line {ln} -> Setup {} ({}) -> Step {}: {} (ClearNC line {})",
+                        hit.setup_index, hit.setup_title, hit.step_index, hit.step_title, hit.source_line
+                    );
+                }
                 ExitCode::SUCCESS
             } else {
                 eprintln!("No step mapped for G-code line {ln}");

@@ -32,7 +32,7 @@ use crate::schema::build_schema;
 use crate::simulate::SimulationResult;
 use crate::{
     compile_program_with_config_and_pickup, parse, simulate_source_with_pickup_mode_and_plans,
-    validate_source,
+    validate_source_for_controller,
 };
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -137,6 +137,8 @@ pub struct ExampleEntry {
 #[derive(Debug, Clone, Deserialize)]
 struct ValidateRequest {
     source: String,
+    #[serde(default)]
+    controller: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -309,7 +311,8 @@ pub fn handle_http_request(req: &HttpRequest, cfg: &ServerConfig) -> HttpRespons
                 Ok(r) => r,
                 Err(e) => return HttpResponse::error(400, "Bad Request", format!("Invalid JSON body: {e}")),
             };
-            let (report, expanded_opt) = validate_source(&body_req.source);
+            let (report, expanded_opt) =
+                validate_source_for_controller(&body_req.source, body_req.controller.as_deref());
             let (program_name, flavor, setups) = match expanded_opt {
                 Some(exp) => {
                     let setups = exp
