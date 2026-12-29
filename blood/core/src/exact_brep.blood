@@ -2780,7 +2780,8 @@ priv fn eval_setup_exact_brep_chain(
 }
 
 /// Evaluates an entire ClearNC `ExactLiveSessionData` through the native curved-surface
-/// `clearnc_brep` Boolean kernel (`Plane + Cylinder + Cone`, exact analytic & NURBS SSI).
+/// `clearnc_brep` Boolean kernel (`Plane + Cylinder + Cone`, exact analytic & NURBS SSI)
+/// and simplifies redundant post-boolean same-surface splits before STEP export.
 pub fn eval_session_exact_brep(
     sess: clearnc_core.exact_live_cad.ExactLiveSessionData,
 ) -> Result<clearnc_brep.validate.ValidatedBrep, str> {
@@ -2788,7 +2789,8 @@ pub fn eval_session_exact_brep(
         return .Err("no setups in live session")
     }
     let fuel = clearnc_brep.error.CancelToken.default_budget()
-    eval_setup_exact_brep_chain(sess, sess.setups.len() - 1u64, 0u64, mut fuel)
+    let raw_solid = eval_setup_exact_brep_chain(sess, sess.setups.len() - 1u64, 0u64, mut fuel)?
+    .Ok(clearnc_brep.simplify.simplify_validated_brep(raw_solid, 1e-4, mut fuel))
 }
 
 /// Opt-in Phase C1.2 native curved-surface B-Rep STEP AP214 export (`--exact-brep`).
