@@ -6813,9 +6813,11 @@ fn validate_milling_cutting_load(
                     );
                 }
             } else if is_indexable_face_mill {
-                // Advisory for indexable carbide face mills (typical APMT1604 / SEHT R0.8mm nose radius)
-                // in work-hardening M/S-group stainless & superalloys: warn whenever any pass is < 0.80mm.
-                let min_doc_mm = 0.80;
+                // Default advisory for indexable carbide face mills (typical APMT1604 / SEHT R0.8mm nose radius):
+                // - Roughing / general facing with >= 0.80mm stock span: warn whenever any pass (or leftover Z-sliver) is < 0.80mm.
+                // - Thin single-pass finish/skin cut (< 0.80mm total stock) without explicit `corner_rad`: warn when ap < 0.50mm (catches 0.30mm rubbing passes).
+                let is_general_or_rough = cut_span_z.map_or(true, |span| span >= 0.80 - 1e-6);
+                let min_doc_mm = if is_general_or_rough { 0.80 } else { 0.50 };
                 if min_pass_mm < min_doc_mm - 1e-6 {
                     let lead_ctx = lead_angle_deg
                         .map(|a| format!(" ({a:.0}° lead angle)"))
