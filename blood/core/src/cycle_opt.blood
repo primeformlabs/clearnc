@@ -343,14 +343,14 @@ pub fn desired_smoothing_for_move(
     if is_adaptive_rough || op == "level_rough" {
         return .Some(dialect_smoothing_commands(machine, .Rough))
     }
-    if op == "sampled_5axis" {
+    if op == "sampled_5axis" || op == "helical_channel" {
         return .Some(dialect_smoothing_commands(machine, .Fine))
     }
     if op == "surface_finish" {
         return .Some(dialect_smoothing_commands(machine, .Finish))
     }
     match op {
-        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot" => {
+        "profile_outside" | "profile_inside" | "pocket" | "rest_pocket" | "slot" | "revolved_boss" => {
             if machine.options.smoothing_on is .Some(on_s) {
                 if machine.options.smoothing_off is .Some(off_s) {
                     return .Some(SmoothingCommands {

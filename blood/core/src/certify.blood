@@ -296,13 +296,13 @@ pub const ALLOWED_MILL5_M: [i64; 34] = [
     146, 147, 150, 151, 248, 249, 298, 299,
 ]
 
-pub const ALLOWED_MILLTURN_G: [i64; 63] = [
+pub const ALLOWED_MILLTURN_G: [i64; 65] = [
     0, 1, 2, 3, 4, 10, 15, 17, 18, 19, 20, 21, 22, 28, 30, 32, 33, 40, 41, 42, 43, 49, 50, 52, 53,
     54, 55, 56, 57, 58, 59, 65, 68, 69, 70, 71, 73, 74, 76, 77, 80, 81, 82, 83, 84, 90, 91, 92, 94,
-    95, 96, 97, 98, 99, 100, 112, 113, 130, 131, 140, 141, 274, 284,
+    95, 96, 97, 98, 99, 100, 112, 113, 130, 131, 140, 141, 169, 170, 274, 284,
 ]
-pub const ALLOWED_MILLTURN_G_SUB: [(i64, i64); 5] = [
-    (12, 1), (13, 1), (53, 1), (54, 1), (68, 2),
+pub const ALLOWED_MILLTURN_G_SUB: [(i64, i64); 7] = [
+    (12, 1), (13, 1), (43, 4), (43, 5), (53, 1), (54, 1), (68, 2),
 ]
 pub const ALLOWED_MILLTURN_M: [i64; 56] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 19, 21, 22, 29, 30, 31, 32, 33, 50, 51, 53,
@@ -2097,6 +2097,7 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
     let g50_clamped = false
     let g50_rpm: i64 = 0
     let twp_active = false
+    let rtcp_active = false
     let polar_active = false
     let tnrc: CompMode = .OffG40
     let at_safe_home = true
@@ -2136,6 +2137,8 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
         }
         let twp_on = blk_has_g_sub(b, 68, 2) || b.oo88_on
         let twp_off = blk_has_g(b, 69) || b.oo88_off
+        let rtcp_on = blk_has_g_sub(b, 43, 4) || blk_has_g_sub(b, 43, 5) || b.traori_on || blk_has_g(b, 169)
+        let rtcp_off = blk_has_g(b, 49) || b.trafoof || blk_has_g(b, 170)
         let polar_on = blk_has_g_sub(b, 12, 1)
         let polar_off = blk_has_g_sub(b, 13, 1)
         let is_home = blk_has_g(b, 28) || (env.dialect != .OkumaMultus && blk_has_g(b, 53)) || (env.dialect == .OkumaMultus && blk_has_g(b, 30))
@@ -2153,8 +2156,8 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
             if live_spindle_on {
                 return reject_gate(b.line_no, "ENTER_TURN_WITH_LIVE_SPINDLE_RUNNING", "Cannot switch to turning mode while live spindle is running.", checked)
             }
-            if twp_active || polar_active {
-                return reject_gate(b.line_no, "ENTER_TURN_WITH_TWP_OR_POLAR_ACTIVE", "Cannot switch to turning mode while TWP or polar mode is active.", checked)
+            if twp_active || rtcp_active || polar_active {
+                return reject_gate(b.line_no, "ENTER_TURN_WITH_TWP_OR_POLAR_ACTIVE", "Cannot switch to turning mode while TWP, RTCP, or polar mode is active.", checked)
             }
         }
         if turn_start && (next_caxis || live_spindle_on) {
@@ -2163,8 +2166,14 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
         if live_start && (!next_caxis || turn_spindle_on) {
             return reject_gate(b.line_no, "LIVE_SPINDLE_IN_TURNING_MODE", "Live spindle commanded in turning mode or while turning spindle running.", checked)
         }
-        if (twp_on || polar_on) && !next_caxis {
-            return reject_gate(b.line_no, "TWP_OR_POLAR_IN_TURNING_MODE", "TWP or polar interpolation commanded while in turning mode.", checked)
+        if (twp_on || rtcp_on || polar_on) && !next_caxis {
+            return reject_gate(b.line_no, "TWP_OR_POLAR_IN_TURNING_MODE", "TWP, RTCP, or polar interpolation commanded while in turning mode.", checked)
+        }
+        if rtcp_on && twp_active {
+            return reject_gate(b.line_no, "TWP_RTCP_CONFLICT", "Mill-turn RTCP/TCPC cannot activate while tilted work plane is active.", checked)
+        }
+        if twp_on && rtcp_active {
+            return reject_gate(b.line_no, "TWP_RTCP_CONFLICT", "Mill-turn tilted work plane cannot activate while RTCP/TCPC is active.", checked)
         }
 
         // 2. G50 & G96 CSS
@@ -2208,6 +2217,9 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
             if twp_active {
                 return reject_gate(b.line_no, "TWP_ACTIVE_AT_TOOL_CHANGE", "Turret index while tilted work plane active.", checked)
             }
+            if rtcp_active {
+                return reject_gate(b.line_no, "RTCP_ACTIVE_AT_TOOL_CHANGE", "Turret index while RTCP/TCPC active.", checked)
+            }
         }
         if is_prog_end {
             if turn_spindle_on || live_spindle_on {
@@ -2215,6 +2227,9 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
             }
             if twp_active {
                 return reject_gate(b.line_no, "TWP_ACTIVE_AT_PROGRAM_END", "Tilted work plane active at program end.", checked)
+            }
+            if rtcp_active {
+                return reject_gate(b.line_no, "RTCP_ACTIVE_AT_PROGRAM_END", "RTCP/TCPC active at program end.", checked)
             }
             ended = true
         }
@@ -2224,6 +2239,7 @@ pub fn verify_millturn_safety_gate(gcode: str, env: MillTurnSafetyEnv) -> Certif
         if turn_stop { turn_spindle_on = false } else if turn_start { turn_spindle_on = true }
         if live_stop { live_spindle_on = false } else if live_start { live_spindle_on = true }
         if twp_off { twp_active = false } else if twp_on { twp_active = true }
+        if rtcp_off { rtcp_active = false } else if rtcp_on { rtcp_active = true }
         if polar_off { polar_active = false } else if polar_on { polar_active = true }
         tnrc = last_comp_mode(b.g_codes.view_of()) ?? tnrc
         if is_home {

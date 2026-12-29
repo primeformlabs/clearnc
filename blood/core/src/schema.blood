@@ -549,11 +549,14 @@ priv fn schema_op_mill_3axis_pocket_19() -> OperationSchema {
                 p("optimize", "enum", false, .Some("balanced"), "balanced", "Multi-tool selection policy: balanced (default: fastest cycle time while preferring indexable face mills on wide open slabs to save endmill wear), fastest, or tool_life", ["balanced", "fastest", "tool_life"]),
                 p("finish", "bool", false, .Some("false"), "false", "When true, automatically appends a full-depth finish wall pass (profile_inside) using the smallest qualifying finishing endmill", ["true", "false"]),
                 p("boundary", "contour_ref | contour_list", true, .Some("main_pocket"), "[p1, p2, p3]", "Closed pocket contour name or list of contours declared in contour blocks (aliases: `boundaries`, `contours`)", []),
+                p("wrap_dia", "length", false, .None, "dia 110mm", "Optional reference cylinder diameter for 4-axis C-Z-X cylindrical wrap pocketing (mill_turn B=90deg)", []),
+                p("floor_dia", "length", false, .None, "dia 104mm", "Optional concentric cylindrical floor diameter for wrapped pockets (defaults to wrap_dia + 2*z_bottom)", []),
                 p("boundaries", "contour_list", false, .None, "[p1, p2, p3]", "Plural alias for `boundary`: list of pocket contours expanded and sequenced in shortest-travel order", []),
                 p("contours", "contour_list", false, .None, "[p1, p2, p3]", "Alias for `boundaries` on pocket", []),
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("islands", "contour_list", false, .Some("[]"), "[]", "Optional list of island contours to leave standing", []),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Pocket top Z level", []),
+                p("exact_z_top", "bool", false, .Some("false"), "true", "When true, CSG cutter top pad tightens from 1.5mm to 0.005mm so stepped features immediately above z_top are preserved", ["true", "false"]),
                 p("z_bottom", "mm", true, .Some("-12mm"), "-12mm", "Pocket floor Z level", []),
                 p("step_down", "mm", true, .Some("3.0mm"), "3.0mm", "Axial step-down per Z pass", []),
                 p("step_over", "%", false, .Some("45%"), "45%", "Radial step-over percentage of tool diameter", []),
@@ -616,6 +619,7 @@ priv fn schema_op_mill_3axis_rest_pocket_20() -> OperationSchema {
                 p("prev_tool", "tool_ref", false, .None, "rough_16", "Optional previous larger tool name for targeted corner-only rest-machining", []),
                 p("prev_tool_dia", "mm", false, .None, "16mm", "Optional previous roughing cutter diameter for targeted corner-only rest-machining (cuts only uncut corner crescents)", []),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Pocket top Z level", []),
+                p("exact_z_top", "bool", false, .Some("false"), "true", "When true, CSG cutter top pad tightens from 1.5mm to 0.005mm so stepped features immediately above z_top are preserved", ["true", "false"]),
                 p("z_bottom", "mm", true, .Some("-12mm"), "-12mm", "Pocket floor Z level", []),
                 p("step_down", "mm", true, .Some("3.0mm"), "3.0mm", "Axial step-down per pass", []),
                 p("step_over", "percent", false, .Some("40%"), "40%", "Radial step-over % for multi-pass corner cusp peeling", []),
@@ -643,6 +647,7 @@ priv fn schema_op_mill_3axis_profile_outside_21() -> OperationSchema {
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("sides", "enum", false, .Some("all"), "x_ends", "Which outer walls to mill: all (closed loop), x_ends / left / right (non-jaw ±X ends allowed below jaw_top_z), or y_ends / front / rear", ["all", "x_ends", "left", "right", "y_ends", "front", "rear"]),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Starting top Z level", []),
+                p("exact_z_top", "bool", false, .Some("false"), "true", "When true, CSG cutter top pad tightens from 1.5mm to 0.005mm so stepped features immediately above z_top are preserved", ["true", "false"]),
                 p("z_bottom", "mm", true, .Some("-12mm"), "-12mm", "Final bottom Z level (must clear vise jaw_top_z)", []),
                 p("step_down", "mm", true, .Some("4.5mm"), "4.5mm", "Axial step-down per profile pass", []),
                 p("step_over", "% | mm", false, .Some("12%"), "12%", "Optional radial step-over for automatic multi-pass outside-in stock peeling from raw stock down to leave_wall", []),
@@ -696,6 +701,7 @@ priv fn schema_op_mill_3axis_profile_inside_22() -> OperationSchema {
                 p("strategy", "enum", false, .Some("auto"), "auto", "Internal profiling strategy: auto, conventional, or hem", ["auto", "conventional", "hem"]),
                 p("chip_thinning", "bool", false, .Some("true"), "true", "Enable or disable radial chip-thinning (RCT) feed boost on low-ae HEM passes", []),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Top Z level of internal wall", []),
+                p("exact_z_top", "bool", false, .Some("false"), "true", "When true, CSG cutter top pad tightens from 1.5mm to 0.005mm so stepped features immediately above z_top are preserved", ["true", "false"]),
                 p("z_bottom", "mm", true, .Some("-12mm"), "-12mm", "Bottom Z level of internal wall", []),
                 p("step_down", "mm", true, .Some("6.0mm"), "6.0mm", "Axial step-down per pass", []),
                 p("leave_wall", "mm", false, .Some("0mm"), "0mm", "Radial wall allowance (0mm for finish)", []),
@@ -741,6 +747,7 @@ priv fn schema_op_mill_3axis_slot_23() -> OperationSchema {
                 p("path", "path", true, .Some("line from (-20mm, 0mm) to (20mm, 0mm)"), "line from (-20mm, 0mm) to (20mm, 0mm)", "Slot centerline path (or use 'contour: <name>')", []),
                 p("width", "mm", false, .None, "8mm", "Optional slot width when using 'path: line ...'", []),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Slot top Z level", []),
+                p("exact_z_top", "bool", false, .Some("false"), "true", "When true, CSG cutter top pad tightens from 1.5mm to 0.005mm so stepped features immediately above z_top are preserved", ["true", "false"]),
                 p("z_bottom", "mm", true, .Some("-6mm"), "-6mm", "Slot floor Z level", []),
                 p("max_drill_tip_z", "mm", false, .None, "-20mm", "Optional hard minimum Z floor enforced on auto-injected entry pilot drill tip", []),
                 p("step_down", "mm", true, .Some("2.0mm"), "2.0mm", "Axial step-down per pass", []),
@@ -968,6 +975,8 @@ priv fn schema_op_mill_3axis_edge_break_32() -> OperationSchema {
                 p("contours", "contour_list", false, .None, "[outer, slot_l, slot_r]", "Plural alias for `contour`: list of contours to edge-break in shortest-travel order", []),
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("side", "enum", false, .Some("outside"), "outside", "Which side of the contour edge to break", ["outside", "inside"]),
+                p("kind", "enum", false, .Some("chamfer"), "chamfer", "Edge-break profile: 45-degree chamfer or circular corner-rounding fillet", ["chamfer", "fillet"]),
+                p("segments", "count", false, .Some("6"), "6", "Optional arc facet count (3..12) when kind: fillet", []),
                 p("z_face", "mm", true, .Some("0mm"), "0mm", "Z elevation of the top edge face", []),
                 p("size", "mm", true, .Some("0.8mm"), "0.8mm", "Chamfer width or edge-break size", []),
                 p("floor_z", "mm", false, .Some("-5mm"), "-5mm", "Optional step floor Z below edge for chamfer tip collision verification", []),
@@ -987,9 +996,12 @@ priv fn schema_op_mill_3axis_engrave_33() -> OperationSchema {
         summary: "Single-line CNC vector text engraving (part numbers, serials, revision codes) with minimal pen-lifts",
         params: [
                 p("tool", "tool_ref", true, .Some("engrave_v"), "engrave_v", "Engraver, spot drill, chamfer mill, or ball end mill declared in tools block", []),
-                p("text", "string", true, .Some("\"PART-01 REV A\""), "\"PART-01 REV A\"", "ASCII text string to engrave (A-Z, 0-9, -, ., /, _, :, +, #, (), space)", []),
-                p("at", "xy", true, .Some("(0mm, 0mm)"), "(0mm, 0mm)", "Anchor XY position on the part face", []),
-                p("height", "mm", true, .Some("6mm"), "6mm", "Character cap height in mm", []),
+                p("text", "string", false, .Some("\"PART-01 REV A\""), "\"PART-01 REV A\"", "ASCII text string to engrave (required unless `contour`/`contours` is supplied)", []),
+                p("contour", "contour_ref | contour_list", false, .None, "logo_outline", "Optional CAD glyph/logo contour (or list) for font-agnostic contour-mode engraving", []),
+                p("contours", "contour_list", false, .None, "[glyph_1, glyph_2]", "Plural alias for `contour`: list of CAD glyph/logo contours to engrave", []),
+                p("wrap_dia", "mm", false, .None, "42mm", "Optional cylindrical wrap diameter for rotary/axial-wrapped engraving (e.g. curved shafts)", []),
+                p("at", "xy", false, .Some("(0mm, 0mm)"), "(0mm, 0mm)", "Anchor XY position on the part face (text mode)", []),
+                p("height", "mm", false, .Some("6mm"), "6mm", "Character cap height in mm (text mode)", []),
                 p("depth", "mm", true, .Some("0.25mm"), "0.25mm", "Engraving depth below z_face (typically 0.1-0.5mm)", []),
                 p("z_face", "mm", false, .Some("0mm"), "0mm", "Surface Z elevation to engrave on (default 0mm)", []),
                 p("angle", "deg", false, .Some("0deg"), "0deg", "Optional counter-clockwise rotation angle around anchor point", []),
@@ -1019,6 +1031,7 @@ priv fn schema_op_mill_3axis_t_slot_34() -> OperationSchema {
                 p("z_bottom", "mm", true, .Some("-14mm"), "-14mm", "Bottom floor Z of the wide lower T-slot cavity", []),
                 p("slot_width", "mm", true, .Some("18mm"), "18mm", "Width of the wide lower T-cavity (>= tool.dia)", []),
                 p("neck_width", "mm", true, .Some("11mm"), "11mm", "Width of the pre-milled upper throat (>= tool.neck_dia + 0.2mm)", []),
+                p("dovetail_angle", "deg", false, .None, "60deg", "Optional angled undercut flank angle (15..85 deg) for dovetail_mill slots", []),
                 p("entry", "enum", true, .Some("open_edge"), "open_edge", "Safe non-plunging entry strategy: open_edge or pre_bore", ["open_edge", "pre_bore"]),
                 p("entry_at", "xy", false, .Some("(-40mm, 0mm)"), "(-40mm, 0mm)", "Pre-bored entry hole center XY (for entry: pre_bore)", []),
                 p("entry_dia", "mm", false, .Some("20mm"), "20mm", "Pre-bored entry hole diameter (>= tool.dia + 0.5mm)", []),
@@ -1044,6 +1057,8 @@ priv fn schema_op_mill_3axis_surface_finish_35() -> OperationSchema {
                 p("order", "enum", false, .Some("auto"), "auto", "Multi-contour traversal order: auto (nearest-neighbor shortest travel) or strict (exact written order)", ["auto", "strict"]),
                 p("z_top", "mm", true, .Some("0mm"), "0mm", "Upper Z bound of 3D surface", []),
                 p("z_bottom", "mm", true, .Some("-8mm"), "-8mm", "Lower Z bound of 3D surface", []),
+                p("patch_rows", "point3_grid", false, .None, "[[(x,y,z), ...], ...]", "Optional sampled 3D surface patch grid (nu x nv rows of (x,y,z)) for exact sculpted surface finishing", []),
+                p("top_rows", "point3_grid", false, .None, "[[(x,y,z), ...], ...]", "Optional matching upper retracted surface grid (nu x nv rows of (x,y,z)) for continuous 5-axis offset-normal lofted surfacing", []),
                 p("scallop", "mm", false, .Some("0.0125mm"), "0.0125mm", "Target cusp/scallop height for step-over calculation", []),
                 p("step_over", "%", false, .Some("10%"), "10%", "Optional explicit raster step-over percentage", []),
                 p("speed", "rpm | m/min", true, .Some("10000 rpm"), "10000 rpm", "Spindle speed", []),
@@ -1254,6 +1269,91 @@ priv fn schema_op_mill_turn_part_transfer_46() -> OperationSchema {
             p("feed", "feed_rev", false, .Some("0.08 mm/rev"), "0.08 mm/rev", "Part-off feed per revolution", []),
             p_coolant(),
         ],
+    }
+}
+
+priv fn helical_channel_params() -> Vec<ParamSchema> {
+    [
+        p("side", "enum", false, .Some("od"), "id", "Channel side: 'od' (default) or 'id' (auto-detected when root_dia > outer_dia)", ["od", "id"]),
+        p("tool", "tool_ref", true, .Some("bm8"), "bm8", "flat_end_mill, ball_end_mill, or bull_end_mill declared in tools block", []),
+        p("root_dia", "length", true, .Some("171.5mm"), "171.5mm", "Inner root diameter of the helical channel/flute (> 0)", []),
+        p("outer_dia", "length", true, .Some("199.0mm"), "199.0mm", "Outer entry/tip diameter (> root_dia)", []),
+        p("z_start", "length", true, .Some("-25mm"), "-25mm", "Axial start Z coordinate (mm)", []),
+        p("z_end", "length", true, .Some("-68mm"), "-68mm", "Axial end Z coordinate (mm, z_end != z_start)", []),
+        p("helix_angle", "angle", false, .Some("0deg"), "22.5deg", "Helix lead angle in degrees (0 = straight axial flute, + = RH, - = LH)", []),
+        p("width", "length", false, .Some("tool dia"), "8mm", "Optional channel width at outer entry (>= tool diameter; defaults to tool diameter)", []),
+        p("root_width", "length", false, .Some("width"), "1.2mm", "Optional narrow channel width at root_dia (0 < root_width <= width); enables smooth curved tooth cross-section", []),
+        p("profile", "enum", false, .Some("straight"), "curved", "Optional tooth-groove cross-section: 'straight' (default unless root_width < width) or 'curved' (smooth rounded elliptic/involute flanks)", ["straight", "curved"]),
+        p("count", "integer", false, .Some("1"), "35", "Optional polar flute count around 360 deg (1..200)", []),
+        p("start_angle", "angle", false, .Some("0deg"), "0deg", "Optional starting C angle for flute 0", []),
+        p("step_down", "length", false, .Some("min(2.0mm, tool_dia*0.4)"), "2.5mm", "Optional radial depth of cut per pass", []),
+        p("speed", "rpm", true, .Some("9000 rpm"), "9000 rpm", "Spindle speed in RPM", []),
+        p("feed", "mm/min", true, .Some("1100 mm/min"), "1100 mm/min", "Cutting feed rate in mm/min", []),
+        p_coolant(),
+    ]
+}
+
+priv fn schema_op_mill_5axis_helical_channel_47() -> OperationSchema {
+    OperationSchema {
+        name: "helical_channel",
+        flavor: "mill_5axis",
+        category: "5axis",
+        summary: "Declarative multi-pass helical gear tooth, fluted shaft, worm channel, or radial helical slot (simultaneous RTCP)",
+        params: helical_channel_params(),
+    }
+}
+
+priv fn schema_op_mill_turn_helical_channel_48() -> OperationSchema {
+    OperationSchema {
+        name: "helical_channel",
+        flavor: "mill_turn",
+        category: "Milling",
+        summary: "Declarative multi-pass live-tool helical gear tooth, fluted shaft, worm channel, or radial helical slot (B=90deg synchronized C/Z/X)",
+        params: helical_channel_params(),
+    }
+}
+
+priv fn revolved_boss_params() -> Vec<ParamSchema> {
+    [
+        p("tool", "tool_ref", true, .Some("bm6"), "bm6", "flat_end_mill, ball_end_mill, or bull_end_mill declared in tools block", []),
+        p("profile", "profile_ref", true, .Some("nozzle_boss"), "nozzle_boss", "2D revolved OD profile (dia vs local z) around the work_plane local Z axis (KEEP inside)", []),
+        p("clear_dia", "length", true, .Some("dia 36mm"), "dia 36mm", "Outer clearing boundary diameter around the local Z axis (REMOVE outside)", []),
+        p("z_top", "length", false, .Some("profile z_max"), "2.0mm", "Optional stock top along local Z axis (defaults to profile z_max)", []),
+        p("step_down", "length", false, .Some("min(2.0mm, tool_dia*0.4)"), "1.5mm", "Optional axial depth of cut per Z-level", []),
+        p("step_over", "percent", false, .Some("40%"), "40%", "Optional radial step-over between concentric clearing rings", []),
+        p("speed", "rpm", true, .Some("8000 rpm"), "8000 rpm", "Spindle speed in RPM", []),
+        p("feed", "mm/min", true, .Some("800 mm/min"), "800 mm/min", "Cutting feed rate in mm/min", []),
+        p_coolant(),
+    ]
+}
+
+priv fn schema_op_mill_3axis_revolved_boss_49() -> OperationSchema {
+    OperationSchema {
+        name: "revolved_boss",
+        flavor: "mill_3axis",
+        category: "pocketing",
+        summary: "Declarative revolved convex boss/nozzle clearing (keep 2D revolved OD profile inside, clear outside to clear_dia)",
+        params: revolved_boss_params(),
+    }
+}
+
+priv fn schema_op_mill_5axis_revolved_boss_50() -> OperationSchema {
+    OperationSchema {
+        name: "revolved_boss",
+        flavor: "mill_5axis",
+        category: "5axis",
+        summary: "Declarative 3+2 revolved convex boss/nozzle clearing inside any work_plane",
+        params: revolved_boss_params(),
+    }
+}
+
+priv fn schema_op_mill_turn_revolved_boss_51() -> OperationSchema {
+    OperationSchema {
+        name: "revolved_boss",
+        flavor: "mill_turn",
+        category: "Milling",
+        summary: "Declarative live-tool revolved convex boss/nozzle clearing inside any work_plane (repeat N as i)",
+        params: revolved_boss_params(),
     }
 }
 
@@ -1824,7 +1924,32 @@ priv fn all_operations() -> Vec<OperationSchema> {
         schema_op_mill_3axis_probe_adjust_44(),
         schema_op_mill_5axis_sampled_5axis_45(),
         schema_op_mill_turn_part_transfer_46(),
+        schema_op_mill_5axis_helical_channel_47(),
+        schema_op_mill_turn_helical_channel_48(),
+        schema_op_mill_3axis_revolved_boss_49(),
+        schema_op_mill_5axis_revolved_boss_50(),
+        schema_op_mill_turn_revolved_boss_51(),
+        schema_op_mill_5axis_swarf_52(),
     ]
+}
+
+priv fn schema_op_mill_5axis_swarf_52() -> OperationSchema {
+    OperationSchema {
+        name: "swarf",
+        flavor: "mill_5axis",
+        category: "5axis",
+        summary: "Simultaneous 5-axis ruled side-flank swarf cutting along matched 3D top and bottom rails",
+        params: [
+                p("tool", "tool_ref", true, .Some("em6"), "em6", "Flat or tapered end mill declared in tools block", []),
+                p("top_rail", "point3_list", true, .Some("[(0mm, 0mm, 0mm), (20mm, 0mm, 0mm)]"), "[(0mm, 0mm, 0mm), (20mm, 0mm, 0mm)]", "Ordered 3D top rail stations (x, y, z)", []),
+                p("bot_rail", "point3_list", true, .Some("[(0mm, 0mm, -10mm), (20mm, 2mm, -10mm)]"), "[(0mm, 0mm, -10mm), (20mm, 2mm, -10mm)]", "Matched ordered 3D bottom rail stations (x, y, z)", []),
+                p("lead_deg", "deg", false, .Some("0deg"), "0deg", "Optional forward lead tilt angle in degrees", []),
+                p("side", "enum", false, .Some("climb"), "climb", "Cut direction hint (climb, conventional, center)", ["climb", "conventional", "center"]),
+                p("speed", "rpm | m/min", true, .Some("10000 rpm"), "10000 rpm", "Spindle speed", []),
+                p("feed", "mm/min | mm/tooth", true, .Some("1200 mm/min"), "1200 mm/min", "Swarf cutting feed rate", []),
+                p_coolant(),
+            ],
+    }
 }
 
 priv fn all_blocks() -> Vec<OperationSchema> {

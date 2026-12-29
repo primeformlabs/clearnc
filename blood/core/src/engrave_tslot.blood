@@ -508,6 +508,8 @@ pub fn validate_engrave_op(
     st_title: str,
     mut report: clearnc_core.diagnostics.ValidationReport,
 ) {
+    let has_contour = op.fields.get_view("contour").is_some() || op.fields.get_view("contours").is_some()
+    if !has_contour {
     match str_field(op.fields, "text") {
         .None => {
             report.add_error(
@@ -577,6 +579,7 @@ pub fn validate_engrave_op(
                 .Some("Specify `height: 6mm` (positive mm)."),
             )
         }
+    }
     }
 
     match q_field(op.fields, "depth", [.Length]) {

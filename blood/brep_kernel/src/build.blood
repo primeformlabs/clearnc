@@ -1,0 +1,4320 @@
+/// First-principles analytic B-Rep solid primitives, planar faces with holes,
+/// linear prisms, axisymmetric revolves, and topological face sewing (`CAP-08` Part A).
+namespace clearnc_brep.build
+
+priv const DIST_TOL: f64 = 1e-7
+priv const GEOM_TOL: f64 = 1e-9
+priv const ANGLE_SPLIT_MAX: f64 = 2.8
+
+// ---------------------------------------------------------------------------
+// 2D Profile Wire Types
+// ---------------------------------------------------------------------------
+
+/// A single 2D oriented segment in a planar or `(r, z)` revolution profile wire.
+/// For `ArcSeg2`, `a1 > a0` traverses counter-clockwise and `a1 < a0` traverses clockwise.
+/// Intentionally omits `Copy` to keep callers lint-clean.
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProfileSeg2 {
+    LineSeg2 { p0: clearnc_brep.geom.Pt2, p1: clearnc_brep.geom.Pt2 }
+    ArcSeg2 { center: clearnc_brep.geom.Pt2, radius: f64, a0: f64, a1: f64 }
+}
+
+/// Ordered sequence of 2D profile segments forming an open or closed wire.
+@derive(Eq, Show, std.Json)
+pub struct ProfileWire2 {
+    pub segments: Vec<ProfileSeg2>
+    pub closed: bool
+}
+
+priv fn clone_seg2(s: ProfileSeg2) -> ProfileSeg2 {
+    match s {
+        .LineSeg2 { p0, p1 } => .LineSeg2 { p0, p1 }
+        .ArcSeg2 { center, radius, a0, a1 } => .ArcSeg2 { center, radius, a0, a1 }
+    }
+}
+
+priv fn clone_wire2(w: ProfileWire2) -> ProfileWire2 {
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(w.segments.len())
+    for s in w.segments {
+        segs.push(clone_seg2(s))
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+priv fn seg_start(s: ProfileSeg2) -> clearnc_brep.geom.Pt2 {
+    match s {
+        .LineSeg2 { p0, .. } => p0
+        .ArcSeg2 { center, radius, a0, .. } => {
+            let (sa, ca) = a0.sin_cos()
+            clearnc_brep.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa)
+        }
+    }
+}
+
+priv fn seg_end(s: ProfileSeg2) -> clearnc_brep.geom.Pt2 {
+    match s {
+        .LineSeg2 { p1, .. } => p1
+        .ArcSeg2 { center, radius, a1, .. } => {
+            let (sa, ca) = a1.sin_cos()
+            clearnc_brep.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa)
+        }
+    }
+}
+
+priv fn seg_reverse(s: ProfileSeg2) -> ProfileSeg2 {
+    match s {
+        .LineSeg2 { p0, p1 } => .LineSeg2 { p0: p1, p1: p0 }
+        .ArcSeg2 { center, radius, a0, a1 } => .ArcSeg2 { center, radius, a0: a1, a1: a0 }
+    }
+}
+
+priv fn reverse_wire2(w: ProfileWire2) -> ProfileWire2 {
+    let n = w.segments.len()
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(n)
+    for i in 0..n {
+        segs.push(seg_reverse(w.segments[n - 1 - i]))
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+/// Exact signed area enclosed by a closed `ProfileWire2` via Green's theorem.
+/// Positive for CCW winding, negative for CW winding.
+priv fn wire_signed_area(w: ProfileWire2) -> f64 {
+    let sum: f64 = 0.0
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                sum += 0.5 * (p0.x * p1.y - p1.x * p0.y)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let dth = a1 - a0
+                let (s0, c0) = a0.sin_cos()
+                let (s1, c1) = a1.sin_cos()
+                // 0.5 * integral (x dy - y dx) = 0.5 * [ r^2 * dth + r*(cx*(s1-s0) - cy*(c1-c0)) ]
+                sum += 0.5 * (radius * radius * dth + radius * (center.x * (s1 - s0) - center.y * (c1 - c0)))
+            }
+        }
+    }
+    sum
+}
+
+priv fn validate_closed_wire2(w: ProfileWire2) -> Result<(), clearnc_brep.error.CadError> {
+    if !w.closed {
+        return .Err(.DegenerateGeometry("profile wire must be closed"))
+    }
+    let n = w.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("profile wire is empty"))
+    }
+    for i in 0..n {
+        let s = w.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                if !p0.is_finite() || !p1.is_finite() {
+                    return .Err(.DegenerateGeometry("non-finite LineSeg2 endpoint"))
+                }
+                if p0.distance(p1) <= GEOM_TOL {
+                    return .Err(.DegenerateGeometry("zero-length LineSeg2 in profile wire"))
+                }
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                if !center.is_finite() || !radius.is_finite() || !a0.is_finite() || !a1.is_finite() {
+                    return .Err(.DegenerateGeometry("non-finite ArcSeg2 parameter"))
+                }
+                if radius <= GEOM_TOL {
+                    return .Err(.DegenerateGeometry("non-positive ArcSeg2 radius"))
+                }
+                let span = (a1 - a0).abs()
+                if span <= GEOM_TOL || span > std.f64.TAU + 1e-6 {
+                    return .Err(.DegenerateGeometry("invalid ArcSeg2 angular span"))
+                }
+            }
+        }
+        let next = w.segments[(i + 1) % n]
+        let ep = seg_end(s)
+        let sp = seg_start(next)
+        if ep.distance(sp) > 1e-5 {
+            return .Err(.DegenerateGeometry("profile wire segments are not connected"))
+        }
+    }
+    let area = wire_signed_area(w)
+    if !area.is_finite() || area.abs() <= 1e-10 {
+        return .Err(.DegenerateGeometry("profile wire has zero enclosed area"))
+    }
+    .Ok(())
+}
+
+priv fn normalize_wire_ccw(w: ProfileWire2) -> ProfileWire2 {
+    if wire_signed_area(w) < 0.0 {
+        reverse_wire2(w)
+    } else {
+        clone_wire2(w)
+    }
+}
+
+priv fn normalize_wire_cw(w: ProfileWire2) -> ProfileWire2 {
+    if wire_signed_area(w) > 0.0 {
+        reverse_wire2(w)
+    } else {
+        clone_wire2(w)
+    }
+}
+
+priv fn is_full_circle_wire(w: ProfileWire2) -> bool {
+    if w.segments.len() != 1 { return false }
+    match w.segments[0] {
+        .ArcSeg2 { a0, a1, .. } => ((a1 - a0).abs() - std.f64.TAU).abs() <= 1e-6
+        .LineSeg2 { .. } => false
+    }
+}
+
+/// Builds a closed polygonal `ProfileWire2` from an ordered slice of 2D vertices.
+pub fn ProfileWire2.from_polygon(
+    pts: [clearnc_brep.geom.Pt2],
+) -> Result<ProfileWire2, clearnc_brep.error.CadError> {
+    let n = pts.len()
+    if n < 3 {
+        return .Err(.DegenerateGeometry("polygon requires at least 3 vertices"))
+    }
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p0 = pts[i]
+        let p1 = pts[(i + 1) % n]
+        if !p0.is_finite() || !p1.is_finite() {
+            return .Err(.DegenerateGeometry("non-finite polygon vertex"))
+        }
+        if p0.distance(p1) <= GEOM_TOL {
+            return .Err(.DegenerateGeometry("duplicate consecutive polygon vertex"))
+        }
+        segs.push(.LineSeg2 { p0, p1 })
+    }
+    let w = ProfileWire2 { segments: segs, closed: true }
+    validate_closed_wire2(w)?
+    .Ok(w)
+}
+
+/// Builds a closed CCW rectangular `ProfileWire2` spanning `[x0, x0+dx] x [y0, y0+dy]`.
+pub fn ProfileWire2.rectangle(
+    x0: f64,
+    y0: f64,
+    dx: f64,
+    dy: f64,
+) -> Result<ProfileWire2, clearnc_brep.error.CadError> {
+    if !x0.is_finite() || !y0.is_finite() || !dx.is_finite() || !dy.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite rectangle parameter"))
+    }
+    if dx <= GEOM_TOL || dy <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("rectangle dimensions must be positive"))
+    }
+    let pts: [clearnc_brep.geom.Pt2; 4] = [
+        clearnc_brep.geom.Pt2.new(x0, y0),
+        clearnc_brep.geom.Pt2.new(x0 + dx, y0),
+        clearnc_brep.geom.Pt2.new(x0 + dx, y0 + dy),
+        clearnc_brep.geom.Pt2.new(x0, y0 + dy),
+    ]
+    ProfileWire2.from_polygon(pts)
+}
+
+/// Builds a closed full CCW circular `ProfileWire2`.
+pub fn ProfileWire2.circle(
+    center: clearnc_brep.geom.Pt2,
+    radius: f64,
+) -> Result<ProfileWire2, clearnc_brep.error.CadError> {
+    if !center.is_finite() || !radius.is_finite() || radius <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("invalid circle profile parameter"))
+    }
+    let segs: Vec<ProfileSeg2> = []
+    segs.push(.ArcSeg2 { center, radius, a0: 0.0, a1: std.f64.TAU })
+    .Ok(ProfileWire2 { segments: segs, closed: true })
+}
+
+// ---------------------------------------------------------------------------
+// Internal geometry helpers
+// ---------------------------------------------------------------------------
+
+priv fn plane_pt3(f: clearnc_brep.geom.Frame3, p: clearnc_brep.geom.Pt2) -> clearnc_brep.geom.Pt3 {
+    f.origin.add_vec(f.x_dir.scale(p.x).add(f.y_dir.scale(p.y)))
+}
+
+priv fn plane_dir3(f: clearnc_brep.geom.Frame3, v: clearnc_brep.geom.Vec2) -> clearnc_brep.geom.Vec3 {
+    f.x_dir.scale(v.x).add(f.y_dir.scale(v.y))
+}
+
+priv fn check_frame(f: clearnc_brep.geom.Frame3) -> Result<(), clearnc_brep.error.CadError> {
+    if !f.is_finite() || !f.is_orthonormal(1e-6) {
+        return .Err(.DegenerateGeometry("frame must be finite and right-handed orthonormal"))
+    }
+    .Ok(())
+}
+
+priv fn check_angle(angle_rad: f64) -> Result<bool, clearnc_brep.error.CadError> {
+    if !angle_rad.is_finite() || angle_rad <= GEOM_TOL || angle_rad > std.f64.TAU + 1e-6 {
+        return .Err(.DegenerateGeometry("angle_rad must be in (0, 2*pi]"))
+    }
+    .Ok((angle_rad - std.f64.TAU).abs() <= 1e-6)
+}
+
+priv fn split_angle_count(angle_rad: f64) -> u64 {
+    let n = (angle_rad / ANGLE_SPLIT_MAX).ceil().to_u64()
+    if n < 1 { 1 } else { n }
+}
+
+priv fn rot_frame_xy(
+    f: clearnc_brep.geom.Frame3,
+    angle: f64,
+) -> (clearnc_brep.geom.Vec3, clearnc_brep.geom.Vec3) {
+    let (sa, ca) = angle.sin_cos()
+    let ex = f.x_dir.scale(ca).add(f.y_dir.scale(sa))
+    let ey = f.x_dir.scale(-sa).add(f.y_dir.scale(ca))
+    (ex, ey)
+}
+
+priv fn rz_pt3(
+    base: clearnc_brep.geom.Frame3,
+    r: f64,
+    z: f64,
+    u: f64,
+) -> clearnc_brep.geom.Pt3 {
+    let (su, cu) = u.sin_cos()
+    base.origin
+        .add_vec(base.x_dir.scale(r * cu))
+        .add_vec(base.y_dir.scale(r * su))
+        .add_vec(base.z_dir.scale(z))
+}
+
+priv fn wire_uv_bounds(outer: ProfileWire2) -> (f64, f64, f64, f64) {
+    let u_min = std.f64.INFINITY
+    let u_max = std.f64.NEG_INFINITY
+    let v_min = std.f64.INFINITY
+    let v_max = std.f64.NEG_INFINITY
+    for s in outer.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                u_min = std.f64.min(u_min, std.f64.min(p0.x, p1.x))
+                u_max = std.f64.max(u_max, std.f64.max(p0.x, p1.x))
+                v_min = std.f64.min(v_min, std.f64.min(p0.y, p1.y))
+                v_max = std.f64.max(v_max, std.f64.max(p0.y, p1.y))
+            }
+            .ArcSeg2 { center, radius, .. } => {
+                u_min = std.f64.min(u_min, center.x - radius)
+                u_max = std.f64.max(u_max, center.x + radius)
+                v_min = std.f64.min(v_min, center.y - radius)
+                v_max = std.f64.max(v_max, center.y + radius)
+            }
+        }
+    }
+    (u_min, u_max, v_min, v_max)
+}
+
+/// Emits vertices, 3D curves, and edges for a closed `ProfileWire2` embedded in `plane`.
+/// Returns `(v_ids, edge_ids, edge_fwds)` matching `wire.segments` order so traversing
+/// `edge_ids[k]` with `edge_fwds[k]` walks the wire in its exact orientation.
+priv fn emit_wire_on_plane(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    plane: clearnc_brep.geom.Frame3,
+    wire: ProfileWire2,
+) -> (Vec<u32>, Vec<u32>, Vec<bool>) {
+    let n = wire.segments.len()
+    let v_ids: Vec<u32> = Vec.with_capacity(n)
+    let e_ids: Vec<u32> = Vec.with_capacity(n)
+    let e_fwds: Vec<bool> = Vec.with_capacity(n)
+
+    if is_full_circle_wire(wire) {
+        match wire.segments[0] {
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let (sa, ca) = a0.sin_cos()
+                let p_seam = plane_pt3(plane, clearnc_brep.geom.Pt2.new(center.x + radius * ca, center.y + radius * sa))
+                let v = b.add_vertex(p_seam, DIST_TOL)
+                let c_frame = clearnc_brep.geom.Frame3 {
+                    origin: plane_pt3(plane, center),
+                    x_dir: plane.x_dir,
+                    y_dir: plane.y_dir,
+                    z_dir: plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                let t0 = if is_ccw { a0 } else { a1 }
+                let t1 = if is_ccw { a1 } else { a0 }
+                let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c3, t_min: t0, t_max: t1,
+                    v_start: v.idx, v_end: v.idx,
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                v_ids.push(v.idx)
+                e_ids.push(e.idx)
+                e_fwds.push(is_ccw)
+            }
+            .LineSeg2 { .. } => {}
+        }
+        return (v_ids, e_ids, e_fwds)
+    }
+
+    for i in 0..n {
+        let p = plane_pt3(plane, seg_start(wire.segments[i]))
+        let v = b.add_vertex(p, DIST_TOL)
+        v_ids.push(v.idx)
+    }
+
+    for i in 0..n {
+        let va = v_ids[i]
+        let vb = v_ids[(i + 1) % n]
+        let s = wire.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pa3 = plane_pt3(plane, p0)
+                let pb3 = plane_pt3(plane, p1)
+                let c3 = b.add_curve3(.Line { origin: pa3, dir: pb3.sub_pt(pa3) })
+                let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c3, t_min: 0.0, t_max: 1.0,
+                    v_start: va, v_end: vb,
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                e_ids.push(e.idx)
+                e_fwds.push(true)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let c_frame = clearnc_brep.geom.Frame3 {
+                    origin: plane_pt3(plane, center),
+                    x_dir: plane.x_dir,
+                    y_dir: plane.y_dir,
+                    z_dir: plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                if a1 > a0 {
+                    let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                        curve3_id: c3, t_min: a0, t_max: a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                    e_fwds.push(true)
+                } else {
+                    let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                        curve3_id: c3, t_min: a1, t_max: a0,
+                        v_start: vb, v_end: va,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                    e_fwds.push(false)
+                }
+            }
+        }
+    }
+
+    (v_ids, e_ids, e_fwds)
+}
+
+/// Adds a single loop on `face_id` using the UV pcurves corresponding to `wire` on its plane.
+priv fn add_planar_wire_loop(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    face_id: u32,
+    wire: ProfileWire2,
+    e_ids: [u32],
+    e_fwds: [bool],
+    is_outer: bool,
+) -> clearnc_brep.topo.LoopId {
+    let us = b.edge_uses.len().to_u32()
+    let n = wire.segments.len()
+    for i in 0..n {
+        let s = wire.segments[i]
+        let (pc_id, pt0, pt1): (u32, f64, f64) = match s {
+            .LineSeg2 { p0, p1 } => {
+                let id = b.add_curve2(.Line2 { origin: p0, dir: p1.sub_pt(p0) })
+                (id, 0.0, 1.0)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let id = b.add_curve2(.Circle2 {
+                    center,
+                    x_axis: clearnc_brep.geom.Vec2.unit_x(),
+                    radius,
+                    ccw: true,
+                })
+                if a1 > a0 {
+                    (id, a0, a1)
+                } else {
+                    (id, a1, a0)
+                }
+            }
+        }
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc_id,
+            p_t_min: pt0,
+            p_t_max: pt1,
+            forward: e_fwds[i],
+        })
+    }
+    b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id,
+        use_start: us,
+        use_count: n.to_u32(),
+        is_outer,
+    })
+}
+
+priv fn add_rect_pcurve_loop(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    face_id: u32,
+    e_ids: [u32; 4],
+    e_fwds: [bool; 4],
+    uv0: [clearnc_brep.geom.Pt2; 4],
+    uv1: [clearnc_brep.geom.Pt2; 4],
+) -> clearnc_brep.topo.LoopId {
+    let us = b.edge_uses.len().to_u32()
+    for i in 0..4u64 {
+        let pc = b.add_curve2(.Line2 { origin: uv0[i], dir: uv1[i].sub_pt(uv0[i]) })
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_ids[i],
+            face_id,
+            has_pcurve: true,
+            pcurve_id: pc,
+            p_t_min: 0.0,
+            p_t_max: 1.0,
+            forward: e_fwds[i],
+        })
+    }
+    b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id,
+        use_start: us,
+        use_count: 4u32,
+        is_outer: true,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Analytic Solid Primitives
+// ---------------------------------------------------------------------------
+
+/// Builds a closed manifold box spanning `[0, dx] x [0, dy] x [0, dz]` in `frame`.
+pub fn make_box(
+    frame: clearnc_brep.geom.Frame3,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(frame)?
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite box dimension"))
+    }
+    if dx <= GEOM_TOL || dy <= GEOM_TOL || dz <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("box dimensions must be positive"))
+    }
+    let raw = clearnc_brep.topo.make_unit_box_unchecked(dx, dy, dz)
+    let snap = clearnc_brep.validate.UncheckedBrep.into_snapshot(move raw)
+    let trsf = clearnc_brep.geom.RigidTrsf.from_frame_to_world(frame)
+    let moved = clearnc_brep.topo.transform_brep(snap, trsf)?
+    .Ok(clearnc_brep.validate.UncheckedBrep.from_snapshot(move moved))
+}
+
+/// Builds a closed manifold cylinder (full `2*pi` or partial wedge `0 < angle_rad < 2*pi`)
+/// of given `radius` and `height` along `frame.z_dir`.
+pub fn make_cylinder(
+    frame: clearnc_brep.geom.Frame3,
+    radius: f64,
+    height: f64,
+    angle_rad: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(frame)?
+    if !radius.is_finite() || !height.is_finite() || radius <= GEOM_TOL || height <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("cylinder radius and height must be positive"))
+    }
+    let is_full = check_angle(angle_rad)?
+
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let f_bot = frame
+    let top_origin = frame.origin.add_vec(frame.z_dir.scale(height))
+    let f_top = clearnc_brep.geom.Frame3 {
+        origin: top_origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir,
+        z_dir: frame.z_dir,
+    }
+    let f_bot_rev = clearnc_brep.geom.Frame3 {
+        origin: frame.origin,
+        x_dir: frame.x_dir,
+        y_dir: frame.y_dir.neg(),
+        z_dir: frame.z_dir.neg(),
+    }
+
+    if is_full {
+        let p_bot = frame.origin.add_vec(frame.x_dir.scale(radius))
+        let p_top = top_origin.add_vec(frame.x_dir.scale(radius))
+        let vb = b.add_vertex(p_bot, DIST_TOL)
+        let vt = b.add_vertex(p_top, DIST_TOL)
+
+        let c_bot = b.add_curve3(.Circle { frame: f_bot, radius })
+        let c_top = b.add_curve3(.Circle { frame: f_top, radius })
+        let e_bot = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: c_bot, t_min: 0.0, t_max: std.f64.TAU,
+            v_start: vb.idx, v_end: vb.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+        })
+        let e_top = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: c_top, t_min: 0.0, t_max: std.f64.TAU,
+            v_start: vt.idx, v_end: vt.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+        })
+
+        let s_cyl = b.add_surface(.Cylinder { frame: f_bot, radius })
+        let s_top = b.add_surface(.Plane { frame: f_top })
+        let s_bot = b.add_surface(.Plane { frame: f_bot_rev })
+
+        let pc_bot_c = b.add_curve2(.Line2 {
+            origin: clearnc_brep.geom.Pt2.new(0.0, 0.0),
+            dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+        })
+        let pc_top_c = b.add_curve2(.Line2 {
+            origin: clearnc_brep.geom.Pt2.new(0.0, height),
+            dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+        })
+        let pc_top_cap = b.add_curve2(.Circle2 {
+            center: clearnc_brep.geom.Pt2.origin(),
+            x_axis: clearnc_brep.geom.Vec2.unit_x(),
+            radius,
+            ccw: true,
+        })
+        let pc_bot_cap = b.add_curve2(.Circle2 {
+            center: clearnc_brep.geom.Pt2.origin(),
+            x_axis: clearnc_brep.geom.Vec2.unit_x(),
+            radius,
+            ccw: false,
+        })
+
+        // Face 0: cylindrical side wall (2 full-circle loops, no seam edge).
+        let us0 = b.edge_uses.len().to_u32()
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_bot.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_bot_c,
+            p_t_min: 0.0, p_t_max: 1.0, forward: true,
+        })
+        let l0 = b.add_loop(clearnc_brep.topo.LoopEntry {
+            face_id: 0u32, use_start: us0, use_count: 1u32, is_outer: true,
+        })
+        let us1 = b.edge_uses.len().to_u32()
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_top.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_top_c,
+            p_t_min: 0.0, p_t_max: 1.0, forward: false,
+        })
+        let _ = b.add_loop(clearnc_brep.topo.LoopEntry {
+            face_id: 0u32, use_start: us1, use_count: 1u32, is_outer: false,
+        })
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: height,
+            outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        // Face 1: top cap (+Z)
+        let us_t = b.edge_uses.len().to_u32()
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_top.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_top_cap,
+            p_t_min: 0.0, p_t_max: std.f64.TAU, forward: true,
+        })
+        let l_t = b.add_loop(clearnc_brep.topo.LoopEntry {
+            face_id: 1u32, use_start: us_t, use_count: 1u32, is_outer: true,
+        })
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+            outer_loop: l_t.idx, loop_start: l_t.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        // Face 2: bottom cap (-Z)
+        let us_b = b.edge_uses.len().to_u32()
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: e_bot.idx, face_id: 2u32, has_pcurve: true, pcurve_id: pc_bot_cap,
+            p_t_min: 0.0, p_t_max: std.f64.TAU, forward: false,
+        })
+        let l_b = b.add_loop(clearnc_brep.topo.LoopEntry {
+            face_id: 2u32, use_start: us_b, use_count: 1u32, is_outer: true,
+        })
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: s_bot, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: -radius, u_max: radius, v_min: -radius, v_max: radius,
+            outer_loop: l_b.idx, loop_start: l_b.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+        })
+
+        b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: 3u32, is_closed: true })
+        return .Ok(b.build())
+    }
+
+    // Partial cylinder wedge (0 < angle_rad < 2*pi): delegate to make_revol for unified exact topology.
+    let prof = ProfileWire2.rectangle(0.0, 0.0, radius, height)?
+    make_revol_in_frame(frame, prof, angle_rad)
+}
+
+/// Builds a closed manifold cone or frustum (full `2*pi` or partial wedge `0 < angle_rad < 2*pi`).
+/// Supports pointed apex cones when either `r1 == 0.0` or `r2 == 0.0`.
+pub fn make_cone(
+    frame: clearnc_brep.geom.Frame3,
+    r1: f64,
+    r2: f64,
+    height: f64,
+    angle_rad: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(frame)?
+    if !r1.is_finite() || !r2.is_finite() || !height.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite cone parameter"))
+    }
+    if r1 < -GEOM_TOL || r2 < -GEOM_TOL || height <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("cone radii must be non-negative and height positive"))
+    }
+    let ra = if r1 < GEOM_TOL { 0.0 } else { r1 }
+    let rb = if r2 < GEOM_TOL { 0.0 } else { r2 }
+    if ra == 0.0 && rb == 0.0 {
+        return .Err(.DegenerateGeometry("both cone radii cannot be zero"))
+    }
+    let _ = check_angle(angle_rad)?
+
+    let pts: Vec<clearnc_brep.geom.Pt2> = []
+    pts.push(clearnc_brep.geom.Pt2.new(0.0, 0.0))
+    if ra > 0.0 {
+        pts.push(clearnc_brep.geom.Pt2.new(ra, 0.0))
+    }
+    if rb > 0.0 {
+        pts.push(clearnc_brep.geom.Pt2.new(rb, height))
+    }
+    pts.push(clearnc_brep.geom.Pt2.new(0.0, height))
+    let prof = ProfileWire2.from_polygon(pts.view_of())?
+    make_revol_in_frame(frame, prof, angle_rad)
+}
+
+/// Builds a closed manifold sphere centered at `frame.origin` using two exact hemisphere faces.
+pub fn make_sphere(
+    frame: clearnc_brep.geom.Frame3,
+    radius: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(frame)?
+    if !radius.is_finite() || radius <= GEOM_TOL {
+        return .Err(.DegenerateGeometry("sphere radius must be positive"))
+    }
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let p_eq = frame.origin.add_vec(frame.x_dir.scale(radius))
+    let ve = b.add_vertex(p_eq, DIST_TOL)
+    let c_eq = b.add_curve3(.Circle { frame, radius })
+    let e_eq = b.add_edge(clearnc_brep.topo.EdgeRow {
+        curve3_id: c_eq, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: ve.idx, v_end: ve.idx, tol_mm: DIST_TOL, degenerated: false, closed: true,
+    })
+    let s_sph = b.add_surface(.Sphere { frame, radius })
+    let pc_eq = b.add_curve2(.Line2 {
+        origin: clearnc_brep.geom.Pt2.new(0.0, 0.0),
+        dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+    })
+
+    // Face 0: northern hemisphere (du_net = +TAU -> v_hi = +PI/2)
+    let us0 = b.edge_uses.len().to_u32()
+    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+        edge_id: e_eq.idx, face_id: 0u32, has_pcurve: true, pcurve_id: pc_eq,
+        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+    })
+    let l0 = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: 0u32, use_start: us0, use_count: 1u32, is_outer: true,
+    })
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: 0.5 * std.f64.PI,
+        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: southern hemisphere (du_net = -TAU -> v_lo = -PI/2)
+    let us1 = b.edge_uses.len().to_u32()
+    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+        edge_id: e_eq.idx, face_id: 1u32, has_pcurve: true, pcurve_id: pc_eq,
+        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+    })
+    let l1 = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: 1u32, use_start: us1, use_count: 1u32, is_outer: true,
+    })
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_sph, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: 0.0, u_max: std.f64.TAU, v_min: -0.5 * std.f64.PI, v_max: 0.0,
+        outer_loop: l1.idx, loop_start: l1.idx, loop_count: 1u32, forward: true, tol_mm: DIST_TOL,
+    })
+
+    b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: 2u32, is_closed: true })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Planar Face with Holes
+// ---------------------------------------------------------------------------
+
+/// Builds a single-face open shell on `plane` bounded by `outer` (normalized CCW)
+/// and zero or more inner `holes` (normalized CW), with exact 3D edges and UV pcurves.
+pub fn make_planar_face(
+    plane: clearnc_brep.geom.Frame3,
+    outer: ProfileWire2,
+    holes: Vec<ProfileWire2>,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(plane)?
+    validate_closed_wire2(outer)?
+    let outer_n = normalize_wire_ccw(outer)
+    let holes_n: Vec<ProfileWire2> = Vec.with_capacity(holes.len())
+    for h in holes {
+        validate_closed_wire2(h)?
+        holes_n.push(normalize_wire_cw(h))
+    }
+
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let s_plane = b.add_surface(.Plane { frame: plane })
+
+    let (_, oe_ids, oe_fwds) = emit_wire_on_plane(mut b, plane, outer_n)
+    let l_outer = add_planar_wire_loop(mut b, 0u32, outer_n, oe_ids.view_of(), oe_fwds.view_of(), true)
+
+    let l_count: u32 = 1u32
+    for h in holes_n {
+        let (_, he_ids, he_fwds) = emit_wire_on_plane(mut b, plane, h)
+        let _ = add_planar_wire_loop(mut b, 0u32, h, he_ids.view_of(), he_fwds.view_of(), false)
+        l_count += 1u32
+    }
+
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(outer_n)
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_plane, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_outer.idx, loop_start: l_outer.idx, loop_count: l_count,
+        forward: true, tol_mm: DIST_TOL,
+    })
+    b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: 1u32, is_closed: false })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Linear Prism (Extrude Planar Face + Holes along Vec3)
+// ---------------------------------------------------------------------------
+
+priv fn add_prism_loop_walls(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    base_plane: clearnc_brep.geom.Frame3,
+    top_plane: clearnc_brep.geom.Frame3,
+    extrude_vec: clearnc_brep.geom.Vec3,
+    is_perp: bool,
+    height: f64,
+    wire: ProfileWire2,
+    v_bot: [u32],
+    e_bot: [u32],
+    f_bot: [bool],
+    v_top: [u32],
+    e_top: [u32],
+    f_top: [bool],
+) -> Result<(), clearnc_brep.error.CadError> {
+    let n = wire.segments.len()
+
+    // Full-circle wire (outer cylinder or circular through-hole): single analytic cylinder face, no seam edge.
+    if is_full_circle_wire(wire) {
+        match wire.segments[0] {
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let fid = b.faces.len().to_u32()
+                if is_perp {
+                    let c_frame = clearnc_brep.geom.Frame3 {
+                        origin: plane_pt3(base_plane, center),
+                        x_dir: base_plane.x_dir,
+                        y_dir: base_plane.y_dir,
+                        z_dir: base_plane.z_dir,
+                    }
+                    let s_cyl = b.add_surface(.Cylinder { frame: c_frame, radius })
+                    let pc_bot = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(0.0, 0.0),
+                        dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+                    })
+                    let pc_top = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(0.0, height),
+                        dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+                    })
+                    let us0 = b.edge_uses.len().to_u32()
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: e_bot[0], face_id: fid, has_pcurve: true, pcurve_id: pc_bot,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: true,
+                    })
+                    let l0 = b.add_loop(clearnc_brep.topo.LoopEntry {
+                        face_id: fid, use_start: us0, use_count: 1u32, is_outer: true,
+                    })
+                    let us1 = b.edge_uses.len().to_u32()
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: e_top[0], face_id: fid, has_pcurve: true, pcurve_id: pc_top,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: false,
+                    })
+                    let _ = b.add_loop(clearnc_brep.topo.LoopEntry {
+                        face_id: fid, use_start: us1, use_count: 1u32, is_outer: false,
+                    })
+                    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                        surf_id: s_cyl, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                        u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: height,
+                        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 2u32,
+                        forward: is_ccw, tol_mm: DIST_TOL,
+                    })
+                } else {
+                    // Oblique extrusion of a full circle: seam edge + Extrusion surface.
+                    let p0 = plane_pt3(base_plane, seg_start(wire.segments[0]))
+                    let c_seam = b.add_curve3(.Line { origin: p0, dir: extrude_vec })
+                    let e_seam = b.add_edge(clearnc_brep.topo.EdgeRow {
+                        curve3_id: c_seam, t_min: 0.0, t_max: 1.0,
+                        v_start: v_bot[0], v_end: v_top[0],
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    let e_bot_row = b.edges.curve3_id[e_bot[0].to_u64()]
+                    let s_ext = b.add_surface(.Extrusion { profile_curve3: e_bot_row, dir: extrude_vec })
+                    let t0 = if is_ccw { a0 } else { a1 }
+                    let t1 = if is_ccw { a1 } else { a0 }
+                    let uv_b0 = clearnc_brep.geom.Pt2.new(t0, 0.0)
+                    let uv_b1 = clearnc_brep.geom.Pt2.new(t1, 0.0)
+                    let uv_t1 = clearnc_brep.geom.Pt2.new(t1, 1.0)
+                    let uv_t0 = clearnc_brep.geom.Pt2.new(t0, 1.0)
+                    let l0 = if is_ccw {
+                        add_rect_pcurve_loop(
+                            mut b, fid,
+                            [e_bot[0], e_seam.idx, e_top[0], e_seam.idx],
+                            [true, true, false, false],
+                            [uv_b0, uv_b1, uv_t0, uv_b0],
+                            [uv_b1, uv_t1, uv_t1, uv_t0],
+                        )
+                    } else {
+                        add_rect_pcurve_loop(
+                            mut b, fid,
+                            [e_seam.idx, e_top[0], e_seam.idx, e_bot[0]],
+                            [true, false, false, true],
+                            [uv_b0, uv_t0, uv_b1, uv_b0],
+                            [uv_t0, uv_t1, uv_t1, uv_b1],
+                        )
+                    }
+                    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                        surf_id: s_ext, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                        u_min: t0, u_max: t1, v_min: 0.0, v_max: 1.0,
+                        outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                        forward: is_ccw, tol_mm: DIST_TOL,
+                    })
+                }
+            }
+            .LineSeg2 { .. } => {}
+        }
+        return .Ok(())
+    }
+
+    // Create vertical pillar edges joining base and top vertices.
+    let e_vert: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p_b = plane_pt3(base_plane, seg_start(wire.segments[i]))
+        let c3 = b.add_curve3(.Line { origin: p_b, dir: extrude_vec })
+        let ev = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: c3, t_min: 0.0, t_max: 1.0,
+            v_start: v_bot[i], v_end: v_top[i],
+            tol_mm: DIST_TOL, degenerated: false, closed: false,
+        })
+        e_vert.push(ev.idx)
+    }
+
+    for i in 0..n {
+        let j = (i + 1) % n
+        let fid = b.faces.len().to_u32()
+        let s = wire.segments[i]
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pb0 = plane_pt3(base_plane, p0)
+                let pb1 = plane_pt3(base_plane, p1)
+                let pt0 = plane_pt3(top_plane, p0)
+                let pt1 = plane_pt3(top_plane, p1)
+                let x_dir = pb1.sub_pt(pb0).normalize()?
+                let n_dir = x_dir.cross(extrude_vec).normalize()?
+                let y_dir = n_dir.cross(x_dir).normalize()?
+                let side_frame = clearnc_brep.geom.Frame3 {
+                    origin: pb0, x_dir, y_dir, z_dir: n_dir,
+                }
+                let s_plane = b.add_surface(.Plane { frame: side_frame })
+                let l_b0 = side_frame.to_local_point(pb0)
+                let l_b1 = side_frame.to_local_point(pb1)
+                let l_t0 = side_frame.to_local_point(pt0)
+                let l_t1 = side_frame.to_local_point(pt1)
+                let uv_b0 = clearnc_brep.geom.Pt2.new(l_b0.x, l_b0.y)
+                let uv_b1 = clearnc_brep.geom.Pt2.new(l_b1.x, l_b1.y)
+                let uv_t0 = clearnc_brep.geom.Pt2.new(l_t0.x, l_t0.y)
+                let uv_t1 = clearnc_brep.geom.Pt2.new(l_t1.x, l_t1.y)
+                let l0 = add_rect_pcurve_loop(
+                    mut b, fid,
+                    [e_bot[i], e_vert[j], e_top[i], e_vert[i]],
+                    [true, true, false, false],
+                    [uv_b0, uv_b1, uv_t0, uv_b0],
+                    [uv_b1, uv_t1, uv_t1, uv_t0],
+                )
+                let u_min = std.f64.min(std.f64.min(uv_b0.x, uv_b1.x), std.f64.min(uv_t0.x, uv_t1.x))
+                let u_max = std.f64.max(std.f64.max(uv_b0.x, uv_b1.x), std.f64.max(uv_t0.x, uv_t1.x))
+                let v_min = std.f64.min(std.f64.min(uv_b0.y, uv_b1.y), std.f64.min(uv_t0.y, uv_t1.y))
+                let v_max = std.f64.max(std.f64.max(uv_b0.y, uv_b1.y), std.f64.max(uv_t0.y, uv_t1.y))
+                let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                    surf_id: s_plane, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                    u_min, u_max, v_min, v_max,
+                    outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                    forward: true, tol_mm: DIST_TOL,
+                })
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let is_ccw = a1 > a0
+                let t0 = if is_ccw { a0 } else { a1 }
+                let t1 = if is_ccw { a1 } else { a0 }
+                let (surf_id, v_hi): (u32, f64) = if is_perp {
+                    let c_frame = clearnc_brep.geom.Frame3 {
+                        origin: plane_pt3(base_plane, center),
+                        x_dir: base_plane.x_dir,
+                        y_dir: base_plane.y_dir,
+                        z_dir: base_plane.z_dir,
+                    }
+                    (b.add_surface(.Cylinder { frame: c_frame, radius }), height)
+                } else {
+                    let c3_bot = b.edges.curve3_id[e_bot[i].to_u64()]
+                    (b.add_surface(.Extrusion { profile_curve3: c3_bot, dir: extrude_vec }), 1.0)
+                }
+                let uv_b0 = clearnc_brep.geom.Pt2.new(t0, 0.0)
+                let uv_b1 = clearnc_brep.geom.Pt2.new(t1, 0.0)
+                let uv_t0 = clearnc_brep.geom.Pt2.new(t0, v_hi)
+                let uv_t1 = clearnc_brep.geom.Pt2.new(t1, v_hi)
+                let l0 = if is_ccw {
+                    // e_bot goes t0->t1 (start=i, end=j), forward=true on side gives eff=true.
+                    add_rect_pcurve_loop(
+                        mut b, fid,
+                        [e_bot[i], e_vert[j], e_top[i], e_vert[i]],
+                        [true, true, false, false],
+                        [uv_b0, uv_b1, uv_t0, uv_b0],
+                        [uv_b1, uv_t1, uv_t1, uv_t0],
+                    )
+                } else {
+                    // e_bot is parameterized t0->t1 (start=j, end=i); face.forward=false flips eff senses.
+                    add_rect_pcurve_loop(
+                        mut b, fid,
+                        [e_vert[i], e_top[i], e_vert[j], e_bot[i]],
+                        [true, false, false, true],
+                        [uv_b1, uv_t0, uv_b0, uv_b0],
+                        [uv_t1, uv_t1, uv_t0, uv_b1],
+                    )
+                }
+                let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                    surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                    u_min: t0, u_max: t1, v_min: 0.0, v_max: v_hi,
+                    outer_loop: l0.idx, loop_start: l0.idx, loop_count: 1u32,
+                    forward: is_ccw, tol_mm: DIST_TOL,
+                })
+            }
+        }
+        let _ = f_bot
+        let _ = f_top
+    }
+    .Ok(())
+}
+
+/// Extrudes a closed planar profile (`outer` plus optional `holes`) along `extrude_vec`
+/// to form a closed manifold solid with exact analytic side faces (`Plane` / `Cylinder`).
+/// Works cleanly for both `+plane.z_dir` and `-plane.z_dir` extrusion directions.
+pub fn make_prism(
+    plane: clearnc_brep.geom.Frame3,
+    outer: ProfileWire2,
+    holes: Vec<ProfileWire2>,
+    extrude_vec: clearnc_brep.geom.Vec3,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    check_frame(plane)?
+    if !extrude_vec.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite extrusion vector"))
+    }
+    let dz = extrude_vec.dot(plane.z_dir)
+    if dz.abs() < GEOM_TOL {
+        return .Err(.DegenerateGeometry("extrusion vector is zero or parallel to sketch plane"))
+    }
+    validate_closed_wire2(outer)?
+    let outer_n = normalize_wire_ccw(outer)
+    let holes_n: Vec<ProfileWire2> = Vec.with_capacity(holes.len())
+    for h in holes {
+        validate_closed_wire2(h)?
+        holes_n.push(normalize_wire_cw(h))
+    }
+
+    // Normalize extrusion to +plane.z_dir hemisphere so outward normal signs are fixed.
+    let base_plane = if dz > 0.0 {
+        plane
+    } else {
+        clearnc_brep.geom.Frame3 {
+            origin: plane.origin.add_vec(extrude_vec),
+            x_dir: plane.x_dir,
+            y_dir: plane.y_dir,
+            z_dir: plane.z_dir,
+        }
+    }
+    let ext = if dz > 0.0 { extrude_vec } else { extrude_vec.neg() }
+    let height = dz.abs()
+    let ext_len = ext.norm()
+    let is_perp = ext.cross(base_plane.z_dir).norm() <= 1e-9 * ext_len
+    let top_plane = clearnc_brep.geom.Frame3 {
+        origin: base_plane.origin.add_vec(ext),
+        x_dir: base_plane.x_dir,
+        y_dir: base_plane.y_dir,
+        z_dir: base_plane.z_dir,
+    }
+
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let s_base = b.add_surface(.Plane { frame: base_plane })
+    let s_top = b.add_surface(.Plane { frame: top_plane })
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(outer_n)
+
+    let (ov_b, oe_b, of_b) = emit_wire_on_plane(mut b, base_plane, outer_n)
+    let (ov_t, oe_t, of_t) = emit_wire_on_plane(mut b, top_plane, outer_n)
+
+    let hv_b: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let he_b: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let hf_b: Vec<Vec<bool>> = Vec.with_capacity(holes_n.len())
+    let hv_t: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let he_t: Vec<Vec<u32>> = Vec.with_capacity(holes_n.len())
+    let hf_t: Vec<Vec<bool>> = Vec.with_capacity(holes_n.len())
+    for h in holes_n {
+        let (vb, eb, fb) = emit_wire_on_plane(mut b, base_plane, h)
+        let (vt, et, ft) = emit_wire_on_plane(mut b, top_plane, h)
+        hv_b.push(vb)
+        he_b.push(eb)
+        hf_b.push(fb)
+        hv_t.push(vt)
+        he_t.push(et)
+        hf_t.push(ft)
+    }
+
+    // Face 0: base cap (normal = -z_dir => forward = false)
+    let lb0 = add_planar_wire_loop(mut b, 0u32, outer_n, oe_b.view_of(), of_b.view_of(), true)
+    let lb_count: u32 = 1u32
+    for hi in 0..holes_n.len() {
+        let _ = add_planar_wire_loop(mut b, 0u32, holes_n[hi], he_b[hi].view_of(), hf_b[hi].view_of(), false)
+        lb_count += 1u32
+    }
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_base, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: lb0.idx, loop_start: lb0.idx, loop_count: lb_count,
+        forward: false, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: top cap (normal = +z_dir => forward = true)
+    let lt0 = add_planar_wire_loop(mut b, 1u32, outer_n, oe_t.view_of(), of_t.view_of(), true)
+    let lt_count: u32 = 1u32
+    for hi in 0..holes_n.len() {
+        let _ = add_planar_wire_loop(mut b, 1u32, holes_n[hi], he_t[hi].view_of(), hf_t[hi].view_of(), false)
+        lt_count += 1u32
+    }
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_top, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: lt0.idx, loop_start: lt0.idx, loop_count: lt_count,
+        forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Outer side walls
+    add_prism_loop_walls(
+        mut b, base_plane, top_plane, ext, is_perp, height, outer_n,
+        ov_b.view_of(), oe_b.view_of(), of_b.view_of(),
+        ov_t.view_of(), oe_t.view_of(), of_t.view_of(),
+    )?
+
+    // Inner hole side walls
+    for hi in 0..holes_n.len() {
+        add_prism_loop_walls(
+            mut b, base_plane, top_plane, ext, is_perp, height, holes_n[hi],
+            hv_b[hi].view_of(), he_b[hi].view_of(), hf_b[hi].view_of(),
+            hv_t[hi].view_of(), he_t[hi].view_of(), hf_t[hi].view_of(),
+        )?
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+// ---------------------------------------------------------------------------
+// Axisymmetric Revolve (Full 2*pi & Partial Wedge)
+// ---------------------------------------------------------------------------
+
+priv fn check_profile_rz_non_negative(w: ProfileWire2) -> Result<(), clearnc_brep.error.CadError> {
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                if p0.x < -GEOM_TOL || p1.x < -GEOM_TOL {
+                    return .Err(.DegenerateGeometry("revolve profile crosses axis (r < 0)"))
+                }
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let p0 = seg_start(s)
+                let p1 = seg_end(s)
+                if p0.x < -GEOM_TOL || p1.x < -GEOM_TOL {
+                    return .Err(.DegenerateGeometry("revolve arc crosses axis (r < 0)"))
+                }
+                // Check critical angle theta = PI (minimum x = center.x - radius).
+                let lo = std.f64.min(a0, a1)
+                let hi = std.f64.max(a0, a1)
+                let m = ((lo - std.f64.PI) / std.f64.TAU).ceil()
+                for dk in -1i64..=1i64 {
+                    let cand = std.f64.PI + (m + dk.to_f64()) * std.f64.TAU
+                    if cand >= lo - 1e-12 && cand <= hi + 1e-12 {
+                        if center.x - radius < -GEOM_TOL {
+                            return .Err(.DegenerateGeometry("revolve arc crosses axis (r < 0)"))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Normalizes arc angles on spheres/tori and snaps tiny `|r| <= GEOM_TOL` endpoints to `0.0`.
+/// When `keep_axis_segs` is `false` (full `2*pi` solids), collinear segments along `r == 0` are dropped.
+priv fn clean_revol_profile(w: ProfileWire2, keep_axis_segs: bool) -> ProfileWire2 {
+    let segs: Vec<ProfileSeg2> = Vec.with_capacity(w.segments.len())
+    for s in w.segments {
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let r0 = if p0.x.abs() <= GEOM_TOL { 0.0 } else { p0.x }
+                let r1 = if p1.x.abs() <= GEOM_TOL { 0.0 } else { p1.x }
+                // Skip collinear segments lying entirely on the revolution axis r = 0 for full 2*pi solids.
+                if !keep_axis_segs && r0 == 0.0 && r1 == 0.0 {
+                    continue
+                }
+                segs.push(.LineSeg2 {
+                    p0: clearnc_brep.geom.Pt2.new(r0, p0.y),
+                    p1: clearnc_brep.geom.Pt2.new(r1, p1.y),
+                })
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let cx = if center.x.abs() <= GEOM_TOL { 0.0 } else { center.x }
+                if cx == 0.0 {
+                    // Split hemisphere-crossing arc at equator (v = 0) so each piece is valid on Sphere.
+                    let lo = std.f64.min(a0, a1)
+                    let hi = std.f64.max(a0, a1)
+                    let cross0 = lo < -GEOM_TOL && hi > GEOM_TOL
+                    if cross0 {
+                        let c0 = clearnc_brep.geom.Pt2.new(0.0, center.y)
+                        segs.push(.ArcSeg2 { center: c0, radius, a0, a1: 0.0 })
+                        segs.push(.ArcSeg2 { center: c0, radius, a0: 0.0, a1 })
+                        continue
+                    }
+                }
+                segs.push(.ArcSeg2 {
+                    center: clearnc_brep.geom.Pt2.new(cx, center.y),
+                    radius,
+                    a0,
+                    a1,
+                })
+            }
+        }
+    }
+    ProfileWire2 { segments: segs, closed: w.closed }
+}
+
+/// Emits a revolved analytic surface for a single CCW `(r, z)` segment `s`.
+/// Returns `(surf_id, face_forward, v0, v1)` where `v0` corresponds to `seg_start(s)`
+/// and `v1` corresponds to `seg_end(s)`.
+priv fn add_revol_surface(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    base: clearnc_brep.geom.Frame3,
+    s: ProfileSeg2,
+) -> (u32, bool, f64, f64) {
+    match s {
+        .LineSeg2 { p0, p1 } => {
+            let dr = p1.x - p0.x
+            let dz = p1.y - p0.y
+            if dr.abs() <= GEOM_TOL {
+                // Vertical segment -> Cylinder
+                let r = 0.5 * (p0.x + p1.x)
+                let s_id = b.add_surface(.Cylinder { frame: base, radius: r })
+                (s_id, dz > 0.0, p0.y, p1.y)
+            } else if dz.abs() <= GEOM_TOL {
+                // Horizontal segment -> Plane
+                let z = 0.5 * (p0.y + p1.y)
+                let p_frame = clearnc_brep.geom.Frame3 {
+                    origin: base.origin.add_vec(base.z_dir.scale(z)),
+                    x_dir: base.x_dir,
+                    y_dir: base.y_dir,
+                    z_dir: base.z_dir,
+                }
+                let s_id = b.add_surface(.Plane { frame: p_frame })
+                (s_id, dr < 0.0, p0.x, p1.x)
+            } else {
+                // Oblique segment -> Cone (always keep v >= 0 and ref_radius >= 0)
+                let slant = std.f64.hypot(dr, dz)
+                if dz > 0.0 {
+                    let semi = std.f64.atan2(dr, dz)
+                    let c_frame = clearnc_brep.geom.Frame3 {
+                        origin: base.origin.add_vec(base.z_dir.scale(p0.y)),
+                        x_dir: base.x_dir,
+                        y_dir: base.y_dir,
+                        z_dir: base.z_dir,
+                    }
+                    let s_id = b.add_surface(.Cone { frame: c_frame, semi_angle_rad: semi, ref_radius: p0.x })
+                    (s_id, true, 0.0, slant)
+                } else {
+                    let semi = std.f64.atan2(p0.x - p1.x, p0.y - p1.y)
+                    let c_frame = clearnc_brep.geom.Frame3 {
+                        origin: base.origin.add_vec(base.z_dir.scale(p1.y)),
+                        x_dir: base.x_dir,
+                        y_dir: base.y_dir,
+                        z_dir: base.z_dir,
+                    }
+                    let s_id = b.add_surface(.Cone { frame: c_frame, semi_angle_rad: semi, ref_radius: p1.x })
+                    (s_id, false, slant, 0.0)
+                }
+            }
+        }
+        .ArcSeg2 { center, radius, a0, a1 } => {
+            let s_frame = clearnc_brep.geom.Frame3 {
+                origin: base.origin.add_vec(base.z_dir.scale(center.y)),
+                x_dir: base.x_dir,
+                y_dir: base.y_dir,
+                z_dir: base.z_dir,
+            }
+            if center.x.abs() <= GEOM_TOL {
+                let s_id = b.add_surface(.Sphere { frame: s_frame, radius })
+                (s_id, a1 > a0, a0, a1)
+            } else {
+                let s_id = b.add_surface(.Torus { frame: s_frame, major_r: center.x, minor_r: radius })
+                (s_id, a1 > a0, a0, a1)
+            }
+        }
+    }
+}
+
+priv fn get_or_add_circle_edge(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    base: clearnc_brep.geom.Frame3,
+    mut circle_pts: Vec<clearnc_brep.geom.Pt2>,
+    mut circle_edges: Vec<u32>,
+    pt: clearnc_brep.geom.Pt2,
+) -> Option<u32> {
+    if pt.x <= GEOM_TOL {
+        return .None
+    }
+    for i in 0..circle_pts.len() {
+        if circle_pts[i].distance(pt) <= 1e-6 {
+            return .Some(circle_edges[i])
+        }
+    }
+    let c_frame = clearnc_brep.geom.Frame3 {
+        origin: base.origin.add_vec(base.z_dir.scale(pt.y)),
+        x_dir: base.x_dir,
+        y_dir: base.y_dir,
+        z_dir: base.z_dir,
+    }
+    let v = b.add_vertex(rz_pt3(base, pt.x, pt.y, 0.0), DIST_TOL)
+    let c3 = b.add_curve3(.Circle { frame: c_frame, radius: pt.x })
+    let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+        curve3_id: c3, t_min: 0.0, t_max: std.f64.TAU,
+        v_start: v.idx, v_end: v.idx,
+        tol_mm: DIST_TOL, degenerated: false, closed: true,
+    })
+    circle_pts.push(pt)
+    circle_edges.push(e.idx)
+    .Some(e.idx)
+}
+
+/// Builds a full `2*pi` closed solid of revolution around `base`.
+priv fn make_revol_full(
+    base: clearnc_brep.geom.Frame3,
+    profile_raw: ProfileWire2,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    let profile = clean_revol_profile(profile_raw, false)
+    let n = profile.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("revolve profile has no off-axis segments"))
+    }
+    let b = clearnc_brep.topo.BrepBuilder.new()
+
+    // Allocate one circle edge per unique off-axis endpoint (r > GEOM_TOL).
+    // Two adjacent non-skipped segments share the exact same circle edge ID!
+    let p_starts: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(n)
+    let p_ends: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(n)
+    for s in profile.segments {
+        p_starts.push(seg_start(s))
+        p_ends.push(seg_end(s))
+    }
+
+    let circle_pts: Vec<clearnc_brep.geom.Pt2> = []
+    let circle_edges: Vec<u32> = []
+
+    // Build one face per off-axis segment.
+    for i in 0..n {
+        let s = profile.segments[i]
+        let p0 = p_starts[i]
+        let p1 = p_ends[i]
+        let e0_opt = get_or_add_circle_edge(mut b, base, mut circle_pts, mut circle_edges, p0)
+        let e1_opt = get_or_add_circle_edge(mut b, base, mut circle_pts, mut circle_edges, p1)
+        if e0_opt is .None && e1_opt is .None {
+            continue
+        }
+
+        let (surf_id, face_fwd, v0, v1) = add_revol_surface(mut b, base, s)
+        let is_plane = b.surfaces[surf_id.to_u64()] is .Plane { .. }
+        let fid = b.faces.len().to_u32()
+
+        // Effective edge sense law for CCW (r, z) profile:
+        // e0 gets effective sense TRUE, e1 gets effective sense FALSE.
+        let use0_fwd = face_fwd
+        let use1_fwd = !face_fwd
+
+        let loop_start: u32 = 0u32
+        let loop_count: u32 = 0u32
+        let u_lo: f64 = 0.0
+        let u_hi: f64 = std.f64.TAU
+        let v_lo = std.f64.min(v0, v1)
+        let v_hi = std.f64.max(v0, v1)
+
+        if is_plane {
+            let r_max = std.f64.max(p0.x, p1.x)
+            u_lo = -r_max
+            u_hi = r_max
+            v_lo = -r_max
+            v_hi = r_max
+            // Always emit the larger-radius outer boundary loop FIRST so `outer_loop == loop_start`
+            // and `loops[0]` is always the outer circle of any revolved horizontal annulus!
+            let first_is_e1 = e1_opt is .Some(_) && (e0_opt is .None || p1.x > p0.x)
+            for pass in 0..2u64 {
+                let use_e1 = (pass == 0u64) == first_is_e1
+                let e_opt = if use_e1 { e1_opt } else { e0_opt }
+                let rad = if use_e1 { p1.x } else { p0.x }
+                let u_fwd = if use_e1 { use1_fwd } else { use0_fwd }
+                if e_opt is .Some(eid) {
+                    let pc = b.add_curve2(.Circle2 {
+                        center: clearnc_brep.geom.Pt2.origin(),
+                        x_axis: clearnc_brep.geom.Vec2.unit_x(),
+                        radius: rad,
+                        ccw: true,
+                    })
+                    let us = b.edge_uses.len().to_u32()
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: eid, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: std.f64.TAU, forward: u_fwd,
+                    })
+                    let lp = b.add_loop(clearnc_brep.topo.LoopEntry {
+                        face_id: fid, use_start: us, use_count: 1u32, is_outer: loop_count == 0u32,
+                    })
+                    if loop_count == 0u32 { loop_start = lp.idx }
+                    loop_count += 1u32
+                }
+            }
+        } else {
+            if e0_opt is .Some(e0) {
+                let pc0 = b.add_curve2(.Line2 {
+                    origin: clearnc_brep.geom.Pt2.new(0.0, v0),
+                    dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+                })
+                let us0 = b.edge_uses.len().to_u32()
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e0, face_id: fid, has_pcurve: true, pcurve_id: pc0,
+                    p_t_min: 0.0, p_t_max: 1.0, forward: use0_fwd,
+                })
+                let l0 = b.add_loop(clearnc_brep.topo.LoopEntry {
+                    face_id: fid, use_start: us0, use_count: 1u32, is_outer: true,
+                })
+                if loop_count == 0u32 { loop_start = l0.idx }
+                loop_count += 1u32
+            }
+            if e1_opt is .Some(e1) {
+                let pc1 = b.add_curve2(.Line2 {
+                    origin: clearnc_brep.geom.Pt2.new(0.0, v1),
+                    dir: clearnc_brep.geom.Vec2.new(std.f64.TAU, 0.0),
+                })
+                let us1 = b.edge_uses.len().to_u32()
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e1, face_id: fid, has_pcurve: true, pcurve_id: pc1,
+                    p_t_min: 0.0, p_t_max: 1.0, forward: use1_fwd,
+                })
+                let l1 = b.add_loop(clearnc_brep.topo.LoopEntry {
+                    face_id: fid, use_start: us1, use_count: 1u32, is_outer: loop_count == 0u32,
+                })
+                if loop_count == 0u32 { loop_start = l1.idx }
+                loop_count += 1u32
+            }
+        }
+
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: u_lo, u_max: u_hi, v_min: v_lo, v_max: v_hi,
+            outer_loop: loop_start, loop_start, loop_count,
+            forward: face_fwd, tol_mm: DIST_TOL,
+        })
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+priv fn is_axis_seg(s: ProfileSeg2) -> bool {
+    match s {
+        .LineSeg2 { p0, p1 } => p0.x <= GEOM_TOL && p1.x <= GEOM_TOL
+        .ArcSeg2 { .. } => false
+    }
+}
+
+/// Emits meridian vertices and edges for a CCW `(r, z)` profile at angle `u` around `base`.
+/// Reuses existing axis-lying edges from `axis_seg_edges` so start/end caps share them cleanly.
+priv fn emit_meridian_at_angle(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    base: clearnc_brep.geom.Frame3,
+    profile: ProfileWire2,
+    u: f64,
+    mut axis_verts: Vec<Option<u32>>,
+    mut axis_seg_edges: Vec<Option<u32>>,
+) -> (Vec<u32>, Vec<u32>) {
+    let n = profile.segments.len()
+    let (ex, _) = rot_frame_xy(base, u)
+    let m_plane = clearnc_brep.geom.Frame3 {
+        origin: base.origin,
+        x_dir: ex,
+        y_dir: base.z_dir,
+        z_dir: base.z_dir.cross(ex),
+    }
+
+    let v_ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let p = seg_start(profile.segments[i])
+        if p.x <= GEOM_TOL {
+            // Reuse shared axis vertex at (0, z) across all angular stations!
+            let found: Option<u32> = .None
+            for k in 0..axis_verts.len() {
+                if axis_verts[k] is .Some(vid) {
+                    let vz = b.vertices.pz[vid.to_u64()]
+                    let vx = b.vertices.px[vid.to_u64()]
+                    let vy = b.vertices.py[vid.to_u64()]
+                    let existing = clearnc_brep.geom.Pt3.new(vx, vy, vz)
+                    let target = rz_pt3(base, 0.0, p.y, 0.0)
+                    if existing.distance(target) <= 1e-6 {
+                        found = .Some(vid)
+                        break
+                    }
+                }
+            }
+            if found is .Some(vid) {
+                v_ids.push(vid)
+            } else {
+                let nv = b.add_vertex(rz_pt3(base, 0.0, p.y, 0.0), DIST_TOL)
+                axis_verts.push(.Some(nv.idx))
+                v_ids.push(nv.idx)
+            }
+        } else {
+            let nv = b.add_vertex(rz_pt3(base, p.x, p.y, u), DIST_TOL)
+            v_ids.push(nv.idx)
+        }
+    }
+
+    let e_ids: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let va = v_ids[i]
+        let vb = v_ids[(i + 1) % n]
+        let s = profile.segments[i]
+        if is_axis_seg(s) {
+            if axis_seg_edges[i] is .Some(existing_e) {
+                e_ids.push(existing_e)
+                continue
+            }
+        }
+        match s {
+            .LineSeg2 { p0, p1 } => {
+                let pa3 = plane_pt3(m_plane, p0)
+                let pb3 = plane_pt3(m_plane, p1)
+                let c3 = b.add_curve3(.Line { origin: pa3, dir: pb3.sub_pt(pa3) })
+                let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c3, t_min: 0.0, t_max: 1.0,
+                    v_start: va, v_end: vb,
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                if is_axis_seg(s) {
+                    axis_seg_edges[i] = .Some(e.idx)
+                }
+                e_ids.push(e.idx)
+            }
+            .ArcSeg2 { center, radius, a0, a1 } => {
+                let c_frame = clearnc_brep.geom.Frame3 {
+                    origin: plane_pt3(m_plane, center),
+                    x_dir: m_plane.x_dir,
+                    y_dir: m_plane.y_dir,
+                    z_dir: m_plane.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius })
+                // Always parameterize t increasing along the segment so e_ids[i] walks p0 -> p1.
+                if a1 > a0 {
+                    let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                        curve3_id: c3, t_min: a0, t_max: a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                } else {
+                    let rev_frame = clearnc_brep.geom.Frame3 {
+                        origin: c_frame.origin,
+                        x_dir: m_plane.x_dir,
+                        y_dir: m_plane.y_dir.neg(),
+                        z_dir: m_plane.z_dir.neg(),
+                    }
+                    let c3_cw = b.add_curve3(.Circle { frame: rev_frame, radius })
+                    let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                        curve3_id: c3_cw, t_min: -a0, t_max: -a1,
+                        v_start: va, v_end: vb,
+                        tol_mm: DIST_TOL, degenerated: false, closed: false,
+                    })
+                    e_ids.push(e.idx)
+                }
+            }
+        }
+    }
+
+    (v_ids, e_ids)
+}
+
+/// Emits UV pcurve for meridian segment `s` on the planar cap frame (where `(r, z)` maps directly to `(u, v)`).
+priv fn add_meridian_cap_pcurve(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    s: ProfileSeg2,
+) -> (u32, f64, f64) {
+    match s {
+        .LineSeg2 { p0, p1 } => {
+            let id = b.add_curve2(.Line2 { origin: p0, dir: p1.sub_pt(p0) })
+            (id, 0.0, 1.0)
+        }
+        .ArcSeg2 { center, radius, a0, a1 } => {
+            if a1 > a0 {
+                let id = b.add_curve2(.Circle2 {
+                    center, x_axis: clearnc_brep.geom.Vec2.unit_x(), radius, ccw: true,
+                })
+                (id, a0, a1)
+            } else {
+                let id = b.add_curve2(.Circle2 {
+                    center, x_axis: clearnc_brep.geom.Vec2.unit_x(), radius, ccw: false,
+                })
+                (id, -a0, -a1)
+            }
+        }
+    }
+}
+
+priv fn add_revol_partial_arc_pc(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    is_plane: bool,
+    ua: f64,
+    ub: f64,
+    r: f64,
+    v_val: f64,
+) -> (u32, f64, f64) {
+    if is_plane {
+        let id = b.add_curve2(.Circle2 {
+            center: clearnc_brep.geom.Pt2.origin(),
+            x_axis: clearnc_brep.geom.Vec2.unit_x(),
+            radius: r,
+            ccw: true,
+        })
+        (id, ua, ub)
+    } else {
+        let id = b.add_curve2(.Line2 {
+            origin: clearnc_brep.geom.Pt2.new(ua, v_val),
+            dir: clearnc_brep.geom.Vec2.new(ub - ua, 0.0),
+        })
+        (id, 0.0, 1.0)
+    }
+}
+
+priv fn add_revol_partial_mer_pc(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    is_plane: bool,
+    s: ProfileSeg2,
+    p0: clearnc_brep.geom.Pt2,
+    p1: clearnc_brep.geom.Pt2,
+    v0: f64,
+    v1: f64,
+    u_val: f64,
+) -> (u32, f64, f64) {
+    if is_plane {
+        let (su, cu) = u_val.sin_cos()
+        let uv0 = clearnc_brep.geom.Pt2.new(p0.x * cu, p0.x * su)
+        let uv1 = clearnc_brep.geom.Pt2.new(p1.x * cu, p1.x * su)
+        let id = b.add_curve2(.Line2 { origin: uv0, dir: uv1.sub_pt(uv0) })
+        (id, 0.0, 1.0)
+    } else {
+        match s {
+            .LineSeg2 { .. } => {
+                let id = b.add_curve2(.Line2 {
+                    origin: clearnc_brep.geom.Pt2.new(u_val, v0),
+                    dir: clearnc_brep.geom.Vec2.new(0.0, v1 - v0),
+                })
+                (id, 0.0, 1.0)
+            }
+            .ArcSeg2 { a0, a1, .. } => {
+                let id = b.add_curve2(.Line2 {
+                    origin: clearnc_brep.geom.Pt2.new(u_val, a0),
+                    dir: clearnc_brep.geom.Vec2.new(0.0, a1 - a0),
+                })
+                (id, 0.0, 1.0)
+            }
+        }
+    }
+}
+
+/// Emits a partial revolved wedge solid (`0 < angle_rad < 2*pi`), splitting angularly
+/// whenever `angle_rad > ANGLE_SPLIT_MAX` so periodic UV unwrapping never crosses `+-pi`.
+priv fn make_revol_partial(
+    base: clearnc_brep.geom.Frame3,
+    profile_raw: ProfileWire2,
+    angle_rad: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    let profile = clean_revol_profile(profile_raw, true)
+    let n = profile.segments.len()
+    if n == 0 {
+        return .Err(.DegenerateGeometry("revolve profile has no off-axis segments"))
+    }
+    let n_ang = split_angle_count(angle_rad)
+    let has_nonplane_axis_pt = for i in 0..n {
+        let s = profile.segments[i]
+        let is_lin_h = match s {
+            .LineSeg2 { p0, p1 } => (p1.y - p0.y).abs() <= GEOM_TOL
+            .ArcSeg2 { .. } => false
+        }
+        if !is_lin_h && !is_axis_seg(s) {
+            if seg_start(s).x <= GEOM_TOL || seg_end(s).x <= GEOM_TOL {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if has_nonplane_axis_pt && (n_ang & 1) == 1 {
+        n_ang += 1
+    }
+    let du = angle_rad / n_ang.to_f64()
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let axis_verts: Vec<Option<u32>> = []
+    let axis_seg_edges: Vec<Option<u32>> = Vec.with_capacity(n)
+    for _ in 0..n { axis_seg_edges.push(.None) }
+
+    // Emit n_ang + 1 meridian stations.
+    let m_verts: Vec<Vec<u32>> = Vec.with_capacity(n_ang + 1)
+    let m_edges: Vec<Vec<u32>> = Vec.with_capacity(n_ang + 1)
+    for k in 0..=n_ang {
+        let u = k.to_f64() * du
+        let (vs, es) = emit_meridian_at_angle(mut b, base, profile, u, mut axis_verts, mut axis_seg_edges)
+        m_verts.push(vs)
+        m_edges.push(es)
+    }
+
+    // Face 0: start cap at u = 0 (outward normal = -y_dir, forward = true)
+    let (ex0, ey0) = rot_frame_xy(base, 0.0)
+    let f_start = clearnc_brep.geom.Frame3 {
+        origin: base.origin, x_dir: ex0, y_dir: base.z_dir, z_dir: ey0.neg(),
+    }
+    let s_start = b.add_surface(.Plane { frame: f_start })
+    let us_s = b.edge_uses.len().to_u32()
+    for i in 0..n {
+        let (pc_id, pt0, pt1) = add_meridian_cap_pcurve(mut b, profile.segments[i])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: m_edges[0][i], face_id: 0u32, has_pcurve: true, pcurve_id: pc_id,
+            p_t_min: pt0, p_t_max: pt1, forward: true,
+        })
+    }
+    let l_s = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: 0u32, use_start: us_s, use_count: n.to_u32(), is_outer: true,
+    })
+    let (u_min, u_max, v_min, v_max) = wire_uv_bounds(profile)
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_start, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_s.idx, loop_start: l_s.idx, loop_count: 1u32,
+        forward: true, tol_mm: DIST_TOL,
+    })
+
+    // Face 1: end cap at u = angle_rad (outward normal = +ey_end, forward = false)
+    let (exe, eye) = rot_frame_xy(base, angle_rad)
+    let f_end = clearnc_brep.geom.Frame3 {
+        origin: base.origin, x_dir: exe, y_dir: base.z_dir, z_dir: eye.neg(),
+    }
+    let s_end = b.add_surface(.Plane { frame: f_end })
+    let us_e = b.edge_uses.len().to_u32()
+    for i in 0..n {
+        let (pc_id, pt0, pt1) = add_meridian_cap_pcurve(mut b, profile.segments[i])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: m_edges[n_ang][i], face_id: 1u32, has_pcurve: true, pcurve_id: pc_id,
+            p_t_min: pt0, p_t_max: pt1, forward: true,
+        })
+    }
+    let l_e = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: 1u32, use_start: us_e, use_count: n.to_u32(), is_outer: true,
+    })
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_end, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min, u_max, v_min, v_max,
+        outer_loop: l_e.idx, loop_start: l_e.idx, loop_count: 1u32,
+        forward: false, tol_mm: DIST_TOL,
+    })
+
+    // Emit circumferential arc edges at each (station k, profile vertex i) where r > GEOM_TOL.
+    let arc_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    for k in 0..n_ang {
+        let ua = k.to_f64() * du
+        let ub = (k + 1).to_f64() * du
+        let row: Vec<Option<u32>> = Vec.with_capacity(n)
+        for i in 0..n {
+            let p = seg_start(profile.segments[i])
+            if p.x <= GEOM_TOL {
+                row.push(.None)
+            } else {
+                let c_frame = clearnc_brep.geom.Frame3 {
+                    origin: base.origin.add_vec(base.z_dir.scale(p.y)),
+                    x_dir: base.x_dir,
+                    y_dir: base.y_dir,
+                    z_dir: base.z_dir,
+                }
+                let c3 = b.add_curve3(.Circle { frame: c_frame, radius: p.x })
+                let e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c3, t_min: ua, t_max: ub,
+                    v_start: m_verts[k][i], v_end: m_verts[k + 1][i],
+                    tol_mm: DIST_TOL, degenerated: false, closed: false,
+                })
+                row.push(.Some(e.idx))
+            }
+        }
+        arc_edges.push(row)
+    }
+
+    // Pre-allocate paired zero-length apex/pole edges for non-planar segments touching r = 0.
+    // Pairing adjacent angular bands (k, k+1) keeps every edge manifold (2 opposite uses)
+    // and supplies the exact UV corner so downstream loop extractors never drop the apex corner.
+    let apex0_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    let apex1_edges: Vec<Vec<Option<u32>>> = Vec.with_capacity(n_ang)
+    for _ in 0..n_ang {
+        let r0: Vec<Option<u32>> = Vec.with_capacity(n)
+        let r1: Vec<Option<u32>> = Vec.with_capacity(n)
+        for _ in 0..n {
+            r0.push(.None)
+            r1.push(.None)
+        }
+        apex0_edges.push(r0)
+        apex1_edges.push(r1)
+    }
+    for i in 0..n {
+        let s = profile.segments[i]
+        let is_lin_h = match s {
+            .LineSeg2 { p0, p1 } => (p1.y - p0.y).abs() <= GEOM_TOL
+            .ArcSeg2 { .. } => false
+        }
+        if is_lin_h || is_axis_seg(s) { continue }
+        let p0 = seg_start(s)
+        let p1 = seg_end(s)
+        let j = (i + 1) % n
+        if p0.x <= GEOM_TOL {
+            let k = 0u64
+            while k + 1 < n_ang {
+                let p_ap = rz_pt3(base, 0.0, p0.y, 0.0)
+                let c_ap = b.add_curve3(.Line { origin: p_ap, dir: clearnc_brep.geom.Vec3.zero() })
+                let e_ap = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c_ap, t_min: 0.0, t_max: 1.0,
+                    v_start: m_verts[k][i], v_end: m_verts[k][i],
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                apex0_edges[k][i] = .Some(e_ap.idx)
+                apex0_edges[k + 1][i] = .Some(e_ap.idx)
+                k += 2
+            }
+        }
+        if p1.x <= GEOM_TOL {
+            let k = 0u64
+            while k + 1 < n_ang {
+                let p_ap = rz_pt3(base, 0.0, p1.y, 0.0)
+                let c_ap = b.add_curve3(.Line { origin: p_ap, dir: clearnc_brep.geom.Vec3.zero() })
+                let e_ap = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: c_ap, t_min: 0.0, t_max: 1.0,
+                    v_start: m_verts[k][j], v_end: m_verts[k][j],
+                    tol_mm: DIST_TOL, degenerated: false, closed: true,
+                })
+                apex1_edges[k][i] = .Some(e_ap.idx)
+                apex1_edges[k + 1][i] = .Some(e_ap.idx)
+                k += 2
+            }
+        }
+    }
+
+    // Build revolved faces for each angular band k and profile segment i.
+    for k in 0..n_ang {
+        let ua = k.to_f64() * du
+        let ub = (k + 1).to_f64() * du
+        let is_even = (k & 1) == 0
+        for i in 0..n {
+            let j = (i + 1) % n
+            let s = profile.segments[i]
+            let p0 = seg_start(s)
+            let p1 = seg_end(s)
+            let arc0 = arc_edges[k][i]
+            let arc1 = arc_edges[k][j]
+            if arc0 is .None && arc1 is .None {
+                continue
+            }
+
+            let (surf_id, face_fwd, v0, v1) = add_revol_surface(mut b, base, s)
+            let is_plane = b.surfaces[surf_id.to_u64()] is .Plane { .. }
+            let fid = b.faces.len().to_u32()
+
+            let e_s = m_edges[k][i]
+            let e_e = m_edges[k + 1][i]
+
+            let us = b.edge_uses.len().to_u32()
+            let uc: u32 = 0u32
+            if face_fwd {
+                if arc0 is .Some(a0_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p0.x, v0)
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: a0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: true,
+                    })
+                    uc += 1u32
+                } else if apex0_edges[k][i] is .Some(ap0_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(u0_p, v0),
+                        dir: clearnc_brep.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: ap0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pce, te0, te1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ub)
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_e, face_id: fid, has_pcurve: true, pcurve_id: pce,
+                    p_t_min: te0, p_t_max: te1, forward: true,
+                })
+                uc += 1u32
+                if arc1 is .Some(a1_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p1.x, v1)
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: a1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: false,
+                    })
+                    uc += 1u32
+                } else if apex1_edges[k][i] is .Some(ap1_id) {
+                    let (u0_p, u1_p) = if is_even { (ub, ua) } else { (ua, ub) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(u0_p, v1),
+                        dir: clearnc_brep.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: ap1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pcs, ts0, ts1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ua)
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_s, face_id: fid, has_pcurve: true, pcurve_id: pcs,
+                    p_t_min: ts0, p_t_max: ts1, forward: false,
+                })
+                uc += 1u32
+            } else {
+                let (pcs, ts0, ts1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ua)
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_s, face_id: fid, has_pcurve: true, pcurve_id: pcs,
+                    p_t_min: ts0, p_t_max: ts1, forward: true,
+                })
+                uc += 1u32
+                if arc1 is .Some(a1_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p1.x, v1)
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: a1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: true,
+                    })
+                    uc += 1u32
+                } else if apex1_edges[k][i] is .Some(ap1_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(u0_p, v1),
+                        dir: clearnc_brep.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: ap1_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: is_even,
+                    })
+                    uc += 1u32
+                }
+                let (pce, te0, te1) = add_revol_partial_mer_pc(mut b, is_plane, s, p0, p1, v0, v1, ub)
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_e, face_id: fid, has_pcurve: true, pcurve_id: pce,
+                    p_t_min: te0, p_t_max: te1, forward: false,
+                })
+                uc += 1u32
+                if arc0 is .Some(a0_id) {
+                    let (pc, t0, t1) = add_revol_partial_arc_pc(mut b, is_plane, ua, ub, p0.x, v0)
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: a0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: t0, p_t_max: t1, forward: false,
+                    })
+                    uc += 1u32
+                } else if apex0_edges[k][i] is .Some(ap0_id) {
+                    let (u0_p, u1_p) = if is_even { (ua, ub) } else { (ub, ua) }
+                    let pc = b.add_curve2(.Line2 {
+                        origin: clearnc_brep.geom.Pt2.new(u0_p, v0),
+                        dir: clearnc_brep.geom.Vec2.new(u1_p - u0_p, 0.0),
+                    })
+                    b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: ap0_id, face_id: fid, has_pcurve: true, pcurve_id: pc,
+                        p_t_min: 0.0, p_t_max: 1.0, forward: !is_even,
+                    })
+                    uc += 1u32
+                }
+            }
+
+            let lp = b.add_loop(clearnc_brep.topo.LoopEntry {
+                face_id: fid, use_start: us, use_count: uc, is_outer: true,
+            })
+            let (fu0, fu1, fv0, fv1) = if is_plane {
+                let r_max = std.f64.max(p0.x, p1.x)
+                (-r_max, r_max, -r_max, r_max)
+            } else {
+                (ua, ub, std.f64.min(v0, v1), std.f64.max(v0, v1))
+            }
+            let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                surf_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+                u_min: fu0, u_max: fu1, v_min: fv0, v_max: fv1,
+                outer_loop: lp.idx, loop_start: lp.idx, loop_count: 1u32,
+                forward: face_fwd, tol_mm: DIST_TOL,
+            })
+        }
+    }
+
+    let nf = b.faces.len().to_u32()
+    b.add_shell(clearnc_brep.topo.ShellEntry { face_start: 0u32, face_count: nf, is_closed: true })
+    .Ok(b.build())
+}
+
+priv fn make_revol_in_frame(
+    base: clearnc_brep.geom.Frame3,
+    profile_rz: ProfileWire2,
+    angle_rad: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    let is_full = check_angle(angle_rad)?
+    validate_closed_wire2(profile_rz)?
+    check_profile_rz_non_negative(profile_rz)?
+    let norm_prof = normalize_wire_ccw(profile_rz)
+    if is_full {
+        make_revol_full(base, norm_prof)
+    } else {
+        make_revol_partial(base, norm_prof, angle_rad)
+    }
+}
+
+/// Revolves a closed `(r = x >= 0, z = y)` profile wire around `(axis_origin, axis_dir)`
+/// by `angle_rad` in `(0, 2*pi]`, emitting exact analytic surfaces (`Cylinder`, `Plane`,
+/// `Cone`, `Sphere`, `Torus`). Rejects profiles crossing `r < 0`.
+pub fn make_revol(
+    axis_origin: clearnc_brep.geom.Pt3,
+    axis_dir: clearnc_brep.geom.Vec3,
+    profile_rz: ProfileWire2,
+    angle_rad: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    if !axis_origin.is_finite() || !axis_dir.is_finite() {
+        return .Err(.DegenerateGeometry("non-finite revolution axis"))
+    }
+    let base = clearnc_brep.geom.Frame3.from_origin_z(axis_origin, axis_dir)?
+    make_revol_in_frame(base, profile_rz, angle_rad)
+}
+
+// ---------------------------------------------------------------------------
+// Face Sewing
+// ---------------------------------------------------------------------------
+
+priv struct CanonEdge {
+    id: u32
+    va: u32
+    vb: u32
+    closed: bool
+    c3_id: u32
+    t_min: f64
+    t_max: f64
+    q1: clearnc_brep.geom.Pt3
+    mid: clearnc_brep.geom.Pt3
+    q3: clearnc_brep.geom.Pt3
+    fwd_cnt: u32
+    rev_cnt: u32
+}
+
+/// Reparameterization-invariant geometric equivalence test for two closed 3D curves sharing
+/// the same seam vertex `va == vb` (e.g. closed cylinder-cylinder `Nurbs3` saddles whose
+/// UV parameterizations differ by arc-length vs angle speed). Returns `Some(flip)` iff
+/// `(q1, mid, q3)` of the candidate curve all lie within `tol` of `ce_curve`!
+priv fn match_closed_curve_geometric(
+    ce_curve: clearnc_brep.curves_surfs.Curve3Geom,
+    ce_t0: f64,
+    ce_t1: f64,
+    q1: clearnc_brep.geom.Pt3,
+    mid: clearnc_brep.geom.Pt3,
+    q3: clearnc_brep.geom.Pt3,
+    tol: f64,
+) -> Option<bool> {
+    let n_s: u64 = 64u64
+    let span = ce_t1 - ce_t0
+    let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n_s + 1u64)
+    for k in 0..=n_s {
+        let t = ce_t0 + (k.to_f64() / n_s.to_f64()) * span
+        let .Ok(p) = clearnc_brep.curves_surfs.eval_curve3_point(ce_curve, t) else { return .None }
+        pts.push(p)
+    }
+    let probes: [clearnc_brep.geom.Pt3; 3] = [q1, mid, q3]
+    let best_u: [f64; 3] = [0.0, 0.0, 0.0]
+    let inv_n = 1.0 / n_s.to_f64()
+    let inv_phi = 0.6180339887498949
+    for pi in 0..3u64 {
+        let p = probes[pi]
+        let best_k = 0u64
+        let min_d2 = std.f64.INFINITY
+        for k in 0..n_s {
+            let d2 = p.distance_sq(pts[k])
+            if d2 < min_d2 {
+                min_d2 = d2
+                best_k = k
+            }
+        }
+        // Golden-section exact curve refinement on [best_k - 1, best_k + 1] (zero chord sagitta!).
+        let lo = (best_k.to_f64() - 1.0) * inv_n
+        let hi = (best_k.to_f64() + 1.0) * inv_n
+        let best_frac = best_k.to_f64() * inv_n
+        for _ in 0..16u32 {
+            let m1 = hi - inv_phi * (hi - lo)
+            let m2 = lo + inv_phi * (hi - lo)
+            let t1 = ce_t0 + std.f64.rem_euclid(m1, 1.0) * span
+            let t2 = ce_t0 + std.f64.rem_euclid(m2, 1.0) * span
+            let d1 = match clearnc_brep.curves_surfs.eval_curve3_point(ce_curve, t1) {
+                .Ok(c1) => p.distance_sq(c1)
+                .Err(_) => std.f64.INFINITY
+            }
+            let d2 = match clearnc_brep.curves_surfs.eval_curve3_point(ce_curve, t2) {
+                .Ok(c2) => p.distance_sq(c2)
+                .Err(_) => std.f64.INFINITY
+            }
+            if d1 < min_d2 { min_d2 = d1; best_frac = std.f64.rem_euclid(m1, 1.0) }
+            if d2 < min_d2 { min_d2 = d2; best_frac = std.f64.rem_euclid(m2, 1.0) }
+            if d1 < d2 { hi = m2 } else { lo = m1 }
+        }
+        if min_d2 > tol * tol {
+            return .None
+        }
+        best_u[pi] = best_frac
+    }
+    // Check cyclic order of `(best_u[0], best_u[1], best_u[2])` mod 1.0 to determine orientation.
+    let d01 = std.f64.rem_euclid(best_u[1] - best_u[0], 1.0)
+    let d12 = std.f64.rem_euclid(best_u[2] - best_u[1], 1.0)
+    if d01 > 1e-4 && d12 > 1e-4 && d01 + d12 < 1.0 - 1e-4 {
+        .Some(false)
+    } else {
+        .Some(true)
+    }
+}
+
+priv fn pt3_to_poly_dist_sq(p: clearnc_brep.geom.Pt3, poly: [clearnc_brep.geom.Pt3]) -> f64 {
+    let n = poly.len()
+    if n == 0u64 { return std.f64.INFINITY }
+    if n == 1u64 { return p.distance_sq(poly[0]) }
+    let best2 = std.f64.INFINITY
+    for i in 0..(n - 1u64) {
+        let a = poly[i]
+        let b = poly[i + 1u64]
+        let ab = b.sub_pt(a)
+        let l2 = ab.norm_sq()
+        let d2 = if l2 <= 1e-24 {
+            p.distance_sq(a)
+        } else {
+            let t = std.f64.clamp(p.sub_pt(a).dot(ab) / l2, 0.0, 1.0)
+            p.distance_sq(a.add_vec(ab.scale(t)))
+        }
+        if d2 < best2 { best2 = d2 }
+    }
+    best2
+}
+
+/// Reparameterization-invariant geometric match for open curves where at least one is `.Nurbs3`
+/// and both share exact welded endpoints `(va, vb)` (same or opposite sense).
+priv fn match_open_nurbs_geometric(
+    ce_curve: clearnc_brep.curves_surfs.Curve3Geom,
+    ce_t0: f64,
+    ce_t1: f64,
+    ce_mid: clearnc_brep.geom.Pt3,
+    pa: clearnc_brep.geom.Pt3,
+    q1: clearnc_brep.geom.Pt3,
+    mid: clearnc_brep.geom.Pt3,
+    q3: clearnc_brep.geom.Pt3,
+    pb: clearnc_brep.geom.Pt3,
+    tol: f64,
+) -> bool {
+    let span = ce_t1 - ce_t0
+    if span.abs() <= 1e-12 { return false }
+    let n_s: u64 = 16u64
+    let ce_pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n_s + 1u64)
+    for k in 0..=n_s {
+        let t = ce_t0 + (k.to_f64() / n_s.to_f64()) * span
+        let .Ok(p) = clearnc_brep.curves_surfs.eval_curve3_point(ce_curve, t) else { return false }
+        ce_pts.push(p)
+    }
+    let tol2 = tol * tol
+    if pt3_to_poly_dist_sq(q1, ce_pts.view_of()) > tol2 { return false }
+    if pt3_to_poly_dist_sq(mid, ce_pts.view_of()) > tol2 { return false }
+    if pt3_to_poly_dist_sq(q3, ce_pts.view_of()) > tol2 { return false }
+    let inc_pts: [clearnc_brep.geom.Pt3; 5] = [pa, q1, mid, q3, pb]
+    pt3_to_poly_dist_sq(ce_mid, inc_pts) <= tol2
+}
+
+priv fn planar_edge_uses_signed_area(
+    b: clearnc_brep.topo.BrepBuilder,
+    pf: clearnc_brep.geom.Frame3,
+    uses: [clearnc_brep.topo.EdgeUseEntry],
+) -> f64 {
+    let n = uses.len()
+    if n < 2u64 { return 0.0 }
+    let area2 = 0.0
+    for k in 0..n {
+        let eu = uses[k]
+        let ei = eu.edge_id.to_u64()
+        let va = if eu.forward { b.edges.v_start[ei].to_u64() } else { b.edges.v_end[ei].to_u64() }
+        let vb = if eu.forward { b.edges.v_end[ei].to_u64() } else { b.edges.v_start[ei].to_u64() }
+        let pa = pf.to_local_point(clearnc_brep.geom.Pt3.new(b.vertices.px[va], b.vertices.py[va], b.vertices.pz[va]))
+        let pb = pf.to_local_point(clearnc_brep.geom.Pt3.new(b.vertices.px[vb], b.vertices.py[vb], b.vertices.pz[vb]))
+        area2 += pa.x * pb.y - pb.x * pa.y
+    }
+    0.5 * area2
+}
+
+priv fn pt2_in_planar_uses_loop(
+    b: clearnc_brep.topo.BrepBuilder,
+    pf: clearnc_brep.geom.Frame3,
+    q: clearnc_brep.geom.Pt2,
+    uses: [clearnc_brep.topo.EdgeUseEntry],
+) -> bool {
+    let inside = false
+    for k in 0..uses.len() {
+        let eu = uses[k]
+        let ei = eu.edge_id.to_u64()
+        let va = if eu.forward { b.edges.v_start[ei].to_u64() } else { b.edges.v_end[ei].to_u64() }
+        let vb = if eu.forward { b.edges.v_end[ei].to_u64() } else { b.edges.v_start[ei].to_u64() }
+        let pa = pf.to_local_point(clearnc_brep.geom.Pt3.new(b.vertices.px[va], b.vertices.py[va], b.vertices.pz[va]))
+        let pb = pf.to_local_point(clearnc_brep.geom.Pt3.new(b.vertices.px[vb], b.vertices.py[vb], b.vertices.pz[vb]))
+        if (pa.y > q.y) != (pb.y > q.y) {
+            let x_int = pa.x + (q.y - pa.y) * (pb.x - pa.x) / (pb.y - pa.y)
+            if q.x < x_int { inside = !inside }
+        }
+    }
+    inside
+}
+
+priv fn sew_cell_coord(v: f64, inv_cell: f64) -> i64 {
+    std.f64.clamp((v * inv_cell).floor(), -1e12, 1e12).to_i64()
+}
+
+priv fn sew_hash_cell3(ix: i64, iy: i64, iz: i64, nb: u64) -> u64 {
+    let nbi = nb.to_i64()
+    let mx = ((ix % nbi) + nbi) % nbi
+    let my = ((iy % nbi) + nbi) % nbi
+    let mz = ((iz % nbi) + nbi) % nbi
+    (mx.to_u64() * 73856093u64 + my.to_u64() * 19349663u64 + mz.to_u64() * 83492791u64) % nb
+}
+
+priv fn sew_hash_edge_pair(va: u32, vb: u32, nb: u64) -> u64 {
+    let lo = if va < vb { va.to_u64() } else { vb.to_u64() }
+    let hi = if va < vb { vb.to_u64() } else { va.to_u64() }
+    ((lo % nb) * 2654435761u64 + (hi % nb) * 19349663u64) % nb
+}
+
+priv fn sew_append_active_parts(
+    mut b: clearnc_brep.topo.BrepBuilder,
+    mut canon_edges: Vec<CanonEdge>,
+    mut v_buckets: Vec<Vec<u32>>,
+    v_nb: u64,
+    mut e_buckets: Vec<Vec<u64>>,
+    e_nb: u64,
+    inv_cell: f64,
+    tol_mm: f64,
+    parts: Vec<clearnc_brep.topo.BrepSnapshot>,
+) -> Result<(), clearnc_brep.error.CadError> {
+    let tol_sq = tol_mm * tol_mm
+    for pi in 0..parts.len() {
+        let part = parts[pi]
+        let nv = part.vertex_count()
+        let ne = part.edge_count()
+        let nf = part.face_count()
+
+        // 1. Weld vertices by Euclidean distance <= tol_mm via 27-neighbor spatial hash
+        //    (selecting minimum matching `gid` preserves exact first-wins determinism).
+        let v_map: Vec<u32> = Vec.with_capacity(nv)
+        for vi in 0..nv {
+            let .Some(p) = part.vertex_pt3(vi) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces vertex out of bounds" }))
+            }
+            let ix = sew_cell_coord(p.x, inv_cell)
+            let iy = sew_cell_coord(p.y, inv_cell)
+            let iz = sew_cell_coord(p.z, inv_cell)
+            let matched: Option<u32> = .None
+            let best_gid = 0u32
+            for dx in -1i64..=1i64 {
+                for dy in -1i64..=1i64 {
+                    for dz in -1i64..=1i64 {
+                        let bi = sew_hash_cell3(ix + dx, iy + dy, iz + dz, v_nb)
+                        let bk = v_buckets[bi].view_of()
+                        for k in 0..bk.len() {
+                            let gid_u32 = bk[k]
+                            if matched is .Some(_) && gid_u32 >= best_gid { continue }
+                            let gi = gid_u32.to_u64()
+                            let ddx = p.x - b.vertices.px[gi]
+                            let ddy = p.y - b.vertices.py[gi]
+                            let ddz = p.z - b.vertices.pz[gi]
+                            if ddx * ddx + ddy * ddy + ddz * ddz <= tol_sq {
+                                best_gid = gid_u32
+                                matched = .Some(gid_u32)
+                            }
+                        }
+                    }
+                }
+            }
+            if matched is .Some(gid) {
+                v_map.push(gid)
+            } else {
+                let nv_tol = std.f64.max(part.vertices.tol_mm[vi], tol_mm)
+                let vid = b.add_vertex(p, nv_tol)
+                let bi = sew_hash_cell3(ix, iy, iz, v_nb)
+                v_buckets[bi].push(vid.idx)
+                v_map.push(vid.idx)
+            }
+        }
+
+        // 2. Append geometry tables with per-part index offsets.
+        let c3_off = b.curves3.len().to_u32()
+        for c in part.curves3 {
+            b.curves3.push(clearnc_brep.curves_surfs.clone_curve3(c))
+        }
+        let c2_off = b.curves2.len().to_u32()
+        for c in part.curves2 {
+            b.curves2.push(clearnc_brep.curves_surfs.clone_curve2(c))
+        }
+        let s_off = b.surfaces.len().to_u32()
+        for s in part.surfaces {
+            b.surfaces.push(clearnc_brep.curves_surfs.clone_surface(s))
+        }
+
+        // 3. Match coincident non-degenerated edges (same or reversed sense),
+        // 3. Pre-count each local edge's effective forward/reverse uses in `part` so
+        //    coincident twin edges (e.g. split pinch edges) weld to an open opposite-sense
+        //    canonical edge instead of overloading an already-closed 1+/1- edge.
+        let p_fwd: Vec<u32> = Vec.with_capacity(ne)
+        let p_rev: Vec<u32> = Vec.with_capacity(ne)
+        for _ in 0..ne { p_fwd.push(0u32); p_rev.push(0u32) }
+        for fi in 0..nf {
+            if part.get_face(fi) is .Some(f) {
+                let l0 = f.loop_start.to_u64()
+                let lc = f.loop_count.to_u64()
+                for li in l0..(l0 + lc) {
+                    let lp = part.loops[li]
+                    let u0 = lp.use_start.to_u64()
+                    let uc = lp.use_count.to_u64()
+                    for k in 0..uc {
+                        let eu = part.edge_uses[u0 + k]
+                        let lei = eu.edge_id.to_u64()
+                        if lei < ne {
+                            if f.forward == eu.forward { p_fwd[lei] += 1u32 } else { p_rev[lei] += 1u32 }
+                        }
+                    }
+                }
+            }
+        }
+
+        //    Weld edges sharing the same canonical endpoints & matching curve geometry,
+        //    contracting any non-closed edge whose endpoints welded to the same vertex
+        //    and whose interior stays within `tol_mm` of that vertex.
+        let e_map: Vec<u32> = Vec.with_capacity(ne)
+        let e_flip: Vec<bool> = Vec.with_capacity(ne)
+        let e_contracted: Vec<bool> = Vec.with_capacity(ne)
+        for ei in 0..ne {
+            let .Some(e) = part.get_edge(ei) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces edge out of bounds" }))
+            }
+            let va = v_map[e.v_start.to_u64()]
+            let vb = v_map[e.v_end.to_u64()]
+            if e.degenerated {
+                let new_e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: e.curve3_id + c3_off,
+                    t_min: e.t_min,
+                    t_max: e.t_max,
+                    v_start: va,
+                    v_end: vb,
+                    tol_mm: std.f64.max(e.tol_mm, tol_mm),
+                    degenerated: true,
+                    closed: e.closed,
+                })
+                e_map.push(new_e.idx)
+                e_flip.push(false)
+                e_contracted.push(false)
+                continue
+            }
+
+            let c3 = part.curves3[e.curve3_id.to_u64()]
+            let t1 = e.t_min + 0.25 * (e.t_max - e.t_min)
+            let tm = e.t_min + 0.50 * (e.t_max - e.t_min)
+            let t3 = e.t_min + 0.75 * (e.t_max - e.t_min)
+            let q1 = clearnc_brep.curves_surfs.eval_curve3_point(c3, t1)?
+            let mid = clearnc_brep.curves_surfs.eval_curve3_point(c3, tm)?
+            let q3 = clearnc_brep.curves_surfs.eval_curve3_point(c3, t3)?
+
+            if !e.closed && va == vb {
+                let pv = clearnc_brep.geom.Pt3.new(
+                    b.vertices.px[va.to_u64()],
+                    b.vertices.py[va.to_u64()],
+                    b.vertices.pz[va.to_u64()],
+                )
+                if q1.distance(pv) <= tol_mm && mid.distance(pv) <= tol_mm && q3.distance(pv) <= tol_mm {
+                    e_map.push(0u32)
+                    e_flip.push(false)
+                    e_contracted.push(true)
+                    continue
+                }
+            }
+
+            let match_id: Option<u32> = .None
+            let match_ci: u64 = 0u64
+            let match_flip = false
+            let match_score: u32 = 0u32
+            let e_bi = sew_hash_edge_pair(va, vb, e_nb)
+            let e_bk = e_buckets[e_bi].view_of()
+            for bk_i in 0..e_bk.len() {
+                let ci = e_bk[bk_i]
+                let ce = canon_edges[ci]
+                let both_loop = (ce.closed || ce.va == ce.vb) && (e.closed || va == vb)
+                if ce.closed != e.closed && !both_loop { continue }
+                let cand_flip: Option<bool> = .None
+                if ce.mid.distance(mid) <= tol_mm {
+                    if ce.va == va && ce.vb == vb {
+                        if ce.q1.distance(q1) <= tol_mm && ce.q3.distance(q3) <= tol_mm {
+                            cand_flip = .Some(false)
+                        } else if both_loop && ce.q1.distance(q3) <= tol_mm && ce.q3.distance(q1) <= tol_mm {
+                            cand_flip = .Some(true)
+                        }
+                    } else if ce.va == vb && ce.vb == va {
+                        if ce.q1.distance(q3) <= tol_mm && ce.q3.distance(q1) <= tol_mm {
+                            cand_flip = .Some(true)
+                        }
+                    }
+                }
+                // Reparameterization-invariant geometric fallback for open Nurbs3 edges sharing
+                // exact welded endpoints `(va, vb)` across NurbsSurf <-> Plane/Cylinder/Cone seams.
+                if cand_flip is .None && !both_loop && ((ce.va == va && ce.vb == vb) || (ce.va == vb && ce.vb == va)) {
+                    let either_nurbs = (c3 is .Nurbs3 { .. }) || (b.curves3[ce.c3_id.to_u64()] is .Nurbs3 { .. })
+                    if either_nurbs {
+                        let pa_w = clearnc_brep.geom.Pt3.new(b.vertices.px[va.to_u64()], b.vertices.py[va.to_u64()], b.vertices.pz[va.to_u64()])
+                        let pb_w = clearnc_brep.geom.Pt3.new(b.vertices.px[vb.to_u64()], b.vertices.py[vb.to_u64()], b.vertices.pz[vb.to_u64()])
+                        let chord_len = pa_w.distance(pb_w)
+                        let geo_tol = std.f64.clamp(0.35 * chord_len, tol_mm * 2.0, 0.12)
+                        if match_open_nurbs_geometric(
+                            b.curves3[ce.c3_id.to_u64()], ce.t_min, ce.t_max, ce.mid,
+                            pa_w, q1, mid, q3, pb_w, geo_tol,
+                        ) {
+                            cand_flip = .Some(ce.va == vb && ce.vb == va)
+                        }
+                    }
+                }
+                // Reparameterization-invariant geometric fallback for closed 3D curves (e.g.
+                // cylinder-cylinder Nurbs3 saddles sharing seam vertex `va == vb` with shifted
+                // arc-length vs angular parameterization, or `closed` flag mismatch).
+                if cand_flip is .None && both_loop && ce.va == va && ce.vb == vb {
+                    let geo_tol = std.f64.max(tol_mm * 2.5, 2.5e-4)
+                    cand_flip = match_closed_curve_geometric(
+                        b.curves3[ce.c3_id.to_u64()], ce.t_min, ce.t_max, q1, mid, q3, geo_tol,
+                    )
+                }
+                if cand_flip is .Some(fl) {
+                    let add_f = if fl { p_rev[ei] } else { p_fwd[ei] }
+                    let add_r = if fl { p_fwd[ei] } else { p_rev[ei] }
+                    let nf_t = ce.fwd_cnt + add_f
+                    let nr_t = ce.rev_cnt + add_r
+                    let sc: u32 = if nf_t == 1u32 && nr_t == 1u32 {
+                        4u32
+                    } else if ce.fwd_cnt == 0u32 && ce.rev_cnt == 0u32 {
+                        3u32
+                    } else if nf_t <= 1u32 && nr_t <= 1u32 {
+                        2u32
+                    } else {
+                        1u32
+                    }
+                    if sc > match_score {
+                        match_score = sc
+                        match_id = .Some(ce.id)
+                        match_ci = ci
+                        match_flip = fl
+                        if sc == 4u32 { break }
+                    }
+                }
+            }
+
+            if match_id is .Some(cid) {
+                let add_f = if match_flip { p_rev[ei] } else { p_fwd[ei] }
+                let add_r = if match_flip { p_fwd[ei] } else { p_rev[ei] }
+                canon_edges[match_ci].fwd_cnt += add_f
+                canon_edges[match_ci].rev_cnt += add_r
+                e_map.push(cid)
+                e_flip.push(match_flip)
+                e_contracted.push(false)
+            } else {
+                let new_c3_id = e.curve3_id + c3_off
+                let new_e = b.add_edge(clearnc_brep.topo.EdgeRow {
+                    curve3_id: new_c3_id,
+                    t_min: e.t_min,
+                    t_max: e.t_max,
+                    v_start: va,
+                    v_end: vb,
+                    tol_mm: std.f64.max(e.tol_mm, tol_mm),
+                    degenerated: false,
+                    closed: e.closed,
+                })
+                let new_ci = canon_edges.len()
+                canon_edges.push(CanonEdge {
+                    id: new_e.idx, va, vb, closed: e.closed,
+                    c3_id: new_c3_id, t_min: e.t_min, t_max: e.t_max,
+                    q1, mid, q3,
+                    fwd_cnt: p_fwd[ei],
+                    rev_cnt: p_rev[ei],
+                })
+                e_buckets[e_bi].push(new_ci)
+                e_map.push(new_e.idx)
+                e_flip.push(false)
+                e_contracted.push(false)
+            }
+        }
+
+        // 4. Remap faces, loops, and edge uses (skipping contracted va->va stubs and reversing
+        //    p_t_min/p_t_max + forward when e_flip).
+        for fi in 0..nf {
+            let .Some(f) = part.get_face(fi) else {
+                return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_faces face out of bounds" }))
+            }
+            let new_l_start = b.loops.len().to_u32()
+            let save_eu_len = b.edge_uses.len()
+            let new_outer_loop = new_l_start
+            let new_l_count = 0u32
+            let outer_collapsed = false
+            let l0 = f.loop_start.to_u64()
+            let lc = f.loop_count.to_u64()
+            let face_loop_uses: Vec<Vec<clearnc_brep.topo.EdgeUseEntry>> = Vec.with_capacity(lc)
+            let face_loop_outer: Vec<bool> = Vec.with_capacity(lc)
+            for li in l0..(l0 + lc) {
+                let lp = part.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                let raw_uses: Vec<clearnc_brep.topo.EdgeUseEntry> = Vec.with_capacity(uc)
+                for k in 0..uc {
+                    let eu = part.edge_uses[u0 + k]
+                    let ei = eu.edge_id.to_u64()
+                    if e_contracted[ei] { continue }
+                    let flip = e_flip[ei]
+                    let pt0 = if flip { eu.p_t_max } else { eu.p_t_min }
+                    let pt1 = if flip { eu.p_t_min } else { eu.p_t_max }
+                    let fwd = if flip { !eu.forward } else { eu.forward }
+                    raw_uses.push(clearnc_brep.topo.EdgeUseEntry {
+                        edge_id: e_map[ei],
+                        face_id: b.faces.len().to_u32(),
+                        has_pcurve: eu.has_pcurve,
+                        pcurve_id: if eu.has_pcurve { eu.pcurve_id + c2_off } else { 0u32 },
+                        p_t_min: pt0,
+                        p_t_max: pt1,
+                        forward: fwd,
+                    })
+                }
+                face_loop_uses.push(raw_uses)
+                face_loop_outer.push(lp.is_outer)
+            }
+            // Cross-loop zero-width bridge splicing.
+            let spliced = true
+            while spliced && face_loop_uses.len() >= 2u64 {
+                spliced = false
+                let nl = face_loop_uses.len()
+                let found_pair: Option<(u64, u64, u64, u64)> = .None
+                for la in 0..nl {
+                    if face_loop_uses[la].is_empty() { continue }
+                    for lb in (la + 1u64)..nl {
+                        if face_loop_uses[lb].is_empty() { continue }
+                        for ia in 0..face_loop_uses[la].len() {
+                            let ea = face_loop_uses[la][ia]
+                            for ib in 0..face_loop_uses[lb].len() {
+                                let eb = face_loop_uses[lb][ib]
+                                if ea.edge_id == eb.edge_id && ea.forward != eb.forward {
+                                    found_pair = .Some((la, ia, lb, ib))
+                                    break
+                                }
+                            }
+                            if found_pair is .Some(_) { break }
+                        }
+                        if found_pair is .Some(_) { break }
+                    }
+                    if found_pair is .Some(_) { break }
+                }
+                if found_pair is .Some((la, ia, lb, ib)) {
+                    let ma = face_loop_uses[la].len()
+                    let mb = face_loop_uses[lb].len()
+                    let merged: Vec<clearnc_brep.topo.EdgeUseEntry> = Vec.with_capacity(ma + mb - 2u64)
+                    for k in 0..ia { merged.push(face_loop_uses[la][k]) }
+                    for k in (ib + 1u64)..mb { merged.push(face_loop_uses[lb][k]) }
+                    for k in 0..ib { merged.push(face_loop_uses[lb][k]) }
+                    for k in (ia + 1u64)..ma { merged.push(face_loop_uses[la][k]) }
+                    let keep_outer = face_loop_outer[la] || face_loop_outer[lb]
+                    face_loop_uses[la] = merged
+                    face_loop_outer[la] = keep_outer
+                    face_loop_uses[lb] = []
+                    face_loop_outer[lb] = false
+                    spliced = true
+                }
+            }
+            // Intra-loop non-adjacent opposite-sense bridge slit splitting on planar faces:
+            // if a single planar loop traverses the same canonical edge twice with opposite senses
+            // `(E, fwd)` and `(E, !fwd)` (a zero-width slit connecting outer & hole boundaries),
+            // split it cleanly into two closed loops! (Skipped on curved faces where axial seams
+            // legitimately repeat with opposite senses.)
+            if part.surfaces[f.surf_id.to_u64()] is .Plane { frame: pf_slit } {
+                let slit_split = true
+                while slit_split {
+                    slit_split = false
+                    for fli in 0..face_loop_uses.len() {
+                        let m = face_loop_uses[fli].len()
+                        if m < 4u64 { continue }
+                        let pair_opt: Option<(u64, u64)> = .None
+                        for ka in 0..m {
+                            let ea = face_loop_uses[fli][ka]
+                            for kb in (ka + 1u64)..m {
+                                if kb == ka + 1u64 || (ka == 0u64 && kb == m - 1u64) { continue }
+                                let eb = face_loop_uses[fli][kb]
+                                if ea.edge_id == eb.edge_id && ea.forward != eb.forward {
+                                    pair_opt = .Some((ka, kb))
+                                    break
+                                }
+                            }
+                            if pair_opt is .Some(_) { break }
+                        }
+                        if pair_opt is .Some((ka, kb)) {
+                            let lp1: Vec<clearnc_brep.topo.EdgeUseEntry> = Vec.with_capacity(kb - ka)
+                            for k in (ka + 1u64)..kb { lp1.push(face_loop_uses[fli][k]) }
+                            let lp2: Vec<clearnc_brep.topo.EdgeUseEntry> = Vec.with_capacity(m - (kb - ka))
+                            for k in (kb + 1u64)..m { lp2.push(face_loop_uses[fli][k]) }
+                            for k in 0..ka { lp2.push(face_loop_uses[fli][k]) }
+                            let was_out = face_loop_outer[fli]
+                            let a1 = planar_edge_uses_signed_area(b, pf_slit, lp1.view_of())
+                            let a2 = planar_edge_uses_signed_area(b, pf_slit, lp2.view_of())
+                            let tot_sgn = if (a1 + a2) >= 0.0 { 1.0 } else { -1.0 }
+                            let s1 = a1 * tot_sgn
+                            let s2 = a2 * tot_sgn
+                            if was_out && s1 > 1e-10 && s2 > 1e-10 {
+                                // Two disjoint positive-area outer loops joined by a zero-width bridge!
+                                face_loop_uses[fli] = lp1
+                                face_loop_outer[fli] = true
+                                if !lp2.is_empty() {
+                                    face_loop_uses.push(lp2)
+                                    face_loop_outer.push(true)
+                                }
+                            } else if s2 > s1 {
+                                // Ensure the outer loop stays at `fli` (preserving `loops[0] == outer`!).
+                                face_loop_uses[fli] = lp2
+                                face_loop_outer[fli] = was_out
+                                if !lp1.is_empty() {
+                                    face_loop_uses.push(lp1)
+                                    face_loop_outer.push(false)
+                                }
+                            } else {
+                                face_loop_uses[fli] = lp1
+                                face_loop_outer[fli] = was_out
+                                if !lp2.is_empty() {
+                                    face_loop_uses.push(lp2)
+                                    face_loop_outer.push(false)
+                                }
+                            }
+                            slit_split = true
+                            break
+                        }
+                    }
+                }
+            }
+            // Reduce adjacent `(E, fwd), (E, !fwd)` backtrack pairs on every loop first.
+            let red_uses: Vec<Vec<clearnc_brep.topo.EdgeUseEntry>> = Vec.with_capacity(face_loop_uses.len())
+            let red_outer: Vec<bool> = Vec.with_capacity(face_loop_uses.len())
+            let n_out_loops: u64 = 0u64
+            for fli in 0..face_loop_uses.len() {
+                let raw_uses = face_loop_uses[fli].clone()
+                let is_out_lp = face_loop_outer[fli]
+                let reduced = true
+                while reduced && raw_uses.len() >= 2u64 {
+                    reduced = false
+                    let m = raw_uses.len()
+                    let del_a: Option<u64> = .None
+                    for k in 0..m {
+                        let nxt = (k + 1u64) % m
+                        if raw_uses[k].edge_id == raw_uses[nxt].edge_id
+                            && raw_uses[k].forward != raw_uses[nxt].forward
+                        {
+                            del_a = .Some(k)
+                            break
+                        }
+                    }
+                    if del_a is .Some(ka) {
+                        let kb = (ka + 1u64) % m
+                        let next_uses: Vec<clearnc_brep.topo.EdgeUseEntry> = Vec.with_capacity(m - 2u64)
+                        for k in 0..m {
+                            if k != ka && k != kb { next_uses.push(raw_uses[k]) }
+                        }
+                        raw_uses = next_uses
+                        reduced = true
+                    }
+                }
+                if raw_uses.is_empty() {
+                    if is_out_lp { outer_collapsed = true }
+                    continue
+                }
+                if is_out_lp { n_out_loops += 1u64 }
+                red_uses.push(raw_uses)
+                red_outer.push(is_out_lp)
+            }
+            if n_out_loops > 1u64 {
+                if part.surfaces[f.surf_id.to_u64()] is .Plane { frame: pf_multi } {
+                    let out_idxs: Vec<u64> = []
+                    let hole_idxs: Vec<u64> = []
+                    for ri in 0..red_uses.len() {
+                        if red_outer[ri] { out_idxs.push(ri) } else { hole_idxs.push(ri) }
+                    }
+                    let hole_owner: Vec<u64> = Vec.with_capacity(hole_idxs.len())
+                    for hi in 0..hole_idxs.len() {
+                        let hu = red_uses[hole_idxs[hi]].view_of()
+                        let v0 = b.edges.v_start[hu[0].edge_id.to_u64()].to_u64()
+                        let lp0 = pf_multi.to_local_point(clearnc_brep.geom.Pt3.new(b.vertices.px[v0], b.vertices.py[v0], b.vertices.pz[v0]))
+                        let q = clearnc_brep.geom.Pt2.new(lp0.x, lp0.y)
+                        let own = 0u64
+                        for oi in 0..out_idxs.len() {
+                            if pt2_in_planar_uses_loop(b, pf_multi, q, red_uses[out_idxs[oi]].view_of()) {
+                                own = oi
+                                break
+                            }
+                        }
+                        hole_owner.push(own)
+                    }
+                    for oi in 0..out_idxs.len() {
+                        let fl_start = b.loops.len().to_u32()
+                        let f_id = b.faces.len().to_u32()
+                        let ou = red_uses[out_idxs[oi]].view_of()
+                        let u_start = b.edge_uses.len().to_u32()
+                        for k in 0..ou.len() {
+                            let euk = ou[k]
+                            euk.face_id = f_id
+                            b.add_edge_use(euk)
+                        }
+                        let out_lid = b.loops.len().to_u32()
+                        b.add_loop(clearnc_brep.topo.LoopEntry {
+                            face_id: f_id,
+                            use_start: u_start,
+                            use_count: ou.len().to_u32(),
+                            is_outer: true,
+                        })
+                        let fl_cnt = 1u32
+                        for hi in 0..hole_idxs.len() {
+                            if hole_owner[hi] != oi { continue }
+                            let hu = red_uses[hole_idxs[hi]].view_of()
+                            let hu_start = b.edge_uses.len().to_u32()
+                            for k in 0..hu.len() {
+                                let euk = hu[k]
+                                euk.face_id = f_id
+                                b.add_edge_use(euk)
+                            }
+                            b.add_loop(clearnc_brep.topo.LoopEntry {
+                                face_id: f_id,
+                                use_start: hu_start,
+                                use_count: hu.len().to_u32(),
+                                is_outer: false,
+                            })
+                            fl_cnt += 1u32
+                        }
+                        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                            surf_id: f.surf_id + s_off,
+                            has_nurbs_fallback: f.has_nurbs_fallback,
+                            nurbs_fallback_id: if f.has_nurbs_fallback { f.nurbs_fallback_id + s_off } else { 0u32 },
+                            outer_loop: out_lid,
+                            loop_start: fl_start,
+                            loop_count: fl_cnt,
+                            u_min: f.u_min,
+                            u_max: f.u_max,
+                            v_min: f.v_min,
+                            v_max: f.v_max,
+                            forward: f.forward,
+                            tol_mm: std.f64.max(f.tol_mm, tol_mm),
+                        })
+                    }
+                    continue
+                }
+            }
+            for ri in 0..red_uses.len() {
+                let ru_list = red_uses[ri].view_of()
+                let is_out_lp = red_outer[ri]
+                let new_u_start = b.edge_uses.len().to_u32()
+                for k in 0..ru_list.len() { b.add_edge_use(ru_list[k]) }
+                let new_u_count = b.edge_uses.len().to_u32() - new_u_start
+                let lid = b.loops.len().to_u32()
+                if is_out_lp { new_outer_loop = lid }
+                b.add_loop(clearnc_brep.topo.LoopEntry {
+                    face_id: b.faces.len().to_u32(),
+                    use_start: new_u_start,
+                    use_count: new_u_count,
+                    is_outer: is_out_lp,
+                })
+                new_l_count += 1u32
+            }
+            if outer_collapsed || new_l_count == 0u32 {
+                while b.loops.len() > new_l_start.to_u64() { try { let _ = b.loops.pop()? } catch { std.NotFound { .. } => {} } }
+                while b.edge_uses.len() > save_eu_len { try { let _ = b.edge_uses.pop()? } catch { std.NotFound { .. } => {} } }
+                continue
+            }
+            let _ = b.add_face(clearnc_brep.topo.FaceRow {
+                surf_id: f.surf_id + s_off,
+                has_nurbs_fallback: f.has_nurbs_fallback,
+                nurbs_fallback_id: if f.has_nurbs_fallback { f.nurbs_fallback_id + s_off } else { 0u32 },
+                u_min: f.u_min,
+                u_max: f.u_max,
+                v_min: f.v_min,
+                v_max: f.v_max,
+                outer_loop: new_outer_loop,
+                loop_start: new_l_start,
+                loop_count: new_l_count,
+                forward: f.forward,
+                tol_mm: std.f64.max(f.tol_mm, tol_mm),
+            })
+        }
+    }
+    .Ok(())
+}
+
+priv fn sew_finalize_shell(move b: clearnc_brep.topo.BrepBuilder) -> clearnc_brep.validate.UncheckedBrep {
+    let ne_out = b.edges.len()
+    let nf_all = b.faces.len()
+    let fwd_cnt: Vec<u32> = Vec.with_capacity(ne_out)
+    let rev_cnt: Vec<u32> = Vec.with_capacity(ne_out)
+    for _ in 0..ne_out {
+        fwd_cnt.push(0u32)
+        rev_cnt.push(0u32)
+    }
+    let has_c3 = false
+    for eu in b.edge_uses {
+        let ei = eu.edge_id.to_u64()
+        if b.edges.degenerated[ei] { continue }
+        let f_fwd = b.faces.forward[eu.face_id.to_u64()]
+        let eff = clearnc_brep.topo.Orientation.compose(
+            clearnc_brep.topo.Orientation.from_bool(f_fwd),
+            clearnc_brep.topo.Orientation.from_bool(eu.forward),
+        )
+        if eff.is_forward() {
+            fwd_cnt[ei] += 1u32
+        } else {
+            rev_cnt[ei] += 1u32
+        }
+        if fwd_cnt[ei] + rev_cnt[ei] >= 3u32 { has_c3 = true }
+    }
+
+    // Pure topological Redundant Non-Manifold Face Theorem:
+    // If every non-degenerated edge of a face `F` has `total >= 3` AND `F` sits strictly on
+    // the unbalanced majority orientation side (`fwd >= 2 && rev >= 1` for `+`, or
+    // `rev >= 2 && fwd >= 1` for `-`) with no repeated edge on `F`, then removing `F` strictly
+    // restores 2-manifold orientation balance on every edge of `F` without opening any edge!
+    // (Eliminates duplicate tangent grazing micro-slivers where both `A` and `B` kept a subface
+    // sharing the exact same welded boundary edges.)
+    let drop_face: Vec<bool> = Vec.with_capacity(nf_all)
+    let any_dropped = false
+    if has_c3 && nf_all > 1u64 {
+        for _ in 0..nf_all { drop_face.push(false) }
+        let changed = true
+        while changed {
+            changed = false
+            for rev_i in 0..nf_all {
+                let fi = nf_all - 1u64 - rev_i
+                if drop_face[fi] { continue }
+                let f_fwd = b.faces.forward[fi]
+                let l0 = b.faces.loop_start[fi].to_u64()
+                let lc = b.faces.loop_count[fi].to_u64()
+                let f_edges: Vec<u64> = []
+                let n_valid: u64 = 0u64
+                let all_redundant = true
+                for li in l0..(l0 + lc) {
+                    let lp = b.loops[li]
+                    let u0 = lp.use_start.to_u64()
+                    let uc = lp.use_count.to_u64()
+                    for k in 0..uc {
+                        let eu = b.edge_uses[u0 + k]
+                        let ei = eu.edge_id.to_u64()
+                        if b.edges.degenerated[ei] { continue }
+                        let dup = for pe in f_edges { if pe == ei { break true } } else { false }
+                        if dup {
+                            all_redundant = false
+                            break
+                        }
+                        f_edges.push(ei)
+                        n_valid += 1u64
+                        let eff = (f_fwd == eu.forward)
+                        let fc = fwd_cnt[ei]
+                        let rc = rev_cnt[ei]
+                        let ok = if eff {
+                            fc >= 2u32 && rc >= 1u32 && (fc + rc) >= 3u32
+                        } else {
+                            rc >= 2u32 && fc >= 1u32 && (fc + rc) >= 3u32
+                        }
+                        if !ok {
+                            all_redundant = false
+                            break
+                        }
+                    }
+                    if !all_redundant { break }
+                }
+                if all_redundant && n_valid > 0u64 {
+                    drop_face[fi] = true
+                    any_dropped = true
+                    for li in l0..(l0 + lc) {
+                        let lp = b.loops[li]
+                        let u0 = lp.use_start.to_u64()
+                        let uc = lp.use_count.to_u64()
+                        for k in 0..uc {
+                            let eu = b.edge_uses[u0 + k]
+                            let ei = eu.edge_id.to_u64()
+                            if b.edges.degenerated[ei] { continue }
+                            if f_fwd == eu.forward {
+                                fwd_cnt[ei] -= 1u32
+                            } else {
+                                rev_cnt[ei] -= 1u32
+                            }
+                        }
+                    }
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+
+    let has_c4_pinch = false
+    let has_non_degen = false
+    let is_closed = true
+    for ei in 0..ne_out {
+        if b.edges.degenerated[ei] { continue }
+        let total = fwd_cnt[ei] + rev_cnt[ei]
+        if total == 0u32 { continue }
+        has_non_degen = true
+        if fwd_cnt[ei] == 2u32 && rev_cnt[ei] == 2u32 {
+            has_c4_pinch = true
+        }
+        if total != 2u32 || fwd_cnt[ei] != 1u32 || rev_cnt[ei] != 1u32 {
+            is_closed = false
+        }
+    }
+    let shell_closed = has_non_degen && is_closed
+
+    if !any_dropped && !has_c4_pinch {
+        let nf_out = b.faces.len().to_u32()
+        b.add_shell(clearnc_brep.topo.ShellEntry {
+            face_start: 0u32, face_count: nf_out, is_closed: shell_closed,
+        })
+        return b.build()
+    }
+
+    // Compact faces, loops, and edge_uses skipping dropped redundant faces, AND split any
+    // balanced `c=4 (2+/2-)` tangent/wedge pinch edges into two 2-manifold edge rows paired
+    // by maximizing `u_pos · u_neg` where `u = (n × t_eff) - 1e-3 * n` points into the wedge!
+    let old_raw = b.build()
+    let old = clearnc_brep.validate.UncheckedBrep.into_snapshot(move old_raw)
+    let nb = clearnc_brep.topo.BrepBuilder.new()
+    for vi in 0..old.vertex_count() {
+        let p = old.vertex_pt3(vi).unwrap_or(clearnc_brep.geom.Pt3.origin())
+        let _ = nb.add_vertex(p, old.vertices.tol_mm[vi])
+    }
+    for ci in 0..old.curves3.len() { let _ = nb.add_curve3(clearnc_brep.curves_surfs.clone_curve3(old.curves3[ci])) }
+    for ci in 0..old.curves2.len() { let _ = nb.add_curve2(clearnc_brep.curves_surfs.clone_curve2(old.curves2[ci])) }
+    for si in 0..old.surfaces.len() { let _ = nb.add_surface(clearnc_brep.curves_surfs.clone_surface(old.surfaces[si])) }
+    for ei in 0..old.edge_count() {
+        if old.get_edge(ei) is .Some(er) { let _ = nb.add_edge(er) }
+    }
+
+    // For each balanced `c=4 (2+/2-)` edge `ei`, record the pair `(f_pos_2, f_neg_2, new_edge_id)`
+    // that gets redirected onto the split twin edge row.
+    let pinch_remap: Vec<(u32, u32, u32, u32)> = []
+    if has_c4_pinch {
+        for ei in 0..ne_out {
+            if fwd_cnt[ei] != 2u32 || rev_cnt[ei] != 2u32 { continue }
+            let .Some(er) = old.get_edge(ei) else { continue }
+            if er.degenerated { continue }
+            let tm = 0.5 * (er.t_min + er.t_max)
+            let c3 = old.curves3[er.curve3_id.to_u64()]
+            let dt = (er.t_max - er.t_min) * 1e-4
+            let .Ok(p_mid) = clearnc_brep.curves_surfs.eval_curve3_point(c3, tm) else { continue }
+            let .Ok(p_m) = clearnc_brep.curves_surfs.eval_curve3_point(c3, tm - dt) else { continue }
+            let .Ok(p_p) = clearnc_brep.curves_surfs.eval_curve3_point(c3, tm + dt) else { continue }
+            let .Ok(t_hat) = p_p.sub_pt(p_m).normalize() else { continue }
+            let pos_f: Vec<u32> = []
+            let pos_u: Vec<clearnc_brep.geom.Vec3> = []
+            let neg_f: Vec<u32> = []
+            let neg_u: Vec<clearnc_brep.geom.Vec3> = []
+            for fi in 0..old.face_count() {
+                if any_dropped && drop_face[fi] { continue }
+                let .Some(fr) = old.get_face(fi) else { continue }
+                let l0 = fr.loop_start.to_u64()
+                let lc = fr.loop_count.to_u64()
+                for li in l0..(l0 + lc) {
+                    let lp = old.loops[li]
+                    let u0 = lp.use_start.to_u64()
+                    let uc = lp.use_count.to_u64()
+                    for k in 0..uc {
+                        let eu = old.edge_uses[u0 + k]
+                        if eu.edge_id.to_u64() != ei { continue }
+                        let eff = (fr.forward == eu.forward)
+                        let surf = old.surfaces[fr.surf_id.to_u64()]
+                        let n_out = match clearnc_brep.curves_surfs.inverse_surface_uv(surf, p_mid) {
+                            .Ok(uv) => match clearnc_brep.eval.face_normal_at(old, fi.to_u32(), uv.x, uv.y) {
+                                .Ok(nv) => nv
+                                .Err(_) => clearnc_brep.geom.Vec3.new(0.0, 0.0, 1.0)
+                            }
+                            .Err(_) => clearnc_brep.geom.Vec3.new(0.0, 0.0, 1.0)
+                        }
+                        let t_eff = if eff { t_hat } else { t_hat.neg() }
+                        let w = n_out.cross(t_eff)
+                        let u_vec = w.sub(n_out.scale(1e-3))
+                        if eff {
+                            pos_f.push(fi.to_u32())
+                            pos_u.push(u_vec)
+                        } else {
+                            neg_f.push(fi.to_u32())
+                            neg_u.push(u_vec)
+                        }
+                    }
+                }
+            }
+            if pos_f.len() == 2u64 && neg_f.len() == 2u64 && pos_f[0] != pos_f[1] && neg_f[0] != neg_f[1] {
+                let s_00 = pos_u[0].dot(neg_u[0]) + pos_u[1].dot(neg_u[1])
+                let s_01 = pos_u[0].dot(neg_u[1]) + pos_u[1].dot(neg_u[0])
+                let f_neg_for_p1 = if s_00 >= s_01 { neg_f[1] } else { neg_f[0] }
+                let twin_e = nb.add_edge(er)
+                pinch_remap.push((ei.to_u32(), pos_f[1], f_neg_for_p1, twin_e.idx))
+            }
+        }
+    }
+
+    for fi in 0..old.face_count() {
+        if any_dropped && drop_face[fi] { continue }
+        let .Some(fr) = old.get_face(fi) else { continue }
+        let new_fid = nb.faces.len().to_u32()
+        let new_l_start = nb.loops.len().to_u32()
+        let new_outer = new_l_start
+        let l0 = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = old.loops[li]
+            let new_u_start = nb.edge_uses.len().to_u32()
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let eu = old.edge_uses[u0 + k]
+                let eff = (fr.forward == eu.forward)
+                for pr in pinch_remap {
+                    if eu.edge_id == pr.0 && ((eff && fi.to_u32() == pr.1) || (!eff && fi.to_u32() == pr.2)) {
+                        eu.edge_id = pr.3
+                        break
+                    }
+                }
+                eu.face_id = new_fid
+                nb.add_edge_use(eu)
+            }
+            let lid = nb.loops.len().to_u32()
+            if lp.is_outer { new_outer = lid }
+            nb.add_loop(clearnc_brep.topo.LoopEntry {
+                face_id: new_fid,
+                use_start: new_u_start,
+                use_count: uc.to_u32(),
+                is_outer: lp.is_outer,
+            })
+        }
+        let _ = nb.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: fr.surf_id,
+            has_nurbs_fallback: fr.has_nurbs_fallback,
+            nurbs_fallback_id: fr.nurbs_fallback_id,
+            u_min: fr.u_min,
+            u_max: fr.u_max,
+            v_min: fr.v_min,
+            v_max: fr.v_max,
+            outer_loop: new_outer,
+            loop_start: new_l_start,
+            loop_count: fr.loop_count,
+            forward: fr.forward,
+            tol_mm: fr.tol_mm,
+        })
+    }
+    // Recompute closure after pinch-edge splitting!
+    let final_closed = if pinch_remap.is_empty() {
+        shell_closed
+    } else {
+        let ne2 = nb.edges.len()
+        let f2: Vec<u32> = Vec.with_capacity(ne2)
+        let r2: Vec<u32> = Vec.with_capacity(ne2)
+        for _ in 0..ne2 { f2.push(0u32); r2.push(0u32) }
+        for eu in nb.edge_uses {
+            let ei = eu.edge_id.to_u64()
+            if nb.edges.degenerated[ei] { continue }
+            if nb.faces.forward[eu.face_id.to_u64()] == eu.forward { f2[ei] += 1u32 } else { r2[ei] += 1u32 }
+        }
+        let any_e = false
+        let ok2 = for ei in 0..ne2 {
+            if nb.edges.degenerated[ei] { continue }
+            let t = f2[ei] + r2[ei]
+            if t == 0u32 { continue }
+            any_e = true
+            if t != 2u32 || f2[ei] != 1u32 || r2[ei] != 1u32 { break false }
+        } else { true }
+        any_e && ok2
+    }
+    let nf_out = nb.faces.len().to_u32()
+    nb.add_shell(clearnc_brep.topo.ShellEntry {
+        face_start: 0u32, face_count: nf_out, is_closed: final_closed,
+    })
+    nb.build()
+}
+
+/// Welds coincident vertices and coincident boundary edges across `parts` within `tol_mm`,
+/// producing a single connected B-Rep shell (`is_closed = true` when every non-degenerated
+/// edge has exactly 2 opposite-sense uses, `false` otherwise).
+pub fn sew_faces(
+    parts: Vec<clearnc_brep.topo.BrepSnapshot>,
+    tol_mm: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    if parts.is_empty() {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    if !tol_mm.is_finite() || tol_mm < 0.0 {
+        return .Err(.DegenerateGeometry("sew_faces tol_mm must be finite and non-negative"))
+    }
+
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let canon_edges: Vec<CanonEdge> = []
+
+    let total_v: u64 = 0u64
+    let total_e: u64 = 0u64
+    for pi in 0..parts.len() {
+        total_v += parts[pi].vertex_count()
+        total_e += parts[pi].edge_count()
+    }
+    let v_nb: u64 = if total_v < 256u64 { 257u64 } else if total_v < 2048u64 { 2053u64 } else if total_v < 8192u64 { 8209u64 } else { 32771u64 }
+    let e_nb: u64 = if total_e < 256u64 { 257u64 } else if total_e < 2048u64 { 2053u64 } else if total_e < 8192u64 { 8209u64 } else { 32771u64 }
+    let v_buckets: Vec<Vec<u32>> = Vec.with_capacity(v_nb)
+    for _ in 0..v_nb { v_buckets.push([]) }
+    let e_buckets: Vec<Vec<u64>> = Vec.with_capacity(e_nb)
+    for _ in 0..e_nb { e_buckets.push([]) }
+    let cell = std.f64.max(tol_mm * 2.0, 1e-4)
+    let inv_cell = 1.0 / cell
+
+    sew_append_active_parts(
+        mut b, mut canon_edges, mut v_buckets, v_nb, mut e_buckets, e_nb, inv_cell, tol_mm, parts,
+    )?
+    .Ok(sew_finalize_shell(move b))
+}
+
+/// Fast incremental sewing for localized Booleans: copies the untouched `frozen_faces` of an
+/// already-validated `base` snapshot directly in `O(|frozen|)` (ZERO hashing or curve evaluation
+/// on interior frozen vertices/edges!), indexes ONLY the frontier vertices/edges (`e_fcnt != 2`),
+/// and welds `active_parts` against the frontier and each other.
+pub fn sew_frozen_and_active(
+    base: clearnc_brep.topo.BrepSnapshot,
+    frozen_faces: [u64],
+    active_parts: Vec<clearnc_brep.topo.BrepSnapshot>,
+    tol_mm: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    if frozen_faces.is_empty() && active_parts.is_empty() {
+        return .Err(.TopologyInvalid(.EmptyBody))
+    }
+    if !tol_mm.is_finite() || tol_mm < 0.0 {
+        return .Err(.DegenerateGeometry("sew_frozen_and_active tol_mm must be finite and non-negative"))
+    }
+    if frozen_faces.is_empty() {
+        return sew_faces(active_parts, tol_mm)
+    }
+
+    let nv_base = base.vertex_count()
+    let ne_base = base.edge_count()
+    let e_fcnt: Vec<u32> = Vec.with_capacity(ne_base)
+    let e_ffwd: Vec<u32> = Vec.with_capacity(ne_base)
+    let e_frev: Vec<u32> = Vec.with_capacity(ne_base)
+    for _ in 0..ne_base { e_fcnt.push(0u32); e_ffwd.push(0u32); e_frev.push(0u32) }
+    for fi_i in 0..frozen_faces.len() {
+        let fi = frozen_faces[fi_i]
+        let .Some(f) = base.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_frozen_and_active face out of bounds" }))
+        }
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = base.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let eu = base.edge_uses[u0 + k]
+                let ei = eu.edge_id.to_u64()
+                if ei < ne_base {
+                    e_fcnt[ei] += 1u32
+                    if f.forward == eu.forward { e_ffwd[ei] += 1u32 } else { e_frev[ei] += 1u32 }
+                }
+            }
+        }
+    }
+
+    let v_used: Vec<bool> = Vec.with_capacity(nv_base)
+    let v_front: Vec<bool> = Vec.with_capacity(nv_base)
+    for _ in 0..nv_base { v_used.push(false); v_front.push(false) }
+    let front_e_cnt: u64 = 0u64
+    for ei in 0..ne_base {
+        let c = e_fcnt[ei]
+        if c == 0u32 { continue }
+        let .Some(e) = base.get_edge(ei) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_frozen_and_active edge out of bounds" }))
+        }
+        let vs = e.v_start.to_u64()
+        let ve = e.v_end.to_u64()
+        v_used[vs] = true
+        v_used[ve] = true
+        if !e.degenerated && c != 2u32 {
+            v_front[vs] = true
+            v_front[ve] = true
+            front_e_cnt += 1u64
+        }
+    }
+
+    let act_v: u64 = 0u64
+    let act_e: u64 = 0u64
+    for pi in 0..active_parts.len() {
+        act_v += active_parts[pi].vertex_count()
+        act_e += active_parts[pi].edge_count()
+    }
+    let front_v_cnt: u64 = 0u64
+    for vi in 0..nv_base { if v_front[vi] { front_v_cnt += 1u64 } }
+
+    let total_v = front_v_cnt + act_v
+    let total_e = front_e_cnt + act_e
+    let v_nb: u64 = if total_v < 256u64 { 257u64 } else if total_v < 2048u64 { 2053u64 } else if total_v < 8192u64 { 8209u64 } else { 32771u64 }
+    let e_nb: u64 = if total_e < 256u64 { 257u64 } else if total_e < 2048u64 { 2053u64 } else if total_e < 8192u64 { 8209u64 } else { 32771u64 }
+    let v_buckets: Vec<Vec<u32>> = Vec.with_capacity(v_nb)
+    for _ in 0..v_nb { v_buckets.push([]) }
+    let e_buckets: Vec<Vec<u64>> = Vec.with_capacity(e_nb)
+    for _ in 0..e_nb { e_buckets.push([]) }
+    let cell = std.f64.max(tol_mm * 2.0, 1e-4)
+    let inv_cell = 1.0 / cell
+
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let canon_edges: Vec<CanonEdge> = Vec.with_capacity(front_e_cnt + act_e)
+
+    // Copy frozen vertices directly and hash ONLY frontier vertices.
+    let v_map: Vec<u32> = Vec.with_capacity(nv_base)
+    for vi in 0..nv_base {
+        if !v_used[vi] {
+            v_map.push(0u32)
+            continue
+        }
+        let .Some(p) = base.vertex_pt3(vi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_frozen_and_active vertex out of bounds" }))
+        }
+        let vid = b.add_vertex(p, std.f64.max(base.vertices.tol_mm[vi], tol_mm))
+        v_map.push(vid.idx)
+        if v_front[vi] {
+            let ix = sew_cell_coord(p.x, inv_cell)
+            let iy = sew_cell_coord(p.y, inv_cell)
+            let iz = sew_cell_coord(p.z, inv_cell)
+            let bi = sew_hash_cell3(ix, iy, iz, v_nb)
+            v_buckets[bi].push(vid.idx)
+        }
+    }
+
+    // Copy frozen edges directly and hash/evaluate ONLY frontier edges.
+    let e_map: Vec<u32> = Vec.with_capacity(ne_base)
+    for ei in 0..ne_base {
+        let c = e_fcnt[ei]
+        if c == 0u32 {
+            e_map.push(0u32)
+            continue
+        }
+        let .Some(e) = base.get_edge(ei) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_frozen_and_active edge out of bounds" }))
+        }
+        let c3 = base.curves3[e.curve3_id.to_u64()]
+        let new_c3 = b.add_curve3(clearnc_brep.curves_surfs.clone_curve3(c3))
+        let va = v_map[e.v_start.to_u64()]
+        let vb = v_map[e.v_end.to_u64()]
+        let new_e = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: new_c3,
+            t_min: e.t_min,
+            t_max: e.t_max,
+            v_start: va,
+            v_end: vb,
+            tol_mm: std.f64.max(e.tol_mm, tol_mm),
+            degenerated: e.degenerated,
+            closed: e.closed,
+        })
+        e_map.push(new_e.idx)
+        if !e.degenerated && c != 2u32 {
+            let t1 = e.t_min + 0.25 * (e.t_max - e.t_min)
+            let tm = e.t_min + 0.50 * (e.t_max - e.t_min)
+            let t3 = e.t_min + 0.75 * (e.t_max - e.t_min)
+            let q1 = clearnc_brep.curves_surfs.eval_curve3_point(c3, t1)?
+            let mid = clearnc_brep.curves_surfs.eval_curve3_point(c3, tm)?
+            let q3 = clearnc_brep.curves_surfs.eval_curve3_point(c3, t3)?
+            let new_ci = canon_edges.len()
+            canon_edges.push(CanonEdge {
+                id: new_e.idx, va, vb, closed: e.closed,
+                c3_id: new_c3, t_min: e.t_min, t_max: e.t_max,
+                q1, mid, q3,
+                fwd_cnt: e_ffwd[ei],
+                rev_cnt: e_frev[ei],
+            })
+            let e_bi = sew_hash_edge_pair(va, vb, e_nb)
+            e_buckets[e_bi].push(new_ci)
+        }
+    }
+
+    // Copy frozen faces verbatim (zero Piece conversion, zero re-welding).
+    for fi_i in 0..frozen_faces.len() {
+        let fi = frozen_faces[fi_i]
+        let .Some(f) = base.get_face(fi) else {
+            return .Err(.TopologyInvalid(.DanglingIndex { msg: "sew_frozen_and_active face out of bounds" }))
+        }
+        let new_fid = b.faces.len().to_u32()
+        let new_s = b.add_surface(clearnc_brep.curves_surfs.clone_surface(base.surfaces[f.surf_id.to_u64()]))
+        let new_fb = if f.has_nurbs_fallback {
+            b.add_surface(clearnc_brep.curves_surfs.clone_surface(base.surfaces[f.nurbs_fallback_id.to_u64()]))
+        } else {
+            0u32
+        }
+        let new_l_start = b.loops.len().to_u32()
+        let new_outer = new_l_start
+        let l0 = f.loop_start.to_u64()
+        let lc = f.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = base.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            let us_start = b.edge_uses.len().to_u32()
+            for k in 0..uc {
+                let eu = base.edge_uses[u0 + k]
+                let pc_id = if eu.has_pcurve {
+                    b.add_curve2(clearnc_brep.curves_surfs.clone_curve2(base.curves2[eu.pcurve_id.to_u64()]))
+                } else {
+                    0u32
+                }
+                b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_map[eu.edge_id.to_u64()],
+                    face_id: new_fid,
+                    has_pcurve: eu.has_pcurve,
+                    pcurve_id: pc_id,
+                    p_t_min: eu.p_t_min,
+                    p_t_max: eu.p_t_max,
+                    forward: eu.forward,
+                })
+            }
+            let lid = b.add_loop(clearnc_brep.topo.LoopEntry {
+                face_id: new_fid,
+                use_start: us_start,
+                use_count: uc.to_u32(),
+                is_outer: lp.is_outer,
+            })
+            if li.to_u32() == f.outer_loop { new_outer = lid.idx }
+        }
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: new_s,
+            has_nurbs_fallback: f.has_nurbs_fallback,
+            nurbs_fallback_id: new_fb,
+            u_min: f.u_min,
+            u_max: f.u_max,
+            v_min: f.v_min,
+            v_max: f.v_max,
+            outer_loop: new_outer,
+            loop_start: new_l_start,
+            loop_count: lc.to_u32(),
+            forward: f.forward,
+            tol_mm: std.f64.max(f.tol_mm, tol_mm),
+        })
+    }
+
+    sew_append_active_parts(
+        mut b, mut canon_edges, mut v_buckets, v_nb, mut e_buckets, e_nb, inv_cell, tol_mm, active_parts,
+    )?
+    .Ok(sew_finalize_shell(move b))
+}
+
+// ---------------------------------------------------------------------------
+// Connected-Component Single-Shell Filter (Detached Scrap Slug Removal)
+// ---------------------------------------------------------------------------
+
+/// Splits disconnected closed B-Rep shells by face-edge adjacency BFS and returns
+/// `.Some(single_shell)` containing only the largest solid body component when `> 1`
+/// disconnected shells exist (dropping tiny severed drop-out slugs), or `.None` with zero
+/// copy when the input already has `<= 1` connected component.
+pub fn filter_disconnected_scrap_shells(
+    snap: clearnc_brep.topo.BrepSnapshot,
+) -> Option<clearnc_brep.validate.UncheckedBrep> {
+    let nf = snap.face_count()
+    let ne = snap.edge_count()
+    if nf <= 1u64 || ne == 0u64 {
+        return .None
+    }
+
+    // 1. Collect per-edge incident face lists (using fixed 2-slot fast path + overflow).
+    let e_f0: Vec<u32> = Vec.with_capacity(ne)
+    let e_f1: Vec<u32> = Vec.with_capacity(ne)
+    let e_cnt: Vec<u32> = Vec.with_capacity(ne)
+    for _ in 0..ne { e_f0.push(0u32); e_f1.push(0u32); e_cnt.push(0u32) }
+    for fi in 0..nf {
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let l0 = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                if ei >= ne { continue }
+                let .Some(er) = snap.get_edge(ei) else { continue }
+                if er.degenerated { continue }
+                let c = e_cnt[ei]
+                if c == 0u32 {
+                    e_f0[ei] = fi.to_u32()
+                    e_cnt[ei] = 1u32
+                } else if c == 1u32 && e_f0[ei] != fi.to_u32() {
+                    e_f1[ei] = fi.to_u32()
+                    e_cnt[ei] = 2u32
+                }
+            }
+        }
+    }
+
+    let adj: Vec<Vec<u64>> = Vec.with_capacity(nf)
+    for _ in 0..nf { adj.push([]) }
+    for ei in 0..ne {
+        if e_cnt[ei] == 2u32 {
+            let a = e_f0[ei].to_u64()
+            let b = e_f1[ei].to_u64()
+            adj[a].push(b)
+            adj[b].push(a)
+        }
+    }
+
+    // 2. BFS connected components over face adjacency.
+    let comp_id: Vec<i64> = Vec.with_capacity(nf)
+    for _ in 0..nf { comp_id.push(-1i64) }
+    let comp_faces: Vec<Vec<u64>> = []
+    let queue: Vec<u64> = Vec.with_capacity(nf)
+    for start in 0..nf {
+        if comp_id[start] >= 0i64 { continue }
+        let cid = comp_faces.len().to_i64()
+        let members: Vec<u64> = []
+        comp_id[start] = cid
+        queue.clear()
+        queue.push(start)
+        let qh = 0u64
+        while qh < queue.len() {
+            let u = queue[qh]
+            qh += 1u64
+            members.push(u)
+            let nbrs = adj[u].view_of()
+            for ni in 0..nbrs.len() {
+                let v = nbrs[ni]
+                if comp_id[v] < 0i64 {
+                    comp_id[v] = cid
+                    queue.push(v)
+                }
+            }
+        }
+        comp_faces.push(members)
+    }
+
+    if comp_faces.len() <= 1u64 {
+        return .None
+    }
+
+    // 3. Score each connected component by its 3D bounding-box volume (with face-count tiebreak)
+    //    and retain strictly the largest solid body component.
+    let best_ci = 0u64
+    let best_score = -1.0
+    let best_nfaces = 0u64
+    for ci in 0..comp_faces.len() {
+        let members = comp_faces[ci].view_of()
+        let x0 = std.f64.INFINITY; let x1 = std.f64.NEG_INFINITY
+        let y0 = std.f64.INFINITY; let y1 = std.f64.NEG_INFINITY
+        let z0 = std.f64.INFINITY; let z1 = std.f64.NEG_INFINITY
+        for mi in 0..members.len() {
+            let .Some(fr) = snap.get_face(members[mi]) else { continue }
+            let l0 = fr.loop_start.to_u64()
+            let lc = fr.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                    let .Some(er) = snap.get_edge(ei) else { continue }
+                    let vs = er.v_start.to_u64()
+                    let ve = er.v_end.to_u64()
+                    if snap.vertex_pt3(vs) is .Some(pa) {
+                        if pa.x < x0 { x0 = pa.x }; if pa.x > x1 { x1 = pa.x }
+                        if pa.y < y0 { y0 = pa.y }; if pa.y > y1 { y1 = pa.y }
+                        if pa.z < z0 { z0 = pa.z }; if pa.z > z1 { z1 = pa.z }
+                    }
+                    if snap.vertex_pt3(ve) is .Some(pb) {
+                        if pb.x < x0 { x0 = pb.x }; if pb.x > x1 { x1 = pb.x }
+                        if pb.y < y0 { y0 = pb.y }; if pb.y > y1 { y1 = pb.y }
+                        if pb.z < z0 { z0 = pb.z }; if pb.z > z1 { z1 = pb.z }
+                    }
+                    // Also include curve midpoint so full-circle cylinders with 1 seam vertex get true extent!
+                    if !er.degenerated {
+                        let tm = 0.5 * (er.t_min + er.t_max)
+                        if clearnc_brep.curves_surfs.eval_curve3_point(snap.curves3[er.curve3_id.to_u64()], tm) is .Ok(pm) {
+                            if pm.x < x0 { x0 = pm.x }; if pm.x > x1 { x1 = pm.x }
+                            if pm.y < y0 { y0 = pm.y }; if pm.y > y1 { y1 = pm.y }
+                            if pm.z < z0 { z0 = pm.z }; if pm.z > z1 { z1 = pm.z }
+                        }
+                    }
+                }
+            }
+        }
+        let vol = if x1 > x0 && y1 > y0 && z1 > z0 {
+            (x1 - x0) * (y1 - y0) * (z1 - z0)
+        } else {
+            0.0
+        }
+        if vol > best_score + 1e-9 || ((vol - best_score).abs() <= 1e-9 && members.len() > best_nfaces) {
+            best_score = vol
+            best_nfaces = members.len()
+            best_ci = ci
+        }
+    }
+
+    // 4. Compact only the winning component into a fresh single-shell UncheckedBrep.
+    let keep_cid = best_ci.to_i64()
+    let nv = snap.vertex_count()
+    let v_used: Vec<bool> = Vec.with_capacity(nv)
+    for _ in 0..nv { v_used.push(false) }
+    let e_used: Vec<bool> = Vec.with_capacity(ne)
+    for _ in 0..ne { e_used.push(false) }
+    for fi in 0..nf {
+        if comp_id[fi] != keep_cid { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let l0 = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let ei = snap.edge_uses[u0 + k].edge_id.to_u64()
+                if ei < ne {
+                    e_used[ei] = true
+                    if snap.get_edge(ei) is .Some(er) {
+                        let vs = er.v_start.to_u64()
+                        let ve = er.v_end.to_u64()
+                        if vs < nv { v_used[vs] = true }
+                        if ve < nv { v_used[ve] = true }
+                    }
+                }
+            }
+        }
+    }
+
+    let nb = clearnc_brep.topo.BrepBuilder.new()
+    let v_map: Vec<u32> = Vec.with_capacity(nv)
+    for vi in 0..nv {
+        if !v_used[vi] {
+            v_map.push(0u32)
+            continue
+        }
+        let p = snap.vertex_pt3(vi).unwrap_or(clearnc_brep.geom.Pt3.origin())
+        let vid = nb.add_vertex(p, snap.vertices.tol_mm[vi])
+        v_map.push(vid.idx)
+    }
+    let e_map: Vec<u32> = Vec.with_capacity(ne)
+    for ei in 0..ne {
+        if !e_used[ei] {
+            e_map.push(0u32)
+            continue
+        }
+        let .Some(er) = snap.get_edge(ei) else {
+            e_map.push(0u32)
+            continue
+        }
+        let new_c3 = nb.add_curve3(clearnc_brep.curves_surfs.clone_curve3(snap.curves3[er.curve3_id.to_u64()]))
+        let new_e = nb.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: new_c3,
+            t_min: er.t_min,
+            t_max: er.t_max,
+            v_start: v_map[er.v_start.to_u64()],
+            v_end: v_map[er.v_end.to_u64()],
+            tol_mm: er.tol_mm,
+            degenerated: er.degenerated,
+            closed: er.closed,
+        })
+        e_map.push(new_e.idx)
+    }
+    for fi in 0..nf {
+        if comp_id[fi] != keep_cid { continue }
+        let .Some(fr) = snap.get_face(fi) else { continue }
+        let new_fid = nb.faces.len().to_u32()
+        let new_s = nb.add_surface(clearnc_brep.curves_surfs.clone_surface(snap.surfaces[fr.surf_id.to_u64()]))
+        let new_fb = if fr.has_nurbs_fallback {
+            nb.add_surface(clearnc_brep.curves_surfs.clone_surface(snap.surfaces[fr.nurbs_fallback_id.to_u64()]))
+        } else {
+            0u32
+        }
+        let new_l_start = nb.loops.len().to_u32()
+        let new_outer = new_l_start
+        let l0 = fr.loop_start.to_u64()
+        let lc = fr.loop_count.to_u64()
+        for li in l0..(l0 + lc) {
+            let lp = snap.loops[li]
+            let new_u_start = nb.edge_uses.len().to_u32()
+            let u0 = lp.use_start.to_u64()
+            let uc = lp.use_count.to_u64()
+            for k in 0..uc {
+                let eu = snap.edge_uses[u0 + k]
+                let new_pc = if eu.has_pcurve {
+                    nb.add_curve2(clearnc_brep.curves_surfs.clone_curve2(snap.curves2[eu.pcurve_id.to_u64()]))
+                } else {
+                    0u32
+                }
+                nb.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                    edge_id: e_map[eu.edge_id.to_u64()],
+                    face_id: new_fid,
+                    has_pcurve: eu.has_pcurve,
+                    pcurve_id: new_pc,
+                    p_t_min: eu.p_t_min,
+                    p_t_max: eu.p_t_max,
+                    forward: eu.forward,
+                })
+            }
+            let lid = nb.add_loop(clearnc_brep.topo.LoopEntry {
+                face_id: new_fid,
+                use_start: new_u_start,
+                use_count: uc.to_u32(),
+                is_outer: lp.is_outer,
+            })
+            if li.to_u32() == fr.outer_loop { new_outer = lid.idx }
+        }
+        let _ = nb.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: new_s,
+            has_nurbs_fallback: fr.has_nurbs_fallback,
+            nurbs_fallback_id: new_fb,
+            u_min: fr.u_min,
+            u_max: fr.u_max,
+            v_min: fr.v_min,
+            v_max: fr.v_max,
+            outer_loop: new_outer,
+            loop_start: new_l_start,
+            loop_count: lc.to_u32(),
+            forward: fr.forward,
+            tol_mm: fr.tol_mm,
+        })
+    }
+    let nf_out = nb.faces.len().to_u32()
+    nb.add_shell(clearnc_brep.topo.ShellEntry {
+        face_start: 0u32, face_count: nf_out, is_closed: true,
+    })
+    .Some(nb.build())
+}
+
+/// Convenience wrapper over `filter_disconnected_scrap_shells` operating directly on `UncheckedBrep`.
+pub fn keep_largest_closed_shell(
+    move raw: clearnc_brep.validate.UncheckedBrep,
+) -> clearnc_brep.validate.UncheckedBrep {
+    let snap = clearnc_brep.validate.UncheckedBrep.into_snapshot(move raw)
+    if filter_disconnected_scrap_shells(snap) is .Some(single) {
+        return move single
+    }
+    clearnc_brep.validate.UncheckedBrep.from_snapshot(move snap)
+}
+
+// ---------------------------------------------------------------------------
+// Phase C1.4 Wave 10: Heightfield Patch-Grid Exact B-Rep Cutter Builder
+// ---------------------------------------------------------------------------
+
+priv fn clamped_uniform_knots(n: u64, deg: u64) -> Vec<f64> {
+    let m = n + deg + 1u64
+    let ks: Vec<f64> = Vec.with_capacity(m)
+    let interior = n - deg
+    for k in 0..m {
+        if k <= deg {
+            ks.push(0.0)
+        } else if k >= n {
+            ks.push(1.0)
+        } else {
+            ks.push((k - deg).to_f64() / interior.to_f64())
+        }
+    }
+    ks
+}
+
+priv fn greville_abscissae(n: u64, deg: u64, knots: [f64]) -> Vec<f64> {
+    let gs: Vec<f64> = Vec.with_capacity(n)
+    if deg == 0u64 {
+        for i in 0..n { gs.push(i.to_f64() / std.f64.max((n - 1u64).to_f64(), 1.0)) }
+        return gs
+    }
+    let inv_p = 1.0 / deg.to_f64()
+    for i in 0..n {
+        let sum = 0.0
+        for k in 1..=deg {
+            sum += knots[i + k]
+        }
+        gs.push(sum * inv_p)
+    }
+    gs
+}
+
+priv fn eval_bspline_basis_at(n: u64, deg: u64, knots: [f64], u_in: f64) -> Vec<f64> {
+    let vals: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { vals.push(0.0) }
+    let u = std.f64.clamp(u_in, knots[deg], knots[n])
+    // Find knot span `s` such that knots[s] <= u < knots[s+1] (or s = n - 1 at right end).
+    let s = if u >= knots[n] {
+        n - 1u64
+    } else {
+        let lo = deg
+        let hi = n
+        while lo + 1u64 < hi {
+            let mid = (lo + hi) / 2u64
+            if u < knots[mid] { hi = mid } else { lo = mid }
+        }
+        lo
+    }
+    let b: Vec<f64> = Vec.with_capacity(deg + 1u64)
+    let left: Vec<f64> = Vec.with_capacity(deg + 1u64)
+    let right: Vec<f64> = Vec.with_capacity(deg + 1u64)
+    for _ in 0..=deg { b.push(0.0); left.push(0.0); right.push(0.0) }
+    b[0] = 1.0
+    for j in 1..=deg {
+        left[j] = u - knots[s + 1u64 - j]
+        right[j] = knots[s + j] - u
+        let saved = 0.0
+        for r in 0..j {
+            let denom = right[r + 1u64] + left[j - r]
+            let temp = if denom.abs() > 1e-15 { b[r] / denom } else { 0.0 }
+            b[r] = saved + right[r + 1u64] * temp
+            saved = left[j - r] * temp
+        }
+        b[j] = saved
+    }
+    for k in 0..=deg {
+        vals[s - deg + k] = b[k]
+    }
+    vals
+}
+
+/// Solves `A * x = rhs` for a small `n x n` diagonally-dominant Greville B-spline collocation
+/// system using partial-pivoting Gaussian elimination. Returns `.None` if singular.
+priv fn solve_linear_system(n: u64, a_in: [f64], rhs_in: [f64]) -> Option<Vec<f64>> {
+    let a: Vec<f64> = Vec.with_capacity(a_in.len())
+    for v in a_in { a.push(v) }
+    let rhs: Vec<f64> = Vec.with_capacity(rhs_in.len())
+    for v in rhs_in { rhs.push(v) }
+    for k in 0..n {
+        let piv = k
+        let max_v = a[k * n + k].abs()
+        for r in (k + 1u64)..n {
+            let v = a[r * n + k].abs()
+            if v > max_v { max_v = v; piv = r }
+        }
+        if max_v <= 1e-14 { return .None }
+        if piv != k {
+            for c in k..n {
+                let tmp = a[k * n + c]
+                a[k * n + c] = a[piv * n + c]
+                a[piv * n + c] = tmp
+            }
+            let tr = rhs[k]; rhs[k] = rhs[piv]; rhs[piv] = tr
+        }
+        let diag = a[k * n + k]
+        for r in (k + 1u64)..n {
+            let fac = a[r * n + k] / diag
+            if fac.abs() <= 1e-18 { continue }
+            for c in (k + 1u64)..n {
+                a[r * n + c] -= fac * a[k * n + c]
+            }
+            rhs[r] -= fac * rhs[k]
+        }
+    }
+    let x: Vec<f64> = Vec.with_capacity(n)
+    for _ in 0..n { x.push(0.0) }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let sum = rhs[i]
+        for c in (i + 1u64)..n {
+            sum -= a[i * n + c] * x[c]
+        }
+        x[i] = sum / a[i * n + i]
+    }
+    .Some(x)
+}
+
+priv fn sample_1d_grid_linear(vals: [f64], t: f64) -> f64 {
+    let n = vals.len()
+    if n == 0u64 { return 0.0 }
+    if n == 1u64 { return vals[0] }
+    let s = std.f64.clamp(t, 0.0, 1.0) * (n - 1u64).to_f64()
+    let i0 = std.f64.clamp(s.floor(), 0.0, (n - 2u64).to_f64()).to_u64()
+    let frac = s - i0.to_f64()
+    vals[i0] + frac * (vals[i0 + 1u64] - vals[i0])
+}
+
+priv fn hf_world_pt(
+    origin: clearnc_brep.geom.Pt3,
+    u_hat: clearnc_brep.geom.Vec3,
+    v_hat: clearnc_brep.geom.Vec3,
+    w_hat: clearnc_brep.geom.Vec3,
+    lx: f64,
+    ly: f64,
+    lz: f64,
+) -> clearnc_brep.geom.Pt3 {
+    origin.add_vec(u_hat.scale(lx)).add_vec(v_hat.scale(ly)).add_vec(w_hat.scale(lz))
+}
+
+priv fn hf_add_plane_line2(
+    mut bld: clearnc_brep.topo.BrepBuilder,
+    pf: clearnc_brep.geom.Frame3,
+    p0: clearnc_brep.geom.Pt3,
+    p1: clearnc_brep.geom.Pt3,
+) -> (u32, f64) {
+    let l0 = pf.to_local_point(p0)
+    let l1 = pf.to_local_point(p1)
+    let a = clearnc_brep.geom.Pt2.new(l0.x, l0.y)
+    let d = clearnc_brep.geom.Vec2.new(l1.x - l0.x, l1.y - l0.y)
+    let len = d.norm()
+    let dir = if len > 1e-15 { d.scale(1.0 / len) } else { clearnc_brep.geom.Vec2.new(1.0, 0.0) }
+    (bld.add_curve2(.Line2 { origin: a, dir }), len)
+}
+
+/// Builds a closed 6-face exact B-Rep cutter solid from a regular `nr x nc` work-plane
+/// heightfield patch grid `(local_x, local_y, local_z)` extruded along `+w_dir` to `z_top`.
+/// - **Tier 1 (Exact Planar Wedge):** when all `nr * nc` points lie within `planar_tol_mm` of
+///   the bottom plane, emits a pure 6-`Plane` analytic wedge (`12` `.Line` edges, `8` vertices).
+/// - **Tier 2 (Exact Cubic `NurbsSurf` Block):** builds a 6-face closed B-Rep with 1 bottom
+///   clamped `NurbsSurf` (exact Marsden-linear `(X(u), Y(v))` + interpolated/variation-diminishing
+///   `Z(u, v)`), 1 flat top `Plane`, and 4 exact vertical side `Plane`s sharing the 4 exact
+///   isoparametric `Nurbs3` boundary curves with `0.0mm` trim gap.
+pub fn make_heightfield_patch_cutter(
+    origin: clearnc_brep.geom.Pt3,
+    u_in: clearnc_brep.geom.Vec3,
+    v_in: clearnc_brep.geom.Vec3,
+    w_in: clearnc_brep.geom.Vec3,
+    nr: u64,
+    nc: u64,
+    local_pts: [clearnc_brep.geom.Pt3],
+    z_top: f64,
+    planar_tol_mm: f64,
+) -> Result<clearnc_brep.validate.UncheckedBrep, clearnc_brep.error.CadError> {
+    if nr < 2u64 || nc < 2u64 || local_pts.len() < nr * nc {
+        return .Err(.DegenerateGeometry("heightfield patch requires nr>=2, nc>=2"))
+    }
+    let u_hat = u_in.normalize()?
+    let v_hat = v_in.normalize()?
+    let w_hat = w_in.normalize()?
+
+    // Compute world-space bottom points and check XY orientation relative to `+w_hat`.
+    let p00_raw = origin.add_vec(u_hat.scale(local_pts[0].x)).add_vec(v_hat.scale(local_pts[0].y)).add_vec(w_hat.scale(local_pts[0].z))
+    let p10_raw = origin.add_vec(u_hat.scale(local_pts[(nr - 1u64) * nc].x)).add_vec(v_hat.scale(local_pts[(nr - 1u64) * nc].y)).add_vec(w_hat.scale(local_pts[(nr - 1u64) * nc].z))
+    let p01_raw = origin.add_vec(u_hat.scale(local_pts[nc - 1u64].x)).add_vec(v_hat.scale(local_pts[nc - 1u64].y)).add_vec(w_hat.scale(local_pts[nc - 1u64].z))
+    let du_xy = p10_raw.sub_pt(p00_raw)
+    let dv_xy = p01_raw.sub_pt(p00_raw)
+    let area_dot = du_xy.cross(dv_xy).dot(w_hat)
+    if area_dot.abs() <= 1e-10 {
+        return .Err(.DegenerateGeometry("heightfield patch has zero projected area"))
+    }
+    let flip_i = area_dot < 0.0
+
+    // Canonicalize row order so `(grid[nr-1,0] - grid[0,0]) x (grid[0,nc-1] - grid[0,0]) . w_hat > 0`.
+    let loc: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr * nc)
+    let z_min = std.f64.INFINITY
+    let z_max = std.f64.NEG_INFINITY
+    for i in 0..nr {
+        let src_i = if flip_i { nr - 1u64 - i } else { i }
+        for j in 0..nc {
+            let p = local_pts[src_i * nc + j]
+            if !p.is_finite() {
+                return .Err(.DegenerateGeometry("non-finite heightfield point"))
+            }
+            if p.z < z_min { z_min = p.z }
+            if p.z > z_max { z_max = p.z }
+            loc.push(p)
+        }
+    }
+    let zc = std.f64.max(z_top, z_max + 0.5)
+
+    // Verify regular rectangular XY grid so the 4 vertical side walls are exact planes.
+    let c00 = loc[0]
+    let c10 = loc[(nr - 1u64) * nc]
+    let c11 = loc[(nr - 1u64) * nc + (nc - 1u64)]
+    let c01 = loc[nc - 1u64]
+    let e0_dir = clearnc_brep.geom.Vec3.new(c10.x - c00.x, c10.y - c00.y, 0.0)
+    let e3_dir = clearnc_brep.geom.Vec3.new(c01.x - c00.x, c01.y - c00.y, 0.0)
+    let len_u = e0_dir.norm()
+    let len_v = e3_dir.norm()
+    if len_u <= 1e-6 || len_v <= 1e-6 {
+        return .Err(.DegenerateGeometry("degenerate heightfield edge length"))
+    }
+    // Check that grid XY is affine rectangular `(lx, ly) = c00 + s * e0_dir + t * e3_dir`.
+    let affine_ok = true
+    let inv_nu = 1.0 / (nr - 1u64).to_f64()
+    let inv_nv = 1.0 / (nc - 1u64).to_f64()
+    for i in 0..nr {
+        let s = i.to_f64() * inv_nu
+        for j in 0..nc {
+            let t = j.to_f64() * inv_nv
+            let ex = c00.x + s * e0_dir.x + t * e3_dir.x
+            let ey = c00.y + s * e0_dir.y + t * e3_dir.y
+            let p = loc[i * nc + j]
+            if (p.x - ex).abs() > 2e-3 || (p.y - ey).abs() > 2e-3 {
+                affine_ok = false
+                break
+            }
+        }
+        if !affine_ok { break }
+    }
+    if !affine_ok {
+        return .Err(.UnsupportedFeature("non-affine heightfield grid"))
+    }
+
+    // World corners: B0=(0,0), B1=(1,0), B2=(1,1), B3=(0,1); T0..T3 at z = zc.
+    let pb: [clearnc_brep.geom.Pt3; 4] = [
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c00.x, c00.y, c00.z),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c10.x, c10.y, c10.z),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c11.x, c11.y, c11.z),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c01.x, c01.y, c01.z),
+    ]
+    let pt: [clearnc_brep.geom.Pt3; 4] = [
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c00.x, c00.y, zc),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c10.x, c10.y, zc),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c11.x, c11.y, zc),
+        hf_world_pt(origin, u_hat, v_hat, w_hat, c01.x, c01.y, zc),
+    ]
+
+    // Tier 1 check: exact planar bottom surface within `planar_tol_mm`.
+    let n_bot_raw = pb[1].sub_pt(pb[0]).cross(pb[3].sub_pt(pb[0]))
+    let is_planar_tier1 = false
+    let bot_plane_n = w_hat
+    let bot_plane_p0 = pb[0]
+    if n_bot_raw.norm() > 1e-10 {
+        let .Ok(nb_unit) = n_bot_raw.normalize() else {
+            return .Err(.DegenerateGeometry("degenerate bottom plane normal"))
+        }
+        let max_err = 0.0
+        for i in 0..nr {
+            for j in 0..nc {
+                let lp = loc[i * nc + j]
+                let wp = hf_world_pt(origin, u_hat, v_hat, w_hat, lp.x, lp.y, lp.z)
+                let d = wp.sub_pt(pb[0]).dot(nb_unit).abs()
+                if d > max_err { max_err = d }
+            }
+        }
+        if max_err <= planar_tol_mm {
+            is_planar_tier1 = true
+            bot_plane_n = nb_unit
+            bot_plane_p0 = pb[0]
+        }
+    }
+
+    // Build shared vertices vB0..vB3 (0..3) and vT0..vT3 (4..7).
+    let b = clearnc_brep.topo.BrepBuilder.new()
+    let vb: Vec<u32> = Vec.with_capacity(4)
+    let vt: Vec<u32> = Vec.with_capacity(4)
+    for k in 0..4u64 { vb.push(b.add_vertex(pb[k], 1e-6).idx) }
+    for k in 0..4u64 { vt.push(b.add_vertex(pt[k], 1e-6).idx) }
+
+    // Top horizontal edges eT[0..3]: vt[k] -> vt[(k+1)%4].
+    let et: Vec<u32> = Vec.with_capacity(4)
+    let et_len: Vec<f64> = Vec.with_capacity(4)
+    for k in 0..4u64 {
+        let kn = (k + 1u64) % 4u64
+        let dir = pt[kn].sub_pt(pt[k])
+        let len = dir.norm()
+        let c3 = b.add_curve3(.Line { origin: pt[k], dir: dir.scale(1.0 / len) })
+        let eid = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: c3, t_min: 0.0, t_max: len,
+            v_start: vt[k], v_end: vt[kn], tol_mm: 1e-6, degenerated: false, closed: false,
+        }).idx
+        et.push(eid)
+        et_len.push(len)
+    }
+
+    // Vertical corner edges eV[0..3]: vb[k] -> vt[k].
+    let ev_e: Vec<u32> = Vec.with_capacity(4)
+    let ev_len: Vec<f64> = Vec.with_capacity(4)
+    for k in 0..4u64 {
+        let dir = pt[k].sub_pt(pb[k])
+        let len = dir.norm()
+        if len <= 1e-6 {
+            return .Err(.DegenerateGeometry("heightfield z_top too close to patch surface"))
+        }
+        let c3 = b.add_curve3(.Line { origin: pb[k], dir: dir.scale(1.0 / len) })
+        let eid = b.add_edge(clearnc_brep.topo.EdgeRow {
+            curve3_id: c3, t_min: 0.0, t_max: len,
+            v_start: vb[k], v_end: vt[k], tol_mm: 1e-6, degenerated: false, closed: false,
+        }).idx
+        ev_e.push(eid)
+        ev_len.push(len)
+    }
+
+    // Bottom edges eB[0..3] and bottom surface `s_bot` + exact boundary poles for side-wall pcurves.
+    // Orientation convention:
+    //   eB[0]: vb[0] -> vb[1]  (u = 0..1, v = 0)
+    //   eB[1]: vb[1] -> vb[2]  (u = 1,    v = 0..1)
+    //   eB[2]: vb[3] -> vb[2]  (u = 0..1, v = 1)   [traversed backwards on Bottom and Wall 2]
+    //   eB[3]: vb[0] -> vb[3]  (u = 0,    v = 0..1) [traversed backwards on Bottom and Wall 3]
+    let eb: Vec<u32> = Vec.with_capacity(4)
+    let eb_tmax: Vec<f64> = Vec.with_capacity(4)
+    let eb_is_line = is_planar_tier1
+    let eb_deg: Vec<u8> = [1u8, 1u8, 1u8, 1u8]
+    let eb_knots: Vec<Vec<f64>> = [[], [], [], []]
+    let eb_poles3: Vec<Vec<clearnc_brep.geom.Pt3>> = [[], [], [], []]
+    let s_bot_id: u32 = 0u32
+    let bot_u0 = 0.0; let bot_u1 = 1.0; let bot_v0 = 0.0; let bot_v1 = 1.0
+    let bot_frame_opt: Option<clearnc_brep.geom.Frame3> = .None
+
+    if is_planar_tier1 {
+        let bx_dir = pb[1].sub_pt(pb[0]).normalize()?
+        let bf = clearnc_brep.geom.Frame3.from_origin_z_x(bot_plane_p0, bot_plane_n, bx_dir)?
+        bot_frame_opt = .Some(bf)
+        s_bot_id = b.add_surface(.Plane { frame: bf })
+        let b_pairs: [(u64, u64); 4] = [(0u64, 1u64), (1u64, 2u64), (3u64, 2u64), (0u64, 3u64)]
+        for k in 0..4u64 {
+            let (ia, ib) = b_pairs[k]
+            let dir = pb[ib].sub_pt(pb[ia])
+            let len = dir.norm()
+            let c3 = b.add_curve3(.Line { origin: pb[ia], dir: dir.scale(1.0 / len) })
+            let eid = b.add_edge(clearnc_brep.topo.EdgeRow {
+                curve3_id: c3, t_min: 0.0, t_max: len,
+                v_start: vb[ia], v_end: vb[ib], tol_mm: 1e-6, degenerated: false, closed: false,
+            }).idx
+            eb.push(eid)
+            eb_tmax.push(len)
+        }
+        // Compute planar UV bbox on `bf`.
+        bot_u0 = std.f64.INFINITY; bot_u1 = std.f64.NEG_INFINITY
+        bot_v0 = std.f64.INFINITY; bot_v1 = std.f64.NEG_INFINITY
+        for k in 0..4u64 {
+            let lp = bf.to_local_point(pb[k])
+            if lp.x < bot_u0 { bot_u0 = lp.x }; if lp.x > bot_u1 { bot_u1 = lp.x }
+            if lp.y < bot_v0 { bot_v0 = lp.y }; if lp.y > bot_v1 { bot_v1 = lp.y }
+        }
+    } else {
+        // Tier 2: Exact clamped cubic B-spline `NurbsSurf` with Marsden-linear `(X(u), Y(v))`
+        // and Greville-interpolated (or variation-diminishing on steep slopes) `Z(u, v)`.
+        let pu: u64 = if nr >= 4u64 { 3u64 } else { nr - 1u64 }
+        let pv: u64 = if nc >= 4u64 { 3u64 } else { nc - 1u64 }
+        let u_knots = clamped_uniform_knots(nr, pu)
+        let v_knots = clamped_uniform_knots(nc, pv)
+        let gu = greville_abscissae(nr, pu, u_knots.view_of())
+        let gv = greville_abscissae(nc, pv, v_knots.view_of())
+
+        // Sample target `z_g[i, j]` at Greville abscissae `(gu[i], gv[j])` via exact bilinear grid lookup.
+        let z_g: Vec<f64> = Vec.with_capacity(nr * nc)
+        let max_slope = 0.0
+        for i in 0..nr {
+            let u_s = gu[i] * (nr - 1u64).to_f64()
+            let i0 = std.f64.clamp(u_s.floor(), 0.0, (nr - 2u64).to_f64()).to_u64()
+            let fu = u_s - i0.to_f64()
+            for j in 0..nc {
+                let v_s = gv[j] * (nc - 1u64).to_f64()
+                let j0 = std.f64.clamp(v_s.floor(), 0.0, (nc - 2u64).to_f64()).to_u64()
+                let fv = v_s - j0.to_f64()
+                let z00 = loc[i0 * nc + j0].z
+                let z10 = loc[(i0 + 1u64) * nc + j0].z
+                let z01 = loc[i0 * nc + (j0 + 1u64)].z
+                let z11 = loc[(i0 + 1u64) * nc + (j0 + 1u64)].z
+                let za = z00 + fu * (z10 - z00)
+                let zb = z01 + fu * (z11 - z01)
+                z_g.push(za + fv * (zb - za))
+            }
+        }
+        for i in 0..nr {
+            for j in 0..(nc - 1u64) {
+                let p = loc[i * nc + j]; let q = loc[i * nc + j + 1u64]
+                let dxy = std.f64.hypot(q.x - p.x, q.y - p.y)
+                if dxy > 1e-6 {
+                    let sl = (q.z - p.z).abs() / dxy
+                    if sl > max_slope { max_slope = sl }
+                }
+            }
+        }
+        for i in 0..(nr - 1u64) {
+            for j in 0..nc {
+                let p = loc[i * nc + j]; let q = loc[(i + 1u64) * nc + j]
+                let dxy = std.f64.hypot(q.x - p.x, q.y - p.y)
+                if dxy > 1e-6 {
+                    let sl = (q.z - p.z).abs() / dxy
+                    if sl > max_slope { max_slope = sl }
+                }
+            }
+        }
+
+        let z_poles: Vec<f64> = z_g.clone()
+        if max_slope <= 4.0 && nr <= 64u64 && nc <= 64u64 {
+            // Separable 1D Greville interpolation along `u`, then along `v`.
+            let mat_u: Vec<f64> = Vec.with_capacity(nr * nr)
+            for r in 0..nr {
+                let row = eval_bspline_basis_at(nr, pu, u_knots.view_of(), gu[r])
+                for c in 0..nr { mat_u.push(row[c]) }
+            }
+            let mat_v: Vec<f64> = Vec.with_capacity(nc * nc)
+            for r in 0..nc {
+                let row = eval_bspline_basis_at(nc, pv, v_knots.view_of(), gv[r])
+                for c in 0..nc { mat_v.push(row[c]) }
+            }
+            let tmp_z: Vec<f64> = Vec.with_capacity(nr * nc)
+            for _ in 0..(nr * nc) { tmp_z.push(0.0) }
+            let ok_interp = true
+            for j in 0..nc {
+                let col: Vec<f64> = Vec.with_capacity(nr)
+                for i in 0..nr { col.push(z_g[i * nc + j]) }
+                if solve_linear_system(nr, mat_u.view_of(), col.view_of()) is .Some(sol) {
+                    for i in 0..nr { tmp_z[i * nc + j] = sol[i] }
+                } else {
+                    ok_interp = false; break
+                }
+            }
+            let cand_z: Vec<f64> = Vec.with_capacity(nr * nc)
+            for _ in 0..(nr * nc) { cand_z.push(0.0) }
+            if ok_interp {
+                for i in 0..nr {
+                    let row: Vec<f64> = Vec.with_capacity(nc)
+                    for j in 0..nc { row.push(tmp_z[i * nc + j]) }
+                    if solve_linear_system(nc, mat_v.view_of(), row.view_of()) is .Some(sol) {
+                        for j in 0..nc { cand_z[i * nc + j] = sol[j] }
+                    } else {
+                        ok_interp = false; break
+                    }
+                }
+            }
+            if ok_interp {
+                // Variation-diminishing overshoot guard: smooth 2D tensor-product peaks legitimately
+                // place B-spline poles up to ~0.6 * z_span outside [z_min, z_max], while Gibbs
+                // ringing on discontinuous steps blows up far beyond that envelope.
+                let z_margin = std.f64.max(0.6 * (z_max - z_min), 0.5)
+                let no_ring = true
+                for k in 0..cand_z.len() {
+                    if !cand_z[k].is_finite() || cand_z[k] < z_min - z_margin || cand_z[k] > z_max + z_margin {
+                        no_ring = false; break
+                    }
+                }
+                if no_ring {
+                    z_poles = cand_z
+                }
+            }
+        }
+
+        // Assemble 3D poles with exact Marsden-linear `(lx, ly)` and `z_poles[i, j]`.
+        let poles: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr * nc)
+        for i in 0..nr {
+            let s = gu[i]
+            for j in 0..nc {
+                let t = gv[j]
+                let lx = c00.x + s * e0_dir.x + t * e3_dir.x
+                let ly = c00.y + s * e0_dir.y + t * e3_dir.y
+                poles.push(hf_world_pt(origin, u_hat, v_hat, w_hat, lx, ly, z_poles[i * nc + j]))
+            }
+        }
+
+        s_bot_id = b.add_surface(.NurbsSurf {
+            u_deg: pu.to_u8(),
+            v_deg: pv.to_u8(),
+            u_rational: false,
+            v_rational: false,
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            weights: [],
+            poles: poles.clone(),
+            nu: nr.to_u32(),
+            nv: nc.to_u32(),
+        })
+
+        // Extract the 4 exact isoparametric boundary Nurbs3 curves:
+        //   0: v=0, u=0..1 (vb[0] -> vb[1])
+        //   1: u=1, v=0..1 (vb[1] -> vb[2])
+        //   2: v=1, u=0..1 (vb[3] -> vb[2])
+        //   3: u=0, v=0..1 (vb[0] -> vb[3])
+        let p_e0: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr)
+        for i in 0..nr { p_e0.push(poles[i * nc]) }
+        let p_e1: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nc)
+        for j in 0..nc { p_e1.push(poles[(nr - 1u64) * nc + j]) }
+        let p_e2: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr)
+        for i in 0..nr { p_e2.push(poles[i * nc + (nc - 1u64)]) }
+        let p_e3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nc)
+        for j in 0..nc { p_e3.push(poles[j]) }
+
+        eb_deg = [pu.to_u8(), pv.to_u8(), pu.to_u8(), pv.to_u8()]
+        eb_knots = [u_knots.clone(), v_knots.clone(), u_knots.clone(), v_knots.clone()]
+        eb_poles3 = [p_e0, p_e1, p_e2, p_e3]
+        let b_pairs: [(u64, u64); 4] = [(0u64, 1u64), (1u64, 2u64), (3u64, 2u64), (0u64, 3u64)]
+        for k in 0..4u64 {
+            let (ia, ib) = b_pairs[k]
+            let c3 = b.add_curve3(.Nurbs3 {
+                degree: eb_deg[k],
+                rational: false,
+                closed: false,
+                knots: eb_knots[k].clone(),
+                weights: [],
+                poles: eb_poles3[k].clone(),
+            })
+            let eid = b.add_edge(clearnc_brep.topo.EdgeRow {
+                curve3_id: c3, t_min: 0.0, t_max: 1.0,
+                v_start: vb[ia], v_end: vb[ib], tol_mm: 1e-6, degenerated: false, closed: false,
+            }).idx
+            eb.push(eid)
+            eb_tmax.push(1.0)
+        }
+    }
+
+    // Face 0: Top cap Plane (`+w_hat` outward, forward = true).
+    let top_x = pt[1].sub_pt(pt[0]).normalize()?
+    let top_f = clearnc_brep.geom.Frame3.from_origin_z_x(pt[0], w_hat, top_x)?
+    let s_top_id = b.add_surface(.Plane { frame: top_f })
+    let f0_id = b.faces.len().to_u32()
+    let f0_us = b.edge_uses.len().to_u32()
+    let tu0 = std.f64.INFINITY; let tu1 = std.f64.NEG_INFINITY
+    let tv0 = std.f64.INFINITY; let tv1 = std.f64.NEG_INFINITY
+    for k in 0..4u64 {
+        let kn = (k + 1u64) % 4u64
+        let lp = top_f.to_local_point(pt[k])
+        if lp.x < tu0 { tu0 = lp.x }; if lp.x > tu1 { tu1 = lp.x }
+        if lp.y < tv0 { tv0 = lp.y }; if lp.y > tv1 { tv1 = lp.y }
+        let (pc, plen) = hf_add_plane_line2(mut b, top_f, pt[k], pt[kn])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: et[k], face_id: f0_id, has_pcurve: true, pcurve_id: pc,
+            p_t_min: 0.0, p_t_max: plen, forward: true,
+        })
+    }
+    let f0_l = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: f0_id, use_start: f0_us, use_count: 4u32, is_outer: true,
+    }).idx
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_top_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: tu0, u_max: tu1, v_min: tv0, v_max: tv1,
+        outer_loop: f0_l, loop_start: f0_l, loop_count: 1u32, forward: true, tol_mm: 1e-6,
+    })
+
+    // Face 1: Bottom sculpted surface (`-w_hat` outward => `forward = false`, loop CCW in `(u,v)`).
+    // NOTE: Every `pcurve` is parameterized along the edge's own forward direction (`v_start -> v_end`),
+    // matching `validate.blood` (`t = e.t_min -> e.t_max`) regardless of `eu.forward`!
+    let f1_id = b.faces.len().to_u32()
+    let f1_us = b.edge_uses.len().to_u32()
+    let b_use_fwd: [bool; 4] = [true, true, false, false]
+    let b_uv_pairs: [(clearnc_brep.geom.Pt2, clearnc_brep.geom.Pt2); 4] = [
+        (clearnc_brep.geom.Pt2.new(0.0, 0.0), clearnc_brep.geom.Pt2.new(1.0, 0.0)),
+        (clearnc_brep.geom.Pt2.new(1.0, 0.0), clearnc_brep.geom.Pt2.new(1.0, 1.0)),
+        (clearnc_brep.geom.Pt2.new(0.0, 1.0), clearnc_brep.geom.Pt2.new(1.0, 1.0)),
+        (clearnc_brep.geom.Pt2.new(0.0, 0.0), clearnc_brep.geom.Pt2.new(0.0, 1.0)),
+    ]
+    let b_edge_pairs: [(u64, u64); 4] = [(0u64, 1u64), (1u64, 2u64), (3u64, 2u64), (0u64, 3u64)]
+    for k in 0..4u64 {
+        if bot_frame_opt is .Some(bf) {
+            let (ia, ib) = b_edge_pairs[k]
+            let (pc, plen) = hf_add_plane_line2(mut b, bf, pb[ia], pb[ib])
+            b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                edge_id: eb[k], face_id: f1_id, has_pcurve: true, pcurve_id: pc,
+                p_t_min: 0.0, p_t_max: plen, forward: b_use_fwd[k],
+            })
+        } else {
+            let (qa, qb) = b_uv_pairs[k]
+            let d = clearnc_brep.geom.Vec2.new(qb.x - qa.x, qb.y - qa.y)
+            let pc = b.add_curve2(.Line2 { origin: qa, dir: d })
+            b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                edge_id: eb[k], face_id: f1_id, has_pcurve: true, pcurve_id: pc,
+                p_t_min: 0.0, p_t_max: 1.0, forward: b_use_fwd[k],
+            })
+        }
+    }
+    let f1_l = b.add_loop(clearnc_brep.topo.LoopEntry {
+        face_id: f1_id, use_start: f1_us, use_count: 4u32, is_outer: true,
+    }).idx
+    let _ = b.add_face(clearnc_brep.topo.FaceRow {
+        surf_id: s_bot_id, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+        u_min: bot_u0, u_max: bot_u1, v_min: bot_v0, v_max: bot_v1,
+        outer_loop: f1_l, loop_start: f1_l, loop_count: 1u32, forward: false, tol_mm: 1e-6,
+    })
+
+    // Faces 2..5: 4 Exact Vertical Side Planes (Wall k connects corner k -> (k+1)%4).
+    let wall_eb_fwd: [bool; 4] = [true, true, false, false]
+    for k in 0..4u64 {
+        let kn = (k + 1u64) % 4u64
+        let wx_dir = pt[kn].sub_pt(pt[k]).normalize()?
+        let wn_out = wx_dir.cross(w_hat).normalize()?
+        let wf = clearnc_brep.geom.Frame3.from_origin_z_x(pb[k], wn_out, wx_dir)?
+        let s_wall = b.add_surface(.Plane { frame: wf })
+        let fw_id = b.faces.len().to_u32()
+        let fw_us = b.edge_uses.len().to_u32()
+
+        // Bottom edge `eb[k]` on Wall `k`: pcurve runs along edge's own `v_start -> v_end`.
+        if eb_is_line {
+            let (ia, ib) = b_edge_pairs[k]
+            let (pc0, plen0) = hf_add_plane_line2(mut b, wf, pb[ia], pb[ib])
+            b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                edge_id: eb[k], face_id: fw_id, has_pcurve: true, pcurve_id: pc0,
+                p_t_min: 0.0, p_t_max: plen0, forward: wall_eb_fwd[k],
+            })
+        } else {
+            let src_p3 = eb_poles3[k].view_of()
+            let np = src_p3.len()
+            let p2s: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(np)
+            for pi in 0..np {
+                let lp = wf.to_local_point(src_p3[pi])
+                p2s.push(clearnc_brep.geom.Pt2.new(lp.x, lp.y))
+            }
+            let pc0 = b.add_curve2(.Nurbs2 {
+                degree: eb_deg[k], rational: false, knots: eb_knots[k].clone(), weights: [], poles: p2s,
+            })
+            b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+                edge_id: eb[k], face_id: fw_id, has_pcurve: true, pcurve_id: pc0,
+                p_t_min: 0.0, p_t_max: 1.0, forward: wall_eb_fwd[k],
+            })
+        }
+
+        // Right vertical edge `ev_e[kn]`: pb[kn] -> pt[kn] (forward = true).
+        let (pc1, plen1) = hf_add_plane_line2(mut b, wf, pb[kn], pt[kn])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: ev_e[kn], face_id: fw_id, has_pcurve: true, pcurve_id: pc1,
+            p_t_min: 0.0, p_t_max: plen1, forward: true,
+        })
+        // Top edge `et[k]`: edge runs pt[k] -> pt[kn], traversed backwards on Wall `k` (`forward = false`).
+        let (pc2, plen2) = hf_add_plane_line2(mut b, wf, pt[k], pt[kn])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: et[k], face_id: fw_id, has_pcurve: true, pcurve_id: pc2,
+            p_t_min: 0.0, p_t_max: plen2, forward: false,
+        })
+        // Left vertical edge `ev_e[k]`: edge runs pb[k] -> pt[k], traversed backwards on Wall `k` (`forward = false`).
+        let (pc3, plen3) = hf_add_plane_line2(mut b, wf, pb[k], pt[k])
+        b.add_edge_use(clearnc_brep.topo.EdgeUseEntry {
+            edge_id: ev_e[k], face_id: fw_id, has_pcurve: true, pcurve_id: pc3,
+            p_t_min: 0.0, p_t_max: plen3, forward: false,
+        })
+
+        let wu0 = std.f64.INFINITY; let wu1 = std.f64.NEG_INFINITY
+        let wv0 = std.f64.INFINITY; let wv1 = std.f64.NEG_INFINITY
+        let wcs: [clearnc_brep.geom.Pt3; 4] = [pb[k], pb[kn], pt[kn], pt[k]]
+        for ci in 0..4u64 {
+            let lp = wf.to_local_point(wcs[ci])
+            if lp.x < wu0 { wu0 = lp.x }; if lp.x > wu1 { wu1 = lp.x }
+            if lp.y < wv0 { wv0 = lp.y }; if lp.y > wv1 { wv1 = lp.y }
+        }
+        if !eb_is_line {
+            for p3 in eb_poles3[k] {
+                let lp = wf.to_local_point(p3)
+                if lp.x < wu0 { wu0 = lp.x }; if lp.x > wu1 { wu1 = lp.x }
+                if lp.y < wv0 { wv0 = lp.y }; if lp.y > wv1 { wv1 = lp.y }
+            }
+        }
+        let fw_l = b.add_loop(clearnc_brep.topo.LoopEntry {
+            face_id: fw_id, use_start: fw_us, use_count: 4u32, is_outer: true,
+        }).idx
+        let _ = b.add_face(clearnc_brep.topo.FaceRow {
+            surf_id: s_wall, has_nurbs_fallback: false, nurbs_fallback_id: 0u32,
+            u_min: wu0, u_max: wu1, v_min: wv0, v_max: wv1,
+            outer_loop: fw_l, loop_start: fw_l, loop_count: 1u32, forward: true, tol_mm: 1e-6,
+        })
+    }
+
+    let nf_out = b.faces.len().to_u32()
+    b.add_shell(clearnc_brep.topo.ShellEntry {
+        face_start: 0u32, face_count: nf_out, is_closed: true,
+    })
+    .Ok(b.build())
+}

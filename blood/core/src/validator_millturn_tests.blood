@@ -97,3 +97,55 @@ test "clean INTEGREX i-200ST mill-turn program with part_transfer validates clea
     let rep = validate_src(good_src)
     assert rep.ok()
 }
+
+test "mill-turn helical_channel validates geometry, tool type, width, count, and chuck clearance" {
+    let valid_src = """
+        clearnc v1
+        program "HelicalGearMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+        machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+        stock { form: round_bar, dia: 199mm, stick_out: 100mm }
+        tools {
+          tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 20mm, reach: 35mm, center_cutting: true }
+        }
+        setup "Op1" {
+          workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm, sub_spindle: false }
+          datum { work_offset: "G54" }
+          safety { safe_index: (dia 260mm, z 50mm), max_spindle: 3000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+          step "HelicalTeeth" {
+            helical_channel {
+              tool: bm6, root_dia: 171.5mm, outer_dia: 199mm, z_start: -25mm, z_end: -68mm,
+              helix_angle: 22.5deg, width: 6.8mm, count: 15, start_angle: 0deg, step_down: 5mm,
+              speed: 9000 rpm, feed: 1100 mm/min, coolant: flood
+            }
+          }
+        }
+    """
+    let ok_rep = validate_src(valid_src)
+    assert ok_rep.ok()
+
+    let bad_src = """
+        clearnc v1
+        program "BadHelicalMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+        machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+        stock { form: round_bar, dia: 199mm, stick_out: 100mm }
+        tools {
+          tool bm8 { type: ball_end_mill, dia: 8mm, flutes: 2, flute_len: 20mm, reach: 35mm, center_cutting: true }
+        }
+        setup "Op1" {
+          workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -60mm, sub_spindle: false }
+          safety { safe_index: (dia 260mm, z 50mm), max_spindle: 3000 rpm, jaw_margin: 3mm }
+          step "Bad" {
+            helical_channel {
+              tool: bm8, root_dia: 200mm, outer_dia: 190mm, z_start: -25mm, z_end: -68mm,
+              width: 6mm, count: 250, speed: 9000 rpm, feed: 1100 mm/min
+            }
+          }
+        }
+    """
+    let bad_rep = validate_src(bad_src)
+    assert !bad_rep.ok()
+    assert has_rule(bad_rep, "CNC-MT04", "helical_channel_invalid_diameters")
+    assert has_rule(bad_rep, "CNC-MT04", "helical_channel_invalid_count")
+    assert has_rule(bad_rep, "CNC-MT04", "helical_channel_invalid_width")
+    assert has_rule(bad_rep, "CNC-MT03", "millturn_chuck_collision")
+}

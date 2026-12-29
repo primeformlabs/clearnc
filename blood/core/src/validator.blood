@@ -147,7 +147,7 @@ priv fn is_mill3_op(kind: str) -> bool {
         | "engrave" | "t_slot" | "clamp_swap" | "dwell" | "optional_stop"
         | "datum_pickup" | "reclamp" | "locate_datum" | "probe" | "inprocess_probe"
         | "check_tool" | "probe_adjust" | "level_rough" | "surface_finish"
-        | "sampled_surface" | "raw_toolpath" => true,
+        | "sampled_surface" | "raw_toolpath" | "revolved_boss" | "swarf" => true,
         _ => false,
     }
 }
@@ -175,7 +175,8 @@ priv fn is_known_tool_type(t: str) -> bool {
         | "roughing_end_mill" | "spot_drill" | "center_drill" | "twist_drill"
         | "u_drill" | "indexable_drill" | "countersink" | "reamer" | "boring_bar"
         | "rigid_tap" | "tap" | "thread_mill" | "chamfer_mill" | "engraving_mill"
-        | "t_slot_cutter" | "touch_probe" | "od_turn" | "id_bore" | "od_groove"
+        | "t_slot_cutter" | "dovetail_mill" | "lollipop_mill" | "corner_round" | "corner_rounding_mill"
+        | "touch_probe" | "od_turn" | "id_bore" | "od_groove"
         | "id_groove" | "od_thread" | "id_thread" | "part_off" => true,
         _ => false,
     }
@@ -952,6 +953,117 @@ priv fn validate_mill3_setup(
             }
 
             // Compute effective Z bounds (`z_top`, `z_bottom`, `cut_depth`).
+            if kind == "revolved_boss" {
+                let tool_type = field_str(tdef.fields, "type") ?? ""
+                let ok_tool = tool_type == "flat_end_mill"
+                    || tool_type == "ball_end_mill"
+                    || tool_type == "bull_end_mill"
+                if !ok_tool {
+                    report.add_error(
+                        "CNC-M03",
+                        "revolved_boss_invalid_tool",
+                        "Operation 'revolved_boss' requires a 'flat_end_mill', 'ball_end_mill', or 'bull_end_mill', got '${tool_type}'.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .Some("Select a flat, ball, or bull end mill for `revolved_boss`."),
+                    )
+                }
+                let pname = field_str(op.fields, "profile") ?? ""
+                let prof_z_min: f64 = 0.0
+                let prof_z_max: f64 = 0.0
+                let has_prof = false
+                if pname.is_empty() {
+                    report.add_error(
+                        "CNC-U12",
+                        "missing_profile",
+                        "Operation 'revolved_boss' requires a `profile` reference.",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                } else {
+                    match prog.profiles.get_view(pname) {
+                        .Some(pdef) => {
+                            if pdef.segments.len() < 2 {
+                                report.add_error(
+                                    "CNC-M10",
+                                    "revolved_boss_invalid_profile",
+                                    "Operation 'revolved_boss' profile '${pname}' must contain at least 2 segments.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            } else {
+                                has_prof = true
+                                prof_z_min = pdef.segments[0].z_mm
+                                prof_z_max = pdef.segments[0].z_mm
+                                for sg in pdef.segments {
+                                    if sg.z_mm < prof_z_min { prof_z_min = sg.z_mm }
+                                    if sg.z_mm > prof_z_max { prof_z_max = sg.z_mm }
+                                }
+                            }
+                        }
+                        .None => {
+                            report.add_error(
+                                "CNC-U12",
+                                "unknown_profile",
+                                "Operation 'revolved_boss' references undeclared profile '${pname}'.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+                let clear_dia = field_f64(op.fields, "clear_dia") ?? 0.0
+                if clear_dia <= 0.0 {
+                    report.add_error(
+                        "CNC-M10",
+                        "revolved_boss_invalid_clear_dia",
+                        "Operation 'revolved_boss' requires clear_dia > 0mm (got ${clear_dia}mm).",
+                        .Some(op.span),
+                        .Some(s_title.clone()),
+                        .Some(st_title.clone()),
+                        .None,
+                    )
+                }
+                if has_prof {
+                    let zt = field_f64(op.fields, "z_top") ?? prof_z_max
+                    let dep = (zt - prof_z_min).max(0.0)
+                    if field_f64(tdef.fields, "reach") is .Some(reach) {
+                        if dep > reach + 1e-6 {
+                            report.add_error(
+                                "CNC-M05",
+                                "mill_tool_reach",
+                                "Operation 'revolved_boss' depth (${dep}mm) exceeds tool '${tool_name}' reach (${reach}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                        if dep > md + 1e-6 {
+                            report.add_error(
+                                "CNC-M05",
+                                "mill_tool_max_depth",
+                                "Operation 'revolved_boss' depth (${dep}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+                continue
+            }
+
             let has_explicit_z = op.fields.contains("z_bottom")
                 || op.fields.contains("depth")
                 || op.fields.contains("to_z")
@@ -1467,16 +1579,30 @@ priv fn validate_mill3_setup(
                 }
             } else if kind == "engrave" {
                 let txt = field_str(op.fields, "text") ?? ""
-                if txt.trim().is_empty() {
+                let has_contour = op.fields.get_view("contour").is_some() || op.fields.get_view("contours").is_some()
+                if txt.trim().is_empty() && !has_contour {
                     report.add_error(
                         "CNC-U14",
                         "missing_required_parameter",
-                        "Operation 'engrave' requires non-empty `text`.",
+                        "Operation 'engrave' requires non-empty `text` or `contour`/`contours`.",
                         .Some(op.span),
                         .Some(s_title.clone()),
                         .Some(st_title.clone()),
                         .None,
                     )
+                }
+                if field_f64(op.fields, "wrap_dia") is .Some(wd) {
+                    if wd <= 0.0 {
+                        report.add_error(
+                            "CNC-U03",
+                            "non_positive_value",
+                            "Operation 'engrave' wrap_dia must be > 0, got ${wd}mm.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
                 }
                 if field_f64(op.fields, "height") is .Some(h) {
                     if h <= 0.0 {

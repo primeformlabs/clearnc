@@ -26,18 +26,18 @@ test "controller dialect metadata and default tape percent" {
     assert ControllerDialect.SyntecTurn.as_str() == "syntec_turn"
 }
 
-test "all 59 built-in machines (26 + 18 + 12 + 3) validate cleanly with unique IDs" {
+test "all 61 built-in machines (26 + 20 + 12 + 3) validate cleanly with unique IDs" {
     let m3 = mill3_machines()
     let m5 = mill5_machines()
     let lt = lathe_machines()
     let mt = millturn_machines()
     assert m3.len() == 26
-    assert m5.len() == 18
+    assert m5.len() == 20
     assert lt.len() == 12
     assert mt.len() == 3
 
     let all = builtin_machines()
-    assert all.len() == 59
+    assert all.len() == 61
     assert all.len() == m3.len() + m5.len() + lt.len() + mt.len()
 
     let seen_ids: Set<str> = Set.new()
@@ -45,13 +45,13 @@ test "all 59 built-in machines (26 + 18 + 12 + 3) validate cleanly with unique I
         validate_machine_profile(m)?
         assert seen_ids.insert(m.id.clone())
     }
-    assert seen_ids.len() == 59
+    assert seen_ids.len() == 61
 }
 
 test "key 3-axis, 5-axis, lathe, and mill-turn profiles match oracle specs" {
     provide { BuiltinMachines } {
         assert MachineRegistry.machines_for_flavor("mill_3axis").len() == 26
-        assert MachineRegistry.machines_for_flavor("mill_5axis").len() == 18
+        assert MachineRegistry.machines_for_flavor("mill_5axis").len() == 20
         assert MachineRegistry.machines_for_flavor("lathe").len() == 12
         assert MachineRegistry.machines_for_flavor("mill_turn").len() == 3
 
@@ -194,7 +194,7 @@ test "custom machines layer overlays shop machine without global locks" {
     provide { BuiltinMachines, CustomMachines(move extras) } {
         let m = MachineRegistry.resolve_for_flavor("shop_vf2_custom", "mill_3axis")?
         assert m.kinematics.max_spindle_rpm == 10000
-        assert MachineRegistry.all_machines().len() == 60
+        assert MachineRegistry.all_machines().len() == 62
         let wrong = try MachineRegistry.resolve_for_flavor("mitsubishi_m80", "lathe")
         assert wrong.is_err()
     }

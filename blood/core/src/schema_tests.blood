@@ -55,9 +55,9 @@ test "schema covers all lathe ops, mill3 ops, mill_turn ops, and core blocks" {
     }
 }
 
-test "schema includes all 59 controllers, trunnion_ab, coolant air/mist, and serializes cleanly to JSON" {
+test "schema includes all 61 controllers, trunnion_ab, coolant air/mist, and serializes cleanly to JSON" {
     let schema = build_schema()
-    assert schema.machines.len() == 59
+    assert schema.machines.len() == 61
 
     let .Some(m3_ctrls) = schema.controllers.get_view("mill_3axis") else {
         assert false
@@ -76,7 +76,7 @@ test "schema includes all 59 controllers, trunnion_ab, coolant air/mist, and ser
         return
     }
     assert m3_ctrls.len() == 26
-    assert m5_ctrls.len() == 18
+    assert m5_ctrls.len() == 20
     assert lt_ctrls.len() == 12
     assert mt_ctrls.len() == 3
 
@@ -119,6 +119,6 @@ test "schema includes all 59 controllers, trunnion_ab, coolant air/mist, and ser
 
     provide { clearnc_core.machines.BuiltinMachines } {
         let reg_schema = build_schema_with_registry()
-        assert reg_schema.machines.len() == 59
+        assert reg_schema.machines.len() == 61
     }
 }

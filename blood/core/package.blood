@@ -3,5 +3,8 @@ Package {
     name: "clearnc_core"
     version: "0.1.0"
     src: "src"
+    deps: [
+        Dep { name: "clearnc_brep" }
+    ]
     caps: []
 }

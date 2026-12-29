@@ -1,0 +1,903 @@
+/// Fast, exact, pure-Blood per-face CAD audit & op-provenance attribution engine (`caps: []`).
+///
+/// Designed for Design2CNC's closed-loop CAM solver (`audit-faces` CLI & in-memory API):
+/// evaluates target CAD face sample points directly against ClearNC's analytical `CsgSolid`
+/// (with zero AP214 STEP serialization and zero voxelization overhead), returning per-face
+/// `EXACT | GOUGED | MISSED_LEFTOVER` status, signed Euclidean distance, worst point, and the
+/// exact offending `op_id` / ClearNC source line / step / tool provenance.
+namespace clearnc_core.face_audit
+
+// ============================================================================
+// Wire Contract Types (`std.Json`, exact match to closed_loop.blood spec)
+// ============================================================================
+
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditFaceInput {
+    pub face_id: u32 = 0u32,
+    pub pts: Vec<Vec<f64>> = [],
+    pub norms: Vec<Vec<f64>> = [],
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditRequest {
+    pub stock_frame_to_cnc: Vec<f64> = [],
+    pub only_face_ids: Vec<u32> = [],
+    /// Optional flat target triangles `[ax,ay,az, bx,by,bz, cx,cy,cz]` for true two-sided
+    /// reverse verification: flags any machined cut polygon lying strictly inside the target
+    /// solid (`> strict_gouge_tol_mm`), catching phantom drills/notches even between sparse
+    /// target sample points. Backward-compatible when omitted/empty.
+    pub target_tris: Vec<Vec<f64>> = [],
+    pub strict_gouge_tol_mm: f64 = 0.02,
+    pub strict_leftover_tol_mm: f64 = 0.05,
+    pub fine_gouge_tol_mm: f64 = 0.05,
+    pub fine_leftover_tol_mm: f64 = 0.10,
+    pub search_radius_mm: f64 = 25.0,
+    pub faces: Vec<FaceAuditFaceInput> = [],
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct PhantomCutFinding {
+    pub offending_op_idx: i64 = -1i64,
+    pub offending_line: u32 = 0u32,
+    pub offending_end_line: u32 = 0u32,
+    pub offending_step: str = "",
+    pub offending_tool: str = "",
+    pub offending_kind: str = "",
+    pub max_gouge_mm: f64 = 0.0,
+    pub worst_pt_xyz: Vec<f64> = [],
+    pub poly_count: u64 = 0,
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditFaceResult {
+    pub face_id: u32 = 0u32,
+    /// `"EXACT"` | `"GOUGED"` | `"MISSED_LEFTOVER"`
+    pub status: str = "EXACT",
+    pub max_gouge_mm: f64 = 0.0,
+    pub max_leftover_mm: f64 = 0.0,
+    pub worst_pt_xyz: Vec<f64> = [],
+    pub offending_op_idx: i64 = -1i64,
+    pub nearest_op_idx: i64 = -1i64,
+    pub offending_line: u32 = 0u32,
+    pub offending_end_line: u32 = 0u32,
+    pub offending_step: str = "",
+    pub offending_tool: str = "",
+    pub offending_kind: str = "",
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct FaceAuditResponse {
+    pub ok: bool = true,
+    pub flavor: str = "",
+    pub solid_polys: u64 = 0,
+    pub solid_tris: u64 = 0,
+    pub volume_mm3: f64 = 0.0,
+    pub strict_prod_pass: bool = false,
+    pub fine_prod_pass: bool = false,
+    pub total_count: u64 = 0,
+    pub exact_count: u64 = 0,
+    pub gouged_count: u64 = 0,
+    pub missed_count: u64 = 0,
+    pub phantom_cuts_count: u64 = 0,
+    pub max_gouge_mm: f64 = 0.0,
+    pub max_leftover_mm: f64 = 0.0,
+    pub faces: Vec<FaceAuditFaceResult> = [],
+    pub phantom_cuts: Vec<PhantomCutFinding> = [],
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct AuditProvEntry {
+    pub id: u32 = 0u32,
+    pub line: u32 = 0u32,
+    pub end_line: u32 = 0u32,
+    pub step: str = "",
+    pub kind: str = "",
+    pub tool: str = "",
+}
+
+@derive(Default, Eq, Show, std.Json)
+pub struct AuditCacheDoc {
+    pub format: str = "clearnc_audit_cache_v1",
+    pub flavor: str = "",
+    pub csg3_hex: str = "",
+    pub prov: Vec<AuditProvEntry> = [],
+}
+
+pub fn prov_to_audit_entries(prov: [clearnc_core.exact_live_cad.ProvenanceEntry]) -> Vec<AuditProvEntry> {
+    let out: Vec<AuditProvEntry> = Vec.with_capacity(prov.len())
+    for p in prov {
+        out.push(AuditProvEntry {
+            id: p.id,
+            line: p.line,
+            end_line: p.end_line,
+            step: p.step.clone(),
+            kind: p.kind.clone(),
+            tool: p.tool.clone(),
+        })
+    }
+    out
+}
+
+// ============================================================================
+// Hex Codec for Lossless CSG3 Text Caching (`caps: []`, zero external deps)
+// ============================================================================
+
+priv fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn from_hex_digit(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { (b - '0').to_i32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a' + 10u8).to_i32() }
+    else if b >= 'A' && b <= 'F' { (b - 'A' + 10u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn bytes_to_hex(data: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(data.len() * 2)
+    for i in 0..data.len() {
+        let x = data[i]
+        b.push_byte(hex_digit((x >> 4u8) & 0x0Fu8))
+        b.push_byte(hex_digit(x & 0x0Fu8))
+    }
+    let raw = std.bytes.Bytes.into_vec(move b)
+    std.text.from_utf8_lossy(raw.view_of())
+}
+
+priv fn hex_to_bytes(s: str) -> Option<Vec<u8>> {
+    if (s.len() % 2) != 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    let i: u64 = 0
+    while i < s.len() {
+        let hi = from_hex_digit(s.byte(i))
+        let lo = from_hex_digit(s.byte(i + 1))
+        if hi < 0 || lo < 0 { return .None }
+        out.push(((hi << 4) | lo).to_u8())
+        i += 2
+    }
+    .Some(out)
+}
+
+pub fn encode_audit_cache_json(
+    flavor: str,
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    prov: [AuditProvEntry],
+) -> str {
+    let raw = clearnc_core.exact_live_cad.encode_csg_solid_bytes(solid)
+    let pv: Vec<AuditProvEntry> = Vec.with_capacity(prov.len())
+    for p in prov { pv.push(p.clone()) }
+    let doc = AuditCacheDoc {
+        format: "clearnc_audit_cache_v1",
+        flavor: flavor.clone(),
+        csg3_hex: bytes_to_hex(raw.view_of()),
+        prov: move pv,
+    }
+    std.json.encode(doc)
+}
+
+pub fn decode_audit_cache_json(text: str) -> Result<(str, clearnc_core.cad_csg3d.CsgSolid, Vec<AuditProvEntry>), str> {
+    let doc_opt = (try std.json.decode<AuditCacheDoc>(text)).ok()
+    let .Some(doc) = doc_opt else {
+        return .Err("Invalid audit cache JSON")
+    }
+    if doc.format != "clearnc_audit_cache_v1" {
+        return .Err("Unsupported audit cache format '${doc.format}'")
+    }
+    let .Some(raw) = hex_to_bytes(doc.csg3_hex) else {
+        return .Err("Corrupt hex payload in audit cache")
+    }
+    let .Some(solid) = clearnc_core.exact_live_cad.decode_csg_solid_bytes(raw.view_of()) else {
+        return .Err("Corrupt CSG3 solid in audit cache")
+    }
+    .Ok((doc.flavor, solid, doc.prov))
+}
+
+// ============================================================================
+// Z-Slab Indexed Triangle Mesh & Exact Distance / Parity Queries
+// ============================================================================
+
+priv struct AuditTri {
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+    cx: f64, cy: f64, cz: f64,
+    mn_x: f64, mn_y: f64, mn_z: f64,
+    mx_x: f64, mx_y: f64, mx_z: f64,
+    op_id: u32,
+}
+
+priv struct BvhNode {
+    mn_x: f64, mn_y: f64, mn_z: f64,
+    mx_x: f64, mx_y: f64, mx_z: f64,
+    left_or_start: u64,
+    right_or_count: u64,
+    is_leaf: bool,
+}
+
+pub struct AuditSolidIndex {
+    tris: Vec<AuditTri> = [],
+    tri_order: Vec<u64> = [],
+    nodes: Vec<BvhNode> = [],
+    bb_mn_x: f64 = 0.0, bb_mn_y: f64 = 0.0, bb_mn_z: f64 = 0.0,
+    bb_mx_x: f64 = 0.0, bb_mx_y: f64 = 0.0, bb_mx_z: f64 = 0.0,
+    solid_polys: u64 = 0,
+    volume_mm3: f64 = 0.0,
+}
+
+priv fn finalize_bvh_index(
+    move tris: Vec<AuditTri>,
+    solid_polys: u64,
+    volume_mm3: f64,
+) -> AuditSolidIndex {
+    let nt = tris.len()
+    if nt == 0 {
+        return AuditSolidIndex { solid_polys, volume_mm3 }
+    }
+    let cxs: Vec<f64> = Vec.with_capacity(nt)
+    let cys: Vec<f64> = Vec.with_capacity(nt)
+    let czs: Vec<f64> = Vec.with_capacity(nt)
+    let tri_order: Vec<u64> = Vec.with_capacity(nt)
+    let bb_mn_x = tris[0].mn_x; let bb_mn_y = tris[0].mn_y; let bb_mn_z = tris[0].mn_z
+    let bb_mx_x = tris[0].mx_x; let bb_mx_y = tris[0].mx_y; let bb_mx_z = tris[0].mx_z
+    for ti in 0..nt {
+        let t = tris[ti]
+        cxs.push((t.ax + t.bx + t.cx) / 3.0)
+        cys.push((t.ay + t.by + t.cy) / 3.0)
+        czs.push((t.az + t.bz + t.cz) / 3.0)
+        tri_order.push(ti)
+        if t.mn_x < bb_mn_x { bb_mn_x = t.mn_x }
+        if t.mn_y < bb_mn_y { bb_mn_y = t.mn_y }
+        if t.mn_z < bb_mn_z { bb_mn_z = t.mn_z }
+        if t.mx_x > bb_mx_x { bb_mx_x = t.mx_x }
+        if t.mx_y > bb_mx_y { bb_mx_y = t.mx_y }
+        if t.mx_z > bb_mx_z { bb_mx_z = t.mx_z }
+    }
+
+    let nodes: Vec<BvhNode> = Vec.with_capacity(if nt > 32 { nt / 2 } else { 16 })
+    nodes.push(BvhNode {
+        mn_x: bb_mn_x, mn_y: bb_mn_y, mn_z: bb_mn_z,
+        mx_x: bb_mx_x, mx_y: bb_mx_y, mx_z: bb_mx_z,
+        left_or_start: 0u64, right_or_count: 0u64, is_leaf: true,
+    })
+    let stk_ni: Vec<u64> = [0u64]
+    let stk_lo: Vec<u64> = [0u64]
+    let stk_hi: Vec<u64> = [nt]
+
+    while !stk_ni.is_empty() {
+        let ni = stk_ni.pop() ?? 0u64
+        let lo = stk_lo.pop() ?? 0u64
+        let hi = stk_hi.pop() ?? 0u64
+        let count = hi - lo
+        let t0 = tris[tri_order[lo]]
+        let mn_x = t0.mn_x; let mn_y = t0.mn_y; let mn_z = t0.mn_z
+        let mx_x = t0.mx_x; let mx_y = t0.mx_y; let mx_z = t0.mx_z
+        let cmn_x = cxs[tri_order[lo]]; let cmx_x = cmn_x
+        let cmn_y = cys[tri_order[lo]]; let cmx_y = cmn_y
+        let cmn_z = czs[tri_order[lo]]; let cmx_z = cmn_z
+        for idx in (lo + 1)..hi {
+            let ti = tri_order[idx]
+            let t = tris[ti]
+            if t.mn_x < mn_x { mn_x = t.mn_x }
+            if t.mn_y < mn_y { mn_y = t.mn_y }
+            if t.mn_z < mn_z { mn_z = t.mn_z }
+            if t.mx_x > mx_x { mx_x = t.mx_x }
+            if t.mx_y > mx_y { mx_y = t.mx_y }
+            if t.mx_z > mx_z { mx_z = t.mx_z }
+            let cx = cxs[ti]; let cy = cys[ti]; let cz = czs[ti]
+            if cx < cmn_x { cmn_x = cx }
+            if cx > cmx_x { cmx_x = cx }
+            if cy < cmn_y { cmn_y = cy }
+            if cy > cmx_y { cmx_y = cy }
+            if cz < cmn_z { cmn_z = cz }
+            if cz > cmx_z { cmx_z = cz }
+        }
+        nodes[ni].mn_x = mn_x; nodes[ni].mn_y = mn_y; nodes[ni].mn_z = mn_z
+        nodes[ni].mx_x = mx_x; nodes[ni].mx_y = mx_y; nodes[ni].mx_z = mx_z
+        if count <= 8u64 {
+            nodes[ni].left_or_start = lo
+            nodes[ni].right_or_count = count
+            nodes[ni].is_leaf = true
+            continue
+        }
+        let ex = cmx_x - cmn_x
+        let ey = cmx_y - cmn_y
+        let ez = cmx_z - cmn_z
+        let axis: u8 = if ex >= ey && ex >= ez { 0u8 } else if ey >= ez { 1u8 } else { 2u8 }
+        let split_val = if axis == 0u8 { 0.5 * (cmn_x + cmx_x) } else if axis == 1u8 { 0.5 * (cmn_y + cmx_y) } else { 0.5 * (cmn_z + cmx_z) }
+        // In-place Hoare partition around centroid midpoint.
+        let left = lo
+        let right = hi
+        while left < right {
+            let ti = tri_order[left]
+            let cval = if axis == 0u8 { cxs[ti] } else if axis == 1u8 { cys[ti] } else { czs[ti] }
+            if cval < split_val {
+                left += 1
+            } else {
+                right -= 1
+                let tmp = tri_order[left]
+                tri_order[left] = tri_order[right]
+                tri_order[right] = tmp
+            }
+        }
+        let mid = if left == lo || left == hi { lo + count / 2u64 } else { left }
+        let li = nodes.len()
+        nodes.push(BvhNode { mn_x: 0.0, mn_y: 0.0, mn_z: 0.0, mx_x: 0.0, mx_y: 0.0, mx_z: 0.0, left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        let ri = nodes.len()
+        nodes.push(BvhNode { mn_x: 0.0, mn_y: 0.0, mn_z: 0.0, mx_x: 0.0, mx_y: 0.0, mx_z: 0.0, left_or_start: 0u64, right_or_count: 0u64, is_leaf: true })
+        nodes[ni].left_or_start = li
+        nodes[ni].right_or_count = ri
+        nodes[ni].is_leaf = false
+        stk_ni.push(li); stk_lo.push(lo); stk_hi.push(mid)
+        stk_ni.push(ri); stk_lo.push(mid); stk_hi.push(hi)
+    }
+
+    AuditSolidIndex {
+        tris, tri_order, nodes,
+        bb_mn_x, bb_mn_y, bb_mn_z,
+        bb_mx_x, bb_mx_y, bb_mx_z,
+        solid_polys, volume_mm3,
+    }
+}
+
+/// Builds a reusable 3D BVH index over all triangulated faces of a `CsgSolid`.
+pub fn build_audit_solid_index(solid: clearnc_core.cad_csg3d.CsgSolid) -> AuditSolidIndex {
+    let vol = solid.volume_mm3()
+    let np = solid.polys.len()
+    if np == 0 {
+        return AuditSolidIndex { solid_polys: 0, volume_mm3: vol }
+    }
+    let tris: Vec<AuditTri> = Vec.with_capacity(np * 2)
+    for p in solid.polys {
+        let nv = p.verts.len()
+        if nv < 3 { continue }
+        let v0 = p.verts[0]
+        for k in 1..(nv - 1) {
+            let v1 = p.verts[k]
+            let v2 = p.verts[k + 1]
+            let mn_x = v0.x.min(v1.x).min(v2.x)
+            let mn_y = v0.y.min(v1.y).min(v2.y)
+            let mn_z = v0.z.min(v1.z).min(v2.z)
+            let mx_x = v0.x.max(v1.x).max(v2.x)
+            let mx_y = v0.y.max(v1.y).max(v2.y)
+            let mx_z = v0.z.max(v1.z).max(v2.z)
+            tris.push(AuditTri {
+                ax: v0.x, ay: v0.y, az: v0.z,
+                bx: v1.x, by: v1.y, bz: v1.z,
+                cx: v2.x, cy: v2.y, cz: v2.z,
+                mn_x, mn_y, mn_z, mx_x, mx_y, mx_z,
+                op_id: p.op_id,
+            })
+        }
+    }
+    finalize_bvh_index(move tris, np, vol)
+}
+
+/// Exact squared Euclidean distance from point `p` to triangle `(a, b, c)` (Ericson Voronoi regions).
+priv fn point_to_tri_dist2(px: f64, py: f64, pz: f64, t: AuditTri) -> f64 {
+    let abx = t.bx - t.ax; let aby = t.by - t.ay; let abz = t.bz - t.az
+    let acx = t.cx - t.ax; let acy = t.cy - t.ay; let acz = t.cz - t.az
+    let apx = px - t.ax;   let apy = py - t.ay;   let apz = pz - t.az
+    let d1 = abx * apx + aby * apy + abz * apz
+    let d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return apx * apx + apy * apy + apz * apz
+    }
+    let bpx = px - t.bx; let bpy = py - t.by; let bpz = pz - t.bz
+    let d3 = abx * bpx + aby * bpy + abz * bpz
+    let d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 && d4 <= d3 {
+        return bpx * bpx + bpy * bpy + bpz * bpz
+    }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let denom = d1 - d3
+        let v = if denom.abs() > 1e-18 { d1 / denom } else { 0.0 }
+        let qx = t.ax + v * abx - px
+        let qy = t.ay + v * aby - py
+        let qz = t.az + v * abz - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let cpx = px - t.cx; let cpy = py - t.cy; let cpz = pz - t.cz
+    let d5 = abx * cpx + aby * cpy + abz * cpz
+    let d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 && d5 <= d6 {
+        return cpx * cpx + cpy * cpy + cpz * cpz
+    }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let denom = d2 - d6
+        let w = if denom.abs() > 1e-18 { d2 / denom } else { 0.0 }
+        let qx = t.ax + w * acx - px
+        let qy = t.ay + w * acy - py
+        let qz = t.az + w * acz - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let denom = (d4 - d3) + (d5 - d6)
+        let w = if denom.abs() > 1e-18 { (d4 - d3) / denom } else { 0.0 }
+        let qx = t.bx + w * (t.cx - t.bx) - px
+        let qy = t.by + w * (t.cy - t.by) - py
+        let qz = t.bz + w * (t.cz - t.bz) - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let sum_v = va + vb + vc
+    if sum_v.abs() <= 1e-18 {
+        return apx * apx + apy * apy + apz * apz
+    }
+    let inv = 1.0 / sum_v
+    let v = vb * inv
+    let w = vc * inv
+    let qx = t.ax + abx * v + acx * w - px
+    let qy = t.ay + aby * v + acy * w - py
+    let qz = t.az + abz * v + acz * w - pz
+    qx * qx + qy * qy + qz * qz
+}
+
+priv fn aabb_dist2(px: f64, py: f64, pz: f64, t: AuditTri) -> f64 {
+    let dx = if px < t.mn_x { t.mn_x - px } else if px > t.mx_x { px - t.mx_x } else { 0.0 }
+    let dy = if py < t.mn_y { t.mn_y - py } else if py > t.mx_y { py - t.mx_y } else { 0.0 }
+    let dz = if pz < t.mn_z { t.mn_z - pz } else if pz > t.mx_z { pz - t.mx_z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn ray_hits_audit_tri(
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    t: AuditTri,
+) -> bool {
+    let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az
+    let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az
+    let hx = dy * e2z - dz * e2y
+    let hy = dz * e2x - dx * e2z
+    let hz = dx * e2y - dy * e2x
+    let det = e1x * hx + e1y * hy + e1z * hz
+    if det.abs() < 1e-12 { return false }
+    let inv_det = 1.0 / det
+    let sx = ox - t.ax; let sy = oy - t.ay; let sz = oz - t.az
+    let u = inv_det * (sx * hx + sy * hy + sz * hz)
+    if u < -1e-9 || u > 1.0 + 1e-9 { return false }
+    let qx = sy * e1z - sz * e1y
+    let qy = sz * e1x - sx * e1z
+    let qz = sx * e1y - sy * e1x
+    let v = inv_det * (dx * qx + dy * qy + dz * qz)
+    if v < -1e-9 || u + v > 1.0 + 1e-9 { return false }
+    let dist = inv_det * (e2x * qx + e2y * qy + e2z * qz)
+    dist > 1e-9
+}
+
+priv fn node_aabb_dist2(px: f64, py: f64, pz: f64, n: BvhNode) -> f64 {
+    let dx = if px < n.mn_x { n.mn_x - px } else if px > n.mx_x { px - n.mx_x } else { 0.0 }
+    let dy = if py < n.mn_y { n.mn_y - py } else if py > n.mx_y { py - n.mx_y } else { 0.0 }
+    let dz = if pz < n.mn_z { n.mn_z - pz } else if pz > n.mx_z { pz - n.mx_z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn ray_hits_node_aabb(
+    ox: f64, oy: f64, oz: f64,
+    inv_dx: f64, inv_dy: f64, inv_dz: f64,
+    n: BvhNode,
+) -> bool {
+    let pad: f64 = 1e-4
+    let tx1 = (n.mn_x - pad - ox) * inv_dx
+    let tx2 = (n.mx_x + pad - ox) * inv_dx
+    let tmin = tx1.min(tx2)
+    let tmax = tx1.max(tx2)
+    let ty1 = (n.mn_y - pad - oy) * inv_dy
+    let ty2 = (n.mx_y + pad - oy) * inv_dy
+    tmin = tmin.max(ty1.min(ty2))
+    tmax = tmax.min(ty1.max(ty2))
+    if tmax < 0.0 || tmax < tmin { return false }
+    let tz1 = (n.mn_z - pad - oz) * inv_dz
+    let tz2 = (n.mx_z + pad - oz) * inv_dz
+    tmin = tmin.max(tz1.min(tz2))
+    tmax = tmax.min(tz1.max(tz2))
+    tmax >= 0.0 && tmax >= tmin
+}
+
+priv fn ray_inside_idx(
+    idx: AuditSolidIndex,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    inv_dx: f64, inv_dy: f64, inv_dz: f64,
+) -> bool {
+    if idx.nodes.is_empty() { return false }
+    let pad: f64 = 1e-4
+    let hits: u64 = 0
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = idx.nodes[ni]
+        if !ray_hits_node_aabb(ox, oy, oz, inv_dx, inv_dy, inv_dz, n) { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = idx.tris[idx.tri_order[k]]
+                let rtx1 = (t.mn_x - pad - ox) * inv_dx
+                let rtx2 = (t.mx_x + pad - ox) * inv_dx
+                let rmn = rtx1.min(rtx2); let rmx = rtx1.max(rtx2)
+                let rty1 = (t.mn_y - pad - oy) * inv_dy
+                let rty2 = (t.mx_y + pad - oy) * inv_dy
+                rmn = rmn.max(rty1.min(rty2)); rmx = rmx.min(rty1.max(rty2))
+                if rmx < 0.0 || rmx < rmn { continue }
+                let rtz1 = (t.mn_z - pad - oz) * inv_dz
+                let rtz2 = (t.mx_z + pad - oz) * inv_dz
+                rmn = rmn.max(rtz1.min(rtz2)); rmx = rmx.min(rtz1.max(rtz2))
+                if rmx < 0.0 || rmx < rmn { continue }
+                if ray_hits_audit_tri(ox, oy, oz, dx, dy, dz, t) {
+                    hits += 1
+                }
+            }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
+        }
+    }
+    (hits & 1u64) == 1u64
+}
+
+priv fn closest_tri_to_point(
+    idx: AuditSolidIndex,
+    px: f64, py: f64, pz: f64,
+    early_exit_d2: f64,
+) -> (f64, u32) {
+    if idx.nodes.is_empty() { return (0.0, 0u32) }
+    let best_d2: f64 = 1e30
+    let best_op: u32 = 0u32
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = idx.nodes[ni]
+        if node_aabb_dist2(px, py, pz, n) >= best_d2 { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = idx.tris[idx.tri_order[k]]
+                if aabb_dist2(px, py, pz, t) >= best_d2 { continue }
+                let d2 = point_to_tri_dist2(px, py, pz, t)
+                if d2 < best_d2 {
+                    best_d2 = d2
+                    best_op = t.op_id
+                    if early_exit_d2 >= 0.0 && best_d2 <= early_exit_d2 {
+                        return (best_d2.sqrt(), best_op)
+                    }
+                }
+            }
+        } else {
+            let li = n.left_or_start
+            let ri = n.right_or_count
+            let dl = node_aabb_dist2(px, py, pz, idx.nodes[li])
+            let dr = node_aabb_dist2(px, py, pz, idx.nodes[ri])
+            // Visit nearest child first so `best_d2` shrinks immediately.
+            if dl < dr {
+                if dr < best_d2 { stk.push(ri) }
+                if dl < best_d2 { stk.push(li) }
+            } else {
+                if dl < best_d2 { stk.push(li) }
+                if dr < best_d2 { stk.push(ri) }
+            }
+        }
+    }
+    (best_d2.sqrt(), best_op)
+}
+
+priv fn transform_pt_4x4(m: [f64], x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    if m.len() != 16 { return (x, y, z) }
+    (
+        m[0] * x + m[1] * y + m[2] * z + m[3],
+        m[4] * x + m[5] * y + m[6] * z + m[7],
+        m[8] * x + m[9] * y + m[10] * z + m[11],
+    )
+}
+
+priv fn lookup_prov_by_id(prov: [AuditProvEntry], oid: u32) -> Option<AuditProvEntry> {
+    let i = oid.to_u64()
+    if i < prov.len() && prov[i].id == oid {
+        return .Some(prov[i].clone())
+    }
+    for p in prov {
+        if p.id == oid { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Builds a 3D BVH index from flat target triangle arrays (`[ax,ay,az,bx,by,bz,cx,cy,cz]`),
+/// applying optional `stock_frame_to_cnc` transform.
+priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolidIndex {
+    let nt_in = raw_tris.len()
+    if nt_in == 0 { return AuditSolidIndex {} }
+    let tris: Vec<AuditTri> = Vec.with_capacity(nt_in)
+    for r in raw_tris {
+        if r.len() < 9 { continue }
+        let (ax, ay, az) = transform_pt_4x4(xform, r[0], r[1], r[2])
+        let (bx, by, bz) = transform_pt_4x4(xform, r[3], r[4], r[5])
+        let (cx, cy, cz) = transform_pt_4x4(xform, r[6], r[7], r[8])
+        let mn_x = ax.min(bx).min(cx)
+        let mn_y = ay.min(by).min(cy)
+        let mn_z = az.min(bz).min(cz)
+        let mx_x = ax.max(bx).max(cx)
+        let mx_y = ay.max(by).max(cy)
+        let mx_z = az.max(bz).max(cz)
+        tris.push(AuditTri {
+            ax, ay, az, bx, by, bz, cx, cy, cz,
+            mn_x, mn_y, mn_z, mx_x, mx_y, mx_z,
+            op_id: 0u32,
+        })
+    }
+    let nt = tris.len()
+    finalize_bvh_index(move tris, nt, 0.0)
+}
+
+/// Reverse-side check: detects any machined triangle centroid lying strictly inside the target
+/// solid beyond `strict_gouge_tol_mm` (phantom drills, 180-deg antipode bugs, stray wall bites).
+priv fn detect_phantom_cuts(
+    mach_idx: AuditSolidIndex,
+    prov: [AuditProvEntry],
+    raw_target_tris: [Vec<f64>],
+    xform: [f64],
+    strict_g: f64,
+    _search_r: f64,
+) -> Vec<PhantomCutFinding> {
+    if raw_target_tris.is_empty() { return [] }
+    let tidx = build_target_tri_index(raw_target_tris, xform)
+    if tidx.tris.is_empty() { return [] }
+    let cutoff_d2 = strict_g * strict_g
+
+    let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
+    let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
+    let d2 = clearnc_core.cad_csg3d.Vec3.new(-0.37146, -0.92829, 0.01193).normalize()
+    let inv0x = 1.0 / d0.x; let inv0y = 1.0 / d0.y; let inv0z = 1.0 / d0.z
+    let inv1x = 1.0 / d1.x; let inv1y = 1.0 / d1.y; let inv1z = 1.0 / d1.z
+    let inv2x = 1.0 / d2.x; let inv2y = 1.0 / d2.y; let inv2z = 1.0 / d2.z
+
+    let op_max_g: Map<u64, f64> = Map.new()
+    let op_cnt: Map<u64, u64> = Map.new()
+    let op_pt: Map<u64, Vec<f64>> = Map.new()
+
+    for t in mach_idx.tris {
+        if t.op_id == 0u32 { continue }
+        let px = (t.ax + t.bx + t.cx) / 3.0
+        let py = (t.ay + t.by + t.cy) / 3.0
+        let pz = (t.az + t.bz + t.cz) / 3.0
+        if px < tidx.bb_mn_x || px > tidx.bb_mx_x
+            || py < tidx.bb_mn_y || py > tidx.bb_mx_y
+            || pz < tidx.bb_mn_z || pz > tidx.bb_mx_z
+        {
+            continue
+        }
+        let (d, _) = closest_tri_to_point(tidx, px, py, pz, cutoff_d2)
+        if d <= strict_g { continue }
+        let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
+        let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
+        let inside = if r0 == r1 {
+            r0
+        } else {
+            ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
+        }
+        if !inside { continue }
+        let key = t.op_id.to_u64()
+        let prev_g = op_max_g.lookup(key) ?? 0.0
+        if d > prev_g {
+            op_max_g.insert(key, d)
+            op_pt.insert(key, [px, py, pz])
+        }
+        op_cnt.insert(key, (op_cnt.lookup(key) ?? 0u64) + 1)
+    }
+
+    let out: Vec<PhantomCutFinding> = []
+    let ks = op_max_g.keys_view()
+    for i in 0..ks.len() {
+        let key = ks[i]
+        let oid = key.to_u32()
+        let off_line: u32 = 0u32
+        let off_end_line: u32 = 0u32
+        let off_step: str = ""
+        let off_tool: str = ""
+        let off_kind: str = ""
+        if lookup_prov_by_id(prov, oid) is .Some(pe) {
+            off_line = pe.line
+            off_end_line = pe.end_line
+            off_step = pe.step
+            off_tool = pe.tool
+            off_kind = pe.kind
+        }
+        out.push(PhantomCutFinding {
+            offending_op_idx: key.to_i64(),
+            offending_line: off_line,
+            offending_end_line: off_end_line,
+            offending_step: off_step,
+            offending_tool: off_tool,
+            offending_kind: off_kind,
+            max_gouge_mm: op_max_g.lookup(key) ?? 0.0,
+            worst_pt_xyz: op_pt.lookup(key) ?? [],
+            poly_count: op_cnt.lookup(key) ?? 0u64,
+        })
+    }
+    out
+}
+
+/// Evaluates all requested target CAD faces against a pre-indexed `AuditSolidIndex`.
+pub fn audit_faces_with_index(
+    idx: AuditSolidIndex,
+    prov: [AuditProvEntry],
+    flavor: str,
+    req: FaceAuditRequest,
+) -> FaceAuditResponse {
+    // Precompute 3 nearly-horizontal skew irrational rays matching `cad_csg3d.blood`.
+    let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
+    let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
+    let d2 = clearnc_core.cad_csg3d.Vec3.new(-0.37146, -0.92829, 0.01193).normalize()
+    let inv0x = 1.0 / d0.x; let inv0y = 1.0 / d0.y; let inv0z = 1.0 / d0.z
+    let inv1x = 1.0 / d1.x; let inv1y = 1.0 / d1.y; let inv1z = 1.0 / d1.z
+    let inv2x = 1.0 / d2.x; let inv2y = 1.0 / d2.y; let inv2z = 1.0 / d2.z
+
+    let filter_ids = !req.only_face_ids.is_empty()
+    let only_map: Map<u64, bool> = Map.new()
+    if filter_ids {
+        for fid in req.only_face_ids {
+            only_map.insert(fid.to_u64(), true)
+        }
+    }
+
+    let strict_g = if req.strict_gouge_tol_mm > 0.0 { req.strict_gouge_tol_mm } else { 0.02 }
+    let strict_l = if req.strict_leftover_tol_mm > 0.0 { req.strict_leftover_tol_mm } else { 0.05 }
+    let fine_g = if req.fine_gouge_tol_mm > 0.0 { req.fine_gouge_tol_mm } else { 0.05 }
+    let fine_l = if req.fine_leftover_tol_mm > 0.0 { req.fine_leftover_tol_mm } else { 0.10 }
+    let search_r = if req.search_radius_mm > 0.0 { req.search_radius_mm } else { 25.0 }
+
+    let out_faces: Vec<FaceAuditFaceResult> = []
+    let exact_cnt: u64 = 0
+    let gouged_cnt: u64 = 0
+    let missed_cnt: u64 = 0
+    let global_max_g: f64 = 0.0
+    let global_max_l: f64 = 0.0
+    let all_fine_ok = true
+
+    for fi in req.faces {
+        if filter_ids && !(only_map.lookup(fi.face_id.to_u64()) is .Some(true)) {
+            continue
+        }
+        let max_g: f64 = 0.0
+        let max_l: f64 = 0.0
+        let worst_g_op: i64 = -1i64
+        let nearest_op: i64 = -1i64
+        let worst_l_dist: f64 = -1.0
+        let worst_pt: Vec<f64> = []
+        let worst_g_pt: Vec<f64> = []
+        let worst_l_pt: Vec<f64> = []
+
+        for pi in 0..fi.pts.len() {
+            let p_raw = fi.pts[pi]
+            if p_raw.len() < 3 { continue }
+            let (px, py, pz) = transform_pt_4x4(req.stock_frame_to_cnc.view_of(), p_raw[0], p_raw[1], p_raw[2])
+            let (d, hit_op) = closest_tri_to_point(idx, px, py, pz, -1.0)
+            if d <= 1e-6 {
+                if nearest_op < 0i64 { nearest_op = hit_op.to_i64() }
+                continue
+            }
+            let r0 = ray_inside_idx(idx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
+            let r1 = ray_inside_idx(idx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
+            let inside = if r0 == r1 {
+                r0
+            } else {
+                ray_inside_idx(idx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
+            }
+            if inside {
+                if d > max_l {
+                    max_l = d
+                    worst_l_pt = [px, py, pz]
+                }
+                if d > worst_l_dist {
+                    worst_l_dist = d
+                    nearest_op = hit_op.to_i64()
+                }
+            } else {
+                if d > max_g {
+                    max_g = d
+                    worst_g_op = hit_op.to_i64()
+                    worst_g_pt = [px, py, pz]
+                }
+                if nearest_op < 0i64 {
+                    nearest_op = hit_op.to_i64()
+                }
+            }
+        }
+
+        if max_g > global_max_g { global_max_g = max_g }
+        if max_l > global_max_l { global_max_l = max_l }
+        if max_g > fine_g || max_l > fine_l { all_fine_ok = false }
+
+        let status = if max_g > strict_g {
+            gouged_cnt += 1
+            worst_pt = worst_g_pt
+            "GOUGED"
+        } else if max_l > strict_l {
+            missed_cnt += 1
+            worst_pt = worst_l_pt
+            "MISSED_LEFTOVER"
+        } else {
+            exact_cnt += 1
+            if max_g >= max_l && !worst_g_pt.is_empty() { worst_pt = worst_g_pt } else { worst_pt = worst_l_pt }
+            "EXACT"
+        }
+
+        let off_op: i64 = if status == "GOUGED" { worst_g_op } else { -1i64 }
+        let off_line: u32 = 0u32
+        let off_end_line: u32 = 0u32
+        let off_step: str = ""
+        let off_tool: str = ""
+        let off_kind: str = ""
+        if off_op >= 0i64 {
+            if lookup_prov_by_id(prov, off_op.to_u32()) is .Some(pe) {
+                off_line = pe.line
+                off_end_line = pe.end_line
+                off_step = pe.step
+                off_tool = pe.tool
+                off_kind = pe.kind
+            }
+        }
+
+        out_faces.push(FaceAuditFaceResult {
+            face_id: fi.face_id,
+            status,
+            max_gouge_mm: max_g,
+            max_leftover_mm: max_l,
+            worst_pt_xyz: worst_pt,
+            offending_op_idx: off_op,
+            nearest_op_idx: nearest_op,
+            offending_line: off_line,
+            offending_end_line: off_end_line,
+            offending_step: off_step,
+            offending_tool: off_tool,
+            offending_kind: off_kind,
+        })
+    }
+
+    let phantom_cuts = detect_phantom_cuts(
+        idx,
+        prov,
+        req.target_tris.view_of(),
+        req.stock_frame_to_cnc.view_of(),
+        strict_g,
+        search_r,
+    )
+    let phantom_cnt = phantom_cuts.len()
+    for pc in phantom_cuts {
+        if pc.max_gouge_mm > global_max_g { global_max_g = pc.max_gouge_mm }
+        if pc.max_gouge_mm > fine_g { all_fine_ok = false }
+    }
+
+    let total = out_faces.len()
+    FaceAuditResponse {
+        ok: true,
+        flavor: flavor.clone(),
+        solid_polys: idx.solid_polys,
+        solid_tris: idx.tris.len(),
+        volume_mm3: idx.volume_mm3,
+        strict_prod_pass: total > 0 && gouged_cnt == 0 && missed_cnt == 0 && phantom_cnt == 0,
+        fine_prod_pass: total > 0 && all_fine_ok && phantom_cnt == 0,
+        total_count: total,
+        exact_count: exact_cnt,
+        gouged_count: gouged_cnt,
+        missed_count: missed_cnt,
+        phantom_cuts_count: phantom_cnt,
+        max_gouge_mm: global_max_g,
+        max_leftover_mm: global_max_l,
+        faces: out_faces,
+        phantom_cuts,
+    }
+}
+
+/// One-shot convenience helper: builds index from `solid` and evaluates `req`.
+pub fn audit_faces_against_solid(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    prov: [AuditProvEntry],
+    flavor: str,
+    req: FaceAuditRequest,
+) -> FaceAuditResponse {
+    let idx = build_audit_solid_index(solid)
+    audit_faces_with_index(idx, prov, flavor, req)
+}

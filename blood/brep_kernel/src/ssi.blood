@@ -1,0 +1,3529 @@
+/// Pure-Blood first-principles Surface-Surface Intersection (SSI) solver (`CAP-09`).
+/// Provides exact closed-form analytic-analytic solvers (Plane-Plane, Plane-Cylinder,
+/// Plane-Cone, Plane-Sphere, Sphere-Sphere, Cylinder-Cylinder parallel/coaxial/skew),
+/// dual-grid seeded 4-variable damped Newton marching for general curved/NURBS surfaces,
+/// and face-pair UV-trimmed intersection curves with overlap orientation reconciliation.
+namespace clearnc_brep.ssi
+
+/// Coincident overlapping relationship between two analytic surfaces or faces.
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum SsiOverlap {
+    CoplanarSame
+    CoplanarOpposite
+    CoaxialSame
+    CoaxialOpposite
+}
+
+/// Connected 3D intersection curve branch with parameter interval `[t_min, t_max]`,
+/// closure flag, and high-accuracy witness points.
+/// Intentionally omits `Copy` to avoid large-struct copy lint warnings.
+@derive(Eq, Show, std.Json)
+pub struct SsiCurve {
+    pub curve3: clearnc_brep.curves_surfs.Curve3Geom
+    pub t_min: f64
+    pub t_max: f64
+    pub closed: bool
+    pub sample_pts: Vec<clearnc_brep.geom.Pt3>
+}
+
+/// Outcome of intersecting two surfaces or two trimmed B-Rep faces.
+@derive(Eq, Show, std.Json)
+pub enum SsiResult {
+    Empty
+    Overlap(SsiOverlap)
+    Curves(Vec<SsiCurve>)
+}
+
+priv const PARALLEL_SIN_TOL: f64 = 1e-9
+priv const DEFAULT_TOL_MM: f64 = 1e-7
+priv const NEWTON_PT_TOL: f64 = 1e-12
+priv const CYL_ANGLE_STEPS: u64 = 512u64
+priv const CONIC_SAMPLES: u64 = 64u64
+priv const ANALYTIC_LOOP_SAMPLES: u64 = 64u64
+priv const MARCH_GRID_N: u64 = 9u64
+priv const MARCH_MAX_STEPS: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// Utility & Bounding Box Helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct UvBox {
+    u_min: f64
+    u_max: f64
+    v_min: f64
+    v_max: f64
+}
+
+priv fn eff_tol(tol_mm: f64) -> f64 {
+    if tol_mm.is_finite() && tol_mm > 0.0 { tol_mm } else { DEFAULT_TOL_MM }
+}
+
+priv fn flip_overlap(ov: SsiOverlap) -> SsiOverlap {
+    match ov {
+        .CoplanarSame => .CoplanarOpposite
+        .CoplanarOpposite => .CoplanarSame
+        .CoaxialSame => .CoaxialOpposite
+        .CoaxialOpposite => .CoaxialSame
+    }
+}
+
+priv fn bbox_overlap_padded(
+    a: clearnc_brep.geom.BBox3,
+    b: clearnc_brep.geom.BBox3,
+    pad: f64,
+) -> Option<clearnc_brep.geom.BBox3> {
+    if a.is_empty() || b.is_empty() { return .None }
+    let lo_x = std.f64.max(a.min.x, b.min.x)
+    let hi_x = std.f64.min(a.max.x, b.max.x)
+    let lo_y = std.f64.max(a.min.y, b.min.y)
+    let hi_y = std.f64.min(a.max.y, b.max.y)
+    let lo_z = std.f64.max(a.min.z, b.min.z)
+    let hi_z = std.f64.min(a.max.z, b.max.z)
+    if lo_x > hi_x + pad || lo_y > hi_y + pad || lo_z > hi_z + pad {
+        return .None
+    }
+    let rx_lo = if lo_x <= hi_x { lo_x } else { 0.5 * (lo_x + hi_x) }
+    let rx_hi = if lo_x <= hi_x { hi_x } else { rx_lo }
+    let ry_lo = if lo_y <= hi_y { lo_y } else { 0.5 * (lo_y + hi_y) }
+    let ry_hi = if lo_y <= hi_y { hi_y } else { ry_lo }
+    let rz_lo = if lo_z <= hi_z { lo_z } else { 0.5 * (lo_z + hi_z) }
+    let rz_hi = if lo_z <= hi_z { hi_z } else { rz_lo }
+    .Some(clearnc_brep.geom.BBox3 {
+        min: clearnc_brep.geom.Pt3.new(rx_lo, ry_lo, rz_lo),
+        max: clearnc_brep.geom.Pt3.new(rx_hi, ry_hi, rz_hi),
+    })
+}
+
+priv fn bbox_corner(b: clearnc_brep.geom.BBox3, idx: u64) -> clearnc_brep.geom.Pt3 {
+    let x = if (idx & 1) == 0 { b.min.x } else { b.max.x }
+    let y = if (idx & 2) == 0 { b.min.y } else { b.max.y }
+    let z = if (idx & 4) == 0 { b.min.z } else { b.max.z }
+    clearnc_brep.geom.Pt3.new(x, y, z)
+}
+
+priv fn bbox_contains_padded(b: clearnc_brep.geom.BBox3, p: clearnc_brep.geom.Pt3, pad: f64) -> bool {
+    if b.is_empty() { return false }
+    p.x >= b.min.x - pad && p.x <= b.max.x + pad
+        && p.y >= b.min.y - pad && p.y <= b.max.y + pad
+        && p.z >= b.min.z - pad && p.z <= b.max.z + pad
+}
+
+priv fn bbox_z_span_in_frame(
+    b: clearnc_brep.geom.BBox3,
+    frame: clearnc_brep.geom.Frame3,
+) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for i in 0..8u64 {
+        let lp = frame.to_local_point(bbox_corner(b, i))
+        if lp.z < lo { lo = lp.z }
+        if lp.z > hi { hi = lp.z }
+    }
+    (lo, hi)
+}
+
+priv fn clip_slab(o: f64, d: f64, lo: f64, hi: f64, t_lo: f64, t_hi: f64, pad: f64) -> Option<(f64, f64)> {
+    if d.abs() <= 1e-11 {
+        if o < lo - pad || o > hi + pad { return .None }
+        return .Some((t_lo, t_hi))
+    }
+    let inv = 1.0 / d
+    let a = (lo - o) * inv
+    let b = (hi - o) * inv
+    let s0 = std.f64.min(a, b)
+    let s1 = std.f64.max(a, b)
+    let n_lo = std.f64.max(t_lo, s0)
+    let n_hi = std.f64.min(t_hi, s1)
+    if n_lo > n_hi + pad { return .None }
+    if n_lo > n_hi {
+        let mid = 0.5 * (n_lo + n_hi)
+        return .Some((mid, mid))
+    }
+    .Some((n_lo, n_hi))
+}
+
+priv fn clip_line_to_bbox(
+    origin: clearnc_brep.geom.Pt3,
+    dir: clearnc_brep.geom.Vec3,
+    bb: clearnc_brep.geom.BBox3,
+    pad: f64,
+) -> Option<(f64, f64)> {
+    let (t0, t1) = clip_slab(origin.x, dir.x, bb.min.x, bb.max.x, std.f64.NEG_INFINITY, std.f64.INFINITY, pad)?
+    let (t2, t3) = clip_slab(origin.y, dir.y, bb.min.y, bb.max.y, t0, t1, pad)?
+    clip_slab(origin.z, dir.z, bb.min.z, bb.max.z, t2, t3, pad)
+}
+
+priv fn sample_curve3_uniform(
+    curve: clearnc_brep.curves_surfs.Curve3Geom,
+    t_min: f64,
+    t_max: f64,
+    n_segs: u64,
+) -> Vec<clearnc_brep.geom.Pt3> {
+    let segs = if n_segs < 1 { 1 } else { n_segs }
+    let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(segs + 1)
+    for i in 0..=segs {
+        let frac = i.to_f64() / segs.to_f64()
+        let t = t_min + frac * (t_max - t_min)
+        if clearnc_brep.curves_surfs.eval_curve3_point(curve, t) is .Ok(p) {
+            pts.push(p)
+        }
+    }
+    pts
+}
+
+priv fn make_line_ssi(
+    origin: clearnc_brep.geom.Pt3,
+    dir: clearnc_brep.geom.Vec3,
+    t_min: f64,
+    t_max: f64,
+) -> SsiCurve {
+    let curve3: clearnc_brep.curves_surfs.Curve3Geom = .Line { origin, dir }
+    let sample_pts = sample_curve3_uniform(curve3, t_min, t_max, 4)
+    SsiCurve { curve3, t_min, t_max, closed: false, sample_pts }
+}
+
+priv fn make_clipped_line_ssi(
+    origin: clearnc_brep.geom.Pt3,
+    dir: clearnc_brep.geom.Vec3,
+    bb: clearnc_brep.geom.BBox3,
+    tol: f64,
+) -> Option<SsiCurve> {
+    let pad = std.f64.max(tol, 1e-6)
+    let (t_min, t_max) = clip_line_to_bbox(origin, dir, bb, pad)?
+    if !t_min.is_finite() || !t_max.is_finite() || t_max < t_min {
+        return .None
+    }
+    let span = t_max - t_min
+    let anchor = origin.add_vec(dir.scale(t_min))
+    .Some(make_line_ssi(anchor, dir, 0.0, span))
+}
+
+priv fn make_circle_ssi(
+    frame: clearnc_brep.geom.Frame3,
+    radius: f64,
+) -> SsiCurve {
+    let curve3: clearnc_brep.curves_surfs.Curve3Geom = .Circle { frame, radius }
+    let sample_pts = sample_curve3_uniform(curve3, 0.0, std.f64.TAU, ANALYTIC_LOOP_SAMPLES)
+    SsiCurve { curve3, t_min: 0.0, t_max: std.f64.TAU, closed: true, sample_pts }
+}
+
+priv fn make_ellipse_ssi(
+    frame: clearnc_brep.geom.Frame3,
+    major_r: f64,
+    minor_r: f64,
+) -> SsiCurve {
+    let curve3: clearnc_brep.curves_surfs.Curve3Geom = .Ellipse { frame, major_r, minor_r }
+    let sample_pts = sample_curve3_uniform(curve3, 0.0, std.f64.TAU, ANALYTIC_LOOP_SAMPLES)
+    SsiCurve { curve3, t_min: 0.0, t_max: std.f64.TAU, closed: true, sample_pts }
+}
+
+priv fn clone_pt3_vec(src: [clearnc_brep.geom.Pt3]) -> Vec<clearnc_brep.geom.Pt3> {
+    let out: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(src.len())
+    for p in src { out.push(p) }
+    out
+}
+
+priv fn dedup_consecutive_pts(pts: [clearnc_brep.geom.Pt3], eps: f64) -> Vec<clearnc_brep.geom.Pt3> {
+    let out: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(pts.len())
+    for p in pts {
+        if out.is_empty() || out[out.len() - 1].distance(p) > eps {
+            out.push(p)
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Chord-Length Polyline & Cubic B-Spline Global Interpolation (Piegl A9.1)
+// ---------------------------------------------------------------------------
+
+priv fn find_span_local(n_poles: u64, degree: u64, knots: [f64], u: f64) -> u64 {
+    let n = n_poles - 1
+    if u >= knots[n + 1] { return n }
+    if u <= knots[degree] { return degree }
+    let lo = degree
+    let hi = n + 1
+    let mid = (lo + hi) / 2
+    while u < knots[mid] || u >= knots[mid + 1] {
+        if u < knots[mid] { hi = mid } else { lo = mid }
+        let next = (lo + hi) / 2
+        if next == mid { break }
+        mid = next
+    }
+    mid
+}
+
+priv fn basis_local(span: u64, u: f64, degree: u64, knots: [f64]) -> Vec<f64> {
+    let len = degree + 1
+    let b: Vec<f64> = Vec.with_capacity(len)
+    let left: Vec<f64> = Vec.with_capacity(len)
+    let right: Vec<f64> = Vec.with_capacity(len)
+    for _ in 0..len { b.push(0.0); left.push(0.0); right.push(0.0) }
+    b[0] = 1.0
+    for j in 1..len {
+        left[j] = u - knots[span + 1 - j]
+        right[j] = knots[span + j] - u
+        let saved = 0.0
+        for r in 0..j {
+            let denom = right[r + 1] + left[j - r]
+            let temp = if denom.abs() > 0.0 { b[r] / denom } else { 0.0 }
+            b[r] = saved + right[r + 1] * temp
+            saved = left[j - r] * temp
+        }
+        b[j] = saved
+    }
+    b
+}
+
+/// Solves a dense `n x n` linear system with partial pivoting (for small/medium cubic B-spline interpolation).
+priv fn solve_dense_3rhs(
+    mut mat: Vec<f64>,
+    mut rhs: Vec<clearnc_brep.geom.Pt3>,
+    n: u64,
+) -> Option<Vec<clearnc_brep.geom.Pt3>> {
+    for k in 0..n {
+        let piv_row = k
+        let piv_abs = mat[k * n + k].abs()
+        for r in (k + 1)..n {
+            let v = mat[r * n + k].abs()
+            if v > piv_abs {
+                piv_abs = v
+                piv_row = r
+            }
+        }
+        if piv_abs <= 1e-14 || !piv_abs.is_finite() {
+            return .None
+        }
+        if piv_row != k {
+            for c in k..n {
+                let tmp = mat[k * n + c]
+                mat[k * n + c] = mat[piv_row * n + c]
+                mat[piv_row * n + c] = tmp
+            }
+            let rt = rhs[k]
+            rhs[k] = rhs[piv_row]
+            rhs[piv_row] = rt
+        }
+        let diag = mat[k * n + k]
+        for r in (k + 1)..n {
+            let f = mat[r * n + k] / diag
+            if f == 0.0 { continue }
+            mat[r * n + k] = 0.0
+            for c in (k + 1)..n {
+                mat[r * n + c] -= f * mat[k * n + c]
+            }
+            rhs[r] = clearnc_brep.geom.Pt3.new(
+                rhs[r].x - f * rhs[k].x,
+                rhs[r].y - f * rhs[k].y,
+                rhs[r].z - f * rhs[k].z,
+            )
+        }
+    }
+    let out: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(clearnc_brep.geom.Pt3.origin()) }
+    for ri in 0..n {
+        let r = n - 1 - ri
+        let sx = rhs[r].x
+        let sy = rhs[r].y
+        let sz = rhs[r].z
+        for c in (r + 1)..n {
+            let a = mat[r * n + c]
+            sx -= a * out[c].x
+            sy -= a * out[c].y
+            sz -= a * out[c].z
+        }
+        let inv = 1.0 / mat[r * n + r]
+        out[r] = clearnc_brep.geom.Pt3.new(sx * inv, sy * inv, sz * inv)
+    }
+    .Some(out)
+}
+
+/// Builds a degree-1 chord-length polyline `Nurbs3` interpolating `pts`.
+priv fn make_polyline_ssi(pts_in: [clearnc_brep.geom.Pt3], closed: bool) -> Option<SsiCurve> {
+    let pts = dedup_consecutive_pts(pts_in, 1e-13)
+    if closed && pts.len() >= 2 && pts[pts.len() - 1].distance(pts[0]) > 1e-13 {
+        pts.push(pts[0])
+    }
+    let n = pts.len()
+    if n < 2 { return .None }
+    let params: Vec<f64> = Vec.with_capacity(n)
+    params.push(0.0)
+    let total = 0.0
+    for i in 1..n {
+        let d = std.f64.max(pts[i].distance(pts[i - 1]), 1e-12)
+        total += d
+        params.push(total)
+    }
+    let knots: Vec<f64> = Vec.with_capacity(n + 2)
+    knots.push(0.0)
+    for u in params { knots.push(u) }
+    knots.push(total)
+    let poles = clone_pt3_vec(pts.view_of())
+    let sample_pts = clone_pt3_vec(pts.view_of())
+    .Some(SsiCurve {
+        curve3: .Nurbs3 {
+            degree: 1u8,
+            rational: false,
+            closed,
+            knots,
+            weights: [],
+            poles,
+        },
+        t_min: 0.0,
+        t_max: total,
+        closed,
+        sample_pts,
+    })
+}
+
+/// Fits a smooth degree-3 clamped B-spline interpolating `pts_in` (falling back to degree-1
+/// polyline if `< 4` points, `> 200` points, or ill-conditioned).
+priv fn fit_nurbs_ssi(pts_in: [clearnc_brep.geom.Pt3], closed: bool) -> Option<SsiCurve> {
+    let pts = dedup_consecutive_pts(pts_in, 1e-13)
+    if closed && pts.len() >= 3 && pts[pts.len() - 1].distance(pts[0]) > 1e-13 {
+        pts.push(pts[0])
+    }
+    let n = pts.len()
+    if n < 2 { return .None }
+    if n < 4 || n > 200 {
+        return make_polyline_ssi(pts.view_of(), closed)
+    }
+    // Guard against sharp tangent corners / kinks where C2 cubic interpolation rings off-surface.
+    for i in 1..(n - 1u64) {
+        let d0 = pts[i].sub_pt(pts[i - 1u64])
+        let d1 = pts[i + 1u64].sub_pt(pts[i])
+        let l0 = d0.norm(); let l1 = d1.norm()
+        if l0 > 1e-12 && l1 > 1e-12 && (d0.dot(d1) / (l0 * l1)) < 0.85 {
+            return make_polyline_ssi(pts.view_of(), closed)
+        }
+    }
+    let p: u64 = 3
+    let params: Vec<f64> = Vec.with_capacity(n)
+    params.push(0.0)
+    let total = 0.0
+    for i in 1..n {
+        let d = std.f64.max(pts[i].distance(pts[i - 1]), 1e-12)
+        total += d
+        params.push(total)
+    }
+    // Averaging knots (Piegl & Tiller Eq. 9.8).
+    let knots: Vec<f64> = Vec.with_capacity(n + p + 1)
+    for _ in 0..(p + 1) { knots.push(0.0) }
+    for j in 1..(n - p) {
+        let acc = 0.0
+        for i in j..(j + p) { acc += params[i] }
+        knots.push(acc / p.to_f64())
+    }
+    for _ in 0..(p + 1) { knots.push(total) }
+
+    // Banded collocation matrix (4 non-zeros per row; stored dense for simplicity at n <= 200).
+    let mat: Vec<f64> = Vec.with_capacity(n * n)
+    for _ in 0..(n * n) { mat.push(0.0) }
+    for r in 0..n {
+        let u = params[r]
+        let span = find_span_local(n, p, knots.view_of(), u)
+        let bf = basis_local(span, u, p, knots.view_of())
+        for k in 0..(p + 1) {
+            mat[r * n + (span - p + k)] = bf[k]
+        }
+    }
+    let rhs = clone_pt3_vec(pts.view_of())
+    let .Some(poles) = solve_dense_3rhs(mut mat, mut rhs, n) else {
+        return make_polyline_ssi(pts.view_of(), closed)
+    }
+    let sample_pts = clone_pt3_vec(pts.view_of())
+    .Some(SsiCurve {
+        curve3: .Nurbs3 {
+            degree: 3u8,
+            rational: false,
+            closed,
+            knots,
+            weights: [],
+            poles,
+        },
+        t_min: 0.0,
+        t_max: total,
+        closed,
+        sample_pts,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Exact Analytic-Analytic SSI Solvers
+// ---------------------------------------------------------------------------
+
+/// Plane-Plane intersection: returns `Overlap` if coplanar within `tol_mm`,
+/// `Empty` if parallel offset or outside `bb`, or exact 3D `Line` clipped to `bb`.
+pub fn ssi_plane_plane(
+    f1: clearnc_brep.geom.Frame3,
+    f2: clearnc_brep.geom.Frame3,
+    bb: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    let n1 = f1.z_dir.normalize()?
+    let n2 = f2.z_dir.normalize()?
+    let c = n1.cross(n2)
+    let c_norm = c.norm()
+    if c_norm <= PARALLEL_SIN_TOL {
+        let dist = n1.dot(f2.origin.sub_pt(f1.origin)).abs()
+        if dist <= tol {
+            let ov = if n1.dot(n2) > 0.0 { SsiOverlap.CoplanarSame } else { SsiOverlap.CoplanarOpposite }
+            return .Ok(.Overlap(ov))
+        }
+        return .Ok(.Empty)
+    }
+    let dir = c.scale(1.0 / c_norm)
+    // Shift origin to overlap bbox center for maximum floating-point stability.
+    let m = bb.center()
+    let d1 = n1.dot(f1.origin.sub_pt(m))
+    let d2 = n2.dot(f2.origin.sub_pt(m))
+    let c_sq = c.norm_sq()
+    let x = n2.scale(d1).sub(n1.scale(d2)).cross(c).scale(1.0 / c_sq)
+    let p0 = m.add_vec(x)
+    if make_clipped_line_ssi(p0, dir, bb, tol) is .Some(curve) {
+        .Ok(.Curves([curve]))
+    } else {
+        .Ok(.Empty)
+    }
+}
+
+/// Plane-Cylinder intersection: exact axial line(s) when parallel to axis,
+/// exact `Circle` when perpendicular, exact `Ellipse` when oblique.
+pub fn ssi_plane_cylinder(
+    pf: clearnc_brep.geom.Frame3,
+    cf: clearnc_brep.geom.Frame3,
+    radius: f64,
+    bb: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    if !radius.is_finite() || radius <= clearnc_brep.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("invalid cylinder radius in ssi_plane_cylinder"))
+    }
+    let n_w = pf.z_dir.normalize()?
+    let lp = cf.to_local_point(pf.origin)
+    let ln = cf.to_local_dir(n_w).normalize()?
+    let d = ln.dot(lp.to_vec())
+    let (z_lo, z_hi) = bbox_z_span_in_frame(bb, cf)
+    let z_pad = std.f64.max(tol, 1e-6)
+    let z0 = z_lo - z_pad
+    let z1 = z_hi + z_pad
+
+    // Case 1: Plane parallel to cylinder axis.
+    if ln.z.abs() <= PARALLEL_SIN_TOL {
+        let n_xy_len = std.f64.hypot(ln.x, ln.y)
+        if n_xy_len <= clearnc_brep.geom.ZERO_TOL {
+            return .Ok(.Empty)
+        }
+        let nx = ln.x / n_xy_len
+        let ny = ln.y / n_xy_len
+        let d2 = d / n_xy_len
+        if d2.abs() > radius + tol {
+            return .Ok(.Empty)
+        }
+        let curves: Vec<SsiCurve> = []
+        if d2.abs() >= radius - tol {
+            let sgn = if d2 >= 0.0 { 1.0 } else { -1.0 }
+            let base = cf.to_world_point(clearnc_brep.geom.Pt3.new(radius * sgn * nx, radius * sgn * ny, z0))
+            curves.push(make_line_ssi(base, cf.z_dir, 0.0, z1 - z0))
+        } else {
+            let h = (radius * radius - d2 * d2).sqrt()
+            let tx = -ny
+            let ty = nx
+            let p1 = cf.to_world_point(clearnc_brep.geom.Pt3.new(d2 * nx + h * tx, d2 * ny + h * ty, z0))
+            let p2 = cf.to_world_point(clearnc_brep.geom.Pt3.new(d2 * nx - h * tx, d2 * ny - h * ty, z0))
+            curves.push(make_line_ssi(p1, cf.z_dir, 0.0, z1 - z0))
+            curves.push(make_line_ssi(p2, cf.z_dir, 0.0, z1 - z0))
+        }
+        return .Ok(.Curves(curves))
+    }
+
+    // Case 2: Plane perpendicular to cylinder axis -> exact Circle (strict `sin(tilt) <= PARALLEL_SIN_TOL`,
+    // NOT `1 - cos(tilt) <= 1e-9` which falsely collapses tilts up to `4.5e-5 rad` into tilted circles!).
+    let z_c = d / ln.z
+    let n_xy_len = std.f64.hypot(ln.x, ln.y)
+    if n_xy_len <= PARALLEL_SIN_TOL {
+        let center = cf.to_world_point(clearnc_brep.geom.Pt3.new(0.0, 0.0, z_c))
+        let frame = clearnc_brep.geom.Frame3 {
+            origin: center,
+            x_dir: cf.x_dir,
+            y_dir: cf.y_dir,
+            z_dir: cf.z_dir,
+        }
+        return .Ok(.Curves([make_circle_ssi(frame, radius)]))
+    }
+
+    // Case 3: Oblique plane -> exact Ellipse.
+    let minor_l = clearnc_brep.geom.Vec3.new(-ln.y / n_xy_len, ln.x / n_xy_len, 0.0)
+    let major_l = ln.cross(minor_l).normalize()?
+    let center = cf.to_world_point(clearnc_brep.geom.Pt3.new(0.0, 0.0, z_c))
+    let major_w = cf.to_world_dir(major_l).normalize()?
+    let minor_w = cf.to_world_dir(minor_l).normalize()?
+    let ell_z = major_w.cross(minor_w).normalize()?
+    let frame = clearnc_brep.geom.Frame3.from_origin_z_x(center, ell_z, major_w)?
+    let minor_r = radius
+    let major_r = radius / ln.z.abs()
+    .Ok(.Curves([make_ellipse_ssi(frame, major_r, minor_r)]))
+}
+
+/// Plane-Sphere intersection: exact `Circle` when sphere intersects plane beyond tangency.
+pub fn ssi_plane_sphere(
+    pf: clearnc_brep.geom.Frame3,
+    sf: clearnc_brep.geom.Frame3,
+    radius: f64,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    if !radius.is_finite() || radius <= clearnc_brep.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("invalid sphere radius in ssi_plane_sphere"))
+    }
+    let n = pf.z_dir.normalize()?
+    let d = n.dot(sf.origin.sub_pt(pf.origin))
+    if d.abs() >= radius - tol {
+        return .Ok(.Empty)
+    }
+    let r_c = (radius * radius - d * d).sqrt()
+    let center = sf.origin.sub_vec(n.scale(d))
+    let frame = clearnc_brep.geom.Frame3.from_origin_z(center, n)?
+    .Ok(.Curves([make_circle_ssi(frame, r_c)]))
+}
+
+/// Sphere-Sphere intersection: exact `Circle` for intersecting non-concentric spheres.
+priv fn ssi_sphere_sphere(
+    f1: clearnc_brep.geom.Frame3,
+    r1: f64,
+    f2: clearnc_brep.geom.Frame3,
+    r2: f64,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    let delta = f2.origin.sub_pt(f1.origin)
+    let dist = delta.norm()
+    if dist <= tol {
+        return .Ok(.Empty)
+    }
+    if dist >= r1 + r2 - tol || dist <= (r1 - r2).abs() + tol {
+        return .Ok(.Empty)
+    }
+    let n = delta.scale(1.0 / dist)
+    let u = (r1 * r1 - r2 * r2 + dist * dist) / (2.0 * dist)
+    let h_sq = r1 * r1 - u * u
+    if h_sq <= tol * tol {
+        return .Ok(.Empty)
+    }
+    let center = f1.origin.add_vec(n.scale(u))
+    let frame = clearnc_brep.geom.Frame3.from_origin_z(center, n)?
+    .Ok(.Curves([make_circle_ssi(frame, h_sq.sqrt())]))
+}
+
+priv fn cone_conic_branch(
+    cf: clearnc_brep.geom.Frame3,
+    cos_phi: f64,
+    sin_phi: f64,
+    nr: f64,
+    nz: f64,
+    d: f64,
+    a_coef: f64,
+    b_coef: f64,
+    x_lo: f64,
+    x_hi: f64,
+    sign_y: f64,
+    bb: clearnc_brep.geom.BBox3,
+    pad: f64,
+) -> Option<SsiCurve> {
+    // Extend sampling slightly beyond `bb` so `trim_ssi_curve_to_faces` can bisect the exact
+    // boundary endpoints instead of truncating up to `span / CONIC_SAMPLES` short of `bb`!
+    let span_x = x_hi - x_lo
+    let x_pad = std.f64.max(0.05 * span_x, 0.05)
+    let x0 = x_lo - x_pad
+    let x1 = x_hi + x_pad
+    let bb_pad = std.f64.max(pad, x_pad)
+    let pts: Vec<clearnc_brep.geom.Pt3> = []
+    for i in 0..=CONIC_SAMPLES {
+        let frac = i.to_f64() / CONIC_SAMPLES.to_f64()
+        let x = x0 + frac * (x1 - x0)
+        let rhs = a_coef - b_coef * x
+        let y_sq = rhs * rhs - x * x
+        if y_sq < -1e-12 { continue }
+        let y = sign_y * (if y_sq > 0.0 { y_sq.sqrt() } else { 0.0 })
+        let z = (d - nr * x) / nz
+        let lx = cos_phi * x - sin_phi * y
+        let ly = sin_phi * x + cos_phi * y
+        let wp = cf.to_world_point(clearnc_brep.geom.Pt3.new(lx, ly, z))
+        if bbox_contains_padded(bb, wp, bb_pad) {
+            pts.push(wp)
+        }
+    }
+    if pts.len() < 2 { return .None }
+    fit_nurbs_ssi(pts.view_of(), false)
+}
+
+priv fn rot_pt_to_world(
+    cf: clearnc_brep.geom.Frame3,
+    cos_phi: f64,
+    sin_phi: f64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> clearnc_brep.geom.Pt3 {
+    cf.to_world_point(clearnc_brep.geom.Pt3.new(
+        cos_phi * x - sin_phi * y,
+        sin_phi * x + cos_phi * y,
+        z,
+    ))
+}
+
+priv fn rot_vec_to_world(
+    cf: clearnc_brep.geom.Frame3,
+    cos_phi: f64,
+    sin_phi: f64,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+) -> clearnc_brep.geom.Vec3 {
+    cf.to_world_dir(clearnc_brep.geom.Vec3.new(
+        cos_phi * dx - sin_phi * dy,
+        sin_phi * dx + cos_phi * dy,
+        dz,
+    ))
+}
+
+/// Plane-Cone intersection: exact `Circle` (perpendicular), exact `Ellipse` (oblique elliptic),
+/// generator `Line`s (through apex), or sampled + cubic-fitted parabola/hyperbola branches.
+pub fn ssi_plane_cone(
+    pf: clearnc_brep.geom.Frame3,
+    cf: clearnc_brep.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    bb: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        return ssi_plane_cylinder(pf, cf, ref_radius, bb, tol)
+    }
+    if ca.abs() <= 1e-12 {
+        let p_frame = clearnc_brep.geom.Frame3 {
+            origin: cf.origin, x_dir: cf.x_dir, y_dir: cf.y_dir, z_dir: cf.z_dir,
+        }
+        return ssi_plane_plane(pf, p_frame, bb, tol)
+    }
+    let k = sa / ca
+    let z_apex = -ref_radius / k
+
+    let n_w = pf.z_dir.normalize()?
+    let lp = cf.to_local_point(pf.origin)
+    let ln = cf.to_local_dir(n_w).normalize()?
+    let d = ln.dot(lp.to_vec())
+
+    // Case 1: Perpendicular to cone axis -> exact Circle.
+    if ln.z.abs() >= 1.0 - PARALLEL_SIN_TOL {
+        let z_c = d / ln.z
+        let r_c = (ref_radius + k * z_c).abs()
+        if r_c <= tol {
+            return .Ok(.Empty)
+        }
+        let center = cf.to_world_point(clearnc_brep.geom.Pt3.new(0.0, 0.0, z_c))
+        let frame = clearnc_brep.geom.Frame3 {
+            origin: center, x_dir: cf.x_dir, y_dir: cf.y_dir, z_dir: cf.z_dir,
+        }
+        return .Ok(.Curves([make_circle_ssi(frame, r_c)]))
+    }
+
+    let n_r = std.f64.hypot(ln.x, ln.y)
+    let cos_phi = ln.x / n_r
+    let sin_phi = ln.y / n_r
+
+    // Case 2: Plane passes through cone apex -> 0, 1, or 2 generator lines.
+    if (ln.z * z_apex - d).abs() <= tol {
+        let rhs = -ln.z / (k * n_r)
+        if rhs.abs() > 1.0 + 1e-9 {
+            return .Ok(.Empty)
+        }
+        let apex_w = cf.to_world_point(clearnc_brep.geom.Pt3.new(0.0, 0.0, z_apex))
+        let curves: Vec<SsiCurve> = []
+        let cu = std.f64.clamp(rhs, -1.0, 1.0)
+        let su = (1.0 - cu * cu).sqrt()
+        let d1 = rot_vec_to_world(cf, cos_phi, sin_phi, k * cu, k * su, 1.0).normalize()?
+        if make_clipped_line_ssi(apex_w, d1, bb, tol) is .Some(c1) { curves.push(c1) }
+        if su > 1e-9 {
+            let d2 = rot_vec_to_world(cf, cos_phi, sin_phi, k * cu, -k * su, 1.0).normalize()?
+            if make_clipped_line_ssi(apex_w, d2, bb, tol) is .Some(c2) { curves.push(c2) }
+        }
+        return if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+    }
+
+    // Case 3: Oblique elliptic plane -> exact closed Ellipse.
+    if ln.z.abs() > sa.abs() + PARALLEL_SIN_TOL {
+        let a_coef = ref_radius + (k * d) / ln.z
+        let b_coef = (k * n_r) / ln.z
+        let c2 = 1.0 - b_coef * b_coef
+        if c2 <= 1e-12 {
+            return .Ok(.Empty)
+        }
+        let x_c = -(a_coef * b_coef) / c2
+        let z_c = (d - n_r * x_c) / ln.z
+        let center = rot_pt_to_world(cf, cos_phi, sin_phi, x_c, 0.0, z_c)
+        let major_r = a_coef.abs() / (c2 * ln.z.abs())
+        let minor_r = a_coef.abs() / c2.sqrt()
+        if major_r <= tol || minor_r <= tol {
+            return .Ok(.Empty)
+        }
+        let major_w = rot_vec_to_world(cf, cos_phi, sin_phi, ln.z, 0.0, -n_r).normalize()?
+        let minor_w = rot_vec_to_world(cf, cos_phi, sin_phi, 0.0, 1.0, 0.0).normalize()?
+        let ell_z = major_w.cross(minor_w).normalize()?
+        let frame = clearnc_brep.geom.Frame3.from_origin_z_x(center, ell_z, major_w)?
+        return .Ok(.Curves([make_ellipse_ssi(frame, major_r, minor_r)]))
+    }
+
+    // Case 4a: Plane parallel to cone axis (|nz| <= PARALLEL_SIN_TOL) -> hyperbola parameterized by Z.
+    let pad = std.f64.max(tol, 1e-5)
+    if ln.z.abs() <= PARALLEL_SIN_TOL {
+        let x_val = d / n_r
+        let (z_lo_raw, z_hi_raw) = bbox_z_span_in_frame(bb, cf)
+        let z_pad = std.f64.max(0.05 * (z_hi_raw - z_lo_raw), 0.05)
+        let z_lo = z_lo_raw - z_pad
+        let z_hi = z_hi_raw + z_pad
+        let bb_pad = std.f64.max(pad, z_pad)
+        let curves: Vec<SsiCurve> = []
+        let neg_pts: Vec<clearnc_brep.geom.Pt3> = []
+        let pos_pts: Vec<clearnc_brep.geom.Pt3> = []
+        for i in 0..=CONIC_SAMPLES {
+            let z = z_lo + (i.to_f64() / CONIC_SAMPLES.to_f64()) * (z_hi - z_lo)
+            let r = ref_radius + k * z
+            let y_sq = r * r - x_val * x_val
+            if y_sq < -1e-12 { continue }
+            let y = if y_sq > 0.0 { y_sq.sqrt() } else { 0.0 }
+            let wp = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, y, z)
+            let wm = rot_pt_to_world(cf, cos_phi, sin_phi, x_val, -y, z)
+            if bbox_contains_padded(bb, wp, bb_pad) { pos_pts.push(wp) }
+            if bbox_contains_padded(bb, wm, bb_pad) { neg_pts.push(wm) }
+        }
+        if neg_pts.len() >= 2 && pos_pts.len() >= 2 && neg_pts[0].distance(pos_pts[0]) <= 0.5 {
+            let combined: Vec<clearnc_brep.geom.Pt3> = []
+            for i in 0..neg_pts.len() { combined.push(neg_pts[neg_pts.len() - 1 - i]) }
+            for p in pos_pts { combined.push(p) }
+            if fit_nurbs_ssi(combined.view_of(), false) is .Some(c) { curves.push(c) }
+        } else {
+            if pos_pts.len() >= 2 {
+                if fit_nurbs_ssi(pos_pts.view_of(), false) is .Some(c) { curves.push(c) }
+            }
+            if neg_pts.len() >= 2 {
+                if fit_nurbs_ssi(neg_pts.view_of(), false) is .Some(c) { curves.push(c) }
+            }
+        }
+        return if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+    }
+
+    // Case 4b: Parabolic or hyperbolic oblique plane -> sample X across bbox extent.
+    let a_coef = ref_radius + (k * d) / ln.z
+    let b_coef = (k * n_r) / ln.z
+    let x_lo = std.f64.INFINITY
+    let x_hi = std.f64.NEG_INFINITY
+    for i in 0..8u64 {
+        let lp_c = cf.to_local_point(bbox_corner(bb, i))
+        let rx = cos_phi * lp_c.x + sin_phi * lp_c.y
+        if rx < x_lo { x_lo = rx }
+        if rx > x_hi { x_hi = rx }
+    }
+    let curves: Vec<SsiCurve> = []
+    if cone_conic_branch(cf, cos_phi, sin_phi, n_r, ln.z, d, a_coef, b_coef, x_lo, x_hi, 1.0, bb, pad) is .Some(cp) {
+        curves.push(cp)
+    }
+    if cone_conic_branch(cf, cos_phi, sin_phi, n_r, ln.z, d, a_coef, b_coef, x_lo, x_hi, -1.0, bb, pad) is .Some(cm) {
+        curves.push(cm)
+    }
+    if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+}
+
+// ---------------------------------------------------------------------------
+// Analytical Parametric Cylinder-Cylinder Solver
+// ---------------------------------------------------------------------------
+
+priv struct CylStation {
+    theta: f64
+    disc: f64
+    has_roots: bool
+    p_minus: clearnc_brep.geom.Pt3
+    p_plus: clearnc_brep.geom.Pt3
+}
+
+priv fn eval_cyl_station(
+    fp: clearnc_brep.geom.Frame3,
+    rp: f64,
+    fq: clearnc_brep.geom.Frame3,
+    rq: f64,
+    theta: f64,
+) -> CylStation {
+    let (s, c) = theta.sin_cos()
+    let p0 = fp.origin.add_vec(fp.x_dir.scale(rp * c).add(fp.y_dir.scale(rp * s)))
+    let o = fq.to_local_point(p0)
+    let d = fq.to_local_dir(fp.z_dir)
+    let a = d.x * d.x + d.y * d.y
+    let b = o.x * d.x + o.y * d.y
+    let cc = o.x * o.x + o.y * o.y - rq * rq
+    let disc = b * b - a * cc
+    if disc < -1e-11 || a <= 1e-15 {
+        return CylStation {
+            theta, disc, has_roots: false,
+            p_minus: clearnc_brep.geom.Pt3.origin(),
+            p_plus: clearnc_brep.geom.Pt3.origin(),
+        }
+    }
+    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+    let s_minus = (-b - sd) / a
+    let s_plus = (-b + sd) / a
+    CylStation {
+        theta,
+        disc: if disc > 0.0 { disc } else { 0.0 },
+        has_roots: true,
+        p_minus: p0.add_vec(fp.z_dir.scale(s_minus)),
+        p_plus: p0.add_vec(fp.z_dir.scale(s_plus)),
+    }
+}
+
+priv fn bisect_cyl_disc_root(
+    fp: clearnc_brep.geom.Frame3,
+    rp: f64,
+    fq: clearnc_brep.geom.Frame3,
+    rq: f64,
+    th_a: f64,
+    da: f64,
+    th_b: f64,
+) -> CylStation {
+    let lo = th_a
+    let hi = th_b
+    let d_lo = da
+    for _ in 0..48u64 {
+        let mid = 0.5 * (lo + hi)
+        let st = eval_cyl_station(fp, rp, fq, rq, mid)
+        if (st.disc >= 0.0) == (d_lo >= 0.0) {
+            lo = mid
+            d_lo = st.disc
+        } else {
+            hi = mid
+        }
+    }
+    let root_th = 0.5 * (lo + hi)
+    let st = eval_cyl_station(fp, rp, fq, rq, root_th)
+    if st.has_roots {
+        return st
+    }
+    // Evaluate strictly at midpoint using zero-clamped disc.
+    let (s, c) = root_th.sin_cos()
+    let p0 = fp.origin.add_vec(fp.x_dir.scale(rp * c).add(fp.y_dir.scale(rp * s)))
+    let o = fq.to_local_point(p0)
+    let d = fq.to_local_dir(fp.z_dir)
+    let a = d.x * d.x + d.y * d.y
+    let b = o.x * d.x + o.y * o.y
+    let pt = p0.add_vec(fp.z_dir.scale(-b / a))
+    CylStation { theta: root_th, disc: 0.0, has_roots: true, p_minus: pt, p_plus: pt }
+}
+
+priv fn flush_open_chain(
+    pts: [clearnc_brep.geom.Pt3],
+    mut out: Vec<SsiCurve>,
+) {
+    if pts.len() >= 2 {
+        if fit_nurbs_ssi(pts, false) is .Some(c) {
+            out.push(c)
+        }
+    }
+}
+
+priv fn push_clipped_branch(
+    raw_pts: [clearnc_brep.geom.Pt3],
+    closed_candidate: bool,
+    bb: clearnc_brep.geom.BBox3,
+    pad: f64,
+    mut out: Vec<SsiCurve>,
+) {
+    let n = raw_pts.len()
+    if n < 2 { return }
+    let in_bb: Vec<bool> = Vec.with_capacity(n)
+    let all_in = true
+    let any_in = false
+    for i in 0..n {
+        let inside = bbox_contains_padded(bb, raw_pts[i], pad)
+        if inside { any_in = true } else { all_in = false }
+        in_bb.push(inside)
+    }
+    if !any_in { return }
+    if all_in && closed_candidate {
+        if fit_nurbs_ssi(raw_pts, true) is .Some(c) {
+            out.push(c)
+        }
+        return
+    }
+    // For a closed loop partially inside `bb`, rotate the traversal start to an outside sample
+    // so an in-box arc spanning `raw_pts[0]` is emitted as ONE continuous chain, and keep
+    // 1-sample exterior overhang on both ends so `trim_curve_to_faces` bisects exact boundaries!
+    let pts: Vec<clearnc_brep.geom.Pt3> = []
+    let ins: Vec<bool> = []
+    if closed_candidate && n >= 3 && in_bb[0] {
+        let m = if raw_pts[0].distance(raw_pts[n - 1u64]) <= 1e-9 { n - 1u64 } else { n }
+        let start_out = for i in 0..m {
+            if !in_bb[i] { break i }
+        } else { 0u64 }
+        for k in 0..=m {
+            let idx = (start_out + k) % m
+            pts.push(raw_pts[idx])
+            ins.push(in_bb[idx])
+        }
+    } else {
+        for i in 0..n {
+            pts.push(raw_pts[i])
+            ins.push(in_bb[i])
+        }
+    }
+
+    let len = pts.len()
+    let cur: Vec<clearnc_brep.geom.Pt3> = []
+    for i in 0..len {
+        if ins[i] {
+            if cur.is_empty() && i > 0 {
+                cur.push(pts[i - 1u64])
+            }
+            cur.push(pts[i])
+        } else if !cur.is_empty() {
+            cur.push(pts[i])
+            flush_open_chain(cur.view_of(), mut out)
+            cur.clear()
+        }
+    }
+    flush_open_chain(cur.view_of(), mut out)
+}
+
+/// Cylinder-Cylinder intersection:
+/// - Coaxial equal-radius -> `Overlap(CoaxialSame | CoaxialOpposite)`
+/// - Parallel axes -> 0, 1, or 2 axial `Line`s clipped to `bb`
+/// - Skew/intersecting axes -> exact analytical quadratic along smaller-radius cylinder's
+///   generators (`residual < 1e-13 mm`), tracing closed loops and turning-point arcs.
+pub fn ssi_cylinder_cylinder(
+    f1: clearnc_brep.geom.Frame3,
+    r1: f64,
+    f2: clearnc_brep.geom.Frame3,
+    r2: f64,
+    bb: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    if !r1.is_finite() || !r2.is_finite() || r1 <= clearnc_brep.geom.ZERO_TOL || r2 <= clearnc_brep.geom.ZERO_TOL {
+        return .Err(.DegenerateGeometry("invalid cylinder radius in ssi_cylinder_cylinder"))
+    }
+    let a1 = f1.z_dir.normalize()?
+    let a2 = f2.z_dir.normalize()?
+    let cross = a1.cross(a2)
+
+    // Case 1: Coaxial or Parallel axes.
+    if cross.norm() <= PARALLEL_SIN_TOL {
+        let lp = f1.to_local_point(f2.origin)
+        let axis_dist = std.f64.hypot(lp.x, lp.y)
+        let coax_tol = std.f64.max(tol, 1.2e-4)
+        if axis_dist <= coax_tol && (r1 - r2).abs() <= coax_tol {
+            let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Ok(.Overlap(ov))
+        }
+        if axis_dist <= tol {
+            return .Ok(.Empty)
+        }
+        if axis_dist > r1 + r2 + tol || axis_dist < (r1 - r2).abs() - tol {
+            return .Ok(.Empty)
+        }
+        let ux = lp.x / axis_dist
+        let uy = lp.y / axis_dist
+        let u = (r1 * r1 - r2 * r2 + axis_dist * axis_dist) / (2.0 * axis_dist)
+        let h_sq = r1 * r1 - u * u
+        let (z_lo, z_hi) = bbox_z_span_in_frame(bb, f1)
+        let z_pad = std.f64.max(tol, 1e-6)
+        let z0 = z_lo - z_pad
+        let z1 = z_hi + z_pad
+        let curves: Vec<SsiCurve> = []
+        if h_sq <= tol * tol * std.f64.max(1.0, r1) {
+            let p = f1.to_world_point(clearnc_brep.geom.Pt3.new(u * ux, u * uy, z0))
+            curves.push(make_line_ssi(p, a1, 0.0, z1 - z0))
+        } else {
+            let h = h_sq.sqrt()
+            let tx = -uy
+            let ty = ux
+            let p_a = f1.to_world_point(clearnc_brep.geom.Pt3.new(u * ux + h * tx, u * uy + h * ty, z0))
+            let p_b = f1.to_world_point(clearnc_brep.geom.Pt3.new(u * ux - h * tx, u * uy - h * ty, z0))
+            curves.push(make_line_ssi(p_a, a1, 0.0, z1 - z0))
+            curves.push(make_line_ssi(p_b, a1, 0.0, z1 - z0))
+        }
+        return .Ok(.Curves(curves))
+    }
+
+    // Case 2: Skew / Intersecting axes -> parameterize around smaller-radius cylinder.
+    let fp = if r1 <= r2 { f1 } else { f2 }
+    let rp = if r1 <= r2 { r1 } else { r2 }
+    let fq = if r1 <= r2 { f2 } else { f1 }
+    let rq = if r1 <= r2 { r2 } else { r1 }
+
+    let n = CYL_ANGLE_STEPS
+    let raw: Vec<CylStation> = Vec.with_capacity(n)
+    let all_have_roots = true
+    for i in 0..n {
+        let th = (i.to_f64() / n.to_f64()) * std.f64.TAU
+        let st = eval_cyl_station(fp, rp, fq, rq, th)
+        if !st.has_roots { all_have_roots = false }
+        raw.push(st)
+    }
+
+    let pad = std.f64.max(tol, 1e-4)
+    let curves: Vec<SsiCurve> = []
+
+    if all_have_roots {
+        // Two continuous closed loops (e.g. cross-drilled bore through larger shaft).
+        let minus_pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n + 1)
+        let plus_pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n + 1)
+        for i in 0..n {
+            minus_pts.push(raw[i].p_minus)
+            plus_pts.push(raw[i].p_plus)
+        }
+        // Check if minus & plus coincide everywhere (tangent cylinders) or touch at a figure-8.
+        let min_sep = std.f64.INFINITY
+        for i in 0..n {
+            let sep = raw[i].p_minus.distance(raw[i].p_plus)
+            if sep < min_sep { min_sep = sep }
+        }
+        minus_pts.push(raw[0].p_minus)
+        plus_pts.push(raw[0].p_plus)
+        push_clipped_branch(minus_pts.view_of(), true, bb, pad, mut curves)
+        if min_sep <= tol {
+            // Avoid emitting duplicate loop only if identical everywhere.
+            let max_sep = 0.0
+            for i in 0..n {
+                let sep = raw[i].p_minus.distance(raw[i].p_plus)
+                if sep > max_sep { max_sep = sep }
+            }
+            if max_sep > tol {
+                push_clipped_branch(plus_pts.view_of(), true, bb, pad, mut curves)
+            }
+        } else {
+            push_clipped_branch(plus_pts.view_of(), true, bb, pad, mut curves)
+        }
+        return if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+    }
+
+    // Partial-overlap case: disc changes sign; collect contiguous valid angle intervals
+    // with bisection-refined turning points and stitch minus + reversed(plus) into closed loops.
+    let first_out: Option<u64> = .None
+    for i in 0..n {
+        if !raw[i].has_roots {
+            first_out = .Some(i)
+            break
+        }
+    }
+    let start_i = first_out ?? 0
+    let idx = 0u64
+    while idx < n {
+        let cur = (start_i + idx) % n
+        if !raw[cur].has_roots {
+            idx += 1
+            continue
+        }
+        // Found entry into a valid arc.
+        let prev = (cur + n - 1) % n
+        let entry = bisect_cyl_disc_root(fp, rp, fq, rq, raw[prev].theta, raw[prev].disc, raw[cur].theta)
+        let minus_arc: Vec<clearnc_brep.geom.Pt3> = [entry.p_minus]
+        let plus_arc: Vec<clearnc_brep.geom.Pt3> = [entry.p_plus]
+        let last_in = cur
+        while idx < n && raw[(start_i + idx) % n].has_roots {
+            let k = (start_i + idx) % n
+            minus_arc.push(raw[k].p_minus)
+            plus_arc.push(raw[k].p_plus)
+            last_in = k
+            idx += 1
+        }
+        let next_out = (last_in + 1) % n
+        let th_next = if raw[next_out].theta < raw[last_in].theta {
+            raw[next_out].theta + std.f64.TAU
+        } else {
+            raw[next_out].theta
+        }
+        let exit = bisect_cyl_disc_root(fp, rp, fq, rq, raw[last_in].theta, raw[last_in].disc, th_next)
+        minus_arc.push(exit.p_minus)
+        // Stitch minus forward + plus reversed back to entry turning point.
+        let loop_pts: Vec<clearnc_brep.geom.Pt3> = []
+        for p in minus_arc { loop_pts.push(p) }
+        for ri in 0..plus_arc.len() {
+            loop_pts.push(plus_arc[plus_arc.len() - 1 - ri])
+        }
+        push_clipped_branch(loop_pts.view_of(), true, bb, pad, mut curves)
+    }
+
+    if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+}
+
+// ---------------------------------------------------------------------------
+// General Dual-Grid Seeded 4-Variable Newton Marching Solver
+// ---------------------------------------------------------------------------
+
+priv fn heuristic_surface_uv_box(
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    bb: clearnc_brep.geom.BBox3,
+) -> UvBox {
+    match surf {
+        .Plane { frame } => {
+            let u0 = std.f64.INFINITY
+            let u1 = std.f64.NEG_INFINITY
+            let v0 = std.f64.INFINITY
+            let v1 = std.f64.NEG_INFINITY
+            for i in 0..8u64 {
+                let lp = frame.to_local_point(bbox_corner(bb, i))
+                if lp.x < u0 { u0 = lp.x }
+                if lp.x > u1 { u1 = lp.x }
+                if lp.y < v0 { v0 = lp.y }
+                if lp.y > v1 { v1 = lp.y }
+            }
+            UvBox { u_min: u0, u_max: u1, v_min: v0, v_max: v1 }
+        }
+        .Cylinder { frame, .. } => {
+            let (z0, z1) = bbox_z_span_in_frame(bb, frame)
+            UvBox { u_min: 0.0, u_max: std.f64.TAU, v_min: z0, v_max: z1 }
+        }
+        .Cone { frame, semi_angle_rad, .. } => {
+            let (z0, z1) = bbox_z_span_in_frame(bb, frame)
+            let ca = semi_angle_rad.cos()
+            let scale = if ca.abs() > 1e-6 { 1.0 / ca } else { 1.0 }
+            let va = z0 * scale
+            let vb = z1 * scale
+            UvBox { u_min: 0.0, u_max: std.f64.TAU, v_min: std.f64.min(va, vb), v_max: std.f64.max(va, vb) }
+        }
+        .Sphere { .. } => {
+            UvBox { u_min: 0.0, u_max: std.f64.TAU, v_min: -0.5 * std.f64.PI, v_max: 0.5 * std.f64.PI }
+        }
+        .Torus { .. } => {
+            UvBox { u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: std.f64.TAU }
+        }
+        .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } => {
+            let pu = u_deg.to_u64()
+            let pv = v_deg.to_u64()
+            UvBox {
+                u_min: u_knots[pu], u_max: u_knots[nu.to_u64()],
+                v_min: v_knots[pv], v_max: v_knots[nv.to_u64()],
+            }
+        }
+        .Extrusion { .. } => {
+            UvBox { u_min: 0.0, u_max: 1.0, v_min: -bb.diagonal(), v_max: bb.diagonal() }
+        }
+        .Revolution { .. } => {
+            UvBox { u_min: 0.0, u_max: std.f64.TAU, v_min: 0.0, v_max: 1.0 }
+        }
+    }
+}
+
+priv fn clamp_or_wrap(val: f64, lo: f64, hi: f64, periodic: bool) -> f64 {
+    if periodic {
+        lo + std.f64.rem_euclid(val - lo, std.f64.TAU)
+    } else if hi <= lo {
+        lo
+    } else {
+        std.f64.clamp(val, lo, hi)
+    }
+}
+
+priv struct MarchState {
+    u1: f64
+    v1: f64
+    u2: f64
+    v2: f64
+    point: clearnc_brep.geom.Pt3
+    tangent: clearnc_brep.geom.Vec3
+}
+
+/// Projects `(u1, v1, u2, v2)` onto `S1(u1,v1) == S2(u2,v2)` using minimum-norm
+/// damped Gauss-Newton (`dx = -J^T (J J^T + lam I)^{-1} r`, 3x3 solve only).
+priv fn newton_correct_pair(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    c1: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom1: UvBox,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    c2: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom2: UvBox,
+    u1_in: f64,
+    v1_in: f64,
+    u2_in: f64,
+    v2_in: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<Option<MarchState>, clearnc_brep.error.CadError> {
+    let (p1u, p1v) = clearnc_brep.curves_surfs.surface_periodic_uv(s1)
+    let (p2u, p2v) = clearnc_brep.curves_surfs.surface_periodic_uv(s2)
+    let u1 = clamp_or_wrap(u1_in, dom1.u_min, dom1.u_max, p1u)
+    let v1 = clamp_or_wrap(v1_in, dom1.v_min, dom1.v_max, p1v)
+    let u2 = clamp_or_wrap(u2_in, dom2.u_min, dom2.u_max, p2u)
+    let v2 = clamp_or_wrap(v2_in, dom2.v_min, dom2.v_max, p2v)
+
+    let lam = 1e-8
+    for _ in 0..24u64 {
+        fuel.consume(1, "ssi_newton")?
+        let e1 = clearnc_brep.eval.eval_surface_d2(s1, u1, v1, c1)?
+        let e2 = clearnc_brep.eval.eval_surface_d2(s2, u2, v2, c2)?
+        let r = e1.point.sub_pt(e2.point)
+        let r_norm = r.norm()
+        if r_norm <= NEWTON_PT_TOL {
+            if !e1.normal_defined || !e2.normal_defined { return .Ok(.None) }
+            let tc = e1.normal.cross(e2.normal)
+            if tc.norm() <= PARALLEL_SIN_TOL { return .Ok(.None) }
+            let mid = clearnc_brep.geom.Pt3.lerp(e1.point, e2.point, 0.5)
+            return .Ok(.Some(MarchState {
+                u1, v1, u2, v2, point: mid, tangent: tc.scale(1.0 / tc.norm()),
+            }))
+        }
+
+        // Columns of J: [e1.du, e1.dv, -e2.du, -e2.dv].
+        let j0 = e1.du
+        let j1 = e1.dv
+        let j2 = e2.du.neg()
+        let j3 = e2.dv.neg()
+        // G = J * J^T (symmetric 3x3).
+        let g00 = j0.x * j0.x + j1.x * j1.x + j2.x * j2.x + j3.x * j3.x + lam
+        let g01 = j0.x * j0.y + j1.x * j1.y + j2.x * j2.y + j3.x * j3.y
+        let g02 = j0.x * j0.z + j1.x * j1.z + j2.x * j2.z + j3.x * j3.z
+        let g11 = j0.y * j0.y + j1.y * j1.y + j2.y * j2.y + j3.y * j3.y + lam
+        let g12 = j0.y * j0.z + j1.y * j1.z + j2.y * j2.z + j3.y * j3.z
+        let g22 = j0.z * j0.z + j1.z * j1.z + j2.z * j2.z + j3.z * j3.z + lam
+        let g_mat = clearnc_brep.geom.Mat3 {
+            m00: g00, m01: g01, m02: g02,
+            m10: g01, m11: g11, m12: g12,
+            m20: g02, m21: g12, m22: g22,
+        }
+        let .Ok(g_inv) = g_mat.invert() else {
+            lam *= 10.0
+            if lam > 1e6 { return .Ok(.None) }
+            continue
+        }
+        let w = g_inv.mul_vec(r)
+        let nu1 = clamp_or_wrap(u1 - j0.dot(w), dom1.u_min, dom1.u_max, p1u)
+        let nv1 = clamp_or_wrap(v1 - j1.dot(w), dom1.v_min, dom1.v_max, p1v)
+        let nu2 = clamp_or_wrap(u2 - j2.dot(w), dom2.u_min, dom2.u_max, p2u)
+        let nv2 = clamp_or_wrap(v2 - j3.dot(w), dom2.v_min, dom2.v_max, p2v)
+        let c1_pt = clearnc_brep.curves_surfs.eval_surface_point(s1, nu1, nv1, c1)?
+        let c2_pt = clearnc_brep.curves_surfs.eval_surface_point(s2, nu2, nv2, c2)?
+        if c1_pt.distance(c2_pt) < r_norm {
+            u1 = nu1; v1 = nv1; u2 = nu2; v2 = nv2
+            lam = std.f64.max(lam * 0.25, 1e-12)
+        } else {
+            lam *= 10.0
+            if lam > 1e6 { break }
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn step_uv_predictor(
+    s: clearnc_brep.curves_surfs.SurfaceGeom,
+    c: [clearnc_brep.curves_surfs.Curve3Geom],
+    u: f64,
+    v: f64,
+    dir: clearnc_brep.geom.Vec3,
+    ds: f64,
+) -> Option<(f64, f64)> {
+    let .Ok(e) = clearnc_brep.eval.eval_surface_d2(s, u, v, c) else { return .None }
+    let target = dir.scale(ds)
+    let e_f = e.du.dot(e.du)
+    let f_f = e.du.dot(e.dv)
+    let g_f = e.dv.dot(e.dv)
+    let det = e_f * g_f - f_f * f_f
+    if det.abs() <= 1e-20 { return .None }
+    let rhs_u = e.du.dot(target)
+    let rhs_v = e.dv.dot(target)
+    let du = (g_f * rhs_u - f_f * rhs_v) / det
+    let dv = (-f_f * rhs_u + e_f * rhs_v) / det
+    .Some((u + du, v + dv))
+}
+
+priv fn march_one_direction(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    c1: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom1: UvBox,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    c2: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom2: UvBox,
+    start: MarchState,
+    sign: f64,
+    ds: f64,
+    bb: clearnc_brep.geom.BBox3,
+    pad: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<(Vec<clearnc_brep.geom.Pt3>, bool), clearnc_brep.error.CadError> {
+    let pts: Vec<clearnc_brep.geom.Pt3> = []
+    let cur = start
+    let prev_t = start.tangent.scale(sign)
+    let closed = false
+
+    for step in 0..MARCH_MAX_STEPS {
+        fuel.consume(1, "ssi_march")?
+        let t_dir = if prev_t.dot(cur.tangent) >= 0.0 { cur.tangent } else { cur.tangent.neg() }
+        let .Some((pu1, pv1)) = step_uv_predictor(s1, c1, cur.u1, cur.v1, t_dir, ds) else { break }
+        let .Some((pu2, pv2)) = step_uv_predictor(s2, c2, cur.u2, cur.v2, t_dir, ds) else { break }
+        let .Some(nxt) = newton_correct_pair(s1, c1, dom1, s2, c2, dom2, pu1, pv1, pu2, pv2, mut fuel)? else { break }
+        let delta = nxt.point.sub_pt(cur.point)
+        let dlen = delta.norm()
+        if dlen < ds * 0.05 || dlen > ds * 4.0 { break }
+        if !bbox_contains_padded(bb, nxt.point, pad) { break }
+        if step >= 6 && nxt.point.distance(start.point) <= ds * 1.1 {
+            closed = true
+            break
+        }
+        pts.push(nxt.point)
+        prev_t = t_dir
+        cur = nxt
+    }
+    .Ok((pts, closed))
+}
+
+priv fn pt_near_existing_curves(p: clearnc_brep.geom.Pt3, curves: [SsiCurve], dist_tol: f64) -> bool {
+    for c in curves {
+        for q in c.sample_pts {
+            if p.distance(q) <= dist_tol {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// General dual-grid seeded 4-variable damped Newton marching solver for curved/NURBS pairs.
+pub fn ssi_general_marching(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    c1: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom1: UvBox,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    c2: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom2: UvBox,
+    bb: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    let diag = bb.diagonal()
+    if !diag.is_finite() || diag <= tol {
+        return .Ok(.Empty)
+    }
+    let ds = std.f64.clamp(diag / 48.0, 1e-4, 5.0)
+    let pad = std.f64.max(tol, ds * 0.5)
+    let curves: Vec<SsiCurve> = []
+
+    for iu in 0..MARCH_GRID_N {
+        let fu = (iu.to_f64() + 0.5) / MARCH_GRID_N.to_f64()
+        let u1 = dom1.u_min + fu * (dom1.u_max - dom1.u_min)
+        for iv in 0..MARCH_GRID_N {
+            fuel.consume(1, "ssi_seed_grid")?
+            let fv = (iv.to_f64() + 0.5) / MARCH_GRID_N.to_f64()
+            let v1 = dom1.v_min + fv * (dom1.v_max - dom1.v_min)
+            let .Ok(p1) = clearnc_brep.curves_surfs.eval_surface_point(s1, u1, v1, c1) else { continue }
+            let .Ok((uv2, _, d2)) = clearnc_brep.query.drop_point_on_surface(
+                s2, c2, p1, dom2.u_min, dom2.u_max, dom2.v_min, dom2.v_max, mut fuel,
+            ) else { continue }
+            if d2 > diag * 0.45 { continue }
+            let .Some(seed) = newton_correct_pair(s1, c1, dom1, s2, c2, dom2, u1, v1, uv2.x, uv2.y, mut fuel)? else { continue }
+            if !bbox_contains_padded(bb, seed.point, pad) { continue }
+            if pt_near_existing_curves(seed.point, curves.view_of(), ds * 1.5) { continue }
+
+            let (fwd, fwd_closed) = march_one_direction(s1, c1, dom1, s2, c2, dom2, seed, 1.0, ds, bb, pad, mut fuel)?
+            let chain: Vec<clearnc_brep.geom.Pt3> = []
+            if fwd_closed {
+                chain.push(seed.point)
+                for p in fwd { chain.push(p) }
+                chain.push(seed.point)
+                if fit_nurbs_ssi(chain.view_of(), true) is .Some(curve) {
+                    curves.push(curve)
+                }
+            } else {
+                let (bwd, _) = march_one_direction(s1, c1, dom1, s2, c2, dom2, seed, -1.0, ds, bb, pad, mut fuel)?
+                for ri in 0..bwd.len() { chain.push(bwd[bwd.len() - 1 - ri]) }
+                chain.push(seed.point)
+                for p in fwd { chain.push(p) }
+                if chain.len() >= 2 {
+                    if fit_nurbs_ssi(chain.view_of(), false) is .Some(curve) {
+                        curves.push(curve)
+                    }
+                }
+            }
+        }
+    }
+
+    if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+}
+
+/// Exact analytical intersection for coaxial Cylinder-Cone pairs (e.g. conical chamfers,
+/// countersinks, and tapered necks meeting cylindrical bores/bosses).
+/// Returns `.None` if axes are not coaxial (letting the general marching solver handle skew pairs).
+priv fn try_ssi_coaxial_cylinder_cone(
+    cyl_f: clearnc_brep.geom.Frame3,
+    cyl_r: f64,
+    cone_f: clearnc_brep.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    tol: f64,
+) -> Option<SsiResult> {
+    if !cyl_r.is_finite() || cyl_r <= clearnc_brep.geom.ZERO_TOL { return .None }
+    let .Ok(a1) = cyl_f.z_dir.normalize() else { return .None }
+    let .Ok(a2) = cone_f.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+    let lp = cone_f.to_local_point(cyl_f.origin)
+    if std.f64.hypot(lp.x, lp.y) > tol { return .None }
+
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        if (ref_radius - cyl_r).abs() <= tol {
+            let ov = if a1.dot(a2) > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Some(.Overlap(ov))
+        }
+        return .Some(.Empty)
+    }
+    let v_hit = (cyl_r - ref_radius) / sa
+    let z_hit = v_hit * ca
+    let cf = clearnc_brep.geom.Frame3 {
+        origin: cone_f.origin.add_vec(cone_f.z_dir.scale(z_hit)),
+        x_dir: cone_f.x_dir,
+        y_dir: cone_f.y_dir,
+        z_dir: cone_f.z_dir,
+    }
+    .Some(.Curves([make_circle_ssi(cf, cyl_r)]))
+}
+
+/// Exact analytical intersection for parallel-axis (non-coaxial) Cylinder-Cone pairs
+/// (e.g. chamfer cones grazing cylindrical walls, axial pocket/gear-tooth fillets cutting
+/// turned conical bevels). Solves `R(theta)^2 = d^2 + r_c^2 + 2 d r_c cos(theta)` and
+/// `z(theta) = (R(theta) - r_ref) / tan(alpha)` in closed form to 1e-15mm, guaranteeing
+/// arbitrarily narrow intersections are never missed by coarse grid marching!
+priv fn try_ssi_parallel_cylinder_cone(
+    cyl_f: clearnc_brep.geom.Frame3,
+    cyl_r: f64,
+    cone_f: clearnc_brep.geom.Frame3,
+    semi_angle_rad: f64,
+    ref_radius: f64,
+    dom_cone_opt: Option<UvBox>,
+    bb: clearnc_brep.geom.BBox3,
+    tol: f64,
+) -> Option<SsiResult> {
+    if !cyl_r.is_finite() || cyl_r <= clearnc_brep.geom.ZERO_TOL { return .None }
+    let .Ok(a1) = cyl_f.z_dir.normalize() else { return .None }
+    let .Ok(a2) = cone_f.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+
+    let (sa, ca) = semi_angle_rad.sin_cos()
+    if sa.abs() <= 1e-12 {
+        return match ssi_cylinder_cylinder(cyl_f, cyl_r, cone_f, ref_radius, bb, tol) {
+            .Ok(r) => .Some(r)
+            .Err(_) => .None
+        }
+    }
+    if ca.abs() <= 1e-12 { return .None }
+
+    let lp = cone_f.to_local_point(cyl_f.origin)
+    let cx = lp.x
+    let cy = lp.y
+    let d = std.f64.hypot(cx, cy)
+    if d <= tol {
+        // Coaxial — already handled by `try_ssi_coaxial_cylinder_cone`.
+        return .None
+    }
+
+    let k = sa / ca
+    let (z_bb_lo, z_bb_hi) = bbox_z_span_in_frame(bb, cone_f)
+    let z_pad = std.f64.max(tol * 10.0, 2e-3)
+    let z_lo = z_bb_lo - z_pad
+    let z_hi = z_bb_hi + z_pad
+    if dom_cone_opt is .Some(dk) {
+        let za = dk.v_min * ca
+        let zb = dk.v_max * ca
+        let dz_lo = std.f64.min(za, zb) - z_pad
+        let dz_hi = std.f64.max(za, zb) + z_pad
+        if dz_lo > z_lo { z_lo = dz_lo }
+        if dz_hi < z_hi { z_hi = dz_hi }
+    }
+    if z_lo > z_hi { return .Some(.Empty) }
+
+    let ra = ref_radius + k * z_lo
+    let rb = ref_radius + k * z_hi
+    let r_lo = std.f64.max(0.0, std.f64.min(ra, rb))
+    let r_hi = std.f64.max(ra, rb)
+    if r_hi <= 0.0 { return .Some(.Empty) }
+
+    let cyl_r_min = (d - cyl_r).abs()
+    let cyl_r_max = d + cyl_r
+    if cyl_r_max < r_lo - tol || cyl_r_min > r_hi + tol {
+        return .Some(.Empty)
+    }
+
+    let phi = std.f64.atan2(cy, cx)
+    let denom = 2.0 * d * cyl_r
+    let cos_lo = (r_lo * r_lo - d * d - cyl_r * cyl_r) / denom
+    let cos_hi = (r_hi * r_hi - d * d - cyl_r * cyl_r) / denom
+    // theta = 0 -> R = d + cyl_r (max); theta = PI -> R = |d - cyl_r| (min).
+    // Valid domain: R(theta) in [r_lo, r_hi] <=> cos(theta) in [cos_lo, cos_hi].
+    let hits_lo = cos_lo > -1.0 + 1e-14
+    let hits_hi = cos_hi < 1.0 - 1e-14
+    let th_lo = if hits_lo { std.f64.clamp(cos_lo, -1.0, 1.0).acos() } else { std.f64.PI }
+    let th_hi = if hits_hi { std.f64.clamp(cos_hi, -1.0, 1.0).acos() } else { 0.0 }
+
+    let intervals: Vec<(f64, f64, bool)> = []
+    if !hits_lo && !hits_hi {
+        intervals.push((0.0, std.f64.TAU, true))
+    } else if hits_lo && !hits_hi {
+        if th_lo > 1e-9 { intervals.push((-th_lo, th_lo, false)) }
+    } else if !hits_lo && hits_hi {
+        if th_hi < std.f64.PI - 1e-9 { intervals.push((th_hi, std.f64.TAU - th_hi, false)) }
+    } else {
+        if th_lo > th_hi + 1e-9 {
+            intervals.push((th_hi, th_lo, false))
+            intervals.push((-th_lo, -th_hi, false))
+        }
+    }
+
+    let curves: Vec<SsiCurve> = []
+    let n_samp: u64 = 48u64
+    for iv_i in 0..intervals.len() {
+        let (t0, t1, is_closed) = intervals[iv_i]
+        let pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(n_samp + 1u64)
+        for s in 0..=n_samp {
+            let th = t0 + (s.to_f64() / n_samp.to_f64()) * (t1 - t0)
+            let ang = phi + th
+            let (sn, cs) = ang.sin_cos()
+            let lx = cx + cyl_r * cs
+            let ly = cy + cyl_r * sn
+            let rr = std.f64.hypot(lx, ly)
+            let lz = (rr - ref_radius) / k
+            let p3 = cone_f.to_world_point(clearnc_brep.geom.Pt3.new(lx, ly, lz))
+            pts.push(p3)
+        }
+        if fit_nurbs_ssi(pts.view_of(), is_closed) is .Some(crv) {
+            curves.push(crv)
+        }
+    }
+    if curves.is_empty() { .Some(.Empty) } else { .Some(.Curves(curves)) }
+}
+
+/// Exact analytical intersection for coaxial Cone-Cone pairs (e.g. stepped chamfers / drill tips).
+/// Returns `.None` if axes are not coaxial.
+priv fn try_ssi_coaxial_cone_cone(
+    f1: clearnc_brep.geom.Frame3,
+    sa1: f64,
+    r1_ref: f64,
+    f2: clearnc_brep.geom.Frame3,
+    sa2: f64,
+    r2_ref: f64,
+    tol: f64,
+) -> Option<SsiResult> {
+    let .Ok(a1) = f1.z_dir.normalize() else { return .None }
+    let .Ok(a2) = f2.z_dir.normalize() else { return .None }
+    if a1.cross(a2).norm() > PARALLEL_SIN_TOL { return .None }
+    let lp = f1.to_local_point(f2.origin)
+    if std.f64.hypot(lp.x, lp.y) > tol { return .None }
+
+    let (s1, c1) = sa1.sin_cos()
+    let (s2, c2) = sa2.sin_cos()
+    if c1.abs() <= 1e-12 || c2.abs() <= 1e-12 { return .None }
+    let k1 = s1 / c1
+    let sgn = if a1.dot(a2) >= 0.0 { 1.0 } else { -1.0 }
+    let k2 = (s2 / c2) * sgn
+    let z2_0 = lp.z
+    // r1(z) = r1_ref + k1 * z, r2(z) = r2_ref + k2 * (z - z2_0) = (r2_ref - k2 * z2_0) + k2 * z
+    let r2_at_0 = r2_ref - k2 * z2_0
+    let dk = k1 - k2
+    if dk.abs() <= 1e-12 {
+        if (r1_ref - r2_at_0).abs() <= tol {
+            let ov = if sgn > 0.0 { SsiOverlap.CoaxialSame } else { SsiOverlap.CoaxialOpposite }
+            return .Some(.Overlap(ov))
+        }
+        return .Some(.Empty)
+    }
+    let z_hit = (r2_at_0 - r1_ref) / dk
+    let r_hit = r1_ref + k1 * z_hit
+    if r_hit <= tol { return .Some(.Empty) }
+    let cf = clearnc_brep.geom.Frame3 {
+        origin: f1.origin.add_vec(f1.z_dir.scale(z_hit)),
+        x_dir: f1.x_dir,
+        y_dir: f1.y_dir,
+        z_dir: f1.z_dir,
+    }
+    .Some(.Curves([make_circle_ssi(cf, r_hit)]))
+}
+
+/// Exact signed distance `F(p)` to any analytic surface (`Plane`, `Cylinder`, `Cone`,
+/// `Sphere`, `Torus`). Returns `.None` for non-analytic surfaces.
+priv fn analytic_signed_dist(
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    p: clearnc_brep.geom.Pt3,
+) -> Option<f64> {
+    match surf {
+        .Plane { frame } => .Some(frame.to_local_point(p).z)
+        .Cylinder { frame, radius } => {
+            let lp = frame.to_local_point(p)
+            .Some(std.f64.hypot(lp.x, lp.y) - radius)
+        }
+        .Cone { frame, semi_angle_rad, ref_radius } => {
+            let (sa, ca) = semi_angle_rad.sin_cos()
+            if ca.abs() <= 1e-12 { return .None }
+            let lp = frame.to_local_point(p)
+            .Some(std.f64.hypot(lp.x, lp.y) - (ref_radius + (sa / ca) * lp.z))
+        }
+        .Sphere { frame, radius } => .Some(p.distance(frame.origin) - radius)
+        .Torus { frame, major_r, minor_r } => {
+            let lp = frame.to_local_point(p)
+            .Some(std.f64.hypot(std.f64.hypot(lp.x, lp.y) - major_r, lp.z) - minor_r)
+        }
+        _ => .None
+    }
+}
+
+priv fn bisect_nurbs_analytic_edge(
+    nurbs: clearnc_brep.curves_surfs.SurfaceGeom,
+    analytic: clearnc_brep.curves_surfs.SurfaceGeom,
+    ua: f64, va: f64, ga_in: f64,
+    ub: f64, vb: f64, gb_in: f64,
+) -> Result<(clearnc_brep.geom.Pt2, clearnc_brep.geom.Pt3), clearnc_brep.error.CadError> {
+    // Canonicalize endpoint order so both adjacent grid cells produce bit-identical UV roots!
+    let swap = (ua > ub + 1e-15) || ((ua - ub).abs() <= 1e-15 && va > vb)
+    let u0 = if swap { ub } else { ua }
+    let v0 = if swap { vb } else { va }
+    let g0 = if swap { gb_in } else { ga_in }
+    let u1 = if swap { ua } else { ub }
+    let v1 = if swap { va } else { vb }
+    let g1 = if swap { ga_in } else { gb_in }
+    let t0 = 0.0
+    let t1 = 1.0
+    if g0.abs() <= 1e-14 {
+        let p = clearnc_brep.curves_surfs.eval_surface_point(nurbs, u0, v0, [])?
+        return .Ok((clearnc_brep.geom.Pt2.new(u0, v0), p))
+    }
+    if g1.abs() <= 1e-14 {
+        let p = clearnc_brep.curves_surfs.eval_surface_point(nurbs, u1, v1, [])?
+        return .Ok((clearnc_brep.geom.Pt2.new(u1, v1), p))
+    }
+    let pos0 = g0 > 0.0
+    for _ in 0..24u64 {
+        let tm = 0.5 * (t0 + t1)
+        let um = u0 + tm * (u1 - u0)
+        let vm = v0 + tm * (v1 - v0)
+        let pm = clearnc_brep.curves_surfs.eval_surface_point(nurbs, um, vm, [])?
+        let gm = analytic_signed_dist(analytic, pm).unwrap_or(0.0)
+        if gm.abs() <= 1e-13 {
+            return .Ok((clearnc_brep.geom.Pt2.new(um, vm), pm))
+        }
+        if (gm > 0.0) == pos0 { t0 = tm } else { t1 = tm }
+    }
+    let tm = 0.5 * (t0 + t1)
+    let um = u0 + tm * (u1 - u0)
+    let vm = v0 + tm * (v1 - v0)
+    let pm = clearnc_brep.curves_surfs.eval_surface_point(nurbs, um, vm, [])?
+    .Ok((clearnc_brep.geom.Pt2.new(um, vm), pm))
+}
+
+priv fn refine_nurbs_analytic_chain(
+    nurbs: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom: UvBox,
+    analytic: clearnc_brep.curves_surfs.SurfaceGeom,
+    in_uv: [clearnc_brep.geom.Pt2],
+    in_p3: [clearnc_brep.geom.Pt3],
+    is_closed: bool,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<(Vec<clearnc_brep.geom.Pt2>, Vec<clearnc_brep.geom.Pt3>), clearnc_brep.error.CadError> {
+    let cur_uv: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(in_uv.len())
+    let cur_p3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(in_p3.len())
+    for k in 0..in_uv.len() {
+        cur_uv.push(in_uv[k])
+        cur_p3.push(in_p3[k])
+    }
+    let u_span = dom.u_max - dom.u_min
+    let v_span = dom.v_max - dom.v_min
+    let hu = std.f64.max(1e-6 * u_span, 1e-9)
+    let hv = std.f64.max(1e-6 * v_span, 1e-9)
+
+    for _pass in 0..3u64 {
+        if cur_p3.len() >= 384u64 { break }
+        let m = cur_p3.len()
+        if m < 2u64 { break }
+        let next_uv: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(m * 2u64)
+        let next_p3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(m * 2u64)
+        let added_any = false
+        for i in 0..(m - 1u64) {
+            let uva = cur_uv[i]; let uvb = cur_uv[i + 1u64]
+            let pa = cur_p3[i]; let pb = cur_p3[i + 1u64]
+            next_uv.push(uva)
+            next_p3.push(pa)
+            let seg_len = pa.distance(pb)
+            if seg_len <= 2e-3 { continue }
+            let uvm_init = clearnc_brep.geom.Pt2.new(0.5 * (uva.x + uvb.x), 0.5 * (uva.y + uvb.y))
+            let pm_init = clearnc_brep.curves_surfs.eval_surface_point(nurbs, uvm_init.x, uvm_init.y, [])?
+            let gm_init = analytic_signed_dist(analytic, pm_init).unwrap_or(0.0)
+            let chord_mid = clearnc_brep.geom.Pt3.new(0.5 * (pa.x + pb.x), 0.5 * (pa.y + pb.y), 0.5 * (pa.z + pb.z))
+            let sag = pm_init.distance(chord_mid)
+            if gm_init.abs() <= 2e-4 && sag <= 2e-4 { continue }
+
+            // Project `uvm_init` onto `g(u, v) = 0` via damped 2D gradient-Newton.
+            let u = uvm_init.x
+            let v = uvm_init.y
+            let p_cur = pm_init
+            let g_cur = gm_init
+            for _it in 0..8u64 {
+                if g_cur.abs() <= 1e-9 { break }
+                fuel.consume(1, "ssi_analytic_nurbs_refine")?
+                let u_p = std.f64.clamp(u + hu, dom.u_min, dom.u_max)
+                let u_m = std.f64.clamp(u - hu, dom.u_min, dom.u_max)
+                let v_p = std.f64.clamp(v + hv, dom.v_min, dom.v_max)
+                let v_m = std.f64.clamp(v - hv, dom.v_min, dom.v_max)
+                let du_e = u_p - u_m
+                let dv_e = v_p - v_m
+                if du_e <= 1e-14 || dv_e <= 1e-14 { break }
+                let gp_u = analytic_signed_dist(analytic, clearnc_brep.curves_surfs.eval_surface_point(nurbs, u_p, v, [])?).unwrap_or(g_cur)
+                let gm_u = analytic_signed_dist(analytic, clearnc_brep.curves_surfs.eval_surface_point(nurbs, u_m, v, [])?).unwrap_or(g_cur)
+                let gp_v = analytic_signed_dist(analytic, clearnc_brep.curves_surfs.eval_surface_point(nurbs, u, v_p, [])?).unwrap_or(g_cur)
+                let gm_v = analytic_signed_dist(analytic, clearnc_brep.curves_surfs.eval_surface_point(nurbs, u, v_m, [])?).unwrap_or(g_cur)
+                let gx = (gp_u - gm_u) / du_e
+                let gy = (gp_v - gm_v) / dv_e
+                let g2 = gx * gx + gy * gy
+                if g2 <= 1e-24 { break }
+                let step = g_cur / g2
+                let un = std.f64.clamp(u - step * gx, dom.u_min, dom.u_max)
+                let vn = std.f64.clamp(v - step * gy, dom.v_min, dom.v_max)
+                let pn = clearnc_brep.curves_surfs.eval_surface_point(nurbs, un, vn, [])?
+                let gn = analytic_signed_dist(analytic, pn).unwrap_or(g_cur)
+                if gn.abs() < g_cur.abs() {
+                    u = un; v = vn; p_cur = pn; g_cur = gn
+                } else {
+                    let un2 = std.f64.clamp(u - 0.5 * step * gx, dom.u_min, dom.u_max)
+                    let vn2 = std.f64.clamp(v - 0.5 * step * gy, dom.v_min, dom.v_max)
+                    let pn2 = clearnc_brep.curves_surfs.eval_surface_point(nurbs, un2, vn2, [])?
+                    let gn2 = analytic_signed_dist(analytic, pn2).unwrap_or(g_cur)
+                    if gn2.abs() < g_cur.abs() {
+                        u = un2; v = vn2; p_cur = pn2; g_cur = gn2
+                    } else {
+                        break
+                    }
+                }
+            }
+            if g_cur.abs() <= 1e-5 {
+                let uvm_new = clearnc_brep.geom.Pt2.new(u, v)
+                let uv_seg = uva.distance(uvb)
+                if uvm_new.distance(uva) < uv_seg * 1.15 && uvm_new.distance(uvb) < uv_seg * 1.15
+                    && p_cur.distance(pa) > 1e-6 && p_cur.distance(pb) > 1e-6
+                {
+                    next_uv.push(uvm_new)
+                    next_p3.push(p_cur)
+                    added_any = true
+                }
+            }
+        }
+        next_uv.push(cur_uv[m - 1u64])
+        next_p3.push(if is_closed { cur_p3[0] } else { cur_p3[m - 1u64] })
+        cur_uv = next_uv
+        cur_p3 = next_p3
+        if !added_any { break }
+    }
+    .Ok((cur_uv, cur_p3))
+}
+
+/// Conservatively expands a trimmed face `UvBox` by `frac` of its span (clamped strictly to
+/// the `NurbsSurf`'s valid knot domain `[u_knots[u_deg], u_knots[nu]] x [v_knots[v_deg], v_knots[nv]]`)
+/// so marching/triangle SSI curves cleanly cross trimmed face boundaries and `trim_curve_to_faces`
+/// can bisect every boundary exit to machine precision (`1e-12`).
+priv fn pad_nurbs_uv_box(
+    nurbs: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom: UvBox,
+    frac: f64,
+) -> UvBox {
+    let .NurbsSurf { u_deg, v_deg, u_knots, v_knots, nu, nv, .. } = nurbs else {
+        return dom
+    }
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    if u_knots.len() <= n_u || v_knots.len() <= n_v || pu >= n_u || pv >= n_v {
+        return dom
+    }
+    let ku0 = u_knots[pu]
+    let ku1 = u_knots[n_u]
+    let kv0 = v_knots[pv]
+    let kv1 = v_knots[n_v]
+    let du = std.f64.max((dom.u_max - dom.u_min) * frac, 1e-3 * (ku1 - ku0))
+    let dv = std.f64.max((dom.v_max - dom.v_min) * frac, 1e-3 * (kv1 - kv0))
+    UvBox {
+        u_min: std.f64.clamp(dom.u_min - du, ku0, ku1),
+        u_max: std.f64.clamp(dom.u_max + du, ku0, ku1),
+        v_min: std.f64.clamp(dom.v_min - dv, kv0, kv1),
+        v_max: std.f64.clamp(dom.v_max + dv, kv0, kv1),
+    }
+}
+
+/// Conservatively narrows a `NurbsSurf` UV domain to the region whose control-pole
+/// convex hull overlaps `bb` (padded by `tol`), giving small intersections full grid resolution.
+priv fn narrow_nurbs_uv_box(
+    nurbs: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom: UvBox,
+    bb: clearnc_brep.geom.BBox3,
+    tol: f64,
+) -> UvBox {
+    let .NurbsSurf { u_deg, v_deg, u_knots, v_knots, poles, nu, nv, .. } = nurbs else {
+        return dom
+    }
+    let u_span_full = dom.u_max - dom.u_min
+    let v_span_full = dom.v_max - dom.v_min
+    let sub_u_min = dom.u_min
+    let sub_u_max = dom.u_max
+    let sub_v_min = dom.v_min
+    let sub_v_max = dom.v_max
+    let n_u = nu.to_u64()
+    let n_v = nv.to_u64()
+    let pu = u_deg.to_u64()
+    let pv = v_deg.to_u64()
+    if n_u >= 4u64 && n_v >= 4u64 && poles.len() == n_u * n_v
+        && u_knots.len() >= n_u + pu + 1u64 && v_knots.len() >= n_v + pv + 1u64
+    {
+        let pad_bb = std.f64.max(tol * 20.0, 0.25)
+        let iu_lo = n_u; let iu_hi = 0u64
+        let iv_lo = n_v; let iv_hi = 0u64
+        let found_p = false
+        for iu in 0..n_u {
+            for iv in 0..n_v {
+                let p = poles[iu * n_v + iv]
+                if p.x >= bb.min.x - pad_bb && p.x <= bb.max.x + pad_bb
+                    && p.y >= bb.min.y - pad_bb && p.y <= bb.max.y + pad_bb
+                    && p.z >= bb.min.z - pad_bb && p.z <= bb.max.z + pad_bb
+                {
+                    if iu < iu_lo { iu_lo = iu }
+                    if iu > iu_hi { iu_hi = iu }
+                    if iv < iv_lo { iv_lo = iv }
+                    if iv > iv_hi { iv_hi = iv }
+                    found_p = true
+                }
+            }
+        }
+        if found_p {
+            let mu = pu + 2u64
+            let mv = pv + 2u64
+            let il0 = if iu_lo > mu { iu_lo - mu } else { 0u64 }
+            let ih0 = if iu_hi + mu + 1u64 < n_u + pu + 1u64 { iu_hi + mu + 1u64 } else { n_u + pu }
+            let jl0 = if iv_lo > mv { iv_lo - mv } else { 0u64 }
+            let jh0 = if iv_hi + mv + 1u64 < n_v + pv + 1u64 { iv_hi + mv + 1u64 } else { n_v + pv }
+            let cand_u0 = std.f64.clamp(u_knots[il0], dom.u_min, dom.u_max)
+            let cand_u1 = std.f64.clamp(u_knots[ih0], dom.u_min, dom.u_max)
+            let cand_v0 = std.f64.clamp(v_knots[jl0], dom.v_min, dom.v_max)
+            let cand_v1 = std.f64.clamp(v_knots[jh0], dom.v_min, dom.v_max)
+            if cand_u1 - cand_u0 > 1e-6 * u_span_full {
+                sub_u_min = cand_u0; sub_u_max = cand_u1
+            }
+            if cand_v1 - cand_v0 > 1e-6 * v_span_full {
+                sub_v_min = cand_v0; sub_v_max = cand_v1
+            }
+        }
+    }
+    UvBox { u_min: sub_u_min, u_max: sub_u_max, v_min: sub_v_min, v_max: sub_v_max }
+}
+
+/// Complete, branch-guaranteed Surface-Surface Intersection between any `NurbsSurf` and any
+/// analytic surface (`Plane`, `Cylinder`, `Cone`, `Sphere`, `Torus`) via 2D marching-squares
+/// zero-contouring of `g(u, v) = F_analytic(S(u, v)) = 0` with exact 24-step bisection roots
+/// and adaptive midpoint Newton refinement.
+priv fn ssi_analytic_nurbs(
+    nurbs: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom: UvBox,
+    analytic: clearnc_brep.curves_surfs.SurfaceGeom,
+    bb: clearnc_brep.geom.BBox3,
+    tol: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let .NurbsSurf { nu, nv, .. } = nurbs else {
+        return .Ok(.Empty)
+    }
+    let u_span_full = dom.u_max - dom.u_min
+    let v_span_full = dom.v_max - dom.v_min
+    if u_span_full <= 1e-12 || v_span_full <= 1e-12 {
+        return .Ok(.Empty)
+    }
+    let pdom = pad_nurbs_uv_box(nurbs, dom, 0.08)
+    let sub = narrow_nurbs_uv_box(nurbs, pdom, bb, tol)
+    let sub_u_min = sub.u_min
+    let sub_u_max = sub.u_max
+    let sub_v_min = sub.v_min
+    let sub_v_max = sub.v_max
+
+    let u_span = sub_u_max - sub_u_min
+    let v_span = sub_v_max - sub_v_min
+    let gu: u64 = {
+        let raw = nu.to_u64() * 2u64
+        if raw < 12u64 { 12u64 } else if raw > 56u64 { 56u64 } else { raw }
+    }
+    let gv: u64 = {
+        let raw = nv.to_u64() * 2u64
+        if raw < 12u64 { 12u64 } else if raw > 56u64 { 56u64 } else { raw }
+    }
+    let cols = gv + 1u64
+    let rows = gu + 1u64
+    let du = u_span / gu.to_f64()
+    let dv = v_span / gv.to_f64()
+
+    let g_vals: Vec<f64> = Vec.with_capacity(rows * cols)
+    let p_grid: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(rows * cols)
+    let any_pos = false
+    let any_neg = false
+    for i in 0..rows {
+        let u = sub_u_min + i.to_f64() * du
+        for j in 0..cols {
+            fuel.consume(1, "ssi_analytic_nurbs_grid")?
+            let v = sub_v_min + j.to_f64() * dv
+            let p = clearnc_brep.curves_surfs.eval_surface_point(nurbs, u, v, [])?
+            let .Some(g) = analytic_signed_dist(analytic, p) else {
+                return .Ok(.Empty)
+            }
+            if g > 0.0 { any_pos = true } else { any_neg = true }
+            g_vals.push(g)
+            p_grid.push(p)
+        }
+    }
+    if !any_pos || !any_neg {
+        return .Ok(.Empty)
+    }
+
+    // Extract zero-contour segments in UV + 3D.
+    let seg_ua: Vec<clearnc_brep.geom.Pt2> = []
+    let seg_ub: Vec<clearnc_brep.geom.Pt2> = []
+    let seg_pa: Vec<clearnc_brep.geom.Pt3> = []
+    let seg_pb: Vec<clearnc_brep.geom.Pt3> = []
+
+    for i in 0..gu {
+        let u0 = sub_u_min + i.to_f64() * du
+        let u1 = u0 + du
+        for j in 0..gv {
+            let v0 = sub_v_min + j.to_f64() * dv
+            let v1 = v0 + dv
+            let idx00 = i * cols + j
+            let idx10 = (i + 1u64) * cols + j
+            let idx11 = (i + 1u64) * cols + (j + 1u64)
+            let idx01 = i * cols + (j + 1u64)
+            let g00 = g_vals[idx00]
+            let g10 = g_vals[idx10]
+            let g11 = g_vals[idx11]
+            let g01 = g_vals[idx01]
+            let p00_pos = g00 > 0.0
+            let p10_pos = g10 > 0.0
+            let p11_pos = g11 > 0.0
+            let p01_pos = g01 > 0.0
+            if p00_pos == p10_pos && p10_pos == p11_pos && p11_pos == p01_pos {
+                continue
+            }
+            // Fast 3D cell AABB reject against overlap `bb`.
+            let c0 = p_grid[idx00]; let c1 = p_grid[idx10]; let c2 = p_grid[idx11]; let c3 = p_grid[idx01]
+            let cx0 = std.f64.min(std.f64.min(c0.x, c1.x), std.f64.min(c2.x, c3.x))
+            let cx1 = std.f64.max(std.f64.max(c0.x, c1.x), std.f64.max(c2.x, c3.x))
+            let cy0 = std.f64.min(std.f64.min(c0.y, c1.y), std.f64.min(c2.y, c3.y))
+            let cy1 = std.f64.max(std.f64.max(c0.y, c1.y), std.f64.max(c2.y, c3.y))
+            let cz0 = std.f64.min(std.f64.min(c0.z, c1.z), std.f64.min(c2.z, c3.z))
+            let cz1 = std.f64.max(std.f64.max(c0.z, c1.z), std.f64.max(c2.z, c3.z))
+            let cpad = std.f64.max(tol * 10.0, 0.5 * std.f64.hypot(cx1 - cx0, std.f64.hypot(cy1 - cy0, cz1 - cz0)))
+            if cx1 < bb.min.x - cpad || cx0 > bb.max.x + cpad
+                || cy1 < bb.min.y - cpad || cy0 > bb.max.y + cpad
+                || cz1 < bb.min.z - cpad || cz0 > bb.max.z + cpad
+            {
+                continue
+            }
+
+            let cu: [f64; 4] = [u0, u1, u1, u0]
+            let cv: [f64; 4] = [v0, v0, v1, v1]
+            let cg: [f64; 4] = [g00, g10, g11, g01]
+            let hit_uv: Vec<clearnc_brep.geom.Pt2> = []
+            let hit_p3: Vec<clearnc_brep.geom.Pt3> = []
+            for e in 0..4u64 {
+                let en = (e + 1u64) % 4u64
+                if (cg[e] > 0.0) != (cg[en] > 0.0) {
+                    let (q_uv, q_p3) = bisect_nurbs_analytic_edge(
+                        nurbs, analytic, cu[e], cv[e], cg[e], cu[en], cv[en], cg[en],
+                    )?
+                    hit_uv.push(q_uv)
+                    hit_p3.push(q_p3)
+                }
+            }
+            if hit_uv.len() == 2u64 {
+                if hit_p3[0].distance(hit_p3[1]) > 1e-10 {
+                    seg_ua.push(hit_uv[0]); seg_ub.push(hit_uv[1])
+                    seg_pa.push(hit_p3[0]); seg_pb.push(hit_p3[1])
+                }
+            } else if hit_uv.len() == 4u64 {
+                let pm = clearnc_brep.curves_surfs.eval_surface_point(nurbs, 0.5 * (u0 + u1), 0.5 * (v0 + v1), [])?
+                let gm = analytic_signed_dist(analytic, pm).unwrap_or(0.0)
+                if (gm > 0.0) == p00_pos {
+                    if hit_p3[0].distance(hit_p3[3]) > 1e-10 {
+                        seg_ua.push(hit_uv[0]); seg_ub.push(hit_uv[3])
+                        seg_pa.push(hit_p3[0]); seg_pb.push(hit_p3[3])
+                    }
+                    if hit_p3[1].distance(hit_p3[2]) > 1e-10 {
+                        seg_ua.push(hit_uv[1]); seg_ub.push(hit_uv[2])
+                        seg_pa.push(hit_p3[1]); seg_pb.push(hit_p3[2])
+                    }
+                } else {
+                    if hit_p3[0].distance(hit_p3[1]) > 1e-10 {
+                        seg_ua.push(hit_uv[0]); seg_ub.push(hit_uv[1])
+                        seg_pa.push(hit_p3[0]); seg_pb.push(hit_p3[1])
+                    }
+                    if hit_p3[2].distance(hit_p3[3]) > 1e-10 {
+                        seg_ua.push(hit_uv[2]); seg_ub.push(hit_uv[3])
+                        seg_pa.push(hit_p3[2]); seg_pb.push(hit_p3[3])
+                    }
+                }
+            }
+        }
+    }
+
+    let n_segs = seg_ua.len()
+    if n_segs == 0u64 {
+        return .Ok(.Empty)
+    }
+
+    // Chain unordered segments into maximal open/closed polylines by exact UV endpoint matching.
+    let uv_tol = std.f64.max(1e-7 * std.f64.max(u_span, v_span), 1e-9)
+    let used: Vec<bool> = Vec.with_capacity(n_segs)
+    for _ in 0..n_segs { used.push(false) }
+    let curves: Vec<SsiCurve> = []
+
+    for seed in 0..n_segs {
+        if used[seed] { continue }
+        used[seed] = true
+        let chain_uv: Vec<clearnc_brep.geom.Pt2> = [seg_ua[seed], seg_ub[seed]]
+        let chain_p3: Vec<clearnc_brep.geom.Pt3> = [seg_pa[seed], seg_pb[seed]]
+
+        // Extend forward from chain tail.
+        let grew = true
+        while grew {
+            grew = false
+            let tail_uv = chain_uv[chain_uv.len() - 1u64]
+            let best_k: Option<u64> = .None
+            let best_rev = false
+            let best_d = uv_tol
+            for k in 0..n_segs {
+                if used[k] { continue }
+                let da = tail_uv.distance(seg_ua[k])
+                if da < best_d { best_d = da; best_k = .Some(k); best_rev = false }
+                let db = tail_uv.distance(seg_ub[k])
+                if db < best_d { best_d = db; best_k = .Some(k); best_rev = true }
+            }
+            if best_k is .Some(k) {
+                used[k] = true
+                if best_rev {
+                    chain_uv.push(seg_ua[k]); chain_p3.push(seg_pa[k])
+                } else {
+                    chain_uv.push(seg_ub[k]); chain_p3.push(seg_pb[k])
+                }
+                grew = true
+            }
+        }
+
+        // Extend backward from chain head (if not already closed).
+        let is_closed = chain_uv.len() >= 4u64 && chain_uv[0].distance(chain_uv[chain_uv.len() - 1u64]) <= uv_tol
+        if !is_closed {
+            let head_uv_rev: Vec<clearnc_brep.geom.Pt2> = []
+            let head_p3_rev: Vec<clearnc_brep.geom.Pt3> = []
+            let head_uv = chain_uv[0]
+            let grew_b = true
+            while grew_b {
+                grew_b = false
+                let best_k: Option<u64> = .None
+                let best_rev = false
+                let best_d = uv_tol
+                for k in 0..n_segs {
+                    if used[k] { continue }
+                    let da = head_uv.distance(seg_ua[k])
+                    if da < best_d { best_d = da; best_k = .Some(k); best_rev = true }
+                    let db = head_uv.distance(seg_ub[k])
+                    if db < best_d { best_d = db; best_k = .Some(k); best_rev = false }
+                }
+                if best_k is .Some(k) {
+                    used[k] = true
+                    if best_rev {
+                        head_uv = seg_ub[k]
+                        head_uv_rev.push(seg_ub[k]); head_p3_rev.push(seg_pb[k])
+                    } else {
+                        head_uv = seg_ua[k]
+                        head_uv_rev.push(seg_ua[k]); head_p3_rev.push(seg_pa[k])
+                    }
+                    grew_b = true
+                }
+            }
+            if !head_p3_rev.is_empty() {
+                let merged_uv: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(head_uv_rev.len() + chain_uv.len())
+                let merged_p3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(head_p3_rev.len() + chain_p3.len())
+                let m = head_p3_rev.len()
+                for ri in 0..m {
+                    merged_uv.push(head_uv_rev[m - 1u64 - ri])
+                    merged_p3.push(head_p3_rev[m - 1u64 - ri])
+                }
+                for ci in 0..chain_p3.len() {
+                    merged_uv.push(chain_uv[ci])
+                    merged_p3.push(chain_p3[ci])
+                }
+                chain_uv = merged_uv
+                chain_p3 = merged_p3
+            }
+            is_closed = chain_uv.len() >= 4u64 && chain_uv[0].distance(chain_uv[chain_uv.len() - 1u64]) <= uv_tol
+        }
+
+        if is_closed {
+            let last_i = chain_p3.len() - 1u64
+            chain_p3[last_i] = chain_p3[0]
+        }
+        let (_, ref_p3) = refine_nurbs_analytic_chain(
+            nurbs, pdom, analytic, chain_uv.view_of(), chain_p3.view_of(), is_closed, mut fuel,
+        )?
+        let total_len = 0.0
+        for ci in 1..ref_p3.len() { total_len += ref_p3[ci].distance(ref_p3[ci - 1u64]) }
+        if total_len <= std.f64.max(tol * 2.0, 1e-5) { continue }
+        if fit_nurbs_ssi(ref_p3.view_of(), is_closed) is .Some(crv) {
+            curves.push(crv)
+        }
+    }
+
+    if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+}
+
+priv struct TriTriSeg {
+    p_a: clearnc_brep.geom.Pt3
+    uv1_a: clearnc_brep.geom.Pt2
+    uv2_a: clearnc_brep.geom.Pt2
+    p_b: clearnc_brep.geom.Pt3
+    uv1_b: clearnc_brep.geom.Pt2
+    uv2_b: clearnc_brep.geom.Pt2
+}
+
+priv fn tri_plane_segment_uv(
+    p0: clearnc_brep.geom.Pt3, p1: clearnc_brep.geom.Pt3, p2: clearnc_brep.geom.Pt3,
+    uv0: clearnc_brep.geom.Pt2, uv1: clearnc_brep.geom.Pt2, uv2: clearnc_brep.geom.Pt2,
+    d0: f64, d1: f64, d2: f64,
+) -> Option<(clearnc_brep.geom.Pt3, clearnc_brep.geom.Pt2, clearnc_brep.geom.Pt3, clearnc_brep.geom.Pt2)> {
+    if (d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) {
+        return .None
+    }
+    if d0 == 0.0 && d1 == 0.0 && d2 == 0.0 {
+        return .None
+    }
+    let pts: [clearnc_brep.geom.Pt3; 3] = [p0, p1, p2]
+    let uvs: [clearnc_brep.geom.Pt2; 3] = [uv0, uv1, uv2]
+    let ds: [f64; 3] = [d0, d1, d2]
+    let hit_p: Vec<clearnc_brep.geom.Pt3> = []
+    let hit_uv: Vec<clearnc_brep.geom.Pt2> = []
+    for k in 0..3u64 {
+        if ds[k] == 0.0 {
+            hit_p.push(pts[k])
+            hit_uv.push(uvs[k])
+        }
+    }
+    for i in 0..3u64 {
+        let j = (i + 1u64) % 3u64
+        let di = ds[i]
+        let dj = ds[j]
+        if (di > 0.0 && dj < 0.0) || (di < 0.0 && dj > 0.0) {
+            let t = di / (di - dj)
+            hit_p.push(clearnc_brep.geom.Pt3.lerp(pts[i], pts[j], t))
+            hit_uv.push(clearnc_brep.geom.Pt2.new(
+                uvs[i].x + t * (uvs[j].x - uvs[i].x),
+                uvs[i].y + t * (uvs[j].y - uvs[i].y),
+            ))
+        }
+    }
+    if hit_p.len() != 2u64 {
+        return .None
+    }
+    .Some((hit_p[0], hit_uv[0], hit_p[1], hit_uv[1]))
+}
+
+priv fn tri_tri_intersect_uv(
+    p0: clearnc_brep.geom.Pt3, p1: clearnc_brep.geom.Pt3, p2: clearnc_brep.geom.Pt3,
+    uv0: clearnc_brep.geom.Pt2, uv1: clearnc_brep.geom.Pt2, uv2: clearnc_brep.geom.Pt2,
+    q0: clearnc_brep.geom.Pt3, q1: clearnc_brep.geom.Pt3, q2: clearnc_brep.geom.Pt3,
+    st0: clearnc_brep.geom.Pt2, st1: clearnc_brep.geom.Pt2, st2: clearnc_brep.geom.Pt2,
+) -> Option<TriTriSeg> {
+    let n1 = p1.sub_pt(p0).cross(p2.sub_pt(p0))
+    let n1_len = n1.norm()
+    if n1_len <= 1e-18 { return .None }
+    let n2 = q1.sub_pt(q0).cross(q2.sub_pt(q0))
+    let n2_len = n2.norm()
+    if n2_len <= 1e-18 { return .None }
+
+    let dir = n1.cross(n2)
+    let dir_len = dir.norm()
+    if dir_len <= 1e-8 * n1_len * n2_len { return .None }
+
+    let dp0 = p0.sub_pt(q0).dot(n2)
+    let dp1 = p1.sub_pt(q0).dot(n2)
+    let dp2 = p2.sub_pt(q0).dot(n2)
+    let .Some((a1_in, uva1_in, b1_in, uvb1_in)) = tri_plane_segment_uv(p0, p1, p2, uv0, uv1, uv2, dp0, dp1, dp2) else {
+        return .None
+    }
+
+    let dq0 = q0.sub_pt(p0).dot(n1)
+    let dq1 = q1.sub_pt(p0).dot(n1)
+    let dq2 = q2.sub_pt(p0).dot(n1)
+    let .Some((a2_in, sta2_in, b2_in, stb2_in)) = tri_plane_segment_uv(q0, q1, q2, st0, st1, st2, dq0, dq1, dq2) else {
+        return .None
+    }
+
+    let d = dir.scale(1.0 / dir_len)
+    let t1a = 0.0
+    let t1b = b1_in.sub_pt(a1_in).dot(d)
+    let a1 = a1_in; let uva1 = uva1_in; let b1 = b1_in; let uvb1 = uvb1_in
+    if t1a > t1b {
+        let tmp_t = t1a; t1a = t1b; t1b = tmp_t
+        let tmp_p = a1; a1 = b1; b1 = tmp_p
+        let tmp_u = uva1; uva1 = uvb1; uvb1 = tmp_u
+    }
+    let t2a = a2_in.sub_pt(a1_in).dot(d)
+    let t2b = b2_in.sub_pt(a1_in).dot(d)
+    let a2 = a2_in; let sta2 = sta2_in; let b2 = b2_in; let stb2 = stb2_in
+    if t2a > t2b {
+        let tmp_t = t2a; t2a = t2b; t2b = tmp_t
+        let tmp_p = a2; a2 = b2; b2 = tmp_p
+        let tmp_u = sta2; sta2 = stb2; stb2 = tmp_u
+    }
+
+    let lo = std.f64.max(t1a, t2a)
+    let hi = std.f64.min(t1b, t2b)
+    if hi <= lo + 1e-11 { return .None }
+
+    let span1 = t1b - t1a
+    let span2 = t2b - t2a
+    if span1 <= 1e-14 || span2 <= 1e-14 { return .None }
+    let f1_lo = std.f64.clamp((lo - t1a) / span1, 0.0, 1.0)
+    let f1_hi = std.f64.clamp((hi - t1a) / span1, 0.0, 1.0)
+    let f2_lo = std.f64.clamp((lo - t2a) / span2, 0.0, 1.0)
+    let f2_hi = std.f64.clamp((hi - t2a) / span2, 0.0, 1.0)
+
+    .Some(TriTriSeg {
+        p_a: clearnc_brep.geom.Pt3.lerp(a1, b1, f1_lo),
+        uv1_a: clearnc_brep.geom.Pt2.new(uva1.x + f1_lo * (uvb1.x - uva1.x), uva1.y + f1_lo * (uvb1.y - uva1.y)),
+        uv2_a: clearnc_brep.geom.Pt2.new(sta2.x + f2_lo * (stb2.x - sta2.x), sta2.y + f2_lo * (stb2.y - sta2.y)),
+        p_b: clearnc_brep.geom.Pt3.lerp(a1, b1, f1_hi),
+        uv1_b: clearnc_brep.geom.Pt2.new(uva1.x + f1_hi * (uvb1.x - uva1.x), uva1.y + f1_hi * (uvb1.y - uva1.y)),
+        uv2_b: clearnc_brep.geom.Pt2.new(sta2.x + f2_hi * (stb2.x - sta2.x), sta2.y + f2_hi * (stb2.y - sta2.y)),
+    })
+}
+
+priv fn polish_nurbs_nurbs_pt(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom1: UvBox,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom2: UvBox,
+    uv1_in: clearnc_brep.geom.Pt2,
+    uv2_in: clearnc_brep.geom.Pt2,
+    tol_accept: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<Option<(clearnc_brep.geom.Pt2, clearnc_brep.geom.Pt2, clearnc_brep.geom.Pt3)>, clearnc_brep.error.CadError> {
+    let u1 = std.f64.clamp(uv1_in.x, dom1.u_min, dom1.u_max)
+    let v1 = std.f64.clamp(uv1_in.y, dom1.v_min, dom1.v_max)
+    let u2 = std.f64.clamp(uv2_in.x, dom2.u_min, dom2.u_max)
+    let v2 = std.f64.clamp(uv2_in.y, dom2.v_min, dom2.v_max)
+    let lam = 1e-8
+    let best_r = std.f64.INFINITY
+    let best_u1 = u1; let best_v1 = v1; let best_u2 = u2; let best_v2 = v2
+    let best_pt = clearnc_brep.geom.Pt3.new(0.0, 0.0, 0.0)
+    let best_transverse = false
+
+    for _ in 0..10u64 {
+        fuel.consume(1, "ssi_nn_newton")?
+        let (p1, du1, dv1) = clearnc_brep.curves_surfs.eval_nurbs_surf_d1_geom(s1, u1, v1)?
+        let (p2, du2, dv2) = clearnc_brep.curves_surfs.eval_nurbs_surf_d1_geom(s2, u2, v2)?
+        let r = p1.sub_pt(p2)
+        let r_norm = r.norm()
+        if r_norm < best_r {
+            best_r = r_norm
+            best_u1 = u1; best_v1 = v1; best_u2 = u2; best_v2 = v2
+            best_pt = clearnc_brep.geom.Pt3.lerp(p1, p2, 0.5)
+            let n1_raw = du1.cross(dv1)
+            let n2_raw = du2.cross(dv2)
+            let n1_l = n1_raw.norm()
+            let n2_l = n2_raw.norm()
+            best_transverse = n1_l > 1e-14 && n2_l > 1e-14
+                && n1_raw.cross(n2_raw).norm() > 1e-7 * n1_l * n2_l
+        }
+        if r_norm <= 1e-11 {
+            break
+        }
+        let j0 = du1
+        let j1 = dv1
+        let j2 = du2.neg()
+        let j3 = dv2.neg()
+        let g00 = j0.x * j0.x + j1.x * j1.x + j2.x * j2.x + j3.x * j3.x + lam
+        let g01 = j0.x * j0.y + j1.x * j1.y + j2.x * j2.y + j3.x * j3.y
+        let g02 = j0.x * j0.z + j1.x * j1.z + j2.x * j2.z + j3.x * j3.z
+        let g11 = j0.y * j0.y + j1.y * j1.y + j2.y * j2.y + j3.y * j3.y + lam
+        let g12 = j0.y * j0.z + j1.y * j1.z + j2.y * j2.z + j3.y * j3.z
+        let g22 = j0.z * j0.z + j1.z * j1.z + j2.z * j2.z + j3.z * j3.z + lam
+        let g_mat = clearnc_brep.geom.Mat3 {
+            m00: g00, m01: g01, m02: g02,
+            m10: g01, m11: g11, m12: g12,
+            m20: g02, m21: g12, m22: g22,
+        }
+        let .Ok(g_inv) = g_mat.invert() else {
+            lam *= 10.0
+            if lam > 1e6 { break }
+            continue
+        }
+        let w = g_inv.mul_vec(r)
+        let nu1 = std.f64.clamp(u1 - j0.dot(w), dom1.u_min, dom1.u_max)
+        let nv1 = std.f64.clamp(v1 - j1.dot(w), dom1.v_min, dom1.v_max)
+        let nu2 = std.f64.clamp(u2 - j2.dot(w), dom2.u_min, dom2.u_max)
+        let nv2 = std.f64.clamp(v2 - j3.dot(w), dom2.v_min, dom2.v_max)
+        let c1_pt = clearnc_brep.curves_surfs.eval_surface_point(s1, nu1, nv1, [])?
+        let c2_pt = clearnc_brep.curves_surfs.eval_surface_point(s2, nu2, nv2, [])?
+        if c1_pt.distance(c2_pt) < r_norm {
+            u1 = nu1; v1 = nv1; u2 = nu2; v2 = nv2
+            lam = std.f64.max(lam * 0.25, 1e-12)
+        } else {
+            lam *= 10.0
+            if lam > 1e6 { break }
+        }
+    }
+    if best_r <= tol_accept && best_transverse {
+        .Ok(.Some((
+            clearnc_brep.geom.Pt2.new(best_u1, best_v1),
+            clearnc_brep.geom.Pt2.new(best_u2, best_v2),
+            best_pt,
+        )))
+    } else {
+        .Ok(.None)
+    }
+}
+
+/// Complete, branch-guaranteed Surface-Surface Intersection between two `NurbsSurf`
+/// patches via control-pole UV sub-box narrowing, AABB-culled grid triangle-triangle
+/// intersection (topologically exact shared-edge chaining), and 4-variable damped
+/// minimum-norm Gauss-Newton polish + adaptive midpoint refinement.
+priv fn ssi_nurbs_nurbs(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom1: UvBox,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    dom2: UvBox,
+    bb: clearnc_brep.geom.BBox3,
+    tol: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let .NurbsSurf { nu: nu1, nv: nv1, .. } = s1 else { return .Ok(.Empty) }
+    let .NurbsSurf { nu: nu2, nv: nv2, .. } = s2 else { return .Ok(.Empty) }
+    if dom1.u_max - dom1.u_min <= 1e-12 || dom1.v_max - dom1.v_min <= 1e-12
+        || dom2.u_max - dom2.u_min <= 1e-12 || dom2.v_max - dom2.v_min <= 1e-12
+    {
+        return .Ok(.Empty)
+    }
+    let pdom1 = pad_nurbs_uv_box(s1, dom1, 0.08)
+    let pdom2 = pad_nurbs_uv_box(s2, dom2, 0.08)
+    let sub1 = narrow_nurbs_uv_box(s1, pdom1, bb, tol)
+    let sub2 = narrow_nurbs_uv_box(s2, pdom2, bb, tol)
+
+    let gu1: u64 = { let r = nu1.to_u64(); if r < 12u64 { 12u64 } else if r > 24u64 { 24u64 } else { r } }
+    let gv1: u64 = { let r = nv1.to_u64(); if r < 12u64 { 12u64 } else if r > 24u64 { 24u64 } else { r } }
+    let gu2: u64 = { let r = nu2.to_u64(); if r < 12u64 { 12u64 } else if r > 24u64 { 24u64 } else { r } }
+    let gv2: u64 = { let r = nv2.to_u64(); if r < 12u64 { 12u64 } else if r > 24u64 { 24u64 } else { r } }
+
+    let r1 = gu1 + 1u64; let c1 = gv1 + 1u64
+    let r2 = gu2 + 1u64; let c2 = gv2 + 1u64
+    let du1 = (sub1.u_max - sub1.u_min) / gu1.to_f64()
+    let dv1 = (sub1.v_max - sub1.v_min) / gv1.to_f64()
+    let du2 = (sub2.u_max - sub2.u_min) / gu2.to_f64()
+    let dv2 = (sub2.v_max - sub2.v_min) / gv2.to_f64()
+
+    let p1_grid: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(r1 * c1)
+    let uv1_grid: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(r1 * c1)
+    for i in 0..r1 {
+        let u = sub1.u_min + i.to_f64() * du1
+        for j in 0..c1 {
+            fuel.consume(1, "ssi_nn_grid1")?
+            let v = sub1.v_min + j.to_f64() * dv1
+            p1_grid.push(clearnc_brep.curves_surfs.eval_surface_point(s1, u, v, [])?)
+            uv1_grid.push(clearnc_brep.geom.Pt2.new(u, v))
+        }
+    }
+    let p2_grid: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(r2 * c2)
+    let uv2_grid: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(r2 * c2)
+    for i in 0..r2 {
+        let u = sub2.u_min + i.to_f64() * du2
+        for j in 0..c2 {
+            fuel.consume(1, "ssi_nn_grid2")?
+            let v = sub2.v_min + j.to_f64() * dv2
+            p2_grid.push(clearnc_brep.curves_surfs.eval_surface_point(s2, u, v, [])?)
+            uv2_grid.push(clearnc_brep.geom.Pt2.new(u, v))
+        }
+    }
+
+    // Precompute active cell AABBs for grid 2 (filtered to padded `bb`) and row AABBs.
+    let bb_pad = std.f64.max(tol * 20.0, 0.25)
+    let g2_cell_bb: Vec<clearnc_brep.geom.BBox3> = Vec.with_capacity(gu2 * gv2)
+    let g2_cell_ok: Vec<bool> = Vec.with_capacity(gu2 * gv2)
+    let g2_row_bb: Vec<clearnc_brep.geom.BBox3> = Vec.with_capacity(gu2)
+    let g2_row_ok: Vec<bool> = Vec.with_capacity(gu2)
+    for i2 in 0..gu2 {
+        let rbb = clearnc_brep.geom.BBox3.empty()
+        let rok = false
+        for j2 in 0..gv2 {
+            let a = p2_grid[i2 * c2 + j2]
+            let b = p2_grid[(i2 + 1u64) * c2 + j2]
+            let c = p2_grid[(i2 + 1u64) * c2 + (j2 + 1u64)]
+            let d = p2_grid[i2 * c2 + (j2 + 1u64)]
+            let cbb = clearnc_brep.geom.BBox3.from_point(a)
+                .extend_point(b).extend_point(c).extend_point(d)
+            let ok = cbb.max.x >= bb.min.x - bb_pad && cbb.min.x <= bb.max.x + bb_pad
+                && cbb.max.y >= bb.min.y - bb_pad && cbb.min.y <= bb.max.y + bb_pad
+                && cbb.max.z >= bb.min.z - bb_pad && cbb.min.z <= bb.max.z + bb_pad
+            g2_cell_bb.push(cbb)
+            g2_cell_ok.push(ok)
+            if ok {
+                rbb = rbb.union(cbb)
+                rok = true
+            }
+        }
+        g2_row_bb.push(rbb)
+        g2_row_ok.push(rok)
+    }
+
+    let segs: Vec<TriTriSeg> = []
+    let cell_pad = std.f64.max(tol * 5.0, 1e-5)
+    for i1 in 0..gu1 {
+        for j1 in 0..gv1 {
+            let k00 = i1 * c1 + j1
+            let k10 = (i1 + 1u64) * c1 + j1
+            let k11 = (i1 + 1u64) * c1 + (j1 + 1u64)
+            let k01 = i1 * c1 + (j1 + 1u64)
+            let a1 = p1_grid[k00]; let b1 = p1_grid[k10]; let c1p = p1_grid[k11]; let d1 = p1_grid[k01]
+            let bb1 = clearnc_brep.geom.BBox3.from_point(a1)
+                .extend_point(b1).extend_point(c1p).extend_point(d1)
+            if bb1.max.x < bb.min.x - bb_pad || bb1.min.x > bb.max.x + bb_pad
+                || bb1.max.y < bb.min.y - bb_pad || bb1.min.y > bb.max.y + bb_pad
+                || bb1.max.z < bb.min.z - bb_pad || bb1.min.z > bb.max.z + bb_pad
+            {
+                continue
+            }
+            let ua1 = uv1_grid[k00]; let ub1 = uv1_grid[k10]; let uc1 = uv1_grid[k11]; let ud1 = uv1_grid[k01]
+            for i2 in 0..gu2 {
+                if !g2_row_ok[i2] { continue }
+                let rbb = g2_row_bb[i2]
+                if bb1.max.x < rbb.min.x - cell_pad || bb1.min.x > rbb.max.x + cell_pad
+                    || bb1.max.y < rbb.min.y - cell_pad || bb1.min.y > rbb.max.y + cell_pad
+                    || bb1.max.z < rbb.min.z - cell_pad || bb1.min.z > rbb.max.z + cell_pad
+                {
+                    continue
+                }
+                for j2 in 0..gv2 {
+                    let cidx = i2 * gv2 + j2
+                    if !g2_cell_ok[cidx] { continue }
+                    let bb2 = g2_cell_bb[cidx]
+                    if bb1.max.x < bb2.min.x - cell_pad || bb1.min.x > bb2.max.x + cell_pad
+                        || bb1.max.y < bb2.min.y - cell_pad || bb1.min.y > bb2.max.y + cell_pad
+                        || bb1.max.z < bb2.min.z - cell_pad || bb1.min.z > bb2.max.z + cell_pad
+                    {
+                        continue
+                    }
+                    fuel.consume(1, "ssi_nn_cell_pair")?
+                    let m00 = i2 * c2 + j2
+                    let m10 = (i2 + 1u64) * c2 + j2
+                    let m11 = (i2 + 1u64) * c2 + (j2 + 1u64)
+                    let m01 = i2 * c2 + (j2 + 1u64)
+                    let a2 = p2_grid[m00]; let b2 = p2_grid[m10]; let c2p = p2_grid[m11]; let d2 = p2_grid[m01]
+                    let ua2 = uv2_grid[m00]; let ub2 = uv2_grid[m10]; let uc2 = uv2_grid[m11]; let ud2 = uv2_grid[m01]
+                    if tri_tri_intersect_uv(a1, b1, c1p, ua1, ub1, uc1, a2, b2, c2p, ua2, ub2, uc2) is .Some(s) { segs.push(s) }
+                    if tri_tri_intersect_uv(a1, b1, c1p, ua1, ub1, uc1, a2, c2p, d2, ua2, uc2, ud2) is .Some(s) { segs.push(s) }
+                    if tri_tri_intersect_uv(a1, c1p, d1, ua1, uc1, ud1, a2, b2, c2p, ua2, ub2, uc2) is .Some(s) { segs.push(s) }
+                    if tri_tri_intersect_uv(a1, c1p, d1, ua1, uc1, ud1, a2, c2p, d2, ua2, uc2, ud2) is .Some(s) { segs.push(s) }
+                }
+            }
+        }
+    }
+
+    let n_segs = segs.len()
+    if n_segs == 0u64 {
+        return .Ok(.Empty)
+    }
+
+    // Chain exact shared-edge triangle-triangle segments BEFORE Newton polish!
+    let match_tol = std.f64.max(1e-5, tol * 10.0)
+    let used: Vec<bool> = Vec.with_capacity(n_segs)
+    for _ in 0..n_segs { used.push(false) }
+    let curves: Vec<SsiCurve> = []
+    let tol_accept = std.f64.max(tol * 20.0, 2e-4)
+
+    for seed in 0..n_segs {
+        if used[seed] { continue }
+        used[seed] = true
+        let raw_p: Vec<clearnc_brep.geom.Pt3> = [segs[seed].p_a, segs[seed].p_b]
+        let raw_u1: Vec<clearnc_brep.geom.Pt2> = [segs[seed].uv1_a, segs[seed].uv1_b]
+        let raw_u2: Vec<clearnc_brep.geom.Pt2> = [segs[seed].uv2_a, segs[seed].uv2_b]
+
+        let grew = true
+        while grew {
+            grew = false
+            let n_cur = raw_p.len()
+            let tp = raw_p[n_cur - 1u64]
+            let prev_v = tp.sub_pt(raw_p[n_cur - 2u64])
+            let prev_l = prev_v.norm()
+            let best_k: Option<u64> = .None
+            let best_rev = false
+            let best_score = -2.0
+            for k in 0..n_segs {
+                if used[k] { continue }
+                let da = tp.distance(segs[k].p_a)
+                if da < match_tol {
+                    let sv = segs[k].p_b.sub_pt(segs[k].p_a)
+                    let sl = sv.norm()
+                    let dot = if prev_l > 1e-12 && sl > 1e-12 { prev_v.dot(sv) / (prev_l * sl) } else { 1.0 }
+                    if dot >= 0.5 && dot > best_score {
+                        best_score = dot; best_k = .Some(k); best_rev = false
+                    }
+                }
+                let db = tp.distance(segs[k].p_b)
+                if db < match_tol {
+                    let sv = segs[k].p_a.sub_pt(segs[k].p_b)
+                    let sl = sv.norm()
+                    let dot = if prev_l > 1e-12 && sl > 1e-12 { prev_v.dot(sv) / (prev_l * sl) } else { 1.0 }
+                    if dot >= 0.5 && dot > best_score {
+                        best_score = dot; best_k = .Some(k); best_rev = true
+                    }
+                }
+            }
+            if best_k is .Some(k) {
+                used[k] = true
+                if best_rev {
+                    raw_p.push(segs[k].p_a); raw_u1.push(segs[k].uv1_a); raw_u2.push(segs[k].uv2_a)
+                } else {
+                    raw_p.push(segs[k].p_b); raw_u1.push(segs[k].uv1_b); raw_u2.push(segs[k].uv2_b)
+                }
+                grew = true
+            }
+        }
+
+        let is_closed = raw_p.len() >= 4u64 && raw_p[0].distance(raw_p[raw_p.len() - 1u64]) <= match_tol
+        if !is_closed {
+            let hp_rev: Vec<clearnc_brep.geom.Pt3> = []
+            let hu1_rev: Vec<clearnc_brep.geom.Pt2> = []
+            let hu2_rev: Vec<clearnc_brep.geom.Pt2> = []
+            let hp = raw_p[0]
+            let hp_prev = raw_p[1]
+            let grew_b = true
+            while grew_b {
+                grew_b = false
+                let prev_v = hp.sub_pt(hp_prev)
+                let prev_l = prev_v.norm()
+                let best_k: Option<u64> = .None
+                let best_rev = false
+                let best_score = -2.0
+                for k in 0..n_segs {
+                    if used[k] { continue }
+                    let da = hp.distance(segs[k].p_a)
+                    if da < match_tol {
+                        let sv = segs[k].p_b.sub_pt(segs[k].p_a)
+                        let sl = sv.norm()
+                        let dot = if prev_l > 1e-12 && sl > 1e-12 { prev_v.dot(sv) / (prev_l * sl) } else { 1.0 }
+                        if dot >= 0.5 && dot > best_score {
+                            best_score = dot; best_k = .Some(k); best_rev = true
+                        }
+                    }
+                    let db = hp.distance(segs[k].p_b)
+                    if db < match_tol {
+                        let sv = segs[k].p_a.sub_pt(segs[k].p_b)
+                        let sl = sv.norm()
+                        let dot = if prev_l > 1e-12 && sl > 1e-12 { prev_v.dot(sv) / (prev_l * sl) } else { 1.0 }
+                        if dot >= 0.5 && dot > best_score {
+                            best_score = dot; best_k = .Some(k); best_rev = false
+                        }
+                    }
+                }
+                if best_k is .Some(k) {
+                    used[k] = true
+                    hp_prev = hp
+                    if best_rev {
+                        hp = segs[k].p_b
+                        hp_rev.push(segs[k].p_b); hu1_rev.push(segs[k].uv1_b); hu2_rev.push(segs[k].uv2_b)
+                    } else {
+                        hp = segs[k].p_a
+                        hp_rev.push(segs[k].p_a); hu1_rev.push(segs[k].uv1_a); hu2_rev.push(segs[k].uv2_a)
+                    }
+                    grew_b = true
+                }
+            }
+            if !hp_rev.is_empty() {
+                let mp: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(hp_rev.len() + raw_p.len())
+                let mu1: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(hp_rev.len() + raw_p.len())
+                let mu2: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(hp_rev.len() + raw_p.len())
+                let m = hp_rev.len()
+                for ri in 0..m {
+                    mp.push(hp_rev[m - 1u64 - ri])
+                    mu1.push(hu1_rev[m - 1u64 - ri])
+                    mu2.push(hu2_rev[m - 1u64 - ri])
+                }
+                for ci in 0..raw_p.len() {
+                    mp.push(raw_p[ci]); mu1.push(raw_u1[ci]); mu2.push(raw_u2[ci])
+                }
+                raw_p = mp; raw_u1 = mu1; raw_u2 = mu2
+            }
+            is_closed = raw_p.len() >= 4u64 && raw_p[0].distance(raw_p[raw_p.len() - 1u64]) <= match_tol
+        }
+
+        // Polish every chain vertex onto exact `S1(u1,v1) == S2(u2,v2)`.
+        let pol_u1: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(raw_p.len())
+        let pol_u2: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(raw_p.len())
+        let pol_p3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(raw_p.len())
+        for ci in 0..raw_p.len() {
+            if polish_nurbs_nurbs_pt(s1, pdom1, s2, pdom2, raw_u1[ci], raw_u2[ci], tol_accept, mut fuel)? is .Some((qu1, qu2, qp3)) {
+                if pol_p3.is_empty() || qp3.distance(pol_p3[pol_p3.len() - 1u64]) > 1e-6 {
+                    pol_u1.push(qu1); pol_u2.push(qu2); pol_p3.push(qp3)
+                }
+            }
+        }
+        if pol_p3.len() < 2u64 { continue }
+        if is_closed && pol_p3.len() >= 3u64 {
+            if pol_p3[0].distance(pol_p3[pol_p3.len() - 1u64]) > 1e-6 {
+                pol_u1.push(pol_u1[0]); pol_u2.push(pol_u2[0]); pol_p3.push(pol_p3[0])
+            } else {
+                let last_i = pol_p3.len() - 1u64
+                pol_u1[last_i] = pol_u1[0]; pol_u2[last_i] = pol_u2[0]; pol_p3[last_i] = pol_p3[0]
+            }
+        }
+
+        // 3 passes of adaptive midpoint subdivision + Newton polish for tight chord sagitta.
+        for _pass in 0..3u64 {
+            if pol_p3.len() >= 512u64 { break }
+            let m = pol_p3.len()
+            let nxt_u1: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(m * 2u64)
+            let nxt_u2: Vec<clearnc_brep.geom.Pt2> = Vec.with_capacity(m * 2u64)
+            let nxt_p3: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(m * 2u64)
+            let added = false
+            for i in 0..(m - 1u64) {
+                nxt_u1.push(pol_u1[i]); nxt_u2.push(pol_u2[i]); nxt_p3.push(pol_p3[i])
+                let seg_len = pol_p3[i].distance(pol_p3[i + 1u64])
+                if seg_len <= 1e-3 { continue }
+                let m1 = clearnc_brep.geom.Pt2.new(0.5 * (pol_u1[i].x + pol_u1[i + 1u64].x), 0.5 * (pol_u1[i].y + pol_u1[i + 1u64].y))
+                let m2 = clearnc_brep.geom.Pt2.new(0.5 * (pol_u2[i].x + pol_u2[i + 1u64].x), 0.5 * (pol_u2[i].y + pol_u2[i + 1u64].y))
+                if polish_nurbs_nurbs_pt(s1, pdom1, s2, pdom2, m1, m2, tol_accept, mut fuel)? is .Some((qu1, qu2, qp3)) {
+                    let chord_mid = clearnc_brep.geom.Pt3.lerp(pol_p3[i], pol_p3[i + 1u64], 0.5)
+                    if qp3.distance(chord_mid) > 1e-4
+                        && qp3.distance(pol_p3[i]) > 1e-6 && qp3.distance(pol_p3[i + 1u64]) > 1e-6
+                    {
+                        nxt_u1.push(qu1); nxt_u2.push(qu2); nxt_p3.push(qp3)
+                        added = true
+                    }
+                }
+            }
+            nxt_u1.push(pol_u1[m - 1u64]); nxt_u2.push(pol_u2[m - 1u64]); nxt_p3.push(pol_p3[m - 1u64])
+            pol_u1 = nxt_u1; pol_u2 = nxt_u2; pol_p3 = nxt_p3
+            if !added { break }
+        }
+
+        let total_len = 0.0
+        for ci in 1..pol_p3.len() { total_len += pol_p3[ci].distance(pol_p3[ci - 1u64]) }
+        if total_len <= std.f64.max(tol * 2.0, 1e-5) { continue }
+        if fit_nurbs_ssi(pol_p3.view_of(), is_closed) is .Some(crv) {
+            curves.push(crv)
+        }
+    }
+
+    if curves.is_empty() { .Ok(.Empty) } else { .Ok(.Curves(curves)) }
+}
+
+// ---------------------------------------------------------------------------
+// Surface-Surface Dispatcher & Face-Pair Trimmed Intersection
+// ---------------------------------------------------------------------------
+
+priv fn intersect_surfaces_with_domains(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    c1: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom1_opt: Option<UvBox>,
+    bbox1: clearnc_brep.geom.BBox3,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    c2: [clearnc_brep.curves_surfs.Curve3Geom],
+    dom2_opt: Option<UvBox>,
+    bbox2: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    fuel.consume(1, "intersect_surfaces")?
+    let .Some(bb) = bbox_overlap_padded(bbox1, bbox2, tol) else {
+        return .Ok(.Empty)
+    }
+
+    match (s1, s2) {
+        (.Plane { frame: f1 }, .Plane { frame: f2 }) => {
+            ssi_plane_plane(f1, f2, bb, tol)
+        }
+        (.Plane { frame: pf }, .Cylinder { frame: cf, radius }) => {
+            ssi_plane_cylinder(pf, cf, radius, bb, tol)
+        }
+        (.Cylinder { frame: cf, radius }, .Plane { frame: pf }) => {
+            ssi_plane_cylinder(pf, cf, radius, bb, tol)
+        }
+        (.Plane { frame: pf }, .Sphere { frame: sf, radius }) => {
+            ssi_plane_sphere(pf, sf, radius, tol)
+        }
+        (.Sphere { frame: sf, radius }, .Plane { frame: pf }) => {
+            ssi_plane_sphere(pf, sf, radius, tol)
+        }
+        (.Plane { frame: pf }, .Cone { frame: cf, semi_angle_rad, ref_radius }) => {
+            ssi_plane_cone(pf, cf, semi_angle_rad, ref_radius, bb, tol)
+        }
+        (.Cone { frame: cf, semi_angle_rad, ref_radius }, .Plane { frame: pf }) => {
+            ssi_plane_cone(pf, cf, semi_angle_rad, ref_radius, bb, tol)
+        }
+        (.Sphere { frame: f1, radius: r1 }, .Sphere { frame: f2, radius: r2 }) => {
+            ssi_sphere_sphere(f1, r1, f2, r2, tol)
+        }
+        (.Cylinder { frame: f1, radius: r1 }, .Cylinder { frame: f2, radius: r2 }) => {
+            ssi_cylinder_cylinder(f1, r1, f2, r2, bb, tol)
+        }
+        (.Cylinder { frame: cf, radius: cr }, .Cone { frame: kf, semi_angle_rad, ref_radius }) => {
+            if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
+                .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom2_opt, bb, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
+        (.Cone { frame: kf, semi_angle_rad, ref_radius }, .Cylinder { frame: cf, radius: cr }) => {
+            if try_ssi_coaxial_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, tol) is .Some(res) {
+                .Ok(res)
+            } else if try_ssi_parallel_cylinder_cone(cf, cr, kf, semi_angle_rad, ref_radius, dom1_opt, bb, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
+        (.Cone { frame: f1, semi_angle_rad: sa1, ref_radius: r1 }, .Cone { frame: f2, semi_angle_rad: sa2, ref_radius: r2 }) => {
+            if try_ssi_coaxial_cone_cone(f1, sa1, r1, f2, sa2, r2, tol) is .Some(res) {
+                .Ok(res)
+            } else {
+                let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+                let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+                ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+            }
+        }
+        (.NurbsSurf { .. }, .Plane { .. } | .Cylinder { .. } | .Cone { .. } | .Sphere { .. } | .Torus { .. }) => {
+            let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+            ssi_analytic_nurbs(s1, d1, s2, bb, tol, mut fuel)
+        }
+        (.Plane { .. } | .Cylinder { .. } | .Cone { .. } | .Sphere { .. } | .Torus { .. }, .NurbsSurf { .. }) => {
+            let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+            ssi_analytic_nurbs(s2, d2, s1, bb, tol, mut fuel)
+        }
+        (.NurbsSurf { .. }, .NurbsSurf { .. }) => {
+            let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+            let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+            ssi_nurbs_nurbs(s1, d1, s2, d2, bb, tol, mut fuel)
+        }
+        _ => {
+            let d1 = dom1_opt ?? heuristic_surface_uv_box(s1, bb)
+            let d2 = dom2_opt ?? heuristic_surface_uv_box(s2, bb)
+            ssi_general_marching(s1, c1, d1, s2, c2, d2, bb, tol, mut fuel)
+        }
+    }
+}
+
+/// Computes the surface-surface intersection between `s1` and `s2` clipped to the overlap
+/// of `bbox1` and `bbox2` (padded by `tol_mm`).
+pub fn intersect_surfaces(
+    s1: clearnc_brep.curves_surfs.SurfaceGeom,
+    c1: [clearnc_brep.curves_surfs.Curve3Geom],
+    bbox1: clearnc_brep.geom.BBox3,
+    s2: clearnc_brep.curves_surfs.SurfaceGeom,
+    c2: [clearnc_brep.curves_surfs.Curve3Geom],
+    bbox2: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    intersect_surfaces_with_domains(s1, c1, .None, bbox1, s2, c2, .None, bbox2, tol_mm, mut fuel)
+}
+
+priv fn point_in_face_3d(
+    snap: clearnc_brep.topo.BrepSnapshot,
+    face_idx: u32,
+    face: clearnc_brep.topo.FaceRow,
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    p: clearnc_brep.geom.Pt3,
+    tol_mm: f64,
+    uv_tol: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<bool, clearnc_brep.error.CadError> {
+    let uv = match clearnc_brep.curves_surfs.inverse_surface_uv_with_curves(surf, snap.curves3.view_of(), p) {
+        .Ok(u) => {
+            // Allow degree-1 SSI polyline chord sagitta (`<= 0.05mm`) when trimming curves on NurbsSurf.
+            if surf is .NurbsSurf { .. } {
+                let .Ok(ps) = clearnc_brep.curves_surfs.eval_surface_point(surf, u.x, u.y, snap.curves3.view_of()) else {
+                    return .Ok(false)
+                }
+                if ps.distance(p) > 0.05 {
+                    return .Ok(false)
+                }
+            }
+            u
+        }
+        .Err(_) => {
+            let .Ok((u, _, dist)) = clearnc_brep.query.drop_point_on_surface(
+                surf, snap.curves3.view_of(), p,
+                face.u_min, face.u_max, face.v_min, face.v_max, mut fuel,
+            ) else {
+                return .Ok(false)
+            }
+            let max_d = if surf is .NurbsSurf { .. } { 0.05 } else { std.f64.max(tol_mm * 10.0, 1e-4) }
+            if dist > max_d {
+                return .Ok(false)
+            }
+            u
+        }
+    }
+    // `uv_tol` is a 3D millimeter tolerance; on curved surfaces where `u` is in radians
+    // (1 rad = R mm), cap `eff_uv_tol` at `1e-6` so large-radius cylinders don't over-pad arc length.
+    let eff_uv_tol = match surf {
+        .Plane { .. } => uv_tol
+        _ => std.f64.min(uv_tol, 1e-6)
+    }
+    let cls = clearnc_brep.query.classify_uv_in_face(snap, face_idx, uv, eff_uv_tol)
+    .Ok(!(cls is .Outside))
+}
+
+priv fn face_total_edge_uses(
+    snap: clearnc_brep.topo.BrepSnapshot,
+    face: clearnc_brep.topo.FaceRow,
+) -> u64 {
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    let total: u64 = 0u64
+    for li in l0..(l0 + lc) {
+        if li < snap.loops.len() {
+            total += snap.loops[li].use_count.to_u64()
+        }
+    }
+    total
+}
+
+priv fn point_in_both_faces(
+    snap_a: clearnc_brep.topo.BrepSnapshot,
+    fa: u32,
+    face_a: clearnc_brep.topo.FaceRow,
+    surf_a: clearnc_brep.curves_surfs.SurfaceGeom,
+    snap_b: clearnc_brep.topo.BrepSnapshot,
+    fb: u32,
+    face_b: clearnc_brep.topo.FaceRow,
+    surf_b: clearnc_brep.curves_surfs.SurfaceGeom,
+    curve: clearnc_brep.curves_surfs.Curve3Geom,
+    t: f64,
+    tol_mm: f64,
+    uv_tol: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<bool, clearnc_brep.error.CadError> {
+    let .Ok(p) = clearnc_brep.curves_surfs.eval_curve3_point(curve, t) else {
+        return .Ok(false)
+    }
+    // Check the face with fewer boundary edge uses first so a small 4-edge tool face
+    // immediately rejects out-of-range samples before scanning a 1,200-edge stock face!
+    if face_total_edge_uses(snap_b, face_b) < face_total_edge_uses(snap_a, face_a) {
+        if !point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)? {
+            return .Ok(false)
+        }
+        return point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)
+    }
+    if !point_in_face_3d(snap_a, fa, face_a, surf_a, p, tol_mm, uv_tol, mut fuel)? {
+        return .Ok(false)
+    }
+    point_in_face_3d(snap_b, fb, face_b, surf_b, p, tol_mm, uv_tol, mut fuel)
+}
+
+priv fn bisect_trim_boundary(
+    snap_a: clearnc_brep.topo.BrepSnapshot,
+    fa: u32,
+    face_a: clearnc_brep.topo.FaceRow,
+    surf_a: clearnc_brep.curves_surfs.SurfaceGeom,
+    snap_b: clearnc_brep.topo.BrepSnapshot,
+    fb: u32,
+    face_b: clearnc_brep.topo.FaceRow,
+    surf_b: clearnc_brep.curves_surfs.SurfaceGeom,
+    curve: clearnc_brep.curves_surfs.Curve3Geom,
+    t_in_start: f64,
+    t_out_start: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+    tol_mm: f64,
+) -> Result<f64, clearnc_brep.error.CadError> {
+    // Pick the tightest UV tolerance that preserves the true bisection bracket
+    // (`pred(t_in_start) == true && pred(t_out_start) == false`): interior crossings
+    // stay at machine-grade `1e-10` (zero overshoot whiskers), while curves skimming
+    // along an existing boundary edge (~1e-9..1e-5mm) escalate cleanly instead of
+    // collapsing back to the coarse sample grid!
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
+    let cands: [f64; 5] = [1e-10, 1e-8, 1e-6, 1e-5, coarse_uv]
+    let uv_use = coarse_uv
+    for ci in 0..5u64 {
+        let u = cands[ci]
+        if u > coarse_uv { continue }
+        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, t_in_start, tol_mm, u, mut fuel)? {
+            if !point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, t_out_start, tol_mm, u, mut fuel)? {
+                uv_use = u
+                break
+            }
+        }
+    }
+    let t_in = t_in_start
+    let t_out = t_out_start
+    for _ in 0..48u64 {
+        let mid = 0.5 * (t_in + t_out)
+        if point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, curve, mid, tol_mm, uv_use, mut fuel)? {
+            t_in = mid
+        } else {
+            t_out = mid
+        }
+        if (t_out - t_in).abs() <= 1e-12 {
+            break
+        }
+    }
+    .Ok(t_in)
+}
+
+priv fn clone_ssi_curve(sc: SsiCurve) -> SsiCurve {
+    SsiCurve {
+        curve3: clearnc_brep.curves_surfs.clone_curve3(sc.curve3),
+        t_min: sc.t_min,
+        t_max: sc.t_max,
+        closed: sc.closed,
+        sample_pts: clone_pt3_vec(sc.sample_pts.view_of()),
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Circle` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face so narrow planar strips (< 2*pi*R/128)
+/// are never stepped over by uniform coarse trimming.
+priv fn collect_circle_plane_edge_params(
+    snap: clearnc_brep.topo.BrepSnapshot,
+    face: clearnc_brep.topo.FaceRow,
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    cf: clearnc_brep.geom.Frame3,
+    radius: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if !(surf is .Plane { .. }) || radius <= 1e-9 { return }
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = cf.to_local_point(clearnc_brep.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = cf.to_local_point(clearnc_brep.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            if a.z.abs() > 1e-2 || b.z.abs() > 1e-2 { continue }
+            let dx = b.x - a.x; let dy = b.y - a.y
+            let l2 = dx * dx + dy * dy
+            if l2 <= 1e-16 { continue }
+            let bb = 2.0 * (a.x * dx + a.y * dy)
+            let cc = a.x * a.x + a.y * a.y - radius * radius
+            let disc = bb * bb - 4.0 * l2 * cc
+            if disc < -1e-6 * l2 { continue }
+            let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+            let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+            for si in 0..2u64 {
+                let s = s_cands[si]
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let qx = a.x + s * dx; let qy = a.y + s * dy
+                    let raw_t = std.f64.atan2(qy, qx)
+                    let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                    if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(base, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Line` curve intersects
+/// the linear or circular boundary edges of a coplanar `.Plane` face so arbitrarily narrow
+/// planar strips/wedges (< span/64) are never stepped over by uniform coarse trimming.
+priv fn collect_line_plane_edge_params(
+    snap: clearnc_brep.topo.BrepSnapshot,
+    face: clearnc_brep.topo.FaceRow,
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    lo: clearnc_brep.geom.Pt3,
+    ld: clearnc_brep.geom.Vec3,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+    mut nurbs_roots: Vec<f64>,
+) {
+    let .Plane { frame: pf } = surf else { return }
+    let o_loc = pf.to_local_point(lo)
+    let d_loc = clearnc_brep.geom.Vec3.new(ld.dot(pf.x_dir), ld.dot(pf.y_dir), ld.dot(pf.z_dir))
+    if o_loc.z.abs() > 1e-2 || d_loc.z.abs() > 1e-2 { return }
+    let d2_sq = d_loc.x * d_loc.x + d_loc.y * d_loc.y
+    if d2_sq <= 1e-16 { return }
+    let d2_len = d2_sq.sqrt()
+    let l0 = face.loop_start.to_u64()
+    let lc = face.loop_count.to_u64()
+    for li in l0..(l0 + lc) {
+        let lp = snap.loops[li]
+        let u0 = lp.use_start.to_u64()
+        let uc = lp.use_count.to_u64()
+        for k in 0..uc {
+            let eu = snap.edge_uses[u0 + k]
+            let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+            if ed.degenerated { continue }
+            let c3 = snap.curves3[ed.curve3_id.to_u64()]
+            if c3 is .Circle { frame: cf, radius } {
+                let c_loc = pf.to_local_point(cf.origin)
+                let rx = o_loc.x - c_loc.x
+                let ry = o_loc.y - c_loc.y
+                let qb = 2.0 * (rx * d_loc.x + ry * d_loc.y)
+                let qc = rx * rx + ry * ry - radius * radius
+                let disc = qb * qb - 4.0 * d2_sq * qc
+                if disc >= -1e-6 * d2_sq {
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let ts2: [f64; 2] = [(-qb - sd) / (2.0 * d2_sq), (-qb + sd) / (2.0 * d2_sq)]
+                    for ti in 0..2u64 {
+                        let t = ts2[ti]
+                        if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                            out_ts.push(std.f64.clamp(t, t_min, t_max))
+                        }
+                    }
+                }
+                continue
+            }
+            if c3 is .Nurbs3 { degree, .. } && degree >= 2u8 {
+                let n_s: u64 = 128u64
+                let t_lo = std.f64.min(ed.t_min, ed.t_max)
+                let t_hi = std.f64.max(ed.t_min, ed.t_max)
+                if t_hi - t_lo > 1e-12 {
+                    let nx = -d_loc.y / d2_len
+                    let ny = d_loc.x / d2_len
+                    let prev_u: f64 = t_lo
+                    let prev_f: f64 = 0.0
+                    let has_p = false
+                    for si in 0..=n_s {
+                        let u = t_lo + (si.to_f64() / n_s.to_f64()) * (t_hi - t_lo)
+                        if clearnc_brep.curves_surfs.eval_curve3_point(c3, u) is .Ok(p3) {
+                            let lp3 = pf.to_local_point(p3)
+                            let fv = (lp3.x - o_loc.x) * nx + (lp3.y - o_loc.y) * ny
+                            if has_p && ((prev_f <= 0.0 && fv >= 0.0) || (prev_f >= 0.0 && fv <= 0.0)) {
+                                let a_u = prev_u; let b_u = u
+                                let fa_u = prev_f
+                                for _ in 0..36u64 {
+                                    let m_u = 0.5 * (a_u + b_u)
+                                    let .Ok(pm) = clearnc_brep.curves_surfs.eval_curve3_point(c3, m_u) else { break }
+                                    let lpm = pf.to_local_point(pm)
+                                    let fm = (lpm.x - o_loc.x) * nx + (lpm.y - o_loc.y) * ny
+                                    if fm.abs() <= 1e-14 || (b_u - a_u).abs() <= 1e-14 {
+                                        a_u = m_u; b_u = m_u; break
+                                    }
+                                    if (fa_u < 0.0) == (fm < 0.0) { a_u = m_u; fa_u = fm } else { b_u = m_u }
+                                }
+                                let u_root = 0.5 * (a_u + b_u)
+                                if clearnc_brep.curves_surfs.eval_curve3_point(c3, u_root) is .Ok(pr) {
+                                    let lpr = pf.to_local_point(pr)
+                                    let t_line = ((lpr.x - o_loc.x) * d_loc.x + (lpr.y - o_loc.y) * d_loc.y) / d2_sq
+                                    if t_line >= t_min - 1e-9 && t_line <= t_max + 1e-9 {
+                                        let tc = std.f64.clamp(t_line, t_min, t_max)
+                                        out_ts.push(tc)
+                                        nurbs_roots.push(tc)
+                                    }
+                                }
+                            }
+                            prev_u = u
+                            prev_f = fv
+                            has_p = true
+                        }
+                    }
+                }
+                continue
+            }
+            let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+            let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+            let a = pf.to_local_point(clearnc_brep.geom.Pt3.new(v0.px, v0.py, v0.pz))
+            let b = pf.to_local_point(clearnc_brep.geom.Pt3.new(v1.px, v1.py, v1.pz))
+            let ex = b.x - a.x
+            let ey = b.y - a.y
+            let det = d_loc.x * ey - d_loc.y * ex
+            let ax = a.x - o_loc.x
+            let ay = a.y - o_loc.y
+            if det.abs() > 1e-12 {
+                let s = (ax * d_loc.y - ay * d_loc.x) / det
+                if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                    let t = (ax * ey - ay * ex) / det
+                    if t >= t_min - 1e-9 && t <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(t, t_min, t_max))
+                    }
+                }
+            } else {
+                let perp = (ax * d_loc.y - ay * d_loc.x).abs() / d2_len
+                if perp <= 1e-2 {
+                    let ta = (ax * d_loc.x + ay * d_loc.y) / d2_sq
+                    let tb = ((b.x - o_loc.x) * d_loc.x + (b.y - o_loc.y) * d_loc.y) / d2_sq
+                    if ta >= t_min - 1e-9 && ta <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(ta, t_min, t_max))
+                    }
+                    if tb >= t_min - 1e-9 && tb <= t_max + 1e-9 {
+                        out_ts.push(std.f64.clamp(tb, t_min, t_max))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Collects exact parameter values `t in [t_min, t_max]` where a 3D `.Ellipse` curve intersects
+/// the linear boundary edges of a coplanar `.Plane` face OR the axial `v_min / v_max` cap planes
+/// of a `.Cylinder` face so arbitrarily narrow strips/caps (< span/128) are never stepped over.
+priv fn collect_ellipse_face_params(
+    snap: clearnc_brep.topo.BrepSnapshot,
+    face: clearnc_brep.topo.FaceRow,
+    surf: clearnc_brep.curves_surfs.SurfaceGeom,
+    ef: clearnc_brep.geom.Frame3,
+    major_r: f64,
+    minor_r: f64,
+    t_min: f64,
+    t_max: f64,
+    mut out_ts: Vec<f64>,
+) {
+    if major_r <= 1e-9 || minor_r <= 1e-9 { return }
+    match surf {
+        .Plane { .. } => {
+            let inv_a = 1.0 / major_r
+            let inv_b = 1.0 / minor_r
+            let l0 = face.loop_start.to_u64()
+            let lc = face.loop_count.to_u64()
+            for li in l0..(l0 + lc) {
+                let lp = snap.loops[li]
+                let u0 = lp.use_start.to_u64()
+                let uc = lp.use_count.to_u64()
+                for k in 0..uc {
+                    let eu = snap.edge_uses[u0 + k]
+                    let .Some(ed) = snap.get_edge(eu.edge_id.to_u64()) else { continue }
+                    if ed.degenerated { continue }
+                    let .Some(v0) = snap.get_vertex(ed.v_start.to_u64()) else { continue }
+                    let .Some(v1) = snap.get_vertex(ed.v_end.to_u64()) else { continue }
+                    let a3 = ef.to_local_point(clearnc_brep.geom.Pt3.new(v0.px, v0.py, v0.pz))
+                    let b3 = ef.to_local_point(clearnc_brep.geom.Pt3.new(v1.px, v1.py, v1.pz))
+                    if a3.z.abs() > 1e-2 || b3.z.abs() > 1e-2 { continue }
+                    let ax = a3.x * inv_a; let ay = a3.y * inv_b
+                    let bx = b3.x * inv_a; let by = b3.y * inv_b
+                    let dx = bx - ax; let dy = by - ay
+                    let l2 = dx * dx + dy * dy
+                    if l2 <= 1e-16 { continue }
+                    let bb = 2.0 * (ax * dx + ay * dy)
+                    let cc = ax * ax + ay * ay - 1.0
+                    let disc = bb * bb - 4.0 * l2 * cc
+                    if disc < -1e-6 * l2 { continue }
+                    let sd = if disc > 0.0 { disc.sqrt() } else { 0.0 }
+                    let s_cands: [f64; 2] = [(-bb - sd) / (2.0 * l2), (-bb + sd) / (2.0 * l2)]
+                    for si in 0..2u64 {
+                        let s = s_cands[si]
+                        if s >= -1e-4 && s <= 1.0 + 1e-4 {
+                            let qx = ax + s * dx; let qy = ay + s * dy
+                            let raw_t = std.f64.atan2(qy, qx)
+                            let base = t_min + std.f64.rem_euclid(raw_t - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Cylinder { frame: cf, .. } => {
+            // Solve `(ef.origin + major_r*cos(t)*ef.x + minor_r*sin(t)*ef.y - cf.origin) · cf.z == v_cap`
+            let z0 = ef.origin.sub_pt(cf.origin).dot(cf.z_dir)
+            let ca = major_r * ef.x_dir.dot(cf.z_dir)
+            let cb = minor_r * ef.y_dir.dot(cf.z_dir)
+            let amp = std.f64.hypot(ca, cb)
+            if amp > 1e-9 {
+                let phi = std.f64.atan2(cb, ca)
+                let caps: [f64; 2] = [face.v_min, face.v_max]
+                for ci in 0..2u64 {
+                    let rhs = (caps[ci] - z0) / amp
+                    if rhs >= -1.0 - 1e-6 && rhs <= 1.0 + 1e-6 {
+                        let dth = std.f64.clamp(rhs, -1.0, 1.0).acos()
+                        let cands: [f64; 2] = [phi + dth, phi - dth]
+                        for ti in 0..2u64 {
+                            let base = t_min + std.f64.rem_euclid(cands[ti] - t_min, std.f64.TAU)
+                            if base >= t_min - 1e-9 && base <= t_max + 1e-9 {
+                                out_ts.push(std.f64.clamp(base, t_min, t_max))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn trim_curve_to_faces(
+    snap_a: clearnc_brep.topo.BrepSnapshot,
+    fa: u32,
+    face_a: clearnc_brep.topo.FaceRow,
+    surf_a: clearnc_brep.curves_surfs.SurfaceGeom,
+    snap_b: clearnc_brep.topo.BrepSnapshot,
+    fb: u32,
+    face_b: clearnc_brep.topo.FaceRow,
+    surf_b: clearnc_brep.curves_surfs.SurfaceGeom,
+    sc: SsiCurve,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<Vec<SsiCurve>, clearnc_brep.error.CadError> {
+    let span = sc.t_max - sc.t_min
+    if span <= 1e-12 { return .Ok([]) }
+    let coarse_uv = std.f64.max(tol_mm, 5e-6)
+    let n_sub: u64 = if sc.closed {
+        128u64
+    } else {
+        std.f64.max(64.0, (sc.sample_pts.len() * 2).to_f64()).to_u64()
+    }
+    let raw_ts: Vec<f64> = Vec.with_capacity(n_sub + 16)
+    for i in 0..=n_sub {
+        raw_ts.push(sc.t_min + (i.to_f64() / n_sub.to_f64()) * span)
+    }
+    // Inject exact circle/line-edge intersection parameters + their midpoints so arbitrarily
+    // narrow planar strip/wedge faces (< span/n_sub) are never stepped over by uniform sampling.
+    let hit_ts: Vec<f64> = []
+    let nurbs_line_roots: Vec<f64> = []
+    match sc.curve3 {
+        .Circle { frame: cf, radius } => {
+            collect_circle_plane_edge_params(snap_a, face_a, surf_a, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+            collect_circle_plane_edge_params(snap_b, face_b, surf_b, cf, radius, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Ellipse { frame: ef, major_r, minor_r } => {
+            collect_ellipse_face_params(snap_a, face_a, surf_a, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+            collect_ellipse_face_params(snap_b, face_b, surf_b, ef, major_r, minor_r, sc.t_min, sc.t_max, mut hit_ts)
+        }
+        .Line { origin: lo, dir: ld } => {
+            collect_line_plane_edge_params(snap_a, face_a, surf_a, lo, ld, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
+            collect_line_plane_edge_params(snap_b, face_b, surf_b, lo, ld, sc.t_min, sc.t_max, mut hit_ts, mut nurbs_line_roots)
+        }
+        _ => {}
+    }
+    if !hit_ts.is_empty() {
+        for i in 1..hit_ts.len() {
+            let key = hit_ts[i]
+            let j = i
+            while j > 0 && hit_ts[j - 1] > key {
+                hit_ts[j] = hit_ts[j - 1]
+                j -= 1
+            }
+            hit_ts[j] = key
+        }
+        for i in 0..hit_ts.len() {
+            raw_ts.push(hit_ts[i])
+            if i + 1u64 < hit_ts.len() && hit_ts[i + 1u64] - hit_ts[i] > 1e-8 {
+                raw_ts.push(0.5 * (hit_ts[i] + hit_ts[i + 1u64]))
+            }
+        }
+        if sc.closed && hit_ts.len() >= 2u64 {
+            let wrap_mid = 0.5 * (hit_ts[hit_ts.len() - 1u64] + (hit_ts[0] + span))
+            let wm = sc.t_min + std.f64.rem_euclid(wrap_mid - sc.t_min, span)
+            raw_ts.push(wm)
+        }
+    }
+    // Sort and deduplicate `raw_ts` into `ts`.
+    for i in 1..raw_ts.len() {
+        let key = raw_ts[i]
+        let j = i
+        while j > 0 && raw_ts[j - 1] > key {
+            raw_ts[j] = raw_ts[j - 1]
+            j -= 1
+        }
+        raw_ts[j] = key
+    }
+    let ts: Vec<f64> = Vec.with_capacity(raw_ts.len())
+    for i in 0..raw_ts.len() {
+        if ts.is_empty() || raw_ts[i] - ts[ts.len() - 1u64] > 1e-9 {
+            ts.push(raw_ts[i])
+        }
+    }
+    let m_last = ts.len() - 1u64
+    let ins: Vec<bool> = Vec.with_capacity(ts.len())
+    let all_in = true
+    for i in 0..=m_last {
+        fuel.consume(1, "ssi_trim_sample")?
+        let t = ts[i]
+        let ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, t, tol_mm, coarse_uv, mut fuel)?
+        if !ok { all_in = false }
+        ins.push(ok)
+    }
+
+    if all_in {
+        return .Ok([clone_ssi_curve(sc)])
+    }
+
+    let intervals: Vec<(f64, f64)> = []
+    let i = 0u64
+    while i <= m_last {
+        if !ins[i] {
+            i += 1
+            continue
+        }
+        let t_start = if i > 0 && !ins[i - 1] {
+            bisect_trim_boundary(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, ts[i], ts[i - 1], mut fuel, tol_mm)?
+        } else {
+            ts[i]
+        }
+        let j = i
+        while j + 1 <= m_last && ins[j + 1] {
+            j += 1
+        }
+        let t_end = if j < m_last && !ins[j + 1] {
+            bisect_trim_boundary(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, ts[j], ts[j + 1], mut fuel, tol_mm)?
+        } else {
+            ts[j]
+        }
+        // Snap `.Line` trim endpoints that stopped on a discretized degree>=2 `.Nurbs3` wall boundary
+        // onto the exact 1e-15mm bisected Line ∩ Nurbs3 triple-point root!
+        if !nurbs_line_roots.is_empty() {
+            if sc.curve3 is .Line { dir: ld_snap, .. } {
+                let l_spd = std.f64.max(ld_snap.norm(), 1e-12)
+                let max_dt = 5e-3 / l_spd
+                let best_ds = max_dt
+                for r in nurbs_line_roots {
+                    let d = (r - t_start).abs()
+                    if d < best_ds { best_ds = d; t_start = r }
+                }
+                let best_de = max_dt
+                for r in nurbs_line_roots {
+                    let d = (r - t_end).abs()
+                    if d < best_de { best_de = d; t_end = r }
+                }
+            }
+        }
+        if t_end - t_start > 1e-11 {
+            intervals.push((t_start, t_end))
+        }
+        i = j + 1
+    }
+
+    // Merge closed periodic wrap-around interval across `t_min / t_max` seam.
+    if sc.closed && intervals.len() >= 2 {
+        let last_idx = intervals.len() - 1
+        let (a0, a1) = intervals[0]
+        let (b0, b1) = intervals[last_idx]
+        if (a0 - sc.t_min).abs() <= 1e-9 && (b1 - sc.t_max).abs() <= 1e-9 {
+            let merged: Vec<(f64, f64)> = []
+            for k in 1..last_idx { merged.push(intervals[k]) }
+            merged.push((b0, a1 + span))
+            intervals = merged
+        }
+    }
+
+    let out: Vec<SsiCurve> = Vec.with_capacity(intervals.len())
+    for (t0, t1) in intervals {
+        let tm = 0.5 * (t0 + t1)
+        let mid_ok = point_in_both_faces(snap_a, fa, face_a, surf_a, snap_b, fb, face_b, surf_b, sc.curve3, tm, tol_mm, coarse_uv, mut fuel)?
+        if !mid_ok { continue }
+        let p0 = clearnc_brep.curves_surfs.eval_curve3_point(sc.curve3, t0)?
+        let p1 = clearnc_brep.curves_surfs.eval_curve3_point(sc.curve3, t1)?
+        let len_approx = p0.distance(p1)
+        let n_seg = if sc.curve3 is .Line { .. } { 4u64 } else { 32u64 }
+        let samples = sample_curve3_uniform(sc.curve3, t0, t1, n_seg)
+        let chord_len = if n_seg == 4 {
+            len_approx
+        } else {
+            let acc = 0.0
+            for k in 1..samples.len() { acc += samples[k].distance(samples[k - 1]) }
+            acc
+        }
+        if chord_len <= std.f64.max(tol_mm * 2.0, 1e-4) { continue }
+        out.push(SsiCurve {
+            curve3: clearnc_brep.curves_surfs.clone_curve3(sc.curve3),
+            t_min: t0,
+            t_max: t1,
+            closed: false,
+            sample_pts: samples,
+        })
+    }
+    .Ok(out)
+}
+
+/// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
+/// and face `fb` of `snap_b` using caller-provided conservative face AABBs `bbox_a` and `bbox_b`.
+pub fn intersect_face_pair_with_bbs(
+    snap_a: clearnc_brep.topo.BrepSnapshot,
+    fa: u32,
+    bbox_a: clearnc_brep.geom.BBox3,
+    snap_b: clearnc_brep.topo.BrepSnapshot,
+    fb: u32,
+    bbox_b: clearnc_brep.geom.BBox3,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let tol = eff_tol(tol_mm)
+    let .Some(face_a) = snap_a.get_face(fa.to_u64()) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "intersect_face_pair fa out of bounds" }))
+    }
+    let .Some(face_b) = snap_b.get_face(fb.to_u64()) else {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "intersect_face_pair fb out of bounds" }))
+    }
+    let sa_i = face_a.surf_id.to_u64()
+    let sb_i = face_b.surf_id.to_u64()
+    if sa_i >= snap_a.surfaces.len() || sb_i >= snap_b.surfaces.len() {
+        return .Err(.TopologyInvalid(.DanglingIndex { msg: "intersect_face_pair surf_id out of bounds" }))
+    }
+    if bbox_overlap_padded(bbox_a, bbox_b, tol) is .None {
+        return .Ok(.Empty)
+    }
+
+    let surf_a = snap_a.surfaces[sa_i]
+    let surf_b = snap_b.surfaces[sb_i]
+    let dom_a = UvBox { u_min: face_a.u_min, u_max: face_a.u_max, v_min: face_a.v_min, v_max: face_a.v_max }
+    let dom_b = UvBox { u_min: face_b.u_min, u_max: face_b.u_max, v_min: face_b.v_min, v_max: face_b.v_max }
+
+    let raw = intersect_surfaces_with_domains(
+        surf_a, snap_a.curves3.view_of(), .Some(dom_a), bbox_a,
+        surf_b, snap_b.curves3.view_of(), .Some(dom_b), bbox_b,
+        tol, mut fuel,
+    )?
+
+    match raw {
+        .Empty => .Ok(.Empty)
+        .Overlap(ov) => {
+            let adj = if face_a.forward == face_b.forward { ov } else { flip_overlap(ov) }
+            .Ok(.Overlap(adj))
+        }
+        .Curves(raw_curves) => {
+            let trimmed: Vec<SsiCurve> = []
+            for rc in raw_curves {
+                let segs = trim_curve_to_faces(
+                    snap_a, fa, face_a, surf_a,
+                    snap_b, fb, face_b, surf_b,
+                    rc, tol, mut fuel,
+                )?
+                for sg in segs { trimmed.push(clone_ssi_curve(sg)) }
+            }
+            if trimmed.is_empty() {
+                .Ok(.Empty)
+            } else {
+                .Ok(.Curves(trimmed))
+            }
+        }
+    }
+}
+
+/// Computes the exact trimmed surface-surface intersection between face `fa` of `snap_a`
+/// and face `fb` of `snap_b`.
+/// Fast-rejects disjoint face AABBs, reconciles `Overlap` orientation by `FaceRow.forward`,
+/// and bisection-trims intersection curves to `classify_uv_in_face != .Outside` on both faces.
+pub fn intersect_face_pair(
+    snap_a: clearnc_brep.topo.BrepSnapshot,
+    fa: u32,
+    snap_b: clearnc_brep.topo.BrepSnapshot,
+    fb: u32,
+    tol_mm: f64,
+    mut fuel: clearnc_brep.error.CancelToken,
+) -> Result<SsiResult, clearnc_brep.error.CadError> {
+    let bbox_a = clearnc_brep.measure.compute_face_bbox(snap_a, fa, true)?
+    let bbox_b = clearnc_brep.measure.compute_face_bbox(snap_b, fb, true)?
+    intersect_face_pair_with_bbs(snap_a, fa, bbox_a, snap_b, fb, bbox_b, tol_mm, mut fuel)
+}

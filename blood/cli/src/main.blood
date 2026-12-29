@@ -11,7 +11,9 @@ pub fn usage_text() -> str {
 ClearNC Blood CLI (0.2.0)
 Usage:
   clearnc-blood validate <file> [--controller <id>] [--json]
-  clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--json] [--no-optimize]
+  clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--emit-step <path.step>] [--emit-ipw-dir <dir>] [--resolution <res>] [--json] [--no-optimize]
+  clearnc-blood export-step <file> [--controller <id>] [--resolution <res>] [-o <out.step>] [--exact-brep] [--json]
+  clearnc-blood audit-faces [<file>] --faces <faces.json> [--controller <id>] [--resolution <res>] [--save-csg <cache.json>] [--load-csg <cache.json>] [--json]
   clearnc-blood simulate <file> [--controller <id>] [--resolution low|standard|high|ultra] [--json]
   clearnc-blood certify <file> [--controller <id>] [--json]
   clearnc-blood certify --gcode <nc_file> [--flavor <f>] [--controller <id>] [--json]
@@ -33,6 +35,11 @@ priv struct ParsedFlags {
     controller: str = "",
     flavor: str = "",
     out_dir: str = "",
+    emit_step: str = "",
+    emit_ipw_dir: str = "",
+    faces_file: str = "",
+    save_csg: str = "",
+    load_csg: str = "",
     gcode_file: str = "",
     format: str = "md",
     resolution: str = "high",
@@ -44,6 +51,7 @@ priv struct ParsedFlags {
     json: bool = false,
     no_optimize: bool = false,
     no_macros: bool = false,
+    exact_brep: bool = false,
 }
 
 priv fn parse_u64_flag(raw: str) -> Option<u64> {
@@ -74,6 +82,26 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
         } else if a == "--out" || a == "-o" {
             if i + 1 >= args.len() { return .Err("--out requires a directory path") }
             f.out_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--emit-step" {
+            if i + 1 >= args.len() { return .Err("--emit-step requires a .step output path") }
+            f.emit_step = args[i + 1].clone()
+            i += 2
+        } else if a == "--emit-ipw-dir" {
+            if i + 1 >= args.len() { return .Err("--emit-ipw-dir requires an output directory path") }
+            f.emit_ipw_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--faces" {
+            if i + 1 >= args.len() { return .Err("--faces requires a JSON file path") }
+            f.faces_file = args[i + 1].clone()
+            i += 2
+        } else if a == "--save-csg" {
+            if i + 1 >= args.len() { return .Err("--save-csg requires a cache file path") }
+            f.save_csg = args[i + 1].clone()
+            i += 2
+        } else if a == "--load-csg" {
+            if i + 1 >= args.len() { return .Err("--load-csg requires a cache file path") }
+            f.load_csg = args[i + 1].clone()
             i += 2
         } else if a == "--gcode" {
             if i + 1 >= args.len() { return .Err("--gcode requires an NC file path") }
@@ -119,6 +147,9 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
         } else if a == "--no-macros" {
             f.no_macros = true
             i += 1
+        } else if a == "--exact-brep" {
+            f.exact_brep = true
+            i += 1
         } else if a.starts_with("-") {
             return .Err("Unknown flag '${a}'")
         } else {
@@ -136,6 +167,15 @@ priv fn ctrl_opt(raw: str) -> Option<str> {
 priv fn write_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(text)?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn write_stderr(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(text)?
         0
     } catch {
         std.sys.IoError { .. } => 1
@@ -185,7 +225,96 @@ priv fn cmd_compile(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio,
             return 1
         }
     }
-    let res = clearnc_core.pipeline.compile_program_full(src, ctrl_opt(flags.controller), !flags.no_optimize)
+    let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+    let bundle = clearnc_core.pipeline.compile_program_bundle(
+        src,
+        ctrl_opt(flags.controller),
+        !flags.no_optimize,
+        sim_res,
+        1000u32,
+        clearnc_core.ir.Mill3PostOptions {},
+        clearnc_core.ir.LathePostOptions {},
+        clearnc_core.ir.Mill5PostOptions {},
+        clearnc_core.ir.MillTurnPostOptions {},
+    )
+    let res = clearnc_core.pipeline.CompileResult {
+        ok: bundle.ok,
+        flavor: bundle.flavor.clone(),
+        controller: bundle.controller.clone(),
+        machine_name: bundle.machine_name.clone(),
+        validation: bundle.validation.clone(),
+        gcode_verification: bundle.gcode_verification.clone(),
+        certify_verdicts: bundle.certify_verdicts.clone(),
+        setup_nc: bundle.setup_nc.clone(),
+        source_map: bundle.source_map.clone(),
+        setup_card: bundle.setup_card.clone(),
+        optimization: bundle.optimization.clone(),
+        simulation_collisions: match bundle.simulation {
+            .Some(s) => s.collision_count,
+            .None => 0,
+        },
+        gouge_count: bundle.gouge_findings.len(),
+        process_health_summary: bundle.process_health_summary.clone(),
+    }
+    if !flags.emit_step.is_empty() && res.ok {
+        match clearnc_core.step_export.export_machined_step(bundle) {
+            .Ok(step_sum) => {
+                try {
+                    std.sys.write_text(flags.emit_step, step_sum.step_text)?
+                    if !flags.json {
+                        let _ = write_stdout("STEP: exported ${step_sum.faces} faces, ${step_sum.edges} edges, ${step_sum.vertices} verts, vol=${step_sum.volume_mm3} mm3 -> ${flags.emit_step}\n")
+                        if step_sum.faces > 50000 {
+                            let _ = write_stdout("STEP_DIAG: ${clearnc_core.step_export.diagnose_bundle_csg_manifold(bundle)}\n")
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { path: p, kind } => {
+                        std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                        return 1
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                return 1
+            }
+        }
+    }
+    if !flags.emit_ipw_dir.is_empty() && res.ok {
+        match clearnc_core.step_export.export_ipw_stages(bundle) {
+            .Ok(stages) => {
+                try {
+                    std.sys.Fs.make_dir_all(flags.emit_ipw_dir)?
+                    let jb = std.bytes.Bytes.with_capacity(512)
+                    jb.push_str("[")
+                    for si in 0..stages.len() {
+                        let st = stages[si]
+                        let out_path = std.path.join(flags.emit_ipw_dir, st.file)
+                        std.sys.write_text(out_path, st.step_text)?
+                        if si > 0 { jb.push_str(",") }
+                        jb.push_str("{\"stage\":${std.json.encode(st.stage)},\"seg\":${st.seg},\"step_title\":${std.json.encode(st.step_title)},\"step_line\":${st.step_line},\"file\":${std.json.encode(st.file)}}")
+                    }
+                    jb.push_str("]\n")
+                    let meta_text = jb.to_str() catch {
+                        std.Malformed { .. } => "[]\n"
+                    }
+                    std.sys.write_text(std.path.join(flags.emit_ipw_dir, "stages.json"), meta_text)?
+                    if !flags.json {
+                        let _ = write_stdout("IPW: exported ${stages.len()} stage(s) -> ${flags.emit_ipw_dir}\n")
+                    }
+                } catch {
+                    std.sys.IoError { path: p, kind } => {
+                        std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                        return 1
+                    }
+                }
+            }
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: IPW stage export failed: ${msg}")
+                return 1
+            }
+        }
+    }
     if !flags.out_dir.is_empty() && !res.setup_nc.is_empty() {
         let ext = match clearnc_core.machines.MachineRegistry.resolve(res.controller) {
             .Some(m) => m.resolved_file_extension(),
@@ -241,6 +370,273 @@ priv fn cmd_compile(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         }
     }
     if res.ok { 0 } else { 1 }
+}
+
+priv fn cmd_export_step(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.positional.is_empty() {
+        std.sys.Stdio.eprintln("error: export-step requires <file>")
+        return 2
+    }
+    let src = match read_source_file(flags.positional[0]) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let step_sum_opt: Option<clearnc_core.step_export.StepExportSummary> = {
+        let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+        match p_opt {
+            .Some(prog_fast) => {
+                if prog_fast.flavor == "mill_5axis" {
+                    let _ = clearnc_core.auto_params.apply_auto_params(mut prog_fast, .None)
+                    match clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog_fast) {
+                        .Some(fast_sim) => {
+                            let pname = prog_fast.name.clone()
+                            let light_bundle = clearnc_core.pipeline.FullCompileBundle {
+                                ok: true,
+                                program_name: .Some(pname),
+                                flavor: "mill_5axis",
+                                simulation: .Some(fast_sim),
+                                expanded_program: .Some(prog_fast),
+                            }
+                            if flags.exact_brep {
+                                match clearnc_core.exact_brep.export_machined_step_exact_brep(light_bundle) {
+                                    .Ok(s) => .Some(s),
+                                    .Err(eb_err) => {
+                                        std.sys.Stdio.eprintln("[exact-brep] fallback to CsgSolid: ${eb_err}")
+                                        match clearnc_core.step_export.export_machined_step(light_bundle) {
+                                            .Ok(s) => .Some(s),
+                                            .Err(msg) => {
+                                                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                                return 1
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                match clearnc_core.step_export.export_machined_step(light_bundle) {
+                                    .Ok(s) => .Some(s),
+                                    .Err(msg) => {
+                                        std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                        return 1
+                                    }
+                                }
+                            }
+                        }
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+            }
+            .None => .None,
+        }
+    }
+    let step_sum = match step_sum_opt {
+        .Some(s) => s,
+        .None => {
+            let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+            let bundle = clearnc_core.pipeline.compile_program_bundle(
+                src,
+                ctrl_opt(flags.controller),
+                !flags.no_optimize,
+                sim_res,
+                1000u32,
+                clearnc_core.ir.Mill3PostOptions {},
+                clearnc_core.ir.LathePostOptions {},
+                clearnc_core.ir.Mill5PostOptions {},
+                clearnc_core.ir.MillTurnPostOptions {},
+            )
+            if flags.exact_brep {
+                match clearnc_core.exact_brep.export_machined_step_exact_brep(bundle) {
+                    .Ok(s) => s,
+                    .Err(eb_err) => {
+                        std.sys.Stdio.eprintln("[exact-brep] fallback to CsgSolid: ${eb_err}")
+                        match clearnc_core.step_export.export_machined_step(bundle) {
+                            .Ok(s) => s,
+                            .Err(msg) => {
+                                std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                                return 1
+                            }
+                        }
+                    }
+                }
+            } else {
+                match clearnc_core.step_export.export_machined_step(bundle) {
+                    .Ok(s) => s,
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("error: STEP export failed: ${msg}")
+                        return 1
+                    }
+                }
+            }
+        }
+    }
+    let out_path = if !flags.emit_step.is_empty() {
+        flags.emit_step.clone()
+    } else if !flags.out_dir.is_empty() {
+        flags.out_dir.clone()
+    } else {
+        ""
+    }
+    if !out_path.is_empty() {
+        try {
+            std.sys.write_text(out_path, step_sum.step_text)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                return 1
+            }
+        }
+    }
+    for rbs in step_sum.rolled_back_stages {
+        let _ = write_stderr("warning: brep_canonicalize rolled back stage '${rbs}' (watertightness guard)\n")
+    }
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(step_sum)}\n")
+    } else if !out_path.is_empty() {
+        let _ = write_stdout("STEP OK: flavor=${step_sum.flavor}, faces=${step_sum.faces}, edges=${step_sum.edges}, vertices=${step_sum.vertices}, vol=${step_sum.volume_mm3} mm3 -> ${out_path}\n")
+    } else {
+        let _ = write_stdout(step_sum.step_text)
+    }
+    0
+}
+
+priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
+    if flags.faces_file.is_empty() {
+        std.sys.Stdio.eprintln("error: audit-faces requires --faces <faces.json>")
+        return 2
+    }
+    let req_text = match read_source_file(flags.faces_file) {
+        .Ok(s) => s,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("error: ${msg}")
+            return 1
+        }
+    }
+    let req_opt = (try std.json.decode<clearnc_core.face_audit.FaceAuditRequest>(req_text)).ok()
+    let .Some(req) = req_opt else {
+        std.sys.Stdio.eprintln("error: invalid --faces JSON")
+        return 1
+    }
+    let (flavor, solid, prov): (str, clearnc_core.cad_csg3d.CsgSolid, Vec<clearnc_core.face_audit.AuditProvEntry>) = if !flags.load_csg.is_empty() {
+        let cache_text = match read_source_file(flags.load_csg) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+        match clearnc_core.face_audit.decode_audit_cache_json(cache_text) {
+            .Ok(t) => t,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+    } else {
+        if flags.positional.is_empty() {
+            std.sys.Stdio.eprintln("error: audit-faces requires <file> or --load-csg <cache.json>")
+            return 2
+        }
+        let src = match read_source_file(flags.positional[0]) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+        let fast_pair: Option<(clearnc_core.ir.ExpandedProgram, clearnc_core.simulate.SimulationResult)> = {
+            let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+            match p_opt {
+                .Some(prog_fast) => {
+                    if prog_fast.flavor == "mill_5axis" {
+                        let _ = clearnc_core.auto_params.apply_auto_params(mut prog_fast, .None)
+                        match clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog_fast) {
+                            .Some(fast_sim) => .Some((prog_fast, fast_sim)),
+                            .None => .None,
+                        }
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None,
+            }
+        }
+        let (prog, sim): (clearnc_core.ir.ExpandedProgram, clearnc_core.simulate.SimulationResult) = match fast_pair {
+            .Some((pf, sf)) => (pf, sf),
+            .None => {
+                let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+                let bundle = clearnc_core.pipeline.compile_program_bundle(
+                    src,
+                    ctrl_opt(flags.controller),
+                    !flags.no_optimize,
+                    sim_res,
+                    1000u32,
+                    clearnc_core.ir.Mill3PostOptions {},
+                    clearnc_core.ir.LathePostOptions {},
+                    clearnc_core.ir.Mill5PostOptions {},
+                    clearnc_core.ir.MillTurnPostOptions {},
+                )
+                let .Some(s) = bundle.simulation else {
+                    std.sys.Stdio.eprintln("error: audit-faces failed: no simulation produced")
+                    return 1
+                }
+                let .Some(p) = bundle.expanded_program else {
+                    std.sys.Stdio.eprintln("error: audit-faces failed: no expanded program produced")
+                    return 1
+                }
+                (p, s)
+            }
+        }
+        if sim.setups.is_empty() || prog.setups.is_empty() {
+            std.sys.Stdio.eprintln("error: audit-faces failed: empty setups")
+            return 1
+        }
+        match clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog.clone(), sim.clone()) {
+            .Some((s, pv)) => (sim.flavor.clone(), s, clearnc_core.face_audit.prov_to_audit_entries(pv.view_of())),
+            .None => {
+                let su = sim.setups[sim.setups.len() - 1]
+                let exp_su = prog.setups[prog.setups.len() - 1]
+                let (st_form, st_min, st_max, st_af): (str, clearnc_core.ir.Point3, clearnc_core.ir.Point3, Option<f64>) = match su.mill5 {
+                    .Some(m5) => (m5.stock_form.clone(), m5.stock_min, m5.stock_max, m5.stock_across_flats_mm),
+                    .None => match su.mill {
+                        .Some(m) => ("block", m.stock_min, m.stock_max, .None),
+                        .None => {
+                            std.sys.Stdio.eprintln("error: audit-faces currently supports mill_3axis, mill_5axis, and mill_turn")
+                            return 1
+                        }
+                    },
+                }
+                let fb_s = if sim.flavor == "mill_turn" {
+                    clearnc_core.step_export.build_millturn_final_csg(prog, exp_su, st_form, st_min, st_max, st_af)
+                } else {
+                    clearnc_core.step_export.build_mill5_final_csg(prog, exp_su, st_form, st_min, st_max)
+                }
+                (sim.flavor.clone(), fb_s, [])
+            }
+        }
+    }
+    if !flags.save_csg.is_empty() {
+        let encoded = clearnc_core.face_audit.encode_audit_cache_json(flavor.clone(), solid.clone(), prov.view_of())
+        try {
+            std.sys.write_text(flags.save_csg, encoded)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write cache '${p}': ${kind.message()}")
+                return 1
+            }
+        }
+    }
+    let resp = clearnc_core.face_audit.audit_faces_against_solid(solid, prov.view_of(), flavor, req)
+    if flags.json {
+        let _ = write_stdout("${std.json.encode(resp)}\n")
+    } else {
+        let pct = if resp.total_count > 0 { (resp.exact_count.to_f64() * 100.0) / resp.total_count.to_f64() } else { 0.0 }
+        let _ = write_stdout("AUDIT: ${resp.exact_count} / ${resp.total_count} (${pct}%) exact (${resp.gouged_count} gouged, ${resp.missed_count} uncut, ${resp.phantom_cuts_count} phantom) maxG=${resp.max_gouge_mm}mm maxL=${resp.max_leftover_mm}mm vol=${resp.volume_mm3}mm3\n")
+    }
+    0
 }
 
 priv fn cmd_simulate(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -608,6 +1004,8 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_cor
     match cmd {
         "validate" => cmd_validate(flags),
         "compile" => cmd_compile(flags),
+        "export-step" => cmd_export_step(flags),
+        "audit-faces" => cmd_audit_faces(flags),
         "simulate" => cmd_simulate(flags),
         "certify" => cmd_certify(flags),
         "inspect" => cmd_inspect(flags),

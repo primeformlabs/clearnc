@@ -366,6 +366,8 @@ priv struct MtModalState {
     x: Option<str> = .None,
     y: Option<str> = .None,
     z: Option<str> = .None,
+    b: Option<str> = .None,
+    c: Option<str> = .None,
     f: Option<str> = .None,
     turn_feed_mode: MtTurnFeedMode = .PerRev,
 }
@@ -375,6 +377,8 @@ priv fn modal_reset(mut m: MtModalState) {
     m.x = .None
     m.y = .None
     m.z = .None
+    m.b = .None
+    m.c = .None
     m.f = .None
 }
 
@@ -807,6 +811,7 @@ priv fn post_millturn_mazak_eia(
 
         let in_mill_mode = false
         let twp_active = false
+        let rtcp_active = false
         let canned_active = false
         let active_pocket: u64 = 1
         let h_active = false
@@ -908,6 +913,11 @@ priv fn post_millturn_mazak_eia(
             match mv.kind {
                 "mode_turn" => {
                     let was_mill = in_mill_mode
+                    if rtcp_active {
+                        lines.push("G49 (CANCEL 5-AXIS TCP)")
+                        rtcp_active = false
+                        h_active = false
+                    }
                     if twp_active {
                         lines.push("G69 (CANCEL TILTED WORK PLANE)")
                         twp_active = false
@@ -1111,6 +1121,30 @@ priv fn post_millturn_mazak_eia(
                         modal_reset(mut modal)
                     }
                 }
+                "rtcp_on" => {
+                    if twp_active {
+                        lines.push("G69 (CANCEL TILTED WORK PLANE)")
+                        twp_active = false
+                    }
+                    lines.push("G91 G28 X0. Z0.")
+                    lines.push("G90")
+                    lines.push("M212 (UNCLAMP C-AXIS BRAKE)")
+                    lines.push("G43.4 H${pad2(active_pocket)} (ENABLE 5-AXIS TCP)")
+                    rtcp_active = true
+                    h_active = true
+                    modal_reset(mut modal)
+                }
+                "rtcp_off" => {
+                    if rtcp_active {
+                        lines.push("G49 (CANCEL 5-AXIS TCP)")
+                        lines.push("G91 G28 X0. Z0.")
+                        lines.push("G90")
+                        lines.push("G00 B0. C0.")
+                        rtcp_active = false
+                        h_active = false
+                        modal_reset(mut modal)
+                    }
+                }
                 "part_transfer" => {
                     let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
                     let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
@@ -1230,10 +1264,10 @@ priv fn post_millturn_mazak_eia(
                 "rapid" => {
                     needs_retract_after_transfer = false
                     if in_mill_mode {
-                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
-                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
-                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
-                        if !h_active {
+                        let px = if rtcp_active { mv.x } else { opt_f64_or(meta_num(mv, "local_x"), mv.x) }
+                        let py = if rtcp_active { mv.y } else { opt_f64_or(meta_num(mv, "local_y"), mv.y) }
+                        let pz = if rtcp_active { mv.z } else { opt_f64_or(meta_num(mv, "local_z"), mv.z) }
+                        if !h_active && !rtcp_active {
                             if pz is .Some(z) {
                                 let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
                                 let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
@@ -1258,10 +1292,14 @@ priv fn post_millturn_mazak_eia(
                         let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fb: Option<str> = if rtcp_active { match mv.b { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
+                        let fc: Option<str> = if rtcp_active { match mv.c { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
                         let axis_words: Vec<str> = []
                         if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
                         if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
                         if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if fb is .Some(s) { if modal.b != .Some(s.clone()) { axis_words.push("B${s}") } }
+                        if fc is .Some(s) { if modal.c != .Some(s.clone()) { axis_words.push("C${s}") } }
                         if !axis_words.is_empty() {
                             if opts.prove_mode && need_prove_z_check {
                                 if pz is .Some(z_val) {
@@ -1280,6 +1318,8 @@ priv fn post_millturn_mazak_eia(
                             if fx is .Some(s) { modal.x = .Some(s) }
                             if fy is .Some(s) { modal.y = .Some(s) }
                             if fz is .Some(s) { modal.z = .Some(s) }
+                            if fb is .Some(s) { modal.b = .Some(s) }
+                            if fc is .Some(s) { modal.c = .Some(s) }
                             lines.push(std.text.join(w, " "))
                         }
                     } else {
@@ -1314,16 +1354,20 @@ priv fn post_millturn_mazak_eia(
                             .Some(c) if is_comp_code(c) => .Some(c.clone()),
                             _ => .None,
                         }
-                        let pz_val = opt_f64_or(meta_num(mv, "local_z"), mv.z)
-                        let px_val = opt_f64_or(meta_num(mv, "local_x"), mv.x)
-                        let py_val = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz_val = if rtcp_active { mv.z } else { opt_f64_or(meta_num(mv, "local_z"), mv.z) }
+                        let px_val = if rtcp_active { mv.x } else { opt_f64_or(meta_num(mv, "local_x"), mv.x) }
+                        let py_val = if rtcp_active { mv.y } else { opt_f64_or(meta_num(mv, "local_y"), mv.y) }
                         let fx: Option<str> = match px_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fy: Option<str> = match py_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fz: Option<str> = match pz_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fb: Option<str> = if rtcp_active { match mv.b { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
+                        let fc: Option<str> = if rtcp_active { match mv.c { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
                         let axis_words: Vec<str> = []
                         if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
                         if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
                         if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if fb is .Some(s) { if modal.b != .Some(s.clone()) { axis_words.push("B${s}") } }
+                        if fc is .Some(s) { if modal.c != .Some(s.clone()) { axis_words.push("C${s}") } }
                         if crc.is_some() || !axis_words.is_empty() {
                             if opts.prove_mode && need_prove_z_check {
                                 if pz_val is .Some(z_val) {
@@ -1360,6 +1404,8 @@ priv fn post_millturn_mazak_eia(
                             if fx is .Some(s) { modal.x = .Some(s) }
                             if fy is .Some(s) { modal.y = .Some(s) }
                             if fz is .Some(s) { modal.z = .Some(s) }
+                            if fb is .Some(s) { modal.b = .Some(s) }
+                            if fc is .Some(s) { modal.c = .Some(s) }
                             lines.push(std.text.join(w, " "))
                         }
                     } else {
@@ -1553,6 +1599,7 @@ priv fn post_millturn_mazak_eia(
         if !in_mill_mode {
             modal_restore_turn_per_rev(mut modal, mut lines, "G99")
         }
+        if rtcp_active { lines.push("G49 (CANCEL 5-AXIS TCP)") }
         lines.push("M09")
         lines.push("M05")
         lines.push("M205")
@@ -1659,6 +1706,7 @@ priv fn post_millturn_okuma_osp(
 
         let in_mill_mode = false
         let twp_active = false
+        let rtcp_active = false
         let c_axis_engaged = false
         let c_axis_clamped = false
         let canned_active = false
@@ -1966,6 +2014,32 @@ priv fn post_millturn_okuma_osp(
                         modal_reset(mut modal)
                     }
                 }
+                "rtcp_on" => {
+                    if twp_active {
+                        lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)")
+                        twp_active = false
+                    }
+                    lines.push("G30 P1")
+                    lines.push("M146 (UNCLAMP C-AXIS BRAKE)")
+                    c_axis_clamped = false
+                    lines.push("G169 H${active_pocket} (ENABLE 5-AXIS TCP)")
+                    rtcp_active = true
+                    h_active = true
+                    g71_ret_plane = .None
+                    modal_reset(mut modal)
+                }
+                "rtcp_off" => {
+                    if rtcp_active {
+                        lines.push("G170 (CANCEL 5-AXIS TCP)")
+                        lines.push("G53 (CANCEL TOOL LENGTH OFFSET)")
+                        lines.push("G30 P1")
+                        lines.push("G00 B0. C0.")
+                        rtcp_active = false
+                        h_active = false
+                        g71_ret_plane = .None
+                        modal_reset(mut modal)
+                    }
+                }
                 "part_transfer" => {
                     let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
                     let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
@@ -2084,10 +2158,10 @@ priv fn post_millturn_okuma_osp(
                 }
                 "rapid" => {
                     if in_mill_mode {
-                        let px = opt_f64_or(meta_num(mv, "local_x"), mv.x)
-                        let py = opt_f64_or(meta_num(mv, "local_y"), mv.y)
-                        let pz = opt_f64_or(meta_num(mv, "local_z"), mv.z)
-                        if !h_active {
+                        let px = if rtcp_active { mv.x } else { opt_f64_or(meta_num(mv, "local_x"), mv.x) }
+                        let py = if rtcp_active { mv.y } else { opt_f64_or(meta_num(mv, "local_y"), mv.y) }
+                        let pz = if rtcp_active { mv.z } else { opt_f64_or(meta_num(mv, "local_z"), mv.z) }
+                        if !h_active && !rtcp_active {
                             if pz is .Some(z) {
                                 let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
                                 let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
@@ -2112,10 +2186,14 @@ priv fn post_millturn_okuma_osp(
                         let fx: Option<str> = match px { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fy: Option<str> = match py { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fz: Option<str> = match pz { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fb: Option<str> = if rtcp_active { match mv.b { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
+                        let fc: Option<str> = if rtcp_active { match mv.c { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
                         let axis_words: Vec<str> = []
                         if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
                         if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
                         if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if fb is .Some(s) { if modal.b != .Some(s.clone()) { axis_words.push("B${s}") } }
+                        if fc is .Some(s) { if modal.c != .Some(s.clone()) { axis_words.push("C${s}") } }
                         if !axis_words.is_empty() {
                             if opts.prove_mode && need_prove_z_check {
                                 if pz is .Some(z_val) {
@@ -2131,6 +2209,8 @@ priv fn post_millturn_okuma_osp(
                             if fx is .Some(s) { modal.x = .Some(s) }
                             if fy is .Some(s) { modal.y = .Some(s) }
                             if fz is .Some(s) { modal.z = .Some(s) }
+                            if fb is .Some(s) { modal.b = .Some(s) }
+                            if fc is .Some(s) { modal.c = .Some(s) }
                             lines.push(std.text.join(w, " "))
                         }
                     } else {
@@ -2161,16 +2241,20 @@ priv fn post_millturn_okuma_osp(
                             .Some(c) if is_comp_code(c) => .Some(c.clone()),
                             _ => .None,
                         }
-                        let pz_val = opt_f64_or(meta_num(mv, "local_z"), mv.z)
-                        let px_val = opt_f64_or(meta_num(mv, "local_x"), mv.x)
-                        let py_val = opt_f64_or(meta_num(mv, "local_y"), mv.y)
+                        let pz_val = if rtcp_active { mv.z } else { opt_f64_or(meta_num(mv, "local_z"), mv.z) }
+                        let px_val = if rtcp_active { mv.x } else { opt_f64_or(meta_num(mv, "local_x"), mv.x) }
+                        let py_val = if rtcp_active { mv.y } else { opt_f64_or(meta_num(mv, "local_y"), mv.y) }
                         let fx: Option<str> = match px_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fy: Option<str> = match py_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
                         let fz: Option<str> = match pz_val { .Some(v) => .Some(fmt_num(v)), .None => .None }
+                        let fb: Option<str> = if rtcp_active { match mv.b { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
+                        let fc: Option<str> = if rtcp_active { match mv.c { .Some(v) => .Some(fmt_num(v)), .None => .None } } else { .None }
                         let axis_words: Vec<str> = []
                         if fx is .Some(s) { if modal.x != .Some(s.clone()) { axis_words.push("X${s}") } }
                         if fy is .Some(s) { if modal.y != .Some(s.clone()) { axis_words.push("Y${s}") } }
                         if fz is .Some(s) { if modal.z != .Some(s.clone()) { axis_words.push("Z${s}") } }
+                        if fb is .Some(s) { if modal.b != .Some(s.clone()) { axis_words.push("B${s}") } }
+                        if fc is .Some(s) { if modal.c != .Some(s.clone()) { axis_words.push("C${s}") } }
                         if crc.is_some() || !axis_words.is_empty() {
                             let w: Vec<str> = []
                             if crc is .Some(code) {
@@ -2190,6 +2274,8 @@ priv fn post_millturn_okuma_osp(
                             if fx is .Some(s) { modal.x = .Some(s) }
                             if fy is .Some(s) { modal.y = .Some(s) }
                             if fz is .Some(s) { modal.z = .Some(s) }
+                            if fb is .Some(s) { modal.b = .Some(s) }
+                            if fc is .Some(s) { modal.c = .Some(s) }
                             lines.push(std.text.join(w, " "))
                         }
                     } else {
@@ -2347,6 +2433,7 @@ priv fn post_millturn_okuma_osp(
 
         if canned_active { lines.push("G80") }
         if twp_active { lines.push("CALL OO88 (CANCEL 3D COORDINATE CONVERSION)") }
+        if rtcp_active { lines.push("G170 (CANCEL 5-AXIS TCP)") }
         if h_active { lines.push("G53 (CANCEL TOOL LENGTH OFFSET)") }
 
         if has_cur_step {
@@ -2451,6 +2538,7 @@ priv fn post_millturn_siemens_840d(
 
         let in_mill_mode = false
         let twp_active = false
+        let rtcp_active = false
         let active_spindle = "main"
         let active_sub_wo = "G55"
         let active_rpm: i64 = 500
@@ -2587,6 +2675,19 @@ priv fn post_millturn_siemens_840d(
                         modal_reset(mut modal)
                     }
                 }
+                "rtcp_on" => {
+                    if twp_active { lines.push("CYCLE800()"); twp_active = false }
+                    lines.push("TRAORI(1) ; ENABLE 5-AXIS TCP")
+                    rtcp_active = true
+                    modal_reset(mut modal)
+                }
+                "rtcp_off" => {
+                    if rtcp_active {
+                        lines.push("TRAFOOF ; CANCEL 5-AXIS TCP")
+                        rtcp_active = false
+                        modal_reset(mut modal)
+                    }
+                }
                 "part_transfer" => {
                     let sub_grip = meta_num_or(mv, "sub_grip_len_mm", 20.0)
                     let sync_rpm = meta_num_or(mv, "sync_rpm", 800.0).round().to_i64()
@@ -2666,9 +2767,17 @@ priv fn post_millturn_siemens_840d(
                 "rapid" => {
                     let w: Vec<str> = ["G00"]
                     if in_mill_mode {
-                        if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
-                        if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
-                        if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                        if rtcp_active {
+                            if mv.x is .Some(v) { w.push("X${fmt_num(v)}") }
+                            if mv.y is .Some(v) { w.push("Y${fmt_num(v)}") }
+                            if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
+                            if mv.b is .Some(v) { w.push("B${fmt_num(v)}") }
+                            if mv.c is .Some(v) { w.push("C${fmt_num(v)}") }
+                        } else {
+                            if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
+                            if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
+                            if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                        }
                     } else {
                         if mv.dia is .Some(v) { w.push("X${fmt_num(v)}") }
                         if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
@@ -2682,9 +2791,17 @@ priv fn post_millturn_siemens_840d(
                     if comp is .Some(c) && is_comp_code(c) { w.push(c) }
                     w.push("G01")
                     if in_mill_mode {
-                        if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
-                        if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
-                        if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                        if rtcp_active {
+                            if mv.x is .Some(v) { w.push("X${fmt_num(v)}") }
+                            if mv.y is .Some(v) { w.push("Y${fmt_num(v)}") }
+                            if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
+                            if mv.b is .Some(v) { w.push("B${fmt_num(v)}") }
+                            if mv.c is .Some(v) { w.push("C${fmt_num(v)}") }
+                        } else {
+                            if opt_f64_or(meta_num(mv, "local_x"), mv.x) is .Some(v) { w.push("X${fmt_num(v)}") }
+                            if opt_f64_or(meta_num(mv, "local_y"), mv.y) is .Some(v) { w.push("Y${fmt_num(v)}") }
+                            if opt_f64_or(meta_num(mv, "local_z"), mv.z) is .Some(v) { w.push("Z${fmt_num(v)}") }
+                        }
                     } else {
                         if mv.dia is .Some(v) { w.push("X${fmt_num(v)}") }
                         if mv.z is .Some(v) { w.push("Z${fmt_num(v)}") }
@@ -2742,6 +2859,7 @@ priv fn post_millturn_siemens_840d(
             }
         }
 
+        if rtcp_active { lines.push("TRAFOOF") }
         if twp_active { lines.push("CYCLE800()") }
         if has_cur_step {
             entries.push(clearnc_core.ir.TraceEntry {

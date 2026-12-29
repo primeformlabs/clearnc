@@ -600,7 +600,13 @@ priv fn build_transform_variants(
             }
             let count = kw_int(kw, "count", ts.span)?
             let start_deg: f64 = if kw.get_view("start_angle") is .Some(v) {
-                v.as_f64() ?? 0.0
+                let .Some(q) = v.as_qty() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires start_angle in deg", span: ts.span }
+                }
+                if q.dimension != .Angle {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bolt_circle() requires start_angle in deg", span: ts.span }
+                }
+                q.value
             } else {
                 0.0
             }

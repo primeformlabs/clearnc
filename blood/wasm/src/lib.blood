@@ -40,7 +40,7 @@ pub struct WasmCompileRequest {
     pub tool_offsets: Option<Map<str, clearnc_core.ir.ToolSlot>> = .None,
     @std.Json(omit_empty: true)
     pub program_number: Option<u32> = .None,
-    pub optimize_tool_changes: bool = true,
+    pub optimize_tool_changes: Option<bool> = .None,
     @std.Json(omit_empty: true)
     pub resolution: Option<str> = .None,
     @std.Json(omit_empty: true)
@@ -63,7 +63,7 @@ pub struct WasmCompileRequest {
 @derive(Default, Eq, Show, std.Json)
 pub struct WasmSimulateRequest {
     pub source: str = "",
-    pub optimize_tool_changes: bool = true,
+    pub optimize_tool_changes: Option<bool> = .None,
     @std.Json(omit_empty: true)
     pub resolution: Option<str> = .None,
     @std.Json(omit_empty: true)
@@ -80,7 +80,7 @@ pub struct WasmCertifyRequest {
     pub controller: Option<str> = .None,
     @std.Json(omit_empty: true)
     pub gcode: Option<str> = .None,
-    pub optimize_tool_changes: bool = true,
+    pub optimize_tool_changes: Option<bool> = .None,
     @std.Json(omit_empty: true)
     pub resolution: Option<str> = .None,
 }
@@ -203,7 +203,7 @@ pub fn compile_json(req_json: str) -> str needs { clearnc_core.machines.MachineR
     let bundle = clearnc_core.pipeline.compile_program_bundle_with_tooling(
         req.source,
         req.controller,
-        req.optimize_tool_changes,
+        req.optimize_tool_changes ?? true,
         res,
         prog_no,
         effective_tooling,
@@ -213,6 +213,40 @@ pub fn compile_json(req_json: str) -> str needs { clearnc_core.machines.MachineR
         millturn_post,
     )
     encode_studio_compile_json(bundle)
+}
+
+/// Fast Stage-1 preview (stock + toolpaths + validation only; ZERO voxel sim, ZERO CSG, ZERO post/verify).
+pub fn preview_json(req_json: str) -> str needs { clearnc_core.machines.MachineRegistry } {
+    let req_opt: Option<WasmCompileRequest> = try {
+        .Some(std.json.decode<WasmCompileRequest>(req_json)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(req) = req_opt else {
+        return error_json("Invalid preview request JSON")
+    }
+    let (report, _ctrl_id, flavor, prog_opt, sim_opt, wh_types) = clearnc_core.pipeline.preview_program_bundle(
+        req.source,
+        req.controller,
+        req.optimize_tool_changes ?? true,
+    )
+    let pname: Option<str> = match prog_opt {
+        .Some(p) => .Some(p.name.clone()),
+        .None => .None,
+    }
+    let sim_proj: Option<StudioSimulationResult> = match sim_opt {
+        .Some(s) => .Some(project_simulation(s, wh_types)),
+        .None => .None,
+    }
+    let ok = report.ok()
+    encode_json_or_err(StudioSimulateResponse {
+        ok,
+        program_name: pname,
+        flavor: if flavor.is_empty() { .None } else { .Some(flavor) },
+        validation: move report,
+        simulation: sim_proj,
+        optimization: .None,
+    })
 }
 
 /// Simulates a ClearNC program JSON request (`WasmSimulateRequest`) without post-processing.
@@ -227,7 +261,7 @@ pub fn simulate_json(req_json: str) -> str needs { clearnc_core.machines.Machine
     }
     let res = clearnc_core.simulate.SimResolution.from_opt(req.resolution)
     let (report, program_name, flavor, sim_opt, opt_summary, wh_types) =
-        clearnc_core.pipeline.simulate_program_bundle(req.source, req.optimize_tool_changes, res)
+        clearnc_core.pipeline.simulate_program_bundle(req.source, req.optimize_tool_changes ?? true, res)
     let sim_proj: Option<StudioSimulationResult> = match sim_opt {
         .Some(s) => .Some(project_simulation(s, wh_types)),
         .None => .None,
@@ -306,7 +340,7 @@ pub fn certify_json(req_json: str) -> str needs { clearnc_core.machines.MachineR
     let b = clearnc_core.pipeline.compile_program_bundle(
         req.source,
         req.controller,
-        req.optimize_tool_changes,
+        req.optimize_tool_changes ?? true,
         res,
         1000u32,
         clearnc_core.ir.Mill3PostOptions {},
@@ -420,6 +454,15 @@ pub fn clearnc_raw_compile(input: [u8], mut out: [u8]) -> i32 {
     write_json_out(payload, mut out)
 }
 
+@export("clearnc_raw_preview")
+pub fn clearnc_raw_preview(input: [u8], mut out: [u8]) -> i32 {
+    let payload = match decode_utf8_input(input) {
+        .Some(s) => provide { clearnc_core.machines.BuiltinMachines } { preview_json(s) },
+        .None => error_json("Request bytes are not valid UTF-8"),
+    }
+    write_json_out(payload, mut out)
+}
+
 @export("clearnc_raw_simulate")
 pub fn clearnc_raw_simulate(input: [u8], mut out: [u8]) -> i32 {
     let payload = match decode_utf8_input(input) {
@@ -463,4 +506,148 @@ pub fn clearnc_raw_register_custom_machine(input: [u8], mut out: [u8]) -> i32 {
         .None => error_json("Request bytes are not valid UTF-8"),
     }
     write_json_out(payload, mut out)
+}
+
+// ============================================================================
+// Live Per-Move Exact 3D Streaming (`CNCE` v1) `@export` Entry Points
+// ============================================================================
+
+priv fn write_bytes_out(src: [u8], mut out: [u8]) -> i32 {
+    let needed = src.len()
+    if out.len() < needed {
+        return -(needed.to_i32())
+    }
+    for i in 0..needed {
+        out[i] = src[i]
+    }
+    needed.to_i32()
+}
+
+priv fn push_u32_le_w(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn read_u32_le_w(buf: [u8], off: u64) -> u32 {
+    if off + 4 > buf.len() { return 0u32 }
+    buf[off].to_u32()
+        | (buf[off + 1].to_u32() << 8u32)
+        | (buf[off + 2].to_u32() << 16u32)
+        | (buf[off + 3].to_u32() << 24u32)
+}
+
+@export("clearnc_raw_exact_session_create")
+pub fn clearnc_raw_exact_session_create(
+    input: [u8],
+    mut state_out: [u8],
+    mut meta_out: [u8],
+) -> i32 {
+    let req_opt: Option<WasmCompileRequest> = match decode_utf8_input(input) {
+        .Some(s) => try {
+            .Some(std.json.decode<WasmCompileRequest>(s)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        },
+        .None => .None,
+    }
+    let .Some(req) = req_opt else {
+        let _ = write_json_out(error_json("Invalid exact session request JSON"), mut meta_out)
+        return 0
+    }
+    let (prog_opt, sim_opt) = provide { clearnc_core.machines.BuiltinMachines } {
+        let (_, _, flavor, p_opt, s_opt, _) = clearnc_core.pipeline.preview_program_bundle(
+            req.source,
+            req.controller,
+            req.optimize_tool_changes ?? true,
+        )
+        if flavor == "lathe" {
+            // Pure lathe uses fast 2D axial step_snapshots in Exact 3D streaming (<5ms, zero voxels).
+            let (_, _, _, lat_sim_opt, _, _) = clearnc_core.pipeline.simulate_program_bundle(
+                req.source,
+                req.optimize_tool_changes ?? true,
+                .Standard,
+            )
+            (p_opt, lat_sim_opt)
+        } else {
+            (p_opt, s_opt)
+        }
+    }
+    let .Some(prog) = prog_opt else {
+        let _ = write_json_out(error_json("Program failed to parse for Exact 3D session"), mut meta_out)
+        return 0
+    }
+    let .Some(sim) = sim_opt else {
+        let _ = write_json_out(error_json("Program produced no toolpath preview for Exact 3D session"), mut meta_out)
+        return 0
+    }
+    let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
+    let setup_cnt = sess.setups.len()
+    let state_bytes = clearnc_core.exact_live_cad.encode_live_session_bytes(sess)
+    let meta_json = "{\"ok\":true,\"setup_count\":${setup_cnt}}"
+    let _ = write_json_out(meta_json, mut meta_out)
+    write_bytes_out(state_bytes.view_of(), mut state_out)
+}
+
+@export("clearnc_raw_exact_session_setup_count")
+pub fn clearnc_raw_exact_session_setup_count(state: [u8]) -> u32 {
+    match clearnc_core.exact_live_cad.decode_live_session_bytes(state) {
+        .Some(sess) => sess.setups.len().to_u32(),
+        .None => 0u32,
+    }
+}
+
+@export("clearnc_raw_exact_eval_frame")
+pub fn clearnc_raw_exact_eval_frame(
+    state: [u8],
+    setup_idx: u32,
+    seg_idx: u32,
+    frac: f64,
+    ckpt_in: [u8],
+    mut frame_out: [u8],
+    mut ckpt_out: [u8],
+) -> i32 {
+    let .Some(sess) = clearnc_core.exact_live_cad.decode_live_session_bytes(state) else {
+        return 0
+    }
+    // `ckpt_in` header: [u32 solid_len, u32 ckpt_setup, u32 ckpt_done, ...solid_bytes...]
+    let (c_setup, c_done, c_solid): (u64, u64, Vec<u8>) = if ckpt_in.len() >= 12 {
+        let slen = read_u32_le_w(ckpt_in, 0).to_u64()
+        let cs = read_u32_le_w(ckpt_in, 4).to_u64()
+        let cd = read_u32_le_w(ckpt_in, 8).to_u64()
+        if 12 + slen <= ckpt_in.len() && slen > 0 {
+            let sv: Vec<u8> = Vec.with_capacity(slen)
+            for i in 0..slen { sv.push(ckpt_in[12 + i]) }
+            (cs, cd, sv)
+        } else {
+            (0u64, 0u64, [])
+        }
+    } else {
+        (0u64, 0u64, [])
+    }
+
+    let (frame_bytes, next_setup, next_done, next_solid) = clearnc_core.exact_live_cad.eval_live_frame_cnce(
+        sess,
+        setup_idx.to_u64(),
+        seg_idx.to_u64(),
+        frac,
+        c_setup,
+        c_done,
+        c_solid.view_of(),
+    )
+
+    let total_ckpt = 12 + next_solid.len()
+    if frame_out.len() < frame_bytes.len() || ckpt_out.len() < total_ckpt {
+        let need_max = if frame_bytes.len() > total_ckpt { frame_bytes.len() } else { total_ckpt }
+        return -(need_max.to_i32())
+    }
+    let header: Vec<u8> = Vec.with_capacity(12)
+    push_u32_le_w(mut header, next_solid.len().to_u32())
+    push_u32_le_w(mut header, next_setup.to_u32())
+    push_u32_le_w(mut header, next_done.to_u32())
+    for i in 0..12u64 { ckpt_out[i] = header[i] }
+    for i in 0..next_solid.len() { ckpt_out[12 + i] = next_solid[i] }
+
+    write_bytes_out(frame_bytes.view_of(), mut frame_out)
 }

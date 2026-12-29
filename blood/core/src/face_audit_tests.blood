@@ -1,0 +1,139 @@
+namespace clearnc_core.face_audit_tests
+
+test "face_audit classifies exact, gouged (with op_id provenance), and missed leftover faces" {
+    let stock = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -20.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    ).with_op_id(0u32)
+    // Cut a 10x10x5mm pocket on top (op_id = 1)
+    let pkt = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-5.0, -5.0, -5.0),
+        clearnc_core.cad_csg3d.Vec3.new(5.0, 5.0, 1.0),
+        1u8,
+    ).with_op_id(1u32)
+    let solid = stock.subtract_fast(pkt)
+    let prov: Vec<clearnc_core.face_audit.AuditProvEntry> = [
+        clearnc_core.face_audit.AuditProvEntry { id: 0u32, line: 10u32, end_line: 14u32, step: "Raw Stock", kind: "stock", tool: "" },
+        clearnc_core.face_audit.AuditProvEntry { id: 1u32, line: 42u32, end_line: 54u32, step: "Mill Pocket 1", kind: "pocket", tool: "em6" },
+    ]
+    let req = clearnc_core.face_audit.FaceAuditRequest {
+        faces: [
+            // Exact machined pocket floor at z = -5.0
+            clearnc_core.face_audit.FaceAuditFaceInput {
+                face_id: 1u32,
+                pts: [[0.0, 0.0, -5.0], [2.0, -2.0, -5.0]],
+            },
+            // Gouged face: target wanted wall at z = -4.0, pocket cut down to z = -5.0 (1.0mm gouge!)
+            clearnc_core.face_audit.FaceAuditFaceInput {
+                face_id: 2u32,
+                pts: [[0.0, 0.0, -4.0]],
+            },
+            // Missed leftover: target wanted pocket at x = 10..12 (still solid inside stock!)
+            clearnc_core.face_audit.FaceAuditFaceInput {
+                face_id: 3u32,
+                pts: [[12.0, 0.0, -2.0]],
+            },
+        ],
+    }
+    let res = clearnc_core.face_audit.audit_faces_against_solid(solid, prov.view_of(), "mill_3axis", req)
+    assert res.ok
+    assert res.total_count == 3
+    assert res.exact_count == 1
+    assert res.gouged_count == 1
+    assert res.missed_count == 1
+    assert !res.strict_prod_pass
+    assert res.faces[0].status == "EXACT"
+    assert res.faces[1].status == "GOUGED"
+    assert (res.faces[1].max_gouge_mm - 1.0).abs() < 0.05
+    assert res.faces[1].offending_op_idx == 1i64
+    assert res.faces[1].offending_line == 42u32
+    assert res.faces[1].offending_tool == "em6"
+    assert res.faces[2].status == "MISSED_LEFTOVER"
+    assert res.faces[2].max_leftover_mm > 1.0
+}
+
+test "face_audit supports only_face_ids incremental mode, 4x4 transform, and CSG3 cache round-trip" {
+    let solid = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 20.0, 0.0),
+        0u8,
+    ).with_op_id(0u32)
+    let prov: Vec<clearnc_core.face_audit.AuditProvEntry> = [
+        clearnc_core.face_audit.AuditProvEntry { id: 0u32, line: 1u32, end_line: 1u32, step: "Raw Stock", kind: "stock", tool: "" },
+    ]
+    let cached_json = clearnc_core.face_audit.encode_audit_cache_json("mill_3axis", solid, prov.view_of())
+    let .Ok((flv, dec_solid, dec_prov)) = clearnc_core.face_audit.decode_audit_cache_json(cached_json) else {
+        assert false
+        return
+    }
+    assert flv == "mill_3axis"
+    assert dec_solid.polys.len() == 6
+    let req = clearnc_core.face_audit.FaceAuditRequest {
+        // Shift target x=+10, y=+10, z=-10 -> lands right on top face (10,10,0) in CNC frame!
+        stock_frame_to_cnc: [
+            1.0, 0.0, 0.0, 10.0,
+            0.0, 1.0, 0.0, 10.0,
+            0.0, 0.0, 1.0, -10.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+        only_face_ids: [42u32],
+        faces: [
+            clearnc_core.face_audit.FaceAuditFaceInput { face_id: 7u32, pts: [[0.0, 0.0, 50.0]] },
+            clearnc_core.face_audit.FaceAuditFaceInput { face_id: 42u32, pts: [[0.0, 0.0, 10.0]] },
+        ],
+    }
+    let res = clearnc_core.face_audit.audit_faces_against_solid(dec_solid, dec_prov.view_of(), flv, req)
+    assert res.total_count == 1
+    assert res.exact_count == 1
+    assert res.strict_prod_pass
+    assert res.faces[0].face_id == 42u32
+}
+
+test "face_audit reverse target_tris check catches phantom drill between sparse target samples" {
+    // Target is a solid 40x20x10mm block (no holes!).
+    let target = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-20.0, -10.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(20.0, 10.0, 0.0),
+        0u8,
+    )
+    let target_tris: Vec<Vec<f64>> = []
+    for p in target.polys {
+        let v0 = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let v1 = p.verts[k]
+            let v2 = p.verts[k + 1]
+            target_tris.push([v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z])
+        }
+    }
+    // Machined solid has a bogus phantom drill (op_id = 7) at (-18, -8), right on the outer corner!
+    let phantom = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-18.0, -8.0, 1.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+        2.65,
+        12.0,
+        16u64,
+        1u8,
+    ).with_op_id(7u32)
+    let machined = target.clone().with_op_id(0u32).subtract_fast(phantom)
+    let prov: Vec<clearnc_core.face_audit.AuditProvEntry> = [
+        clearnc_core.face_audit.AuditProvEntry { id: 0u32, line: 1u32, end_line: 1u32, step: "Raw Stock", kind: "stock", tool: "" },
+        clearnc_core.face_audit.AuditProvEntry { id: 7u32, line: 88u32, end_line: 96u32, step: "Drill Pair 2x D5.3mm", kind: "drill", tool: "d5_3" },
+    ]
+    // Sparse target sample far away from (-18, -8) passes forward check 1/1...
+    let req = clearnc_core.face_audit.FaceAuditRequest {
+        target_tris,
+        faces: [
+            clearnc_core.face_audit.FaceAuditFaceInput { face_id: 1u32, pts: [[10.0, 0.0, 0.0]] },
+        ],
+    }
+    let res = clearnc_core.face_audit.audit_faces_against_solid(machined, prov.view_of(), "mill_3axis", req)
+    assert res.exact_count == 1
+    // ...but reverse target_tris check MUST catch the phantom cut and block strict_prod_pass!
+    assert !res.strict_prod_pass
+    assert res.phantom_cuts_count == 1
+    assert res.phantom_cuts[0].offending_op_idx == 7i64
+    assert res.phantom_cuts[0].offending_line == 88u32
+    assert res.phantom_cuts[0].offending_tool == "d5_3"
+    assert res.phantom_cuts[0].max_gouge_mm > 1.5
+}

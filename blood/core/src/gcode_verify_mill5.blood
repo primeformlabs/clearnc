@@ -218,8 +218,8 @@ pub fn VerifyMill5Config.for_controller(controller: str) -> VerifyMill5Config {
             c_min_deg: -360.0,
             c_max_deg: 360.0,
         },
-        "dmg_mori_dmu65_monoblock" => VerifyMill5Config {
-            dialect: "dmg_mori_dmu65_monoblock",
+        "dmg_mori_dmu65_monoblock" | "dmg_mori_dmu200_gantry" | "dmg_mori_dmu340_gantry" => VerifyMill5Config {
+            dialect: controller.clone(),
             kinematics: "trunnion_ac",
             allow_leading_percent: false,
             is_haas: false,
@@ -869,10 +869,18 @@ priv fn verify_single_mill5_setup(
                 ey = ly
                 ez = lz
             } else if mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+                let is_noop_lin = mv.kind == "linear"
+                    && (lx - ex).abs() < 1e-4
+                    && (ly - ey).abs() < 1e-4
+                    && (lz - ez).abs() < 1e-4
                 ex = lx
                 ey = ly
                 ez = lz
-                exp_pts.push((ex, ey, ez))
+                // `post_mill5` suppresses redundant zero-length modal linear moves;
+                // keep full-circle `arc_cw`/`arc_ccw` moves where start == end intentionally.
+                if !is_noop_lin {
+                    exp_pts.push((ex, ey, ez))
+                }
             }
         }
         if !exp_pts.is_empty() {

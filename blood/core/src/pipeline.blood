@@ -52,6 +52,7 @@ pub struct FullCompileBundle {
     pub envelope_summary: str = "",
     pub workholding_types: Map<u64, str> = Map.new(),
     pub total_replayed_moves: u64 = 0,
+    pub expanded_program: Option<clearnc_core.ir.ExpandedProgram> = .None,
 }
 
 /// Maps `ControllerDialect` to the fail-closed Mill3 certifier's `Mill3DialectKind`.
@@ -291,6 +292,26 @@ priv fn join_setup_nc_map(
     std.text.join(parts, "\n")
 }
 
+priv fn resolve_effective_controller_id(
+    prog: clearnc_core.ir.ExpandedProgram,
+    controller: Option<str>,
+) -> str {
+    if controller is .Some(c) && !c.is_empty() {
+        return c.clone()
+    }
+    for key in ["model", "machine", "controller"] {
+        if prog.machine.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                let ts = s.trim()
+                if !ts.is_empty() {
+                    return ts.clone()
+                }
+            }
+        }
+    }
+    clearnc_core.machines.default_machine_id(prog.flavor)
+}
+
 /// Validates any 4-flavor ClearNC source program returning diagnostics, machine ID/name,
 /// and the expanded program IR (for Studio outline summaries).
 pub fn validate_program_bundle(
@@ -305,10 +326,7 @@ pub fn validate_program_bundle(
         }
         return (report, fb, "", .None)
     }
-    let ctrl_id = match controller {
-        .Some(c) => if c.is_empty() { clearnc_core.machines.default_machine_id(prog.flavor) } else { c.clone() },
-        .None => clearnc_core.machines.default_machine_id(prog.flavor),
-    }
+    let ctrl_id = resolve_effective_controller_id(prog, controller)
     let machine = try {
         clearnc_core.machines.MachineRegistry.resolve_for_flavor(ctrl_id, prog.flavor)?
     } catch {
@@ -398,6 +416,375 @@ pub fn simulate_program_bundle(
     (validation, .Some(pname), .Some(flavor), .Some(move sim), .Some(move opt_report), move wh_types)
 }
 
+priv fn prev_map_f64(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn prev_map_str(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv fn prev_or_f64(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    match a { .Some(v) => .Some(v), .None => b }
+}
+
+priv fn prev_pt3(x: f64, y: f64, z: f64) -> clearnc_core.ir.Point3 {
+    clearnc_core.ir.Point3.new(x, y, z)
+}
+
+priv fn build_preview_segments_and_planes(
+    sm: clearnc_core.ir.SetupMotion,
+    is_millturn: bool,
+) -> (Vec<clearnc_core.simulate.SimSegment>, Vec<clearnc_core.simulate_mill5.Mill5WorkPlaneInfo>) {
+    let segs: Vec<clearnc_core.simulate.SimSegment> = []
+    let wps: Vec<clearnc_core.simulate_mill5.Mill5WorkPlaneInfo> = []
+    let seen_planes: Set<str> = Set.new()
+    let cur_pos: [f64; 3] = if is_millturn { [70.0, 0.0, 40.0] } else { [0.0, 0.0, 50.0] }
+    let cur_axis: [f64; 3] = if is_millturn { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] }
+    let cur_rot: [f64; 3] = if is_millturn { [0.0, 90.0, 0.0] } else { [0.0, 0.0, 0.0] }
+    let cur_tool: Option<str> = .None
+    let cur_wp: Option<str> = .None
+
+    for mv in sm.moves {
+        if mv.kind == "tool_change" {
+            if mv.tool_name is .Some(tn) { cur_tool = .Some(tn.clone()) }
+            continue
+        }
+        if mv.kind == "work_plane" {
+            let wp_name = mv.meta.extra_str.get_cloned("work_plane") ?? "WP_${wps.len() + 1}"
+            let a_deg = mv.a ?? cur_rot[0]
+            let b_deg = mv.b ?? cur_rot[1]
+            let c_deg = mv.c ?? cur_rot[2]
+            cur_rot = [a_deg, b_deg, c_deg]
+            let (_, _, w_ax) = clearnc_core.simulate_mill5.work_plane_basis_5x(a_deg, b_deg, c_deg)
+            cur_axis = w_ax
+            cur_wp = .Some(wp_name.clone())
+            if seen_planes.insert(wp_name.clone()) {
+                wps.push(clearnc_core.simulate_mill5.Mill5WorkPlaneInfo {
+                    index: wps.len(),
+                    name: wp_name,
+                    tilt_a_deg: a_deg,
+                    tilt_b_deg: b_deg,
+                    rotate_c_deg: c_deg,
+                    origin: prev_pt3(mv.x ?? 0.0, mv.y ?? 0.0, mv.z ?? 0.0),
+                    axis: prev_pt3(w_ax[0], w_ax[1], w_ax[2]),
+                })
+            }
+            continue
+        }
+        let seg_kind = match mv.kind {
+            "rapid" => "rapid",
+            "linear" => "cut",
+            "arc_cw" => "arc_cw",
+            "arc_ccw" => "arc_ccw",
+            "cycle_drill" | "cycle_peck" | "cycle_tap" => "drill",
+            _ => continue,
+        }
+        let next_axis = if mv.tx.is_some() || mv.ty.is_some() || mv.tz.is_some() {
+            clearnc_core.simulate_mill5.v3_norm([mv.tx ?? 0.0, mv.ty ?? 0.0, mv.tz ?? 1.0])
+        } else {
+            cur_axis
+        }
+        let next_rot: [f64; 3] = [mv.a ?? cur_rot[0], mv.b ?? cur_rot[1], mv.c ?? cur_rot[2]]
+        let nx = match mv.dia {
+            .Some(d) => d * 0.5,
+            .None => mv.x ?? cur_pos[0],
+        }
+        let ny = mv.y ?? cur_pos[1]
+        let nz = mv.z ?? cur_pos[2]
+        let next_pos: [f64; 3] = [nx, ny, nz]
+        let from_dia_opt: Option<f64> = if mv.dia.is_some() { .Some(cur_pos[0] * 2.0) } else { .None }
+        let to_dia_opt: Option<f64> = mv.dia
+        segs.push(clearnc_core.simulate.SimSegment {
+            index: segs.len(),
+            kind: seg_kind,
+            setup_index: sm.index,
+            step_index: mv.step_index,
+            step_title: mv.step_title.clone(),
+            op_kind: mv.op_kind.clone(),
+            tool_name: cur_tool.clone(),
+            source_line: mv.source_line,
+            from: prev_pt3(cur_pos[0], cur_pos[1], cur_pos[2]),
+            to: prev_pt3(next_pos[0], next_pos[1], next_pos[2]),
+            from_dia: from_dia_opt,
+            to_dia: to_dia_opt,
+            collision: false,
+            from_tool_axis: .Some(prev_pt3(cur_axis[0], cur_axis[1], cur_axis[2])),
+            tool_axis: .Some(prev_pt3(next_axis[0], next_axis[1], next_axis[2])),
+            rotary_deg: .Some(prev_pt3(next_rot[0], next_rot[1], next_rot[2])),
+            work_plane: cur_wp.clone(),
+        })
+        cur_pos = next_pos
+        cur_axis = next_axis
+        cur_rot = next_rot
+    }
+    (segs, wps)
+}
+
+/// Builds a lightweight stock + toolpath-only `SimulationResult` (ZERO voxel simulation,
+/// ZERO CSG meshing, ZERO collision sweep) for instant Stage-1 Studio rendering & Exact 3D
+/// session creation at `seg = 0`.
+pub fn build_preview_simulation(
+    prog: clearnc_core.ir.ExpandedProgram,
+    plan: clearnc_core.ir.MotionPlan,
+) -> clearnc_core.simulate.SimulationResult {
+    let tools = clearnc_core.simulate.build_tool_info(prog)
+    let setups: Vec<clearnc_core.simulate.SetupSimulation> = []
+    for idx in 0..plan.setups.len() {
+        if idx >= prog.setups.len() { continue }
+        let exp_setup = prog.setups[idx]
+        let sm = plan.setups[idx]
+        if prog.flavor == "mill_turn" {
+            let raw_form = prev_map_str(prog.stock, "form") ?? "bar"
+            let is_hex = raw_form == "hex_bar" || raw_form == "hex" || prog.stock.contains("across_flats")
+            let af_mm = prev_or_f64(prev_or_f64(prev_map_f64(prog.stock, "across_flats"), prev_map_f64(prog.stock, "dia")), prev_map_f64(prog.stock, "od")) ?? 60.0
+            let stock_dia = if is_hex {
+                (af_mm * 2.0 / 3.0f64.sqrt()).max(4.0)
+            } else {
+                (prev_or_f64(prev_map_f64(prog.stock, "dia"), prev_map_f64(prog.stock, "od")) ?? 60.0).max(4.0)
+            }
+            let stock_r = stock_dia * 0.5
+            let pre_bore = (prev_or_f64(prev_map_f64(prog.stock, "pre_bore"), prev_map_f64(prog.stock, "id")) ?? 0.0).clamp(0.0, (af_mm - 2.0).max(0.0))
+            let stock_form = if is_hex {
+                "mill_turn_hex_bar"
+            } else if raw_form == "tube" || pre_bore > 0.1 {
+                "mill_turn_tube"
+            } else {
+                "mill_turn_bar"
+            }
+            let stick_out = (prev_or_f64(prev_or_f64(prev_map_f64(prog.stock, "stick_out"), prev_map_f64(prog.stock, "length")), prev_map_f64(prog.stock, "thickness")) ?? 95.0).max(5.0)
+            let jaw_face_z = prev_map_f64(exp_setup.workholding, "jaw_face_z") ?? (-stick_out)
+            let grip_len = (prev_map_f64(exp_setup.workholding, "grip_len") ?? 25.0).max(5.0)
+            let z_max = (prev_map_f64(prog.stock, "allowance_face") ?? 0.0).max(0.0)
+            for st in exp_setup.steps {
+                for op in st.ops {
+                    if op.kind == "face" {
+                        if prev_map_f64(op.fields, "from_z") is .Some(fz) {
+                            if fz > z_max && fz <= 25.0 { z_max = fz }
+                        }
+                    }
+                }
+            }
+            let z_min = (jaw_face_z - grip_len).min(-20.0)
+            let chuck_dia = prev_or_f64(prev_map_f64(exp_setup.workholding, "chuck_dia"), prev_map_f64(prog.machine, "chuck_dia"))
+                ?? (stock_dia * 2.4).clamp(140.0, 220.0)
+            let clearance_sphere_rad = prev_or_f64(prev_map_f64(prog.machine, "clearance_sphere_rad"), prev_map_f64(exp_setup.safety, "clearance_sphere_rad"))
+                ?? 150.0
+            let (segs, wps) = build_preview_segments_and_planes(sm, true)
+            let fixture = clearnc_core.simulate_mill5.Mill5FixtureInfo {
+                fixture_type: "main_3jaw_chuck",
+                base_z_mm: z_min,
+                top_z_mm: jaw_face_z,
+                size_xy: clearnc_core.geom2d.Vec2.new(chuck_dia, chuck_dia),
+                trunnion_dia_mm: chuck_dia,
+                clearance_sphere_rad_mm: clearance_sphere_rad,
+            }
+            setups.push(clearnc_core.simulate.SetupSimulation {
+                setup_index: sm.index,
+                title: sm.title.clone(),
+                orientation: sm.orientation.clone(),
+                tools: tools.clone(),
+                segments: segs,
+                mill5: .Some(clearnc_core.simulate_mill5.Mill5SimData {
+                    resolution: "preview",
+                    stock_form,
+                    stock_across_flats_mm: if is_hex { .Some(af_mm) } else { .None },
+                    stock_min: prev_pt3(-stock_r, -stock_r, z_min),
+                    stock_max: prev_pt3(stock_r, stock_r, z_max),
+                    kinematics: prev_map_str(prog.machine, "kinematics") ?? "integrex_mill_turn_bc",
+                    fixture,
+                    work_planes: wps,
+                }),
+            })
+        } else if prog.flavor == "mill_5axis" {
+            let raw_form = prev_map_str(prog.stock, "form") ?? ""
+            let stock_form = match raw_form {
+                "tube" | "pipe" | "hollow_cylinder" => "tube",
+                "cylinder" | "round" | "rod" => "cylinder",
+                "dovetail_block" | "dovetail" => "dovetail_block",
+                "block" | "bar" | "plate" => "block",
+                _ => if prog.stock.contains("od") && prog.stock.contains("id") {
+                    "tube"
+                } else if prog.stock.contains("dia") {
+                    "cylinder"
+                } else {
+                    "block"
+                },
+            }
+            let z_top = prev_or_f64(prev_map_f64(prog.stock, "top_z"), prev_map_f64(prog.stock, "allowance_top")) ?? 0.0
+            let z_zero_str = prev_map_str(exp_setup.datum, "z_zero") ?? ""
+            let z_zero_bottom = z_zero_str == "bottom_of_part" || z_zero_str == "bottom_of_stock" || z_zero_str == "table"
+            let (smin, smax): ([f64; 3], [f64; 3]) = if prog.stock.get_view("size") is .Some(.Tuple(items)) && items.len() == 3 {
+                let sx = (items[0].as_f64() ?? 80.0).max(1.0)
+                let sy = (items[1].as_f64() ?? 80.0).max(1.0)
+                let sz = (items[2].as_f64() ?? 50.0).max(1.0)
+                if z_zero_bottom {
+                    ([-sx * 0.5, -sy * 0.5, 0.0], [sx * 0.5, sy * 0.5, sz])
+                } else {
+                    ([-sx * 0.5, -sy * 0.5, z_top - sz], [sx * 0.5, sy * 0.5, z_top])
+                }
+            } else {
+                let dia = (prev_or_f64(prev_map_f64(prog.stock, "dia"), prev_map_f64(prog.stock, "od")) ?? 80.0).max(4.0)
+                let r = dia * 0.5
+                let h = (prev_or_f64(prev_map_f64(prog.stock, "length"), prev_map_f64(prog.stock, "height")) ?? 50.0).max(5.0)
+                if z_zero_bottom {
+                    ([-r, -r, 0.0], [r, r, h])
+                } else {
+                    ([-r, -r, z_top - h], [r, r, z_top])
+                }
+            }
+            let (segs, wps) = build_preview_segments_and_planes(sm, false)
+            let fixture = clearnc_core.simulate_mill5.Mill5FixtureInfo {
+                fixture_type: prev_map_str(exp_setup.workholding, "type") ?? "five_axis_vise",
+                base_z_mm: smin[2] - 30.0,
+                top_z_mm: smin[2],
+                size_xy: clearnc_core.geom2d.Vec2.new((smax[0] - smin[0]).max(80.0), (smax[1] - smin[1]).max(80.0)),
+                trunnion_dia_mm: prev_map_f64(prog.machine, "trunnion_dia") ?? 200.0,
+                clearance_sphere_rad_mm: prev_or_f64(prev_map_f64(prog.machine, "clearance_sphere_rad"), prev_map_f64(exp_setup.safety, "clearance_sphere_rad")) ?? 120.0,
+            }
+            setups.push(clearnc_core.simulate.SetupSimulation {
+                setup_index: sm.index,
+                title: sm.title.clone(),
+                orientation: sm.orientation.clone(),
+                tools: tools.clone(),
+                segments: segs,
+                mill5: .Some(clearnc_core.simulate_mill5.Mill5SimData {
+                    resolution: "preview",
+                    stock_form,
+                    stock_min: prev_pt3(smin[0], smin[1], smin[2]),
+                    stock_max: prev_pt3(smax[0], smax[1], smax[2]),
+                    kinematics: prev_map_str(prog.machine, "kinematics") ?? "trunnion_ac",
+                    fixture,
+                    work_planes: wps,
+                }),
+            })
+        } else if prog.flavor == "lathe" {
+            let stock_dia = (prev_or_f64(prev_map_f64(prog.stock, "dia"), prev_map_f64(prog.stock, "od")) ?? 50.0).max(2.0)
+            let pre_bore = (prev_or_f64(prev_map_f64(prog.stock, "pre_bore"), prev_map_f64(prog.stock, "id")) ?? 0.0).max(0.0)
+            let stick_out = (prev_or_f64(prev_or_f64(prev_map_f64(prog.stock, "stick_out"), prev_map_f64(prog.stock, "length")), prev_map_f64(prog.stock, "thickness")) ?? 80.0).max(5.0)
+            let jaw_face_z = prev_map_f64(exp_setup.workholding, "jaw_face_z") ?? (-stick_out)
+            let grip_len = (prev_map_f64(exp_setup.workholding, "grip_len") ?? 20.0).max(5.0)
+            let z_max = (prev_map_f64(prog.stock, "allowance_face") ?? 0.0).max(0.0)
+            let z_min = (jaw_face_z - grip_len).min(-20.0)
+            let r_od = stock_dia * 0.5
+            let r_id = pre_bore * 0.5
+            let chuck_dia = prev_or_f64(prev_map_f64(exp_setup.workholding, "chuck_dia"), prev_map_f64(prog.machine, "chuck_dia"))
+                ?? (stock_dia * 2.5).clamp(130.0, 220.0)
+            let (segs, _) = build_preview_segments_and_planes(sm, false)
+            setups.push(clearnc_core.simulate.SetupSimulation {
+                setup_index: sm.index,
+                title: sm.title.clone(),
+                orientation: sm.orientation.clone(),
+                tools: tools.clone(),
+                segments: segs,
+                lathe: .Some(clearnc_core.simulate.LatheSimData {
+                    resolution: "preview",
+                    stock_dia_mm: stock_dia,
+                    pre_bore_mm: pre_bore,
+                    z_min,
+                    z_max,
+                    bin_size_mm: (z_max - z_min).max(10.0) * 0.5,
+                    jaw_face_z,
+                    grip_len_mm: grip_len,
+                    chuck_dia_mm: chuck_dia,
+                    z_bins: [z_min, z_max],
+                    initial_od_r: [r_od, r_od],
+                    initial_id_r: [r_id, r_id],
+                    final_od_r: [r_od, r_od],
+                    final_id_r: [r_id, r_id],
+                }),
+            })
+        } else {
+            let (sx, sy, sz): (f64, f64, f64) = if prog.stock.get_view("size") is .Some(.Tuple(items)) && items.len() == 3 {
+                ((items[0].as_f64() ?? 100.0).max(2.0), (items[1].as_f64() ?? 100.0).max(2.0), (items[2].as_f64() ?? 25.0).max(2.0))
+            } else {
+                (100.0, 100.0, 25.0)
+            }
+            let z_top = prev_or_f64(prev_map_f64(prog.stock, "top_z"), prev_map_f64(prog.stock, "allowance_top")) ?? 0.0
+            let (segs, _) = build_preview_segments_and_planes(sm, false)
+            setups.push(clearnc_core.simulate.SetupSimulation {
+                setup_index: sm.index,
+                title: sm.title.clone(),
+                orientation: sm.orientation.clone(),
+                tools: tools.clone(),
+                segments: segs,
+                mill: .Some(clearnc_core.simulate.MillSimData {
+                    resolution: "preview",
+                    stock_min: prev_pt3(-sx * 0.5, -sy * 0.5, z_top - sz),
+                    stock_max: prev_pt3(sx * 0.5, sy * 0.5, z_top),
+                    jaw_top_z: prev_map_f64(exp_setup.workholding, "jaw_top_z"),
+                }),
+            })
+        }
+    }
+    clearnc_core.simulate.SimulationResult {
+        ok: true,
+        flavor: prog.flavor.clone(),
+        collision_count: 0,
+        collisions: [],
+        setups,
+    }
+}
+
+/// Ultra-fast Stage-1 Studio preview pipeline: parses, expands, validates, optimizes, and
+/// plans toolpaths + raw stock metadata WITHOUT running voxel simulation, CSG meshing,
+/// G-code post-processing, gouge verification, G-code replay, or safety certification.
+pub fn preview_program_bundle(
+    source: str,
+    controller: Option<str>,
+    optimize_tool_changes: bool,
+) -> (clearnc_core.diagnostics.ValidationReport, str, str, Option<clearnc_core.ir.ExpandedProgram>, Option<clearnc_core.simulate.SimulationResult>, Map<u64, str>) needs { clearnc_core.machines.MachineRegistry } {
+    let (prog_opt, validation) = clearnc_core.expander.parse_and_expand(source)
+    let .Some(prog) = prog_opt else {
+        let fb = match controller {
+            .Some(c) => c.clone(),
+            .None => "",
+        }
+        return (validation, fb, "", .None, .None, Map.new())
+    }
+    let flavor = prog.flavor.clone()
+    let ctrl_id = resolve_effective_controller_id(prog, controller)
+    let machine_opt = clearnc_core.machines.MachineRegistry.resolve(ctrl_id)
+    let m_env_opt: Option<clearnc_core.process_health.MachineEnvelope> = match machine_opt {
+        .Some(m) => .Some(machine_envelope_of(m)),
+        .None => .None,
+    }
+    let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, m_env_opt.clone(), mut validation)
+    let _ = clearnc_core.auto_params.apply_auto_params(mut prog, m_env_opt)
+    if flavor == "mill_3axis" {
+        prog = clearnc_core.workholding_stages.distribute_multistage_program(prog)
+    }
+    let limits_opt: Option<clearnc_core.validator.MachineLimits> = match machine_opt {
+        .Some(m) => .Some(machine_limits_of(m)),
+        .None => .None,
+    }
+    let val_rep = clearnc_core.validator.validate_expanded(prog, limits_opt)
+    append_diagnostics(mut validation, val_rep)
+    if !validation.ok() {
+        return (validation, ctrl_id, flavor, .Some(prog), .None, Map.new())
+    }
+    let (opt_prog, _) = clearnc_core.optimizer.optimize_program(prog, optimize_tool_changes)
+    let wh_types: Map<u64, str> = Map.new()
+    for su in opt_prog.setups {
+        if su.workholding.get_view("type") is .Some(v) {
+            if v.as_str() is .Some(t) {
+                wh_types.insert(su.index, t)
+            }
+        }
+    }
+    let unverified: clearnc_core.ir.UnverifiedPlan = match flavor {
+        "lathe" => clearnc_core.compiler_lathe.compile_lathe_with_machine_unverified(opt_prog, machine_opt),
+        "mill_5axis" => clearnc_core.compiler_mill5.compile_mill5_unverified(opt_prog),
+        "mill_turn" => clearnc_core.compiler_millturn.compile_millturn_unverified(opt_prog),
+        _ => clearnc_core.compiler_mill3.compile_mill3_unverified(opt_prog),
+    }
+    let sim = build_preview_simulation(opt_prog, unverified.plan_view())
+    clearnc_core.ir.UnverifiedPlan.discard(move unverified)
+    (validation, ctrl_id, flavor, .Some(opt_prog), .Some(move sim), move wh_types)
+}
+
 /// Full compile pipeline returning the complete typed `FullCompileBundle` (used by Studio/WASM),
 /// honoring optional decoupled `tooling_map` (`T`/`H`/`D`) tool-offset overrides.
 pub fn compile_program_bundle_with_tooling(
@@ -429,12 +816,9 @@ pub fn compile_program_bundle_with_tooling(
 
     let program_name = prog.name.clone()
     let flavor = prog.flavor.clone()
-    let ctrl_id = match controller {
-        .Some(c) => if c.is_empty() { clearnc_core.machines.default_machine_id(flavor) } else { c.clone() },
-        .None => clearnc_core.machines.default_machine_id(flavor),
-    }
+    let ctrl_id = resolve_effective_controller_id(prog, controller)
 
-    // 2. Resolve controller profile via compile-time MachineRegistry (all 59 machines).
+    // 2. Resolve controller profile via compile-time MachineRegistry (all 60 machines).
     let machine = try {
         clearnc_core.machines.MachineRegistry.resolve_for_flavor(ctrl_id, flavor)?
     } catch {
@@ -760,6 +1144,7 @@ pub fn compile_program_bundle_with_tooling(
         envelope_summary,
         workholding_types: move wh_types,
         total_replayed_moves,
+        expanded_program: .Some(opt_prog),
     }
 }
 

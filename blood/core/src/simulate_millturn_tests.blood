@@ -170,3 +170,127 @@ test "hex bar stock initializes mill_turn_hex_bar with across_flats metadata" {
     assert sim.setups[0].data.stock_form == "mill_turn_hex_bar"
     assert sim.setups[0].data.stock_across_flats_mm == .Some(50.0)
 }
+
+test "B=180 deep pocket rapid re-entry passes without voxel-aliasing CNC-SIM01 while uncut rapid hits" {
+    let mt = MtVoxelGrid.new([-102.06, -102.06, -231.97], [102.06, 102.06, 1.5], "high")
+    mt.fill_horizontal_bar(100.0, 0.0, .None)
+    mt.clear_beyond_z(-184.97, false)
+    let tool_r = 3.0
+    let flute_len = 35.0
+    let tip_shape = clearnc_core.volumetric_mill3.TipShape.Flat
+    let u_b180: [f64; 3] = [0.0, 0.0, -1.0]
+    let px = 51.63
+    let py = -58.81
+    let _st = mt.grid.carve_fixed_axis_segment([px, py, -186.0], [px, py, -182.47], u_b180, tool_r, flute_len, tip_shape)
+    let rapid_inset = (mt.grid.cell_max * 0.55).max(0.45)
+    let check_r = (tool_r - rapid_inset).max(0.2)
+    // Old unguarded ring probe falsely aliases neighbor wall voxel at (49.21, -56.50), 3.35mm from centerline (> 3.06mm)
+    let old_alias_hit = mt.grid.cylinder_hits_stock(
+        [px, py, -182.47],
+        u_b180,
+        rapid_inset.min(flute_len * 0.5),
+        flute_len,
+        check_r,
+    )
+    assert old_alias_hit.is_some()
+    // Envelope-checked rapid check ignores voxels whose centers lie strictly beyond tool_r + 0.06
+    let reenter_hit = mt.grid.cylinder_hits_stock_in_envelope(
+        [px, py, -182.47],
+        u_b180,
+        rapid_inset.min(flute_len * 0.5),
+        flute_len,
+        check_r,
+        tool_r + 0.06,
+    )
+    assert reenter_hit.is_none()
+    // Real rapid straight into uncut B=180 rear face stock MUST still be caught
+    let crash_hit = mt.grid.cylinder_hits_stock_in_envelope(
+        [-px, -py, -170.0],
+        u_b180,
+        rapid_inset.min(flute_len * 0.5),
+        flute_len,
+        check_r,
+        tool_r + 0.06,
+    )
+    assert crash_hit.is_some()
+}
+
+test "wide OD groove clears full blade kerf in voxel grid so B=90 live tool passes with zero collisions" {
+    let src = """
+    clearnc v1
+    program "GrooveKerfLive" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 140mm, stick_out: 120mm }
+    tools {
+      tool od_grv { type: od_groove, width: 3mm, max_depth: 20mm }
+      tool em2    { type: flat_end_mill, dia: 2mm, flutes: 4, flute_len: 10mm, reach: 12mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+    }
+    contour slot_c {
+      rect center: (0mm, 0mm), size: (8mm, 6mm), corner_rad: 1mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -125mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 200mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "WideGroove" {
+        groove { tool: od_grv, z_start: -40mm, width: 40mm, to_dia: dia 110mm, peck: 2mm, speed: 160 m/min, feed: 0.08 mm/rev, coolant: flood }
+      }
+      step "LivePocketInGroove" {
+        work_plane "Rad_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (55mm, 0mm, -60mm)) {
+          pocket { tool: em2, boundary: slot_c, z_top: 1mm, z_bottom: -2mm, step_down: 1.5mm, speed: 8000 rpm, feed: 500 mm/min, coolant: flood }
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_millturn.compile_millturn(prog)
+    let sim = simulate_millturn(prog, plan, "high")
+    assert sim.collision_count == 0
+}
+
+test "turn_finish facing approach across centerline preserves Z=0 OD so subsequent bore_finish has no false CNC-SIM03" {
+    let src = """
+    clearnc v1
+    program "FaceFinishBore" { flavor: mill_turn, units: metric, material: "6061-T6", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 114mm, stick_out: 44mm }
+    tools {
+      tool od_rough   { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+      tool od_finish  { type: od_turn, insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+      tool pilot_bore { type: twist_drill, dia: 31.1mm, flute_len: 70mm, reach: 90mm, max_depth: 70mm, holder_dia: 40mm, holder_len: 40mm }
+      tool bore_front { type: id_bore, min_bore: 27.1mm, max_reach: 35mm }
+    }
+    profile part_od (side: od) {
+      start dia 0mm, z 0mm
+      line  dia 84mm, z 0mm
+      line  dia 84mm, z -1mm
+      line  dia 110mm, z -1mm
+      line  dia 110mm, z -16mm
+    }
+    profile front_bore (side: id) {
+      start dia 69mm, z 0mm
+      line  dia 69mm, z -4mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 13mm, jaw_face_z: -28.6mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 174mm, z 39mm), clearance_rad: 2mm, clearance_z: 8mm, retract_z: 30mm, max_spindle: 3000 rpm, jaw_margin: 3mm }
+      step "Face" { face { tool: od_rough, from_z: 1.5mm, to_z: 0mm, doc: 0.75mm, speed: 260 m/min, feed: 0.22 mm/rev, coolant: flood } }
+      step "RoughOD" { turn_rough { tool: od_rough, profile: part_od, doc: 2.5mm, leave_dia: 0.5mm, leave_z: 0.15mm, speed: 260 m/min, feed: 0.26 mm/rev, coolant: flood } }
+      step "FinishOD" { turn_finish { tool: od_finish, profile: part_od, speed: 340 m/min, feed: 0.12 mm/rev, coolant: flood } }
+      step "Pilot" { drill { tool: pilot_bore, depth: 6mm, peck: 10mm, speed: 1331 rpm, feed: 0.16 mm/rev, coolant: through_spindle } }
+      step "Bore" {
+        bore_rough { tool: bore_front, profile: front_bore, doc: 1.5mm, leave_dia: 0.4mm, speed: 200 m/min, feed: 0.16 mm/rev, coolant: flood }
+        bore_finish { tool: bore_front, profile: front_bore, speed: 230 m/min, feed: 0.1 mm/rev, coolant: flood }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_millturn.compile_millturn(prog)
+    let sim = simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+}

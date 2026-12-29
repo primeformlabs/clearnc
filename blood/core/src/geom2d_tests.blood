@@ -88,3 +88,167 @@ test "bulge arc tessellation and contour_to_polygon" {
     assert (gap - 6.0).abs() < 1e-6
     assert (mid_pt.x - 8.0).abs() < 1e-6
 }
+
+test "offset_polygon rejects inward offsets that cross walls across pinched concave necks" {
+    // Two 12x12 lobes joined by a 1.5mm pinched neck (narrower than 2 * |offset| = 4.0mm).
+    let pinched: Vec<Vec2> = [
+        Vec2.new(-15.0, -6.0),
+        Vec2.new(-3.0, -6.0),
+        Vec2.new(-3.0, -0.75),
+        Vec2.new(3.0, -0.75),
+        Vec2.new(3.0, -6.0),
+        Vec2.new(15.0, -6.0),
+        Vec2.new(15.0, 6.0),
+        Vec2.new(3.0, 6.0),
+        Vec2.new(3.0, 0.75),
+        Vec2.new(-3.0, 0.75),
+        Vec2.new(-3.0, 6.0),
+        Vec2.new(-15.0, 6.0),
+    ]
+    assert offset_polygon(pinched.view_of(), -2.0).is_empty()
+
+    // Normal concave L-shape wider than 2 * |offset| succeeds with every point >= |offset| inside.
+    let lshape: Vec<Vec2> = [
+        Vec2.new(0.0, 0.0),
+        Vec2.new(20.0, 0.0),
+        Vec2.new(20.0, 8.0),
+        Vec2.new(8.0, 8.0),
+        Vec2.new(8.0, 20.0),
+        Vec2.new(0.0, 20.0),
+    ]
+    let off = offset_polygon(lshape.view_of(), -2.0)
+    assert off.len() >= 6
+    for p in off {
+        assert point_to_polygon_signed_dist(p, lshape.view_of()) <= -2.0 + 0.03
+    }
+}
+
+test "outward offset_polygon repairs sharp concave valleys so tool never gouges" {
+    // Deep narrow concave notch (width 1.0mm < 2 * offset 1.5mm) mimicking relief_spider / nist_ftc_10.
+    let notched: Vec<Vec2> = [
+        Vec2.new(-10.0, -6.0),
+        Vec2.new(10.0, -6.0),
+        Vec2.new(10.0, 6.0),
+        Vec2.new(0.5, 6.0),
+        Vec2.new(0.5, 0.0),
+        Vec2.new(-0.5, 0.0),
+        Vec2.new(-0.5, 6.0),
+        Vec2.new(-10.0, 6.0),
+    ]
+    let off = offset_polygon(notched.view_of(), 1.5)
+    assert off.len() >= 4
+    let m = off.len()
+    for i in 0..m {
+        let a = off[i]
+        let b = off[(i + 1) % m]
+        assert point_to_polygon_signed_dist(a, notched.view_of()) >= 1.5 - 0.02
+        let mid = Vec2.new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+        assert point_to_polygon_signed_dist(mid, notched.view_of()) >= 1.5 - 0.02
+    }
+}
+
+test "outward offset_polygon handles narrow needle-spike corners with zero quarter-point gouges" {
+    let spikey: Vec<Vec2> = [
+        Vec2.new(-1.41, -10.25),
+        Vec2.new(-1.05, -10.25),
+        Vec2.new(-1.05, -8.08),
+        Vec2.new(-1.0, -7.84),
+        Vec2.new(2.05, -7.84),
+        Vec2.new(2.11, -8.08),
+        Vec2.new(2.11, -10.25),
+        Vec2.new(2.46, -10.25),
+        Vec2.new(2.46, -8.55),
+        Vec2.new(2.52, -8.31),
+        Vec2.new(3.46, -8.31),
+        Vec2.new(3.57, -8.78),
+        Vec2.new(3.75, -8.78),
+        Vec2.new(3.75, 10.25),
+        Vec2.new(-1.41, 10.25),
+        Vec2.new(-1.41, 4.11),
+        Vec2.new(-1.46, 3.88),
+        Vec2.new(-3.46, 3.88),
+        Vec2.new(-3.57, 4.34),
+        Vec2.new(-3.75, 4.34),
+        Vec2.new(-3.75, -0.34),
+        Vec2.new(-3.57, -0.34),
+        Vec2.new(-3.46, 0.12),
+        Vec2.new(-1.46, 0.12),
+        Vec2.new(-1.41, -0.11),
+    ]
+    let off = offset_polygon(spikey.view_of(), 2.0)
+    assert off.len() >= 4
+    let m = off.len()
+    for i in 0..m {
+        let a = off[i]
+        let b = off[(i + 1) % m]
+        for k in 0u64..=8u64 {
+            let t = k.to_f64() / 8.0
+            let spt = Vec2.new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+            assert point_to_polygon_signed_dist(spt, spikey.view_of()) >= 2.0 - 0.025
+        }
+    }
+}
+
+test "apply_cutter_radius_with_arcs keeps real large-cutter fillet on island line-arc junction" {
+    // Keep-out island with a 3.6mm straight ear wall meeting an R=51mm arc (short chord ~2.4mm)
+    // at ~90 deg. A D10 (R=5.0mm) cutter must NOT collapse to a 0.000mm razor-sharp corner.
+    let pts: [(f64, f64)] = [
+        (37.7960, 34.2413),
+        (40.4022, 36.7263),
+        (36.7263, 40.4022),
+        (34.2413, 37.7960),
+        (32.5, 39.25),
+        (30.6, 40.6),
+        (25.0, 44.4),
+        (0.0, 0.0),
+    ]
+    let arcs: [ArcEdge2D] = [
+        ArcEdge2D {},
+        ArcEdge2D {},
+        ArcEdge2D {},
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D { cx: 0.0, cy: 0.0, radius: 51.0, group: 1u32 },
+        ArcEdge2D {},
+        ArcEdge2D {},
+    ]
+    let orig_v: Vec<Vec2> = []
+    for p in pts { orig_v.push(Vec2.new(p.0, p.1)) }
+    let orig_area = polygon_signed_area(orig_v.view_of())
+    let .Some((out_p, _)) = apply_cutter_radius_with_arcs(pts, arcs, 5.0, true) else {
+        assert false; return
+    }
+    let out_v: Vec<Vec2> = []
+    for p in out_p { out_v.push(Vec2.new(p.0, p.1)) }
+    let new_area = polygon_signed_area(out_v.view_of())
+    assert out_p.len() > pts.len()
+    assert new_area > orig_area + 0.1
+}
+
+test "apply_cutter_radius_with_arcs never scallops chords within the same smooth concave arc" {
+    // Keep-out island containing a concave R=2.0mm arc (< cutter_r=5.0mm) tessellated into chords:
+    // consecutive chords sharing the same ArcEdge2D.group must remain untouched (no micro-fillets).
+    let pts: Vec<(f64, f64)> = []
+    let arcs: Vec<ArcEdge2D> = []
+    let n_arc = 8u64
+    let r = 2.0
+    for k in 0..=n_arc {
+        let a = std.f64.PI * (k.to_f64() / n_arc.to_f64())
+        pts.push((r * a.cos(), 10.0 - r * a.sin()))
+        arcs.push(if k < n_arc { ArcEdge2D { cx: 0.0, cy: 10.0, radius: r, group: 1u32 } } else { ArcEdge2D {} })
+    }
+    pts.push((-10.0, 10.0)); arcs.push(ArcEdge2D {})
+    pts.push((-10.0, 0.0)); arcs.push(ArcEdge2D {})
+    pts.push((10.0, 0.0)); arcs.push(ArcEdge2D {})
+    pts.push((10.0, 10.0)); arcs.push(ArcEdge2D {})
+    let .Some((out_p, out_a)) = apply_cutter_radius_with_arcs(pts.view_of(), arcs.view_of(), 5.0, true) else {
+        assert false; return
+    }
+    let grp1_cnt = 0u64
+    for ea in out_a {
+        if ea.group == 1u32 { grp1_cnt += 1u64 }
+    }
+    // Every chord of group 1 must stay intact (zero scalloped micro-fillets inserted inside the arc).
+    assert grp1_cnt == n_arc
+    assert out_p.len() >= pts.len()
+}

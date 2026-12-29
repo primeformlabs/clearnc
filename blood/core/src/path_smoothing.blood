@@ -10,6 +10,7 @@ namespace clearnc_core.path_smoothing
 pub const MIN_ARC_FIT_SEGMENTS: u64 = 4
 pub const MAX_ARC_FIT_RADIAL_DEV_MM: f64 = 0.005
 pub const MAX_ARC_FIT_SAGITTA_MM: f64 = 0.15
+priv const MAX_CONTOUR_ARC_FIT_SAGITTA_MM: f64 = 0.02
 pub const MAX_ARC_END_RAD_ERR_MM: f64 = 0.002
 pub const MIN_ARC_SWEEP_DEG: f64 = 10.0
 pub const MAX_ARC_SWEEP_DEG: f64 = 180.0
@@ -202,7 +203,7 @@ priv struct FittedArc {
 
 /// Attempts to fit an exact circular arc to polyline `pts` (`len >= MIN_ARC_FIT_SEGMENTS + 1`),
 /// enforcing radial tolerance, sagitta guard, monotonic winding, and exact bisector center.
-priv fn try_fit_arc(pts: [(f64, f64)]) -> Option<FittedArc> {
+priv fn try_fit_arc(pts: [(f64, f64)], max_sagitta: f64) -> Option<FittedArc> {
     let n = pts.len()
     if n < MIN_ARC_FIT_SEGMENTS + 1 { return .None }
     let p0 = pts[0]
@@ -252,7 +253,7 @@ priv fn try_fit_arc(pts: [(f64, f64)]) -> Option<FittedArc> {
         let ch_len = (pk.0 - pts[k - 1].0).hypot(pk.1 - pts[k - 1].1)
         let half = (ch_len * 0.5).min(r)
         let sag = r - (r * r - half * half).max(0.0).sqrt()
-        if sag > MAX_ARC_FIT_SAGITTA_MM { return .None }
+        if sag > max_sagitta { return .None }
         total_sweep += step_deg
         prev_ang = ang
     }
@@ -338,6 +339,12 @@ pub fn fit_arcs_in_plan(
                 chain_end += 1
             }
 
+            let max_sag = match base_op {
+                "pocket" | "open_pocket" | "rest_pocket" | "profile_inside" | "profile_outside" => {
+                    MAX_CONTOUR_ARC_FIT_SAGITTA_MM
+                }
+                _ => MAX_ARC_FIT_SAGITTA_MM,
+            }
             let seg_count = chain_end - i
             let fitted_opt: Option<(u64, FittedArc)> = .None
             if seg_count >= MIN_ARC_FIT_SEGMENTS {
@@ -345,7 +352,7 @@ pub fn fit_arcs_in_plan(
                 let try_k = seg_count
                 while try_k >= MIN_ARC_FIT_SEGMENTS {
                     let sub_pts = chain_pts.view_of()[0..(try_k + 1)]
-                    if try_fit_arc(sub_pts) is .Some(fa) {
+                    if try_fit_arc(sub_pts, max_sag) is .Some(fa) {
                         let end_pt = sub_pts[try_k]
                         let i_off = round3(fa.cx - cur_x)
                         let j_off = round3(fa.cy - cur_y)

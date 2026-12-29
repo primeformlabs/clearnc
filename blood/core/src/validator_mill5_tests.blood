@@ -130,3 +130,54 @@ test "clean 5-axis tube impeller with RTCP passes validation" {
     let rep = validate_src(good, .Some(clearnc_core.validator.MachineLimits.new(15000.0, 762.0, 508.0, 508.0)))
     assert rep.ok()
 }
+
+test "5-axis helical_channel validates geometry, tool reach, and vise clearance" {
+    let valid_src = """
+        clearnc v1
+        program "HelicalGear5X" { flavor: mill_5axis, units: metric, material: "4140", author: engineer }
+        machine { kinematics: trunnion_ac, a_limits: -110deg..110deg, c_limits: -360deg..360deg, clearance_sphere_rad: 160mm }
+        stock { form: cylinder, dia: 199mm, height: 90mm }
+        tools {
+          tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 20mm, reach: 35mm, center_cutting: true }
+        }
+        setup "S1" {
+          workholding { type: five_axis_vise, vise_top_z: -80mm }
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm, clearance_sphere_rad: 160mm, clearance_rad: 6mm }
+          step "HelicalTeeth" {
+            helical_channel {
+              tool: bm6, root_dia: 171.5mm, outer_dia: 199mm, z_start: -25mm, z_end: -68mm,
+              helix_angle: 22.5deg, width: 6.8mm, count: 15, start_angle: 0deg, step_down: 5mm,
+              speed: 9000 rpm, feed: 1100 mm/min, coolant: flood
+            }
+          }
+        }
+    """
+    let ok_rep = validate_src(valid_src, .None)
+    assert ok_rep.ok()
+
+    let bad_src = """
+        clearnc v1
+        program "BadHelical5X" { flavor: mill_5axis, units: metric, material: "4140", author: engineer }
+        machine { kinematics: trunnion_ac, a_limits: -110deg..110deg, c_limits: -360deg..360deg, clearance_sphere_rad: 160mm }
+        stock { form: cylinder, dia: 199mm, height: 90mm }
+        tools {
+          tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 10mm, reach: 10mm, center_cutting: true }
+        }
+        setup "S1" {
+          workholding { type: five_axis_vise, vise_top_z: -50mm }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "Bad" {
+            helical_channel {
+              tool: bm6, root_dia: 200mm, outer_dia: 190mm, z_start: -30mm, z_end: -30mm,
+              count: 0, speed: 9000 rpm, feed: 1100 mm/min
+            }
+          }
+        }
+    """
+    let bad_rep = validate_src(bad_src, .None)
+    assert !bad_rep.ok()
+    assert has_rule(bad_rep, "CNC-5X03", "helical_channel_invalid_diameters")
+    assert has_rule(bad_rep, "CNC-5X03", "helical_channel_invalid_z")
+    assert has_rule(bad_rep, "CNC-5X03", "helical_channel_invalid_count")
+}

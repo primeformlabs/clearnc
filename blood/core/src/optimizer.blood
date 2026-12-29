@@ -82,7 +82,7 @@ priv fn quantize_centi(v: f64) -> i64 {
 priv fn is_non_tool_sync_op(kind: str) -> bool {
     match kind {
         "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup"
-        | "reclamp" | "locate_datum" | "bar_stop" | "check_tool" | "probe_adjust" => true,
+        | "reclamp" | "locate_datum" | "bar_stop" | "check_tool" | "probe_adjust" | "part_transfer" => true,
         _ => false,
     }
 }
@@ -91,7 +91,7 @@ priv fn is_hard_barrier(op: clearnc_core.ir.ExpandedOp) -> bool {
     let kind_barrier = match op.kind {
         "clamp_swap" | "tailstock" | "dwell" | "optional_stop" | "datum_pickup"
         | "reclamp" | "locate_datum" | "bar_stop" | "check_tool" | "probe_adjust"
-        | "face" | "face_mill" | "part_off" | "sampled_5axis" => true,
+        | "face" | "back_face" | "face_mill" | "part_off" | "part_transfer" | "sampled_5axis" | "helical_channel" | "revolved_boss" => true,
         _ => false,
     }
     if kind_barrier { return true }

@@ -1,0 +1,571 @@
+/// Pure-Blood unit tests for `clearnc_core.exact_brep` (Phase C1 Native Curved-Surface B-Rep PoC).
+namespace clearnc_core.exact_brep_tests
+
+test "exact_brep box - through_cylinder - counterbore - open_pocket is 1:1 native STEP" {
+    // 40 x 30 x 15 mm billet
+    let s = clearnc_core.exact_brep.ExactBrepSolid.box([0.0, 0.0, 0.0], [40.0, 30.0, 15.0], 0u8, 0u32)
+    let a0 = s.verify_manifold()
+    assert a0.ok && a0.face_count == 6u64 && a0.edge_count == 12u64
+    assert (a0.exact_volume_mm3 - 18000.0).abs() < 1e-9
+
+    // 1. Subtract through-bore Ø6mm at (8, 8)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_through_cylinder(mut s, 8.0, 8.0, 3.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    // 2. Subtract coaxial counterbore Ø10 x 5mm + Ø5 through-bore at (12, 20)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_counterbore_through(
+        mut s, 12.0, 20.0, 5.0, 5.0, 2.5, 2u8, 2u32,
+    ) else {
+        assert false; return
+    }
+    // 3. Subtract Law-1 open-mouth +X U-channel pocket [24,40] x [8,22] x [9,15] with R=2.0mm back corners!
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_open_pocket_px(
+        mut s, 24.0, 8.0, 22.0, 9.0, 2.0, 3u8, 3u32,
+    ) else {
+        assert false; return
+    }
+
+    let aud = s.verify_manifold()
+    assert aud.ok
+    assert aud.open_edges == 0u64
+    assert aud.unbalanced_edges == 0u64
+    assert aud.non_manifold_edges == 0u64
+    assert aud.discontinuous_loops == 0u64
+    // Exact native SolidWorks counts:
+    // 6 box + 2 through_cyl + (4 cbore_cyl + 1 shoulder) + (1 floor + 3 walls + 2 R=2mm fillets) = 19 AF!
+    assert aud.face_count == 19u64
+    assert aud.plane_faces == 11u64
+    assert aud.cyl_faces == 8u64
+    assert aud.cone_faces == 0u64
+
+    // Exact analytical volume check to 1e-6 mm^3
+    let v_thru = std.f64.PI * 9.0 * 15.0
+    let v_cb = std.f64.PI * 25.0 * 5.0 + std.f64.PI * 6.25 * 10.0
+    let v_pkt = (16.0 * 14.0 - 2.0 * 4.0 * (1.0 - 0.25 * std.f64.PI)) * 6.0
+    let v_want = 18000.0 - v_thru - v_cb - v_pkt
+    assert (aud.exact_volume_mm3 - v_want).abs() < 1e-6
+
+    // Direct 1:1 STEP AP214 export (zero post-hoc promotion!)
+    let .Ok(exp) = s.to_step_ap214("ExactPoCBracket", "exact_poc.step") else {
+        assert false; return
+    }
+    assert exp.ok
+    assert exp.step_text.contains("MANIFOLD_SOLID_BREP('ExactPoCBracket'")
+    assert exp.step_text.contains("CYLINDRICAL_SURFACE")
+    assert exp.step_text.contains("CIRCLE(")
+    assert exp.step_text.contains("FACE_BOUND(")
+
+    // On-demand WebGL tessellation succeeds cleanly without touching B-Rep!
+    let tri = s.to_tri_mesh(0.05)
+    assert tri.indices.len() >= 36u64
+    assert tri.positions.len() >= 12u64
+}
+
+test "exact_brep box - conical countersink emits exact CONICAL_SURFACE" {
+    let s = clearnc_core.exact_brep.ExactBrepSolid.box([0.0, 0.0, 0.0], [30.0, 30.0, 12.0], 0u8, 0u32)
+    let .Ok(()) = clearnc_core.exact_brep.exact_subtract_countersink(mut s, 15.0, 15.0, 6.0, 2.0, 4.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    let aud = s.verify_manifold()
+    assert aud.ok && aud.face_count == 9u64 && aud.cone_faces == 2u64 && aud.plane_faces == 7u64
+    let v_want = 10800.0 - (std.f64.PI * 4.0 / 3.0) * (36.0 + 12.0 + 4.0)
+    assert (aud.exact_volume_mm3 - v_want).abs() < 1e-6
+    let .Ok(exp) = s.to_step_ap214("CsinkBlock", "csink.step") else {
+        assert false; return
+    }
+    assert exp.step_text.contains("CONICAL_SURFACE")
+}
+
+test "exact_brep orthogonal cross-drilled cylinder emits 6 AF 12 EC with exact C2 B-spline saddles" {
+    let .Ok(s) = clearnc_core.exact_brep.exact_cylinder_cross_bore_x(15.0, 0.0, 40.0, 5.0, 20.0, 1u8, 1u32) else {
+        assert false; return
+    }
+    let aud = s.verify_manifold()
+    assert aud.ok
+    // Literal 1:1 SolidWorks topology: 2 end caps + 2 outer cyl halves + 2 cross-bore halves = 6 AF!
+    assert aud.face_count == 6u64
+    assert aud.plane_faces == 2u64
+    assert aud.cyl_faces == 4u64
+    assert aud.edge_count == 12u64
+    assert aud.bspline_edges == 4u64
+
+    // Verify every B-spline saddle edge stays within 1e-4 mm of BOTH cylinders along its whole span!
+    for e in s.edges {
+        match e.curve {
+            .BSpline3D { .. } => {
+                for k in 0..=20u64 {
+                    let u = k.to_f64() / 20.0
+                    let p = clearnc_core.exact_brep.eval_bspline_3d(e.curve.clone(), u)
+                    let r_out_err = ((p[0] * p[0] + p[1] * p[1]).sqrt() - 15.0).abs()
+                    let r_bore_err = ((p[1] * p[1] + (p[2] - 20.0) * (p[2] - 20.0)).sqrt() - 5.0).abs()
+                    assert r_out_err < 1e-4
+                    assert r_bore_err < 1e-4
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let .Ok(exp) = s.to_step_ap214("CrossDrilledShaft", "cross_shaft.step") else {
+        assert false; return
+    }
+    assert exp.step_text.contains("B_SPLINE_CURVE_WITH_KNOTS")
+    assert exp.step_text.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep routing gate dispatches Plane+Cyl+Cone vs swept 5-axis fallback" {
+    let prismatic = clearnc_core.exact_live_cad.ExactLiveSetup {
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_DRILL },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_POCKET },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_BORE_REV },
+        ],
+    }
+    let r1 = clearnc_core.exact_brep.classify_setup_for_exact_brep(prismatic)
+    assert r1.route == clearnc_core.exact_brep.ExactBrepRoute.ExactBrep
+    assert r1.eligible_events == 3u64 && r1.fallback_events == 0u64
+
+    let freeform = clearnc_core.exact_live_cad.ExactLiveSetup {
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_DRILL },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_SWARF },
+        ],
+    }
+    let r2 = clearnc_core.exact_brep.classify_setup_for_exact_brep(freeform)
+    assert r2.route == clearnc_core.exact_brep.ExactBrepRoute.FallbackCsg
+    assert r2.eligible_events == 1u64 && r2.fallback_events == 1u64
+    assert r2.first_fallback_kind == clearnc_core.exact_live_cad.EV_SWARF
+}
+
+test "exact_brep Phase C1.2 eval_session_exact_brep cuts block + pocket + drill via clearnc_brep" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [0.0, 0.0, -15.0],
+        stock_max: [40.0, 30.0, 0.0],
+        events: [
+            // Through-drill Ø8mm at (10, 15) from z=+2 down 20mm along -Z
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                p0: [10.0, 15.0, 2.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [4.0, 20.0, 32.0],
+            },
+            // Blind rectangular pocket [22, 34] x [8, 22] from z=0 down to z=-6
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(22.0, 8.0), (34.0, 8.0), (34.0, 22.0), (22.0, 22.0)],
+                meridian_od: [(0.0, -6.0, 0u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let want_v = 40.0 * 30.0 * 15.0 - std.f64.PI * 16.0 * 15.0 - 12.0 * 14.0 * 6.0
+    assert (mp.volume_mm3 - want_v).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c12_test.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C12Test", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("MANIFOLD_SOLID_BREP('C12Test'")
+    assert txt.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep Phase C1.2 face_mill slab + island outer tier on block" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-7.0, -25.0, -6.5],
+        stock_max: [7.0, 25.0, 0.0],
+        events: [
+            // ev[0]: face_mill slab wider than stock cutting z in [-1.0, 0.0]
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(-19.0, -37.0), (19.0, -37.0), (19.0, 37.0), (-19.0, 37.0)],
+                meridian_od: [(0.0, -1.0, 0u8)],
+            },
+            // ev[1]: outer tier slab with circular island Ø10 at (0, -18), z in [-2.0, -1.0]
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_POCKET,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: [(-19.0, -37.0), (19.0, -37.0), (19.0, 37.0), (-19.0, 37.0)],
+                islands2d: [[(5.0, -18.0), (0.0, -13.0), (-5.0, -18.0), (0.0, -23.0)]],
+                islands_arcs: [[
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                    clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: -18.0, radius: 5.0, group: 1u32 },
+                ]],
+                meridian_od: [(-1.0, -2.0, 2u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+}
+
+test "exact_brep Phase C1.2 full ClearNC mill5 face_mill + island pocket" {
+    let src = "clearnc v1\nprogram \"MiniHumi\" { flavor: mill_5axis\n units: metric\n material: \"6061-T6\"\n }\nstock { form: block\n size: (14mm, 50mm, 6.5mm)\n }\ntools {\n  tool face_top { type: face_mill, dia: 12mm, flutes: 5, reach: 40mm }\n  tool em_3 { type: flat_end_mill, dia: 3mm, flutes: 3, flute_len: 9mm, reach: 15mm, center_cutting: true }\n}\ncontour pa_stock_pad { rect center: (0mm, 0mm), size: (38mm, 74mm), corner_rad: 0mm }\ncontour pa_outer_1 { circle center: (0mm, -18mm), dia: 10mm }\nsetup \"Op 1\" (axis: +Z) {\n  datum { work_offset: \"G54\"\n x_zero: stock_center\n y_zero: stock_center\n z_zero: stock_top\n }\n  step \"Face\" { face_mill { tool: face_top\n z_top: 0mm\n z_bottom: -1mm\n step_down: 1mm\n step_over: 70%\n speed: 4000 rpm\n feed: 1600 mm/min\n } }\n  step \"Outer\" { pocket { tool: em_3\n boundary: pa_stock_pad\n islands: [pa_outer_1]\n z_top: -1mm\n z_bottom: -2mm\n exact_z_top: true\n step_down: 1mm\n step_over: 55%\n speed: 12000 rpm\n feed: 800 mm/min\n } }\n}\n"
+    let (p_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = p_opt else { assert false; return }
+    let .Some(sim) = clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog) else { assert false; return }
+    let sess = clearnc_core.exact_live_cad.build_exact_live_session_data(prog, sim)
+    let ev0 = sess.setups[0].events[0]
+    let ev1 = sess.setups[0].events[1]
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let i0n = if ev1.islands2d.is_empty() { 0u64 } else { ev1.islands2d[0].len() }
+            let ia0n = if ev1.islands_arcs.is_empty() { 0u64 } else { ev1.islands_arcs[0].len() }
+            let n_diff = 0u64
+            let n_zero = 0u64
+            for k in 0..ia0n {
+                let g = ev1.islands_arcs[0][k].group
+                if g == 0u32 { n_zero += 1u64 }
+                if g != ev1.islands_arcs[0][0].group { n_diff += 1u64 }
+            }
+            let ow_n = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(ev1.pts2d.view_of(), ev1.arc_edges.view_of()) {
+                .Ok(w) => w.segments.len(), .Err(_) => 999u64,
+            }
+            let iw_n = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(ev1.islands2d[0].view_of(), ev1.islands_arcs[0].view_of()) {
+                .Ok(w) => w.segments.len(), .Err(_) => 999u64,
+            }
+            let msg = "${e} | ow=${ow_n} iw=${iw_n} i0=${i0n} n_zero=${n_zero} n_diff=${n_diff} stock_z=${sess.setups[0].stock_min[2]}..${sess.setups[0].stock_max[2]}"
+            assert msg == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+}
+
+test "exact_brep Phase C1.3 circular EV_CHAMFER emits CONICAL_SURFACE with exact volume" {
+    let circ: Vec<(f64, f64)> = []
+    let n = 16u64
+    let r = 5.0
+    for i in 0..n {
+        let a = i.to_f64() * std.f64.TAU / n.to_f64()
+        circ.push((20.0 + r * a.cos(), 15.0 + r * a.sin()))
+    }
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [0.0, 0.0, -10.0],
+        stock_max: [40.0, 30.0, 0.0],
+        events: [
+            // Through-drill Ø10mm at (20, 15)
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                p0: [20.0, 15.0, 2.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [5.0, 16.0, 28.0],
+            },
+            // Inside 45° chamfer 1.0mm at z=0
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_CHAMFER,
+                p0: [0.0, 0.0, 0.0],
+                p1: [0.0, 0.0, 1.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d: circ,
+                meridian_od: [(0.0, 1.0, 1u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_5axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    // Chamfer removes frustum (r_top=6, r_bot=5, h=1) minus overlapping bore cylinder (r=5, h=1)
+    let v_box = 40.0 * 30.0 * 10.0
+    let v_bore = std.f64.PI * 25.0 * 10.0
+    let v_chamf = (std.f64.PI * 1.0 / 3.0) * (36.0 + 30.0 + 25.0) - std.f64.PI * 25.0 * 1.0
+    let want_v = v_box - v_bore - v_chamf
+    assert (mp.volume_mm3 - want_v).abs() < 0.05
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c13_chamf.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C13Chamf", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CONICAL_SURFACE")
+    assert txt.contains("CYLINDRICAL_SURFACE")
+}
+
+test "exact_brep Phase C1.3 EV_TURN_REPLACE builds stepped revolved solid with exact volume" {
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "cylinder",
+        stock_min: [-20.0, -20.0, -40.0],
+        stock_max: [20.0, 20.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_TURN_REPLACE,
+                p0: [0.0, 0.0, 0.0],
+                meridian_od: [
+                    (-40.0, 15.0, 1u8),
+                    (-20.0, 15.0, 1u8),
+                    (-20.0, 10.0, 1u8),
+                    (0.0, 10.0, 1u8),
+                ],
+                meridian_id: [
+                    (-40.0, 4.0, 2u8),
+                    (0.0, 4.0, 2u8),
+                ],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_turn",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let want_v = std.f64.PI * (225.0 * 20.0 + 100.0 * 20.0 - 16.0 * 40.0)
+    assert (mp.volume_mm3 - want_v).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "c13_revol.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "C13Revol", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CYLINDRICAL_SURFACE")
+    assert txt.contains("PLANE(")
+}
+
+test "exact_brep contour_arcs_to_profile_wire stitches tiny Arc-Arc and Line-Arc gaps" {
+    // Two adjacent arcs whose shared contour vertex has an exact 0.003mm chord mismatch
+    // (plus LineSeg2 endpoints adjacent to an arc).
+    let pts: [(f64, f64)] = [
+        (5.0, 0.0),
+        (0.0, 5.0),
+        (-5.003, 10.0),
+        (-5.003, 0.0),
+    ]
+    let arcs: [clearnc_core.geom2d.ArcEdge2D] = [
+        clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: 0.0, radius: 5.0, group: 1u32 },
+        clearnc_core.geom2d.ArcEdge2D { cx: 0.0, cy: 10.0, radius: 5.003, group: 2u32 },
+        clearnc_core.geom2d.ArcEdge2D {},
+        clearnc_core.geom2d.ArcEdge2D {},
+    ]
+    let wire = match clearnc_core.exact_brep.contour_arcs_to_profile_wire(pts, arcs) {
+        .Ok(w) => w,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert wire.segments.len() == 5u64
+    let f = clearnc_brep.geom.Frame3 {
+        origin: clearnc_brep.geom.Pt3.new(0.0, 0.0, 0.0),
+        x_dir: clearnc_brep.geom.Vec3.unit_x(),
+        y_dir: clearnc_brep.geom.Vec3.unit_y(),
+        z_dir: clearnc_brep.geom.Vec3.unit_z(),
+    }
+    let raw = match clearnc_brep.build.make_prism(f, wire, [], clearnc_brep.geom.Vec3.new(0.0, 0.0, 2.0)) {
+        .Ok(r) => move r,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    let fuel = clearnc_brep.error.CancelToken.default_budget()
+    let val = match clearnc_brep.validate.validate_brep(move raw, .Full, mut fuel) {
+        .Ok(v) => move v,
+        .Err((bad, err)) => {
+            let _ = clearnc_brep.validate.UncheckedBrep.into_snapshot(move bad)
+            assert "${err}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+}
+
+test "exact_brep EV_DRILL with point_angle cone tip emits exact CONICAL_SURFACE" {
+    let r = 3.0
+    let cyl_d = 8.0
+    let tip_h = r / std.f64.tan(118.0 * 0.5 * std.f64.PI / 180.0)
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-10.0, -10.0, -20.0],
+        stock_max: [10.0, 10.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                tag: 2u8,
+                p0: [0.0, 0.0, 0.005],
+                p1: [0.0, 0.0, -1.0],
+                p2: [r, cyl_d + 0.005, 32.0],
+                meridian_od: [(tip_h, r, 0u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_3axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let stock_v = 20.0 * 20.0 * 20.0
+    let hole_v = std.f64.PI * r * r * (cyl_d + tip_h / 3.0)
+    assert (mp.volume_mm3 - (stock_v - hole_v)).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "drill_tip.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "DrillTip", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CYLINDRICAL_SURFACE")
+    assert txt.contains("CONICAL_SURFACE")
+}
+
+test "cad_csg3d drill_solid_with_tip matches exact cylinder + cone volume" {
+    let r = 2.5
+    let cyl_d = 6.0
+    let tip_h = r / std.f64.tan(118.0 * 0.5 * std.f64.PI / 180.0)
+    let p0 = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let ax = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0)
+    let tip_s = clearnc_core.cad_csg3d.drill_solid_with_tip(p0, ax, r, cyl_d, tip_h, 48u64, 2u8)
+    let want_v = std.f64.PI * r * r * (cyl_d + tip_h / 3.0)
+    let got_v = clearnc_core.cad_csg3d.CsgSolid.volume_mm3(tip_s)
+    assert (got_v - want_v).abs() / want_v < 0.01
+    let flat_s = clearnc_core.cad_csg3d.drill_solid_with_tip(p0, ax, r, cyl_d, 0.0, 48u64, 2u8)
+    let ref_s = clearnc_core.cad_csg3d.cylinder_solid(p0, ax, r, cyl_d, 48u64, 2u8)
+    assert (clearnc_core.cad_csg3d.CsgSolid.volume_mm3(flat_s) - clearnc_core.cad_csg3d.CsgSolid.volume_mm3(ref_s)).abs() < 1e-6
+}
+
+test "exact_brep Wave 10A EV_PATCH_GRID Tier 2 smooth cubic NurbsSurf emits B_SPLINE_SURFACE_WITH_KNOTS" {
+    let nr = 5u64
+    let nc = 5u64
+    let pts2d: Vec<(f64, f64)> = Vec.with_capacity(nr * nc)
+    let zgrid: Vec<(f64, f64, u8)> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -1.5 - 0.012 * (x * x + y * y)
+            pts2d.push((x, y))
+            zgrid.push((z, 0.0, 0u8))
+        }
+    }
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-10.0, -10.0, -10.0],
+        stock_max: [10.0, 10.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_PATCH_GRID,
+                tag: 3u8,
+                p0: [nr.to_f64(), nc.to_f64(), 1.0],
+                p1: [0.0, 0.0, 0.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d,
+                meridian_od: zgrid,
+            },
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                tag: 2u8,
+                p0: [0.0, 0.0, 1.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [3.0, 12.0, 32.0],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_3axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    // 5x5 Greville grid exact B-Rep dome (3034.9 mm3) - PI * 9 * (8.5 - 0.012 * 4.5) ~ 2796.1 mm3.
+    assert mp.volume_mm3 > 2780.0 && mp.volume_mm3 < 2840.0
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "w10a_patch_grid.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "W10APatchGrid", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("B_SPLINE_SURFACE_WITH_KNOTS")
+    assert txt.contains("CYLINDRICAL_SURFACE")
+}

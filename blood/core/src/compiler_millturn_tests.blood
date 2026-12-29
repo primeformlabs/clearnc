@@ -444,3 +444,1178 @@ test "millturn referencing ops bar_stop locate_datum check_tool and auto c_phase
     assert found_transfer_sync
     assert found_rear_shift
 }
+
+test "compile_millturn helical_channel 15-flute gear simulates and verifies with zero collisions" {
+    let src = """
+    clearnc v1
+    program "HelicalGearMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 199mm, stick_out: 100mm }
+    tools {
+      tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 22mm, reach: 38mm, center_cutting: true }
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -95mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 3000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "HelicalTeeth" {
+        helical_channel {
+          tool: bm6, root_dia: 171.5mm, outer_dia: 199mm, z_start: -25mm, z_end: -68mm,
+          helix_angle: 22.5deg, count: 15, start_angle: 0deg, step_down: 5mm,
+          speed: 9000 rpm, feed: 1100 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+
+    let plan = compile_millturn(prog)
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+
+    let nc_opt: Option<Map<str, str>> = provide { clearnc_core.machines.BuiltinMachines } {
+        try {
+            let (m, _) = clearnc_core.post_millturn.post_millturn(plan, "mazak_integrex_i200st", .None, 1001)?
+            .Some(m)
+        } catch {
+            clearnc_core.machines.MachineError { .. } => .None
+        }
+    }
+    let .Some(nc_map) = nc_opt else { assert false; return }
+    let gc_rep = clearnc_core.gcode_verify_millturn.verify_millturn_gcode(
+        plan,
+        nc_map,
+        clearnc_core.gcode_verify_millturn.VerifyMillTurnConfig.for_controller("mazak_integrex_i200st"),
+    )
+    assert gc_rep.ok()
+    let .Some(nc) = nc_map.get_view("setup_1") else { assert false; return }
+    assert nc.contains("M200")
+    assert nc.contains("M203")
+    assert nc.contains("G43.4")
+    assert nc.contains("B90.")
+    assert nc.contains("G49")
+    let verdict = clearnc_core.certify.verify_millturn_safety_gate(
+        nc,
+        clearnc_core.certify.MillTurnSafetyEnv { max_rpm: 12000 },
+    )
+    assert verdict.certified
+}
+
+test "apply bolt_circle and grid inside work_plane match explicit at list across B0 B90 B180" {
+    let bc_src = """
+    clearnc v1
+    program "RearBC" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+    stock { form: round_bar, dia: 220mm, stick_out: 190mm }
+    tools {
+      tool d4 { type: twist_drill, dia: 4mm, max_depth: 25mm }
+      tool part_off_t { type: part_off, width: 3mm, reach: 120mm }
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -195mm, sub_spindle: true, sub_jaw_face_z: 180mm }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "FrontGrid_B0" {
+        work_plane "Front_Grid_B0" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+          apply grid(origin: (-20mm, -10mm), nx: 2, ny: 2, dx: 40mm, dy: 20mm) {
+            drill { tool: d4, at: [(0mm, 0mm)], z_top: 0mm, depth: 6mm, peck: 3mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+          }
+        }
+      }
+      step "RadialBC_B90" {
+        work_plane "Radial_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (110mm, 0mm, -80mm)) {
+          apply bolt_circle(center: (0mm, 0mm), dia: 20mm, count: 4, start_angle: 0deg) {
+            drill { tool: d4, at: [(0mm, 0mm)], z_top: 0mm, depth: 6mm, peck: 3mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+          }
+        }
+      }
+      step "Transfer" {
+        part_transfer { tool: part_off_t, at_z: -184.97mm, grip_len: 20mm, c_phase_sync: on, sub_work_offset: G55, speed: 100 m/min, feed: 0.08 mm/rev }
+      }
+      step "RearBCD_B180" {
+        work_plane "Rear_Face_BCD_1" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, -184.97mm)) {
+          apply bolt_circle(center: (0mm, 0mm), dia: 187mm, count: 6, start_angle: 30deg) {
+            drill { tool: d4, at: [(0mm, 0mm)], z_top: 0mm, depth: 8mm, peck: 4mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+          }
+        }
+      }
+    }
+    """
+    let exp_src = """
+    clearnc v1
+    program "RearBC" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+    stock { form: round_bar, dia: 220mm, stick_out: 190mm }
+    tools {
+      tool d4 { type: twist_drill, dia: 4mm, max_depth: 25mm }
+      tool part_off_t { type: part_off, width: 3mm, reach: 120mm }
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 25mm, jaw_face_z: -195mm, sub_spindle: true, sub_jaw_face_z: 180mm }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "FrontGrid_B0" {
+        work_plane "Front_Grid_B0" (tilt_b: 0deg, rotate_c: 0deg, origin: (0mm, 0mm, 0mm)) {
+          drill { tool: d4, at: [(-20mm, -10mm), (-20mm, 10mm), (20mm, -10mm), (20mm, 10mm)], z_top: 0mm, depth: 6mm, peck: 3mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+        }
+      }
+      step "RadialBC_B90" {
+        work_plane "Radial_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (110mm, 0mm, -80mm)) {
+          drill { tool: d4, at: [(10mm, 0mm), (0mm, 10mm), (-10mm, 0mm), (0mm, -10mm)], z_top: 0mm, depth: 6mm, peck: 3mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+        }
+      }
+      step "Transfer" {
+        part_transfer { tool: part_off_t, at_z: -184.97mm, grip_len: 20mm, c_phase_sync: on, sub_work_offset: G55, speed: 100 m/min, feed: 0.08 mm/rev }
+      }
+      step "RearBCD_B180" {
+        work_plane "Rear_Face_BCD_1" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, -184.97mm)) {
+          drill { tool: d4, at: [(80.973mm, 46.75mm), (0mm, 93.5mm), (-80.973mm, 46.75mm), (-80.973mm, -46.75mm), (0mm, -93.5mm), (80.973mm, -46.75mm)], z_top: 0mm, depth: 8mm, peck: 4mm, speed: 3000 rpm, feed: 250 mm/min, coolant: flood }
+        }
+      }
+    }
+    """
+    let (p_bc_opt, r1) = clearnc_core.expander.parse_and_expand(bc_src)
+    let (p_ex_opt, r2) = clearnc_core.expander.parse_and_expand(exp_src)
+    assert r1.ok() && r2.ok()
+    let .Some(p_bc) = p_bc_opt else { assert false; return }
+    let .Some(p_ex) = p_ex_opt else { assert false; return }
+
+    let plan_bc = compile_millturn(p_bc)
+    let plan_ex = compile_millturn(p_ex)
+
+    // Collect every drill cycle 3D global (x, y, z) and verify exact match (<= 0.005 mm).
+    let pts_bc: Vec<(f64, f64, f64)> = []
+    for mv in plan_bc.setups[0].moves {
+        if mv.kind == "cycle_drill" || mv.kind == "cycle_peck" {
+            pts_bc.push((mv.x ?? 0.0, mv.y ?? 0.0, mv.z ?? 0.0))
+        }
+    }
+    let pts_ex: Vec<(f64, f64, f64)> = []
+    for mv in plan_ex.setups[0].moves {
+        if mv.kind == "cycle_drill" || mv.kind == "cycle_peck" {
+            pts_ex.push((mv.x ?? 0.0, mv.y ?? 0.0, mv.z ?? 0.0))
+        }
+    }
+    assert pts_bc.len() == 14
+    assert pts_ex.len() == 14
+    for i in 0..14u64 {
+        let a = pts_bc[i]
+        let b = pts_ex[i]
+        assert (a.0 - b.0).abs() < 0.005
+        assert (a.1 - b.1).abs() < 0.005
+        assert (a.2 - b.2).abs() < 0.005
+    }
+
+    // Verify simulate_millturn + post_millturn + gouge_verify all pass with 0 collisions and 0 gouges.
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(p_bc, plan_bc, "draft")
+    assert sim.collision_count == 0
+    let nc_opt: Option<Map<str, str>> = provide { clearnc_core.machines.BuiltinMachines } {
+        try {
+            let (m, _) = clearnc_core.post_millturn.post_millturn(plan_bc, "mazak_integrex_i200st", .None, 1002)?
+            .Some(m)
+        } catch {
+            clearnc_core.machines.MachineError { .. } => .None
+        }
+    }
+    let .Some(nc_map) = nc_opt else { assert false; return }
+    let gv = clearnc_core.gouge_verify.verify_finished_part_gouges_for_controller(
+        p_bc,
+        plan_bc,
+        nc_map,
+        .None,
+        .Some("mazak_integrex_i200st"),
+    )
+    assert gv.ok
+    assert gv.findings.is_empty()
+}
+
+test "compile_millturn internal 26x helical_channel spline simulates, certifies, and exports watertight STEP" {
+    let src = """
+    clearnc v1
+    program "InternalSplineMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
+    tools {
+      tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
+      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -50mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.69mm, z 0mm
+      line  dia 163.69mm, z -50mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -195mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "BoreID" {
+        bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+      step "InternalSpline26x" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 163.69mm, root_dia: dia 167.47mm,
+          z_start: -1mm, z_end: -42mm, helix_angle: 45.94deg, width: 6.4mm,
+          count: 26, start_angle: 4.37deg, step_down: 1.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+
+    let plan = compile_millturn(prog)
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+
+    let smin = clearnc_core.ir.Point3.new(-100.0, -100.0, -50.0)
+    let smax = clearnc_core.ir.Point3.new(100.0, 100.0, 0.0)
+    let plain_od: Vec<(f64, f64, u8)> = [(-50.0, 100.0, 1u8), (0.0, 100.0, 1u8)]
+    let plain_id: Vec<(f64, f64, u8)> = [(-50.0, 81.845, 2u8), (0.0, 81.845, 2u8)]
+    let plain_vol = clearnc_core.cad_csg3d.revolved_profile_to_csg(plain_od.view_of(), plain_id.view_of(), 64, .None).volume_mm3()
+
+    let csg = clearnc_core.step_export.build_millturn_final_csg(prog, prog.setups[0], "round_bar", smin, smax, .None)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (ok, _, nm, free_e, mvol) = mm.check_manifold()
+    assert ok && nm == 0 && free_e == 0
+    assert mm.connected_component_count() == 1
+    // Teeth must remove meaningful volume inside the bore (~26 * 6.4 * 1.89 * 41 * sec(45.94°) ≈ 18,500 mm³).
+    assert mvol < plain_vol - 5000.0
+}
+
+test "compile_millturn curved profiled internal 26x helical_channel removes less material and stays watertight" {
+    let src_straight = """
+    clearnc v1
+    program "StraightSplineMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
+    tools {
+      tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
+      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -50mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.69mm, z 0mm
+      line  dia 163.69mm, z -50mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -195mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "BoreID" {
+        bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+      step "StraightSpline26x" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 163.69mm, root_dia: dia 167.37mm,
+          z_start: -1mm, z_end: -18mm, helix_angle: 45.96deg, width: 6.38mm,
+          profile: straight,
+          count: 26, start_angle: 0.41deg, step_down: 1.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let src_curved = """
+    clearnc v1
+    program "CurvedSplineMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 190mm }
+    tools {
+      tool bore_t  { type: id_bore, min_bore: 100mm, max_reach: 100mm }
+      tool em4     { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -50mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.69mm, z 0mm
+      line  dia 163.69mm, z -50mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -195mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "BoreID" {
+        bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+      step "CurvedSpline26x" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 163.69mm, root_dia: dia 167.37mm,
+          z_start: -1mm, z_end: -18mm, helix_angle: 45.96deg, width: 6.38mm,
+          root_width: 0.87mm, profile: curved,
+          count: 26, start_angle: 0.41deg, step_down: 1.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let (ps_opt, rs) = clearnc_core.expander.parse_and_expand(src_straight)
+    let (pc_opt, rc) = clearnc_core.expander.parse_and_expand(src_curved)
+    assert rs.ok() && rc.ok()
+    let .Some(ps) = ps_opt else { assert false; return }
+    let .Some(pc) = pc_opt else { assert false; return }
+    assert clearnc_core.validator.validate_expanded(pc, .None).ok()
+
+    let plan = compile_millturn(pc)
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(pc, plan, "standard")
+    assert sim.collision_count == 0
+
+    let smin = clearnc_core.ir.Point3.new(-100.0, -100.0, -50.0)
+    let smax = clearnc_core.ir.Point3.new(100.0, 100.0, 0.0)
+    let csg_s = clearnc_core.step_export.build_millturn_final_csg(ps, ps.setups[0], "round_bar", smin, smax, .None)
+    let csg_c = clearnc_core.step_export.build_millturn_final_csg(pc, pc.setups[0], "round_bar", smin, smax, .None)
+    let mm_s = clearnc_core.step_export.csg_solid_to_manifold(csg_s)
+    let mm_c = clearnc_core.step_export.csg_solid_to_manifold(csg_c)
+    let (ok_c, _, nm_c, fe_c, vol_c) = mm_c.check_manifold()
+    let (_, _, _, _, vol_s) = mm_s.check_manifold()
+    assert fe_c == 0
+    assert mm_c.connected_component_count() == 1
+    let (bal_ok, _, bal_nm, bal_fe, _) = clearnc_core.step_export.check_balanced_closed(mm_c)
+    assert bal_fe == 0
+    assert bal_nm == 0
+    assert bal_ok
+    // Curved elliptic tooth space keeps substantially more solid tooth metal than a flat rectangular groove!
+    assert vol_c > vol_s + 500.0
+    let _ = (ok_c, nm_c)
+}
+
+test "compile_millturn cylindrical wrap pocket (wrap_dia) stays concentric on cylinder floor and exports watertight STEP" {
+    let src = """
+    clearnc v1
+    program "WrappedBayMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 110mm, stick_out: 100mm }
+    tools {
+      tool em6 { type: flat_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 24mm, holder_dia: 10mm, holder_len: 40mm, center_cutting: true }
+    }
+    contour waist_bay {
+      rect center: (0mm, 0mm), size: (24mm, 34mm), corner_rad: 2mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 180mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "WrapBay" {
+        work_plane "Waist_Bay_C45" (tilt_b: 90deg, rotate_c: 45deg, origin: (55mm, 0mm, -50mm)) {
+          pocket {
+            tool: em6, boundary: waist_bay, wrap_dia: dia 110mm, floor_dia: dia 104mm,
+            z_top: 0mm, z_bottom: -3mm, step_down: 1.5mm, step_over: 50%,
+            speed: 8000 rpm, feed: 1000 mm/min, coolant: flood
+          }
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = compile_millturn(prog)
+
+    // Verify cutting moves sweep across > 20 deg and stay strictly concentric at r=52.00mm on floor!
+    let floor_pts: u64 = 0
+    let min_c: f64 = 999.0
+    let max_c: f64 = -999.0
+    for mv in plan.setups[0].moves {
+        if mv.kind == "linear" && mv.meta.extra_num.get_view("wrap_dia_mm").is_some() {
+            let r = (mv.x ?? 0.0).hypot(mv.y ?? 0.0)
+            let c = mv.c ?? 0.0
+            if (r - 52.0).abs() < 0.05 {
+                floor_pts += 1
+                if c < min_c { min_c = c }
+                if c > max_c { max_c = c }
+            }
+            assert r >= 51.95
+        }
+    }
+    assert floor_pts >= 4
+    assert (max_c - min_c) > 20.0
+
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+
+    let smin = clearnc_core.ir.Point3.new(-55.0, -55.0, -100.0)
+    let smax = clearnc_core.ir.Point3.new(55.0, 55.0, 0.0)
+    let stock_vol = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -100.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        55.0, 100.0, 48, 0u8,
+    ).volume_mm3()
+    let csg = clearnc_core.step_export.build_millturn_final_csg(prog, prog.setups[0], "round_bar", smin, smax, .None)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (ok, _, nm, free_e, mvol) = mm.check_manifold()
+    assert ok && nm == 0 && free_e == 0
+    assert mm.connected_component_count() == 1
+    // Exact cylindrical shell volume: (55^2 - 52^2)/2 * (34/55) * 24 ≈ 2,371 mm³
+    let removed = stock_vol - mvol
+    assert removed > 2000.0 && removed < 2800.0
+}
+
+test "compile_millturn revolved_boss inside tilted work_plane validates, simulates collision-free, and exports watertight STEP" {
+    let src = """
+    clearnc v1
+    program "NozzleBossMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 120mm, stick_out: 100mm }
+    tools {
+      tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 4, flute_len: 20mm, reach: 30mm, holder_dia: 10mm, holder_len: 40mm, center_cutting: true }
+      tool d6  { type: twist_drill, dia: 6mm, flutes: 2, flute_len: 30mm, reach: 35mm, holder_dia: 10mm, holder_len: 40mm, point_angle: 118deg }
+    }
+    profile nozzle_boss (side: od) {
+      start dia 13mm, z 0mm
+      line  dia 15mm, z -1mm
+      line  dia 15mm, z -3mm
+      line  dia 21mm, z -6mm
+      line  dia 30mm, z -10.5mm
+      line  dia 30mm, z -14mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 180mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "Nozzle6x" {
+        work_plane "Nozzle_0" (tilt_b: 40.95deg, rotate_c: 30deg, origin: (52mm, 30mm, -40mm)) {
+          revolved_boss {
+            tool: bm6, profile: nozzle_boss, clear_dia: dia 36mm,
+            z_top: 2.0mm, step_down: 2.0mm, step_over: 45%,
+            speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+          }
+          drill {
+            tool: d6, at: [(0mm, 0mm)], z_top: 0mm, depth: 16mm, peck: 4mm,
+            speed: 3000 rpm, feed: 250 mm/min, coolant: flood
+          }
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+
+    let plan = compile_millturn(prog)
+    let rb_moves: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "revolved_boss" && mv.kind == "linear" {
+            rb_moves += 1
+        }
+    }
+    assert rb_moves > 40
+
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+
+    let smin = clearnc_core.ir.Point3.new(-60.0, -60.0, -100.0)
+    let smax = clearnc_core.ir.Point3.new(60.0, 60.0, 0.0)
+    let stock_vol = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -100.0),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        60.0, 100.0, 48, 0u8,
+    ).volume_mm3()
+    let csg = clearnc_core.step_export.build_millturn_final_csg(prog, prog.setups[0], "round_bar", smin, smax, .None)
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (ok, _, nm, free_e, mvol) = mm.check_manifold()
+    assert free_e == 0
+    assert mm.connected_component_count() == 1
+    let (bal_ok, _, bal_nm, bal_fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert bal_fe == 0 && bal_nm == 0 && bal_ok
+    // Must remove annulus material around the nozzle while preserving the standing boss!
+    assert mvol < stock_vol - 500.0
+    let _ = (ok, nm)
+}
+
+test "compile_millturn helical_channel projects normal width to transverse arc (1/cos(helix_angle))" {
+    let src_base = """
+    clearnc v1
+    program "HelixBase" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 100mm }
+    tools {
+      tool bore_t { type: id_bore, min_bore: 100mm, max_reach: 80mm }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -40mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.7mm, z 0mm
+      line  dia 163.7mm, z -40mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "Bore" { bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood } }
+    }
+    """
+    let src_0 = """
+    clearnc v1
+    program "HelixW0" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 100mm }
+    tools {
+      tool bore_t { type: id_bore, min_bore: 100mm, max_reach: 80mm }
+      tool em4    { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 40mm, reach: 50mm, holder_dia: 8mm, holder_len: 30mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -40mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.7mm, z 0mm
+      line  dia 163.7mm, z -40mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "Bore" { bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood } }
+      step "Helix" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 163.7mm, root_dia: dia 167.4mm,
+          z_start: -1mm, z_end: -19mm, helix_angle: 0deg, width: 6.44mm,
+          count: 1, start_angle: 0deg, step_down: 2.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let src_47 = """
+    clearnc v1
+    program "HelixW47" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: tube, od: 200mm, id: 120mm, stick_out: 100mm }
+    tools {
+      tool bore_t { type: id_bore, min_bore: 100mm, max_reach: 80mm }
+      tool em4    { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 40mm, reach: 50mm, holder_dia: 8mm, holder_len: 30mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -40mm
+    }
+    profile front_bore (side: id) {
+      start dia 163.7mm, z 0mm
+      line  dia 163.7mm, z -40mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "Bore" { bore_finish { tool: bore_t, profile: front_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood } }
+      step "Helix" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 163.7mm, root_dia: dia 167.4mm,
+          z_start: -1mm, z_end: -19mm, helix_angle: 46.7deg, width: 6.44mm,
+          count: 1, start_angle: 0deg, step_down: 2.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let (pb_opt, rb) = clearnc_core.expander.parse_and_expand(src_base)
+    let (p0_opt, r0) = clearnc_core.expander.parse_and_expand(src_0)
+    let (p47_opt, r47) = clearnc_core.expander.parse_and_expand(src_47)
+    assert rb.ok() && r0.ok() && r47.ok()
+    let .Some(pb) = pb_opt else { assert false; return }
+    let .Some(p0) = p0_opt else { assert false; return }
+    let .Some(p47) = p47_opt else { assert false; return }
+    let smin = clearnc_core.ir.Point3.new(-100.0, -100.0, -40.0)
+    let smax = clearnc_core.ir.Point3.new(100.0, 100.0, 0.0)
+    let cb = clearnc_core.step_export.build_millturn_final_csg(pb, pb.setups[0], "round_bar", smin, smax, .None)
+    let c0 = clearnc_core.step_export.build_millturn_final_csg(p0, p0.setups[0], "round_bar", smin, smax, .None)
+    let c47 = clearnc_core.step_export.build_millturn_final_csg(p47, p47.setups[0], "round_bar", smin, smax, .None)
+    let v_base = cb.volume_mm3()
+    let rem_0 = v_base - c0.volume_mm3()
+    let rem_47 = v_base - c47.volume_mm3()
+    // At helix=46.7°, flute length grows by 1/cos(46.7°) ≈ 1.458× while normal width stays 6.44mm,
+    // so removed volume MUST scale by ≈ 1/cos(46.7°) = 1.458×!
+    let ratio = rem_47 / rem_0.max(1.0)
+    assert rem_0 > 50.0
+    assert ratio > 1.30 && ratio < 1.65
+}
+
+test "compile_millturn internal undercut bore (D148.44 -> D170 -> D151.50 -> D103.50) + full-height helical gear stay watertight" {
+    let src = """
+    clearnc v1
+    program "UndercutBoreMT" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+    stock { form: tube, od: 200mm, id: 100mm, stick_out: 190mm }
+    tools {
+      tool od_t   { type: od_turn, hand: right }
+      tool bore_t { type: id_bore, min_bore: 60mm, max_reach: 120mm }
+      tool em4    { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 50mm, reach: 60mm, holder_dia: 8mm, holder_len: 40mm, center_cutting: true }
+    }
+    profile part_od (side: od) {
+      start dia 200mm, z 0mm
+      line  dia 200mm, z -185mm
+    }
+    profile rear_bore (side: id) {
+      start dia 148.44mm, z -184.97mm
+      line  dia 148.44mm, z -142.32mm
+      line  dia 170.00mm, z -142.32mm
+      line  dia 170.00mm, z -139.55mm
+      line  dia 151.50mm, z -130.30mm
+      line  dia 103.50mm, z -130.30mm
+      line  dia 103.50mm, z -102.56mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -210mm, sub_spindle: true }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 260mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "TurnOD" { turn_finish { tool: od_t, profile: part_od, speed: 200 m/min, feed: 0.2 mm/rev, coolant: flood } }
+      step "Transfer" {
+        part_transfer { sub_grip_len: 15mm, sync_rpm: 1500 rpm, at_z: -185mm }
+      }
+      step "RearBore" {
+        bore_finish { tool: bore_t, profile: rear_bore, speed: 180 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+      step "Helix26x" {
+        helical_channel {
+          side: id, tool: em4, outer_dia: dia 148.44mm, root_dia: dia 167.47mm,
+          z_start: -185.97mm, z_end: -170mm, helix_angle: 44.99deg, width: 11.23mm,
+          root_width: 0.63mm, profile: curved,
+          count: 26, start_angle: -0.42deg, step_down: 2.0mm,
+          speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    let plan = compile_millturn(prog)
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+
+    // Verify constant-lead twist stays locked across shallow vs deep passes.
+    let c_shallow: f64 = 0.0
+    let c_deep: f64 = 0.0
+    let have_s = false
+    let have_d = false
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "helical_channel" && mv.kind == "linear" {
+            let z = mv.z ?? 0.0
+            let r = (mv.x ?? 0.0).hypot(mv.y ?? 0.0)
+            if (z - (-170.0)).abs() < 0.05 {
+                if !have_s && r < 76.0 { c_shallow = mv.c ?? 0.0; have_s = true }
+                if !have_d && r > 79.0 { c_deep = mv.c ?? 0.0; have_d = true }
+            }
+        }
+    }
+    assert have_s && have_d
+    // Both passes share exact same `r_mid` lead (allow lateral step-over difference, < 8 deg).
+    let d_raw = (c_deep - c_shallow).abs()
+    let d_wrap = d_raw - 360.0 * (d_raw / 360.0).floor()
+    assert d_wrap.min(360.0 - d_wrap) < 8.0
+
+    let smin = clearnc_core.ir.Point3.new(-100.0, -100.0, -185.0)
+    let smax = clearnc_core.ir.Point3.new(100.0, 100.0, 0.0)
+    let sim_res = clearnc_core.simulate.simulate_program(prog, plan)
+    let .Some((csg, _)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, sim_res) else {
+        assert false
+        return
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (bal_ok, _, bal_nm, bal_fe, mvol) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert bal_fe == 0 && bal_nm == 0 && bal_ok
+    assert mm.connected_component_count() == 1
+    assert mvol > 3000000.0 && mvol < 5000000.0
+    let _ = (smin, smax)
+}
+
+test "compile_millturn clamps safe_index Z inside sub_chuck envelope on short parts" {
+    let src = """
+    clearnc v1
+    program "ShortRingMT" { flavor: mill_turn, units: metric, material: "6061-T6", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+    stock { form: round_bar, dia: 104mm, stick_out: 41.9mm }
+    tools {
+      tool od_rough  { type: od_turn, insert: "CNMG120408", nose_rad: 0.8mm, hand: right }
+      tool od_finish { type: od_turn, insert: "DNMG150404", nose_rad: 0.4mm, hand: right }
+    }
+    profile part_od (side: od) {
+      start dia 0mm, z 0mm
+      line  dia 100mm, z 0mm
+      line  dia 100mm, z -15.5mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 12mm, jaw_face_z: -27.5mm, sub_spindle: true, sub_jaw_face_z: 55.5mm }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 164mm, z 60mm), max_spindle: 3000 rpm, jaw_margin: 3mm, clearance_rad: 2mm, clearance_z: 8mm, retract_z: 30mm }
+      step "Face" { face { tool: od_rough, from_z: 1.5mm, to_z: 0mm, doc: 0.75mm, speed: 260 m/min, feed: 0.22 mm/rev, coolant: flood } }
+      step "Finish" { turn_finish { tool: od_finish, profile: part_od, speed: 340 m/min, feed: 0.12 mm/rev, coolant: flood } }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = compile_millturn(prog)
+    // Main-spindle park/retract Z must stay <= sub_jaw_face_z - jaw_margin - 5.0 = 47.5mm!
+    for mv in plan.setups[0].moves {
+        if mv.kind == "rapid" {
+            if mv.z is .Some(zv) {
+                assert zv <= 47.51
+            }
+        }
+    }
+    let sim = clearnc_core.simulate_millturn.simulate_millturn(prog, plan, "standard")
+    assert sim.collision_count == 0
+}
+
+test "dmg_mori_dmu200_gantry large 5-axis envelope is registered in machines and post_mill5" {
+    let found = false
+    for m in clearnc_core.machines.mill5_machines() {
+        if m.id == "dmg_mori_dmu200_gantry" {
+            assert m.kinematics.x_travel_mm >= 2000.0
+            assert m.kinematics.y_travel_mm >= 1500.0
+            assert m.kinematics.z_travel_mm >= 1000.0
+            found = true
+        }
+    }
+    assert found
+    let cfg = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmg_mori_dmu200_gantry")?
+    assert cfg.id == "dmg_mori_dmu200_gantry"
+}
+
+test "dmg_mori_dmu340_gantry large 5-axis envelope is registered in machines and post_mill5" {
+    let found = false
+    for m in clearnc_core.machines.mill5_machines() {
+        if m.id == "dmg_mori_dmu340_gantry" {
+            assert m.kinematics.x_travel_mm == 3400.0
+            assert m.kinematics.y_travel_mm == 2800.0
+            assert m.kinematics.z_travel_mm == 1500.0
+            assert m.kinematics.clearance_sphere_rad_mm == .Some(900.0)
+            found = true
+        }
+    }
+    assert found
+    let cfg = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmg_mori_dmu340_gantry")?
+    assert cfg.id == "dmg_mori_dmu340_gantry"
+    let cfg_alias = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmu340")?
+    assert cfg_alias.id == "dmg_mori_dmu340_gantry"
+    let cfg_alias2 = clearnc_core.post_mill5.Mill5MachineConfig.resolve("dmu340_gantry")?
+    assert cfg_alias2.id == "dmg_mori_dmu340_gantry"
+    let vcfg = clearnc_core.gcode_verify_mill5.VerifyMill5Config.for_controller("dmg_mori_dmu340_gantry")
+    assert vcfg.is_siemens
+    assert vcfg.a_min_deg == -120.0
+    assert vcfg.a_max_deg == 120.0
+}
+
+test "mill_5axis tilt_b 180deg face_mill subtracts bottom Z slab in exact CSG" {
+    let src = """
+    clearnc v1
+    program "BackFace5x" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+    machine { model: dmg_mori_dmu200_gantry, kinematics: trunnion_ac, a_limits: -120deg..120deg, c_limits: -360deg..360deg }
+    stock { form: block, size: (100mm, 80mm, 24mm) }
+    tools {
+      tool fm20 { type: face_mill, dia: 20mm, flutes: 4, flute_len: 10mm, reach: 30mm, holder_dia: 20mm, holder_len: 30mm }
+    }
+    setup "Op1" {
+      workholding { type: five_axis_vise, jaw_top_z: -24mm }
+      datum { work_offset: "G54" }
+      safety { retract_z: 25mm, clearance_z: 5mm }
+      step "FaceBottom" {
+        work_plane "Bottom_B180" (tilt_b: 180deg, rotate_c: 0deg, origin: (0mm, 0mm, -24mm)) {
+          face_mill { tool: fm20, from_z: 0mm, to_z: -2mm, step_down: 1mm, speed: 5000 rpm, feed: 1200 mm/min, coolant: flood }
+        }
+      }
+    }
+    """
+    let bundle = provide { clearnc_core.machines.BuiltinMachines } {
+        clearnc_core.pipeline.compile_program_bundle(
+            src,
+            .None,
+            true,
+            .Standard,
+            1000u32,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+    }
+    assert bundle.ok
+    assert bundle.controller == "dmg_mori_dmu200_gantry"
+    let .Some(prog) = bundle.expanded_program else { assert false; return }
+    let .Some(sim) = bundle.simulation else { assert false; return }
+    let .Some((csg, _)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let vol = csg.volume_mm3()
+    // 100 * 80 * (24 - 2) = 176,000 mm³
+    assert (vol - 176000.0).abs() < 2000.0
+}
+
+test "mill_5axis tilt_b 90deg profile_outside on tall shifted block clears full side slab in exact CSG and STEP" {
+    let src = """
+    clearnc v1
+    program "SideBoss5x" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+    machine { model: dmg_mori_dmu200_gantry, kinematics: trunnion_ac, a_limits: -120deg..120deg, c_limits: -360deg..360deg }
+    stock { form: block, size: (100mm, 60mm, 160mm) }
+    tools {
+      tool em10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 30mm, reach: 40mm, holder_dia: 12mm, holder_len: 40mm, center_cutting: true }
+    }
+    contour boss_sq {
+      polygon points: [(-20mm, -20mm), (20mm, -20mm), (20mm, 20mm), (-20mm, 20mm)]
+    }
+    setup "Op1" {
+      workholding { type: five_axis_vise, jaw_top_z: -160mm }
+      datum { work_offset: "G54" }
+      safety { retract_z: 30mm, clearance_z: 5mm }
+      step "SideProfile" {
+        work_plane "Side_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (50mm, 0mm, -80mm)) {
+          profile_outside {
+            tool: em10, contour: boss_sq, z_top: 0mm, z_bottom: -20mm, step_down: 5mm,
+            speed: 8000 rpm, feed: 1000 mm/min, coolant: flood
+          }
+        }
+      }
+    }
+    """
+    let bundle = provide { clearnc_core.machines.BuiltinMachines } {
+        clearnc_core.pipeline.compile_program_bundle(
+            src,
+            .None,
+            true,
+            .Standard,
+            1000u32,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+    }
+    assert bundle.controller == "dmg_mori_dmu200_gantry"
+    assert bundle.validation.ok()
+    let .Some(prog) = bundle.expanded_program else { assert false; return }
+    let .Some(sim) = bundle.simulation else { assert false; return }
+    let .Some((csg, _)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    // 100*60*160 - (60*160 - 40*40)*20 = 960,000 - 160,000 = 800,000 mm³
+    let vol = csg.volume_mm3()
+    assert (vol - 800000.0).abs() < 4000.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (ok, _, nm, free_e, _) = mm.check_manifold()
+    assert ok && nm == 0 && free_e == 0
+    assert mm.connected_component_count() == 1
+}
+
+test "mill_5axis trunnion_ac tilt_a 90deg rotate_c 90deg profile_outside clears full +X side slab cleanly" {
+    let src = """
+    clearnc v1
+    program "SideAC5x" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+    machine { model: dmg_mori_dmu200_gantry, kinematics: trunnion_ac, a_limits: -120deg..120deg, c_limits: -360deg..360deg }
+    stock { form: block, size: (60mm, 100mm, 160mm) }
+    tools {
+      tool em10 { type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 30mm, reach: 40mm, holder_dia: 12mm, holder_len: 40mm, center_cutting: true }
+    }
+    contour boss_ac {
+      polygon points: [(-20mm, -20mm), (20mm, -20mm), (20mm, 20mm), (-20mm, 20mm)]
+    }
+    setup "Op1" {
+      workholding { type: five_axis_vise, jaw_top_z: -160mm }
+      datum { work_offset: "G54" }
+      safety { retract_z: 30mm, clearance_z: 5mm }
+      step "SideACProfile" {
+        work_plane "Side_A90_C90" (tilt_a: 90deg, rotate_c: 90deg, origin: (30mm, 0mm, -80mm)) {
+          profile_outside {
+            tool: em10, contour: boss_ac, z_top: 0mm, z_bottom: -20mm, step_down: 5mm,
+            speed: 8000 rpm, feed: 1000 mm/min, coolant: flood
+          }
+        }
+      }
+    }
+    """
+    let bundle = provide { clearnc_core.machines.BuiltinMachines } {
+        clearnc_core.pipeline.compile_program_bundle(
+            src,
+            .None,
+            true,
+            .Standard,
+            1000u32,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+    }
+    assert bundle.controller == "dmg_mori_dmu200_gantry"
+    assert bundle.validation.ok()
+    let .Some(gv) = bundle.gcode_verification else { assert false; return }
+    assert gv.ok()
+    let .Some(prog) = bundle.expanded_program else { assert false; return }
+    let .Some(sim) = bundle.simulation else { assert false; return }
+    let .Some((csg, _)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    // 60*100*160 - (100*160 - 40*40)*20 = 960,000 - 288,000 = 672,000 mm³
+    let vol = csg.volume_mm3()
+    assert (vol - 672000.0).abs() < 4000.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(csg)
+    let (ok, _, nm, free_e, _) = mm.check_manifold()
+    assert ok && nm == 0 && free_e == 0
+    assert mm.connected_component_count() == 1
+}
+
+test "compile_millturn Op 2 sub_spindle back_to_front rear OD turn_rough and turn_finish run collision-free" {
+    let src = """
+    clearnc v1
+    program "SubRearOD" { flavor: mill_turn, units: metric, material: "6061-T6", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: true }
+    stock { form: round_bar, dia: 100mm, stick_out: 100mm }
+    tools {
+      tool od_r { type: od_turn, hand: right, nose_rad: 0.8mm }
+      tool od_f { type: od_turn, hand: right, nose_rad: 0.4mm }
+      tool cutoff { type: part_off, width: 3mm }
+    }
+    profile front_od (side: od) {
+      start dia 98mm, z 0mm
+      line  dia 98mm, z -62mm
+    }
+    profile rear_od (side: od) {
+      start dia 71mm, z -62mm
+      line  dia 80mm, z -62mm
+      line  dia 80mm, z -55mm
+      line  dia 98mm, z -55mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 20mm, jaw_face_z: -80mm, sub_spindle: true, sub_jaw_face_z: 80mm }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 160mm, z 40mm), max_spindle: 4000 rpm, jaw_margin: 3mm, clearance_rad: 4mm, clearance_z: 5mm }
+      step "MainOD" {
+        turn_rough { tool: od_r, profile: front_od, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 200 m/min, feed: 0.25 mm/rev, coolant: flood }
+      }
+      step "Transfer" {
+        part_transfer { sub_grip_len: 18mm, sync_rpm: 1500 rpm, part_off_tool: cutoff, at_z: -62mm, retract_z: 20mm, feed: 0.08 mm/rev }
+      }
+      step "BackOD" {
+        turn_rough { tool: od_r, profile: rear_od, doc: 2mm, leave_dia: 0.4mm, leave_z: 0.1mm, speed: 200 m/min, feed: 0.25 mm/rev, coolant: flood }
+        turn_finish { tool: od_f, profile: rear_od, speed: 250 m/min, feed: 0.12 mm/rev, coolant: flood }
+      }
+    }
+    """
+    let bundle = provide { clearnc_core.machines.BuiltinMachines } {
+        clearnc_core.pipeline.compile_program_bundle(
+            src,
+            .None,
+            true,
+            .Standard,
+            1000u32,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+    }
+    assert bundle.validation.ok()
+    let .Some(sim) = bundle.simulation else { assert false; return }
+    assert sim.collision_count == 0
+    let .Some(gv) = bundle.gcode_verification else { assert false; return }
+    assert gv.ok()
+}
+
+test "mill_turn compiles work_plane surface_finish patch_rows to B-axis G-code and exact watertight CSG" {
+    let src = """
+clearnc v1
+program "mt_sf_patch_test" {
+  flavor: mill_turn
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+machine {
+  kinematics: integrex_mill_turn_bc
+  b_limits: -30deg..210deg
+  c_limits: -360deg..360deg
+  has_sub_spindle: false
+  clearance_sphere_rad: 150mm
+}
+stock {
+  form: round_bar
+  dia: 60mm
+  stick_out: 40mm
+}
+tools {
+  tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 18mm, reach: 30mm, shank_dia: 6mm, holder_dia: 16mm, holder_len: 35mm, gauge_len: 80mm, center_cutting: true }
+}
+setup "Op 1" {
+  workholding { main_chuck: hard_3jaw, grip_len: 12mm, jaw_face_z: -28mm }
+  datum { work_offset: G54 }
+  safety { safe_index: (dia 120mm, z 60mm), clearance_rad: 2mm, clearance_z: 3mm, retract_z: 25mm, max_spindle: 3000 rpm, jaw_margin: 3mm }
+  step "Radial Ball Patch" {
+    work_plane "Rad_SF_B90" (tilt_b: 90deg, rotate_c: 0deg, origin: (30mm, 0mm, -15mm)) {
+      surface_finish {
+        tool: bm6
+        z_top: 0.5mm
+        step_over: 2mm
+        speed: 10000 rpm
+        feed: 1200 mm/min
+        coolant: flood
+        patch_rows: [
+          [(-4mm, -3mm, -2mm), (0mm, -3mm, -2.5mm), (4mm, -3mm, -2mm)],
+          [(-4mm, 0mm, -2.5mm), (0mm, 0mm, -3mm), (4mm, 0mm, -2.5mm)],
+          [(-4mm, 3mm, -2mm), (0mm, 3mm, -2.5mm), (4mm, 3mm, -2mm)]
+        ]
+      }
+    }
+  }
+}
+"""
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = compile_millturn(prog)
+    assert !plan.setups.is_empty()
+    let cut_cnt: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "surface_finish" && mv.kind == "linear" {
+            cut_cnt += 1
+        }
+    }
+    assert cut_cnt >= 9
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let .Some(solid) = clearnc_core.exact_live_cad.eval_final_csg_solid(prog, sim) else { assert false; return }
+    let full_bar_vol = std.f64.PI * 30.0 * 30.0 * 40.0
+    assert solid.volume_mm3() < full_bar_vol - 50.0
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, _) = mm.check_manifold()
+    assert ok && nm == 0 && fe == 0
+}
+
+test "mill_5axis surface_finish patch_rows lowers sculpted boustrophedon 3D toolpath" {
+    let src = """
+    clearnc v1
+    program "SculptPatch5x" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+    machine { model: dmg_mori_dmu50_siemens, kinematics: trunnion_ac, a_limits: -120deg..120deg, c_limits: -360deg..360deg }
+    stock { form: block, size: (40mm, 40mm, 20mm) }
+    tools {
+      tool ball6 { type: ball_end_mill, dia: 6mm, flutes: 2, flute_len: 16mm, reach: 30mm, holder_dia: 12mm, holder_len: 30mm }
+    }
+    setup "Op1" {
+      workholding { type: five_axis_vise, jaw_top_z: -20mm }
+      datum { work_offset: "G54" }
+      safety { retract_z: 25mm, clearance_z: 2mm, clearance_sphere_rad: 150mm }
+      step "Sculpt" {
+        surface_finish {
+          tool: ball6
+          z_top: 0mm
+          z_bottom: -5mm
+          feed: 1200 mm/min
+          speed: 10000 rpm
+          patch_rows: [
+            [(-4mm, -3mm, -1.5mm), (0mm, -3mm, -2.5mm), (4mm, -3mm, -1.5mm)],
+            [(-4mm, 0mm, -2.0mm), (0mm, 0mm, -3.5mm), (4mm, 0mm, -2.0mm)],
+            [(-4mm, 3mm, -1.5mm), (0mm, 3mm, -2.5mm), (4mm, 3mm, -1.5mm)]
+          ]
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill5.compile_mill5(prog)
+    assert !plan.setups.is_empty()
+    let saw_15 = false
+    let saw_25 = false
+    let saw_35 = false
+    let cut_cnt: u64 = 0
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "surface_finish" && mv.kind == "linear" {
+            cut_cnt += 1
+            if mv.z is .Some(zv) {
+                if (zv - (-1.5)).abs() < 0.01 { saw_15 = true }
+                if (zv - (-2.5)).abs() < 0.01 { saw_25 = true }
+                if (zv - (-3.5)).abs() < 0.01 { saw_35 = true }
+            }
+        }
+    }
+    assert cut_cnt >= 9
+    assert saw_15 && saw_25 && saw_35
+}
+
+test "mill_5axis surface_finish patch_rows + top_rows emits continuous RTCP 5-axis tool vectors and watertight STEP" {
+    let src = """
+    clearnc v1
+    program "LoftPatch5x" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+    machine { controller: fanuc_5axis, kinematics: trunnion_ac, clearance_sphere_rad: 160mm, a_limits: (-120deg, 30deg), c_limits: (-360deg, 360deg) }
+    stock { form: block, size: (40mm, 30mm, 15mm), allowance: 0mm }
+    tools {
+      tool ball6 { type: ball_end_mill, dia: 6mm, flutes: 4, flute_len: 18mm, reach: 30mm, holder_dia: 16mm, holder_len: 30mm }
+    }
+    setup "Op 1" (axis: +Z) {
+      workholding { type: five_axis_vise, jaw_top_z: -20mm }
+      datum { work_offset: "G54" }
+      safety { retract_z: 35mm, clearance_z: 3mm, clearance_sphere_rad: 160mm }
+      step "Continuous 5x Loft" {
+        surface_finish {
+          tool: ball6
+          z_top: 0mm
+          z_bottom: -6mm
+          feed: 1200 mm/min
+          speed: 10000 rpm
+          patch_rows: [
+            [(-6mm, -4mm, -2.0mm), (0mm, -4mm, -3.5mm), (6mm, -4mm, -2.0mm)],
+            [(-6mm,  0mm, -2.5mm), (0mm,  0mm, -4.5mm), (6mm,  0mm, -2.5mm)],
+            [(-6mm,  4mm, -2.0mm), (0mm,  4mm, -3.5mm), (6mm,  4mm, -2.0mm)]
+          ]
+          top_rows: [
+            [(-8mm, -6mm, 2.0mm), (0mm, -6mm, 1.5mm), (8mm, -6mm, 2.0mm)],
+            [(-8mm,  0mm, 2.0mm), (0mm,  0mm, 1.0mm), (8mm,  0mm, 2.0mm)],
+            [(-8mm,  6mm, 2.0mm), (0mm,  6mm, 1.5mm), (8mm,  6mm, 2.0mm)]
+          ]
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill5.compile_mill5(prog)
+    assert !plan.setups.is_empty()
+    let saw_tilted_neg = false
+    let saw_tilted_pos = false
+    for mv in plan.setups[0].moves {
+        if mv.op_kind == "surface_finish" && mv.kind == "linear" {
+            if mv.tx is .Some(txv) {
+                if txv < -0.1 { saw_tilted_neg = true }
+                if txv > 0.1 { saw_tilted_pos = true }
+            }
+        }
+    }
+    assert saw_tilted_neg && saw_tilted_pos
+
+    let .Some(fast_sim) = clearnc_core.simulate_mill5.build_csg_only_sim_result_mill5(prog) else {
+        assert false; return
+    }
+    let .Some((solid, _)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog, fast_sim) else {
+        assert false; return
+    }
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let .Ok(sum) = clearnc_core.step_export.write_manifold_mesh_to_step(mm, "mill_5axis", "loft_patch_5x", "loft_patch_5x.step") else {
+        assert false; return
+    }
+    assert sum.step_text.contains("MANIFOLD_SOLID_BREP(")
+    assert sum.step_text.contains("CLOSED_SHELL(")
+    assert sum.volume_mm3 > 16500.0 && sum.volume_mm3 < 17900.0
+}

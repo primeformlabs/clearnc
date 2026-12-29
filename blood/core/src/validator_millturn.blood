@@ -73,7 +73,8 @@ priv fn is_turning_op(kind: str) -> bool {
 priv fn is_milling_op(kind: str) -> bool {
     match kind {
         "face_mill" | "pocket" | "rest_pocket" | "profile_outside" | "profile_inside"
-        | "slot" | "edge_break" | "chamfer" | "thread_mill" | "engrave" | "t_slot" => true,
+        | "slot" | "edge_break" | "chamfer" | "thread_mill" | "engrave" | "t_slot"
+        | "helical_channel" | "revolved_boss" => true,
         _ => false,
     }
 }
@@ -90,7 +91,8 @@ priv fn is_milling_tool_type(tt: str) -> bool {
     match tt {
         "face_mill" | "flat_end_mill" | "ball_end_mill" | "bull_end_mill"
         | "roughing_end_mill" | "chamfer_mill" | "thread_mill"
-        | "engraving_mill" | "t_slot_cutter" => true,
+        | "engraving_mill" | "t_slot_cutter" | "dovetail_mill" | "lollipop_mill"
+        | "corner_round" | "corner_rounding_mill" => true,
         _ => false,
     }
 }
@@ -453,6 +455,272 @@ pub fn validate_millturn_program(
                 }
 
                 // CNC-MT06: live-tool / drill depth vs reach, flute_len, max_depth.
+                if kind == "helical_channel" {
+                    let is_valid_hc_tool = tool_type == "flat_end_mill"
+                        || tool_type == "ball_end_mill"
+                        || tool_type == "bull_end_mill"
+                    if !is_valid_hc_tool {
+                        report.add_error(
+                            "CNC-MT04",
+                            "millturn_helical_channel_tool",
+                            "Operation 'helical_channel' requires a 'flat_end_mill', 'ball_end_mill', or 'bull_end_mill', got '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Select a live flat, ball, or bull end mill for `helical_channel`."),
+                        )
+                    }
+                    let hc_side = field_str(op.fields, "side") ?? "od"
+                    let root_dia = field_f64(op.fields, "root_dia") ?? 0.0
+                    let outer_dia = field_f64(op.fields, "outer_dia") ?? 0.0
+                    let is_id_hc = hc_side == "id"
+                    if is_id_hc {
+                        if outer_dia <= 0.0 || root_dia <= outer_dia + 0.05 {
+                            report.add_error(
+                                "CNC-MT04",
+                                "helical_channel_invalid_diameters",
+                                "Internal 'helical_channel' requires root_dia (${root_dia}mm) > outer_dia (${outer_dia}mm) > 0.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Specify bore entry `outer_dia > 0mm` and deeper groove `root_dia > outer_dia`."),
+                            )
+                        }
+                    } else if root_dia <= 0.0 || outer_dia <= root_dia {
+                        report.add_error(
+                            "CNC-MT04",
+                            "helical_channel_invalid_diameters",
+                            "Operation 'helical_channel' requires outer_dia (${outer_dia}mm) > root_dia (${root_dia}mm) > 0.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Specify `root_dia > 0mm` and `outer_dia > root_dia`."),
+                        )
+                    }
+                    let z_start = field_f64(op.fields, "z_start") ?? 0.0
+                    let z_end = field_f64(op.fields, "z_end") ?? 0.0
+                    if (z_end - z_start).abs() <= 0.1 {
+                        report.add_error(
+                            "CNC-MT04",
+                            "helical_channel_invalid_z",
+                            "Operation 'helical_channel' requires |z_end - z_start| > 0.1mm (got z_start=${z_start}mm, z_end=${z_end}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let cnt = field_f64(op.fields, "count") ?? 1.0
+                    if cnt < 1.0 || cnt > 200.0 {
+                        report.add_error(
+                            "CNC-MT04",
+                            "helical_channel_invalid_count",
+                            "Operation 'helical_channel' count (${cnt}) must be in range 1..200.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    let tool_dia = field_f64(tdef.fields, "dia") ?? 0.0
+                    if field_f64(op.fields, "width") is .Some(w) {
+                        if tool_dia > 0.0 && w < tool_dia - 0.05 {
+                            report.add_error(
+                                "CNC-MT04",
+                                "helical_channel_invalid_width",
+                                "Operation 'helical_channel' width (${w}mm) is smaller than tool '${tool_name}' diameter (${tool_dia}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Use a smaller end mill or increase `width >= tool.dia`."),
+                            )
+                        }
+                    }
+                    if field_f64(op.fields, "root_width") is .Some(rw) {
+                        let w_eff = field_f64(op.fields, "width") ?? tool_dia
+                        if rw <= 0.0 || (w_eff > 0.0 && rw > w_eff + 0.05) {
+                            report.add_error(
+                                "CNC-MT04",
+                                "helical_channel_invalid_root_width",
+                                "Operation 'helical_channel' root_width (${rw}mm) must satisfy 0 < root_width <= width (${w_eff}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Set `root_width` strictly positive and no wider than `width`."),
+                            )
+                        }
+                    }
+                    let radial_depth = 0.5 * (outer_dia - root_dia).abs()
+                    if radial_depth > 0.0 {
+                        if field_f64(tdef.fields, "reach") is .Some(reach) {
+                            if radial_depth > reach + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_reach",
+                                    "Mill-turn 'helical_channel' radial depth (${radial_depth}mm) exceeds tool '${tool_name}' reach (${reach}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if radial_depth > md + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_max_depth",
+                                    "Mill-turn 'helical_channel' radial depth (${radial_depth}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    let z_lo = z_start.min(z_end)
+                    let z_hi = z_start.max(z_end)
+                    if !on_sub_spindle {
+                        if jaw_face_z is .Some(jfz) {
+                            if z_lo <= jfz + jaw_margin - 1e-4 {
+                                report.add_error(
+                                    "CNC-MT03",
+                                    "millturn_chuck_collision",
+                                    "Mill-turn 'helical_channel' reaches Z=${z_lo}mm inside main chuck jaw zone (jaw_face_z=${jfz}mm + margin=${jaw_margin}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    } else if sub_jaw_face_z is .Some(sjfz) {
+                        if z_hi >= sjfz - jaw_margin + 1e-4 {
+                            report.add_error(
+                                "CNC-MT03",
+                                "millturn_sub_chuck_collision",
+                                "Sub-spindle 'helical_channel' reaches Z=${z_hi}mm inside sub-chuck jaw zone.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                    continue
+                }
+
+                if kind == "revolved_boss" {
+                    let is_valid_rb_tool = tool_type == "flat_end_mill"
+                        || tool_type == "ball_end_mill"
+                        || tool_type == "bull_end_mill"
+                    if !is_valid_rb_tool {
+                        report.add_error(
+                            "CNC-MT04",
+                            "millturn_revolved_boss_tool",
+                            "Operation 'revolved_boss' requires a 'flat_end_mill', 'ball_end_mill', or 'bull_end_mill', got '${tool_type}'.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .Some("Select a live flat, ball, or bull end mill for `revolved_boss`."),
+                        )
+                    }
+                    let pname = field_str(op.fields, "profile") ?? ""
+                    let prof_z_min: f64 = 0.0
+                    let prof_z_max: f64 = 0.0
+                    let has_prof = false
+                    if pname.is_empty() {
+                        report.add_error(
+                            "CNC-MT04",
+                            "revolved_boss_missing_profile",
+                            "Operation 'revolved_boss' requires a `profile` reference.",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    } else {
+                        match prog.profiles.get_view(pname) {
+                            .Some(pdef) => {
+                                if pdef.segments.len() < 2 {
+                                    report.add_error(
+                                        "CNC-MT04",
+                                        "revolved_boss_invalid_profile",
+                                        "Operation 'revolved_boss' profile '${pname}' must contain at least 2 segments.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .None,
+                                    )
+                                } else {
+                                    has_prof = true
+                                    prof_z_min = pdef.segments[0].z_mm
+                                    prof_z_max = pdef.segments[0].z_mm
+                                    for sg in pdef.segments {
+                                        if sg.z_mm < prof_z_min { prof_z_min = sg.z_mm }
+                                        if sg.z_mm > prof_z_max { prof_z_max = sg.z_mm }
+                                    }
+                                }
+                            }
+                            .None => {
+                                report.add_error(
+                                    "CNC-MT04",
+                                    "revolved_boss_unknown_profile",
+                                    "Operation 'revolved_boss' references undeclared profile '${pname}'.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    let clear_dia = field_f64(op.fields, "clear_dia") ?? 0.0
+                    if clear_dia <= 0.0 {
+                        report.add_error(
+                            "CNC-MT04",
+                            "revolved_boss_invalid_clear_dia",
+                            "Operation 'revolved_boss' requires clear_dia > 0mm (got ${clear_dia}mm).",
+                            .Some(op.span),
+                            .Some(s_title.clone()),
+                            .Some(st_title.clone()),
+                            .None,
+                        )
+                    }
+                    if has_prof {
+                        let zt = field_f64(op.fields, "z_top") ?? prof_z_max
+                        let dep = (zt - prof_z_min).max(0.0)
+                        if field_f64(tdef.fields, "reach") is .Some(reach) {
+                            if dep > reach + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_reach",
+                                    "Mill-turn 'revolved_boss' depth (${dep}mm) exceeds tool '${tool_name}' reach (${reach}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                        if field_f64(tdef.fields, "max_depth") is .Some(md) {
+                            if dep > md + 1e-6 {
+                                report.add_error(
+                                    "CNC-MT06",
+                                    "millturn_tool_max_depth",
+                                    "Mill-turn 'revolved_boss' depth (${dep}mm) exceeds tool '${tool_name}' max_depth (${md}mm).",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            }
+                        }
+                    }
+                    continue
+                }
+
                 if is_milling_op(kind) || kind == "drill" || kind == "spot_drill" || kind == "tap" {
                     let z_top = field_f64(op.fields, "z_top") ?? 0.0
                     let z_bottom = if field_f64(op.fields, "z_bottom") is .Some(zb) {

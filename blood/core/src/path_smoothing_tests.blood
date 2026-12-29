@@ -8,9 +8,9 @@ test "fit_arcs_in_plan compresses coplanar circular polyline into exact arc_ccw"
     let z = -5.0
     moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(r), y: .Some(0.0), z: .Some(2.0), op_kind: "pocket" })
     moves.push(clearnc_core.ir.Move { kind: "linear", z: .Some(z), feed: .Some(400.0), op_kind: "pocket" })
-    // 12-segment 90-degree CCW quarter circle from (20, 0) to (0, 20) around (0, 0).
-    for k in 1..=12u64 {
-        let a = std.f64.HALF_PI * k.to_f64() / 12.0
+    // 20-segment 90-degree CCW quarter circle from (20, 0) to (0, 20) around (0, 0) (sagitta ~0.015mm <= 0.02mm).
+    for k in 1..=20u64 {
+        let a = std.f64.HALF_PI * k.to_f64() / 20.0
         moves.push(clearnc_core.ir.Move {
             kind: "linear",
             x: .Some((r * a.cos() * 1000.0).round() / 1000.0),
@@ -28,7 +28,7 @@ test "fit_arcs_in_plan compresses coplanar circular polyline into exact arc_ccw"
     }
     let (arcs, compressed) = fit_arcs_in_plan(mut plan, .None)
     assert arcs >= 1
-    assert compressed >= 10
+    assert compressed >= 18
     let saw_arc = false
     for mv in plan.setups[0].moves {
         if mv.kind == "arc_ccw" {
