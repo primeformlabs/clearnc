@@ -595,7 +595,7 @@ stock {
 tools {
   tool tslot_16 { type: t_slot_cutter, dia: 16mm, neck_dia: 8mm, cutter_thickness: 5mm, flutes: 4, reach: 28mm, holder_dia: 20mm, holder_len: 35mm }
   tool engrave_v { type: engraving_mill, dia: 0.6mm, reach: 20mm, holder_dia: 12mm, holder_len: 30mm }
-  tool em_micro { type: flat_end_mill, dia: 0.5mm, flutes: 2, flute_len: 2mm, reach: 6mm, shank_dia: 3mm, holder_dia: 12mm, holder_len: 30mm }
+  tool em_micro { type: flat_end_mill, dia: 0.5mm, flutes: 2, flute_len: 2mm, reach: 4mm, shank_dia: 3mm, holder_dia: 12mm, holder_len: 30mm }
 }
 contour logo_box {
   rect center: (20mm, 14mm), size: (10mm, 6mm), corner_rad: 0mm

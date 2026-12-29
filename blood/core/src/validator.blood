@@ -393,6 +393,57 @@ priv fn validate_tools(
                         )
                     }
                 }
+                let is_milling_end_mill = ttype == "flat_end_mill"
+                    || ttype == "ball_end_mill"
+                    || ttype == "bull_nose_end_mill"
+                    || ttype == "chamfer_mill"
+                if is_milling_end_mill {
+                    if field_f64(tdef.fields, "dia") is .Some(d) && d > 0.0 {
+                        let fl_opt = field_f64(tdef.fields, "flute_len")
+                        let r_opt = field_f64(tdef.fields, "reach")
+                        if fl_opt is .Some(fl) && fl > 0.0 {
+                            let max_fl = 5.0 * d
+                            if fl > max_fl + 0.5 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_rigidity_exceeded",
+                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds physical rigidity limit 5xD (${max_fl}mm + 0.5mm tol) for D=${d}mm.",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Use a larger rigid diameter (dia >= flute_len / 5) or reduce flute_len."),
+                                )
+                            }
+                        }
+                        if r_opt is .Some(r) && r > 0.0 {
+                            let max_r = 8.0 * d
+                            if r > max_r + 0.5 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_rigidity_exceeded",
+                                    "Milling end mill '${tname}' reach (${r}mm) exceeds physical rigidity limit 8xD (${max_r}mm + 0.5mm tol) for D=${d}mm.",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Use a larger rigid diameter (dia >= reach / 8) or reduce reach."),
+                                )
+                            }
+                        }
+                        if fl_opt is .Some(fl) && r_opt is .Some(r) && fl > 0.0 && r > 0.0 {
+                            if fl > r + 1e-6 {
+                                report.add_error(
+                                    "CNC-U15",
+                                    "tool_flute_exceeds_reach",
+                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds reach (${r}mm).",
+                                    .Some(tdef.span),
+                                    .None,
+                                    .None,
+                                    .Some("Ensure flute_len <= reach."),
+                                )
+                            }
+                        }
+                    }
+                }
                 if ttype == "rigid_tap" || ttype == "tap" {
                     if field_str(tdef.fields, "spec") is .Some(sp) {
                         if parse_tap_spec(sp).is_none() {

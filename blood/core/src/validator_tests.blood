@@ -518,4 +518,60 @@ test "off-center tight boss (l_bracket) and multi-stage workholding (mocha01) va
     assert rep2.ok()
 }
 
+test "law3 milling end mill rigidity limits reject slender tools and exempt drills" {
+    // 1. Valid rigid milling end mills right at 5xD flute / 8xD reach + 12xD twist drill.
+    let ok_src = """
+        clearnc v1
+        program "RigidToolsOk" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (100mm, 100mm, 30mm) }
+        tools {
+          tool em6  { type: flat_end_mill, dia: 6mm, flutes: 3, flute_len: 30mm, reach: 48mm, center_cutting: true }
+          tool bm4  { type: ball_end_mill, dia: 4mm, flutes: 2, flute_len: 20mm, reach: 32mm, center_cutting: true }
+          tool dr5  { type: twist_drill,   dia: 5mm, flutes: 2, flute_len: 50mm, reach: 60mm }
+        }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "Drill" {
+            drill { tool: dr5, at: [(0mm, 0mm)], z_top: 0mm, depth: 20mm, speed: 3000 rpm, feed: 300 mm/min }
+          }
+        }
+    """
+    let (ok_exp, ok_er) = clearnc_core.expander.parse_and_expand(ok_src)
+    assert ok_er.ok()
+    let .Some(ok_p) = ok_exp else { assert false; return }
+    let ok_rep = validate_expanded(ok_p, .None)
+    assert !has_code(ok_rep, "CNC-U15")
+
+    // 2. Reject flute_len > 5xD + 0.5, reach > 8xD + 0.5, and flute_len > reach.
+    let bad_src = """
+        clearnc v1
+        program "SlenderToolsBad" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+        stock { form: block, size: (100mm, 100mm, 30mm) }
+        tools {
+          tool em_flute { type: flat_end_mill, dia: 2.5mm, flutes: 3, flute_len: 15mm, reach: 18mm, center_cutting: true }
+          tool bm_reach { type: ball_end_mill, dia: 2.0mm, flutes: 2, flute_len: 8mm,  reach: 20mm, center_cutting: true }
+          tool em_order { type: flat_end_mill, dia: 6.0mm, flutes: 3, flute_len: 20mm, reach: 15mm, center_cutting: true }
+        }
+        setup "Op1" (axis: +Z) {
+          datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+          safety { retract_z: 30mm, clearance_z: 2mm }
+          step "Empty" {}
+        }
+    """
+    let (bad_exp, bad_er) = clearnc_core.expander.parse_and_expand(bad_src)
+    assert bad_er.ok()
+    let .Some(bad_p) = bad_exp else { assert false; return }
+    let bad_rep = validate_expanded(bad_p, .None)
+    assert !bad_rep.ok()
+    let u15_rigidity: u64 = 0
+    let u15_order: u64 = 0
+    for d in bad_rep.diagnostics {
+        if d.code == "CNC-U15" && d.rule == "tool_rigidity_exceeded" { u15_rigidity += 1 }
+        if d.code == "CNC-U15" && d.rule == "tool_flute_exceeds_reach" { u15_order += 1 }
+    }
+    assert u15_rigidity == 2
+    assert u15_order == 1
+}
+
 
