@@ -920,7 +920,23 @@ pub fn validate_mill5_program(
                         || kind == "slot"
                     if check_flute {
                         if field_f64(tdef.fields, "flute_len") is .Some(fl) {
-                            if cut_depth > fl + 1e-6 {
+                            let reach_ok = match field_f64(tdef.fields, "reach") {
+                                .Some(r_lim) => cut_depth <= r_lim + 1e-6,
+                                .None => false,
+                            }
+                            if field_f64(op.fields, "step_down") is .Some(sd) && sd > 0.0 && reach_ok {
+                                if sd > fl + 1e-6 {
+                                    report.add_error(
+                                        "CNC-5X03",
+                                        "mill5_flute_length",
+                                        "5-axis '${kind}' step_down (${sd}mm) exceeds tool '${tool_name}' flute_len (${fl}mm) on relieved-neck cut (depth=${cut_depth}mm).",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .Some("Reduce step_down <= flute_len (${fl}mm) or use a tool with longer flutes."),
+                                    )
+                                }
+                            } else if cut_depth > fl + 1e-6 {
                                 report.add_error(
                                     "CNC-5X03",
                                     "mill5_flute_length",
@@ -928,7 +944,7 @@ pub fn validate_mill5_program(
                                     .Some(op.span),
                                     .Some(s_title.clone()),
                                     .Some(st_title.clone()),
-                                    .None,
+                                    .Some("Use step_down <= flute_len with reach >= ${cut_depth}mm, or a longer-flute tool."),
                                 )
                             }
                         }
