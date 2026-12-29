@@ -2079,7 +2079,22 @@ pub fn compile_millturn_with_options(
                             moves.push(make_turn_mv("rapid", Some(start_dia), Some(lead_z.max(z_end) + clr_z), None, None, None, json!({})));
                         }
                         "center_drill" | "drill" | "ream" | "tap" => {
-                            let Some(depth) = op.fields.get("depth").and_then(EvalVal::as_qty).map(|q| q.value) else {
+                            let hole_z_top = q_or(
+                                op.fields.get("z_start").or_else(|| op.fields.get("z_top")),
+                                0.0,
+                            );
+                            let depth_opt = op
+                                .fields
+                                .get("depth")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value)
+                                .or_else(|| {
+                                    op.fields
+                                        .get("z_bottom")
+                                        .and_then(EvalVal::as_qty)
+                                        .map(|q| (hole_z_top - q.value).abs())
+                                });
+                            let Some(depth) = depth_opt else {
                                 cur_global = [si_dia * 0.5, 0.0, safe_z_here];
                                 continue;
                             };

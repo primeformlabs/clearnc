@@ -277,7 +277,8 @@ impl Expander {
         let mut tools_declared = Vec::new();
         let mut tool_declared_slots = HashMap::new();
         for t in &ast.tools {
-            let tf = self.eval_fields(&t.fields, &self.global_env, None, None, report);
+            let mut tf = self.eval_fields(&t.fields, &self.global_env, None, None, report);
+            tf.insert("_span".into(), encode_span_eval(t.span));
             if !tools.contains_key(&t.name) {
                 tools_declared.push(t.name.clone());
             }
@@ -811,6 +812,7 @@ impl Expander {
     ) -> HashMap<String, EvalVal> {
         let mut out = HashMap::new();
         for (k, expr) in raw {
+            out.insert(format!("_span_{k}"), encode_span_eval(expr.span()));
             match self.eval_expr(expr, env) {
                 Ok(v) => {
                     out.insert(k.clone(), v);
@@ -2308,6 +2310,115 @@ fn check_contour_item_units(
     }
 }
 
+fn encode_span_eval(span: SourceSpan) -> EvalVal {
+    EvalVal::Tuple(vec![
+        EvalVal::Qty(Quantity::count(span.line as f64)),
+        EvalVal::Qty(Quantity::count(span.column as f64)),
+    ])
+}
+
+fn decode_span_eval(val: &EvalVal) -> Option<SourceSpan> {
+    if let EvalVal::Tuple(t) = val {
+        if t.len() == 2 {
+            let line = t[0].as_qty()?.value.round() as usize;
+            let col = t[1].as_qty()?.value.round() as usize;
+            if line > 0 {
+                return Some(SourceSpan::new(line, col.max(1)));
+            }
+        }
+    }
+    None
+}
+
+/// Retrieve the exact source span recorded for field `key` (or fallback `_span` on the enclosing block).
+pub fn field_span(fields: &HashMap<String, EvalVal>, key: &str) -> Option<SourceSpan> {
+    fields
+        .get(&format!("_span_{key}"))
+        .and_then(decode_span_eval)
+        .or_else(|| block_span(fields))
+}
+
+/// Retrieve the source span of the first recorded field or `_span` on a block map.
+pub fn block_span(fields: &HashMap<String, EvalVal>) -> Option<SourceSpan> {
+    if let Some(sp) = fields.get("_span").and_then(decode_span_eval) {
+        return Some(sp);
+    }
+    let mut best: Option<SourceSpan> = None;
+    for (k, v) in fields {
+        if k.starts_with("_span_") {
+            if let Some(sp) = decode_span_eval(v) {
+                if best.is_none_or(|b| (sp.line, sp.column) < (b.line, b.column)) {
+                    best = Some(sp);
+                }
+            }
+        }
+    }
+    best
+}
+
+fn validate_contour_item_keys(
+    contour_name: &str,
+    kind: &str,
+    fields: &HashMap<String, EvalVal>,
+    span: SourceSpan,
+    report: &mut ValidationReport,
+) {
+    let allowed: &[&str] = match kind {
+        "circle" => &["center", "dia", "rad", "through", "p1", "p2", "p3"],
+        "rect" => &[
+            "center", "size", "from", "to", "corner", "origin",
+            "p1", "p2", "p3", "width", "corner_rad", "chamfer", "corner_chamfer", "angle",
+        ],
+        "slot" => &["from", "to", "center", "length", "width", "angle"],
+        "polygon" | "polyline" => &[
+            "points", "vertices", "bulges", "sides", "center", "angle",
+            "across_flats", "dia", "rad", "corner_rad", "corner_chamfer",
+        ],
+        _ => return,
+    };
+    let mut keys: Vec<&String> = fields.keys().filter(|k| !k.starts_with('_')).collect();
+    keys.sort();
+    for k in keys {
+        if !allowed.contains(&k.as_str()) {
+            let hint = match (kind, k.as_str()) {
+                ("rect", "height" | "w" | "h" | "len" | "length") => {
+                    "Use `size: (width, height)` on `rect` (e.g. `rect center: (0mm, 0mm), size: (80mm, 50mm)`).".into()
+                }
+                ("circle", "radius" | "r") => {
+                    "Use `rad: 15mm` or `dia: 30mm` on `circle` (e.g. `circle center: (0mm, 0mm), dia: 30mm`).".into()
+                }
+                ("circle", "diameter" | "d") => {
+                    "Use `dia: 30mm` on `circle` (e.g. `circle center: (0mm, 0mm), dia: 30mm`).".into()
+                }
+                (_, "x" | "y") => {
+                    format!("Use `center: (x, y)` on `{kind}` instead of separate `x`/`y` fields.")
+                }
+                _ => format!("Allowed `{kind}` fields: {}.", allowed.join(", ")),
+            };
+            report.add_error(
+                "CNC-U00",
+                "unknown_contour_parameter",
+                format!("Unknown parameter '{k}' on contour '{contour_name}' {kind}."),
+                Some(field_span(fields, k).unwrap_or(span)),
+                None,
+                None,
+                Some(&hint),
+            );
+        }
+    }
+    if kind == "rect" && fields.contains_key("width") && !(fields.contains_key("p1") && fields.contains_key("p2")) {
+        report.add_error(
+            "CNC-U00",
+            "invalid_rect_width_without_p1_p2",
+            format!("Contour '{contour_name}' `rect` only accepts `width` with 2-point `p1`/`p2` angled rectangles."),
+            Some(field_span(fields, "width").unwrap_or(span)),
+            None,
+            None,
+            Some("For an axis-aligned or rotated rectangle, write `rect center: (0mm, 0mm), size: (80mm, 50mm)`.") ,
+        );
+    }
+}
+
 fn normalize_contour_item(
     contour_name: &str,
     kind: &str,
@@ -2315,6 +2426,7 @@ fn normalize_contour_item(
     span: SourceSpan,
     report: &mut ValidationReport,
 ) -> EvaluatedContourItem {
+    validate_contour_item_keys(contour_name, kind, &fields, span, report);
     check_contour_item_units(contour_name, kind, &fields, span, report);
     match kind {
         "circle" => {
@@ -2407,6 +2519,17 @@ fn normalize_contour_item(
                         None,
                     );
                 }
+            }
+            if !fields.contains_key("dia") && !fields.contains_key("rad") {
+                report.add_error(
+                    "CNC-G01",
+                    "missing_circle_dimension",
+                    format!("Contour '{contour_name}' circle is missing a diameter or radius."),
+                    Some(span),
+                    None,
+                    None,
+                    Some("Specify `dia: 20mm` (or `rad: 10mm`, `through: (x, y)`, or `p1`/`p2`)."),
+                );
             }
             EvaluatedContourItem {
                 kind: "circle".into(),
@@ -2533,6 +2656,16 @@ fn normalize_contour_item(
                         None,
                     );
                 }
+            } else {
+                report.add_error(
+                    "CNC-G01",
+                    "missing_rect_dimension",
+                    format!("Contour '{contour_name}' rectangle requires `size: (w, h)` (or `from`/`to` or `p1`/`p2`)."),
+                    Some(span),
+                    None,
+                    None,
+                    Some("Write `rect center: (0mm, 0mm), size: (80mm, 50mm)` or `rect from: (-40mm, -25mm), to: (40mm, 25mm)`."),
+                );
             }
 
             let angle_deg = eval_num_opt(fields.get("angle")).unwrap_or(0.0);
@@ -3452,6 +3585,13 @@ impl Expander {
         };
 
         let Some(src_key) = source_key else {
+            // Normalize singular `contour: foo` -> `boundary: foo` on ops whose canonical target is `boundary`
+            // (e.g. `pocket`, `rest_pocket`, `level_rough`, `surface_finish`, `face_mill`).
+            if accepts_boundaries && has_contour && !has_boundary {
+                if let Some(cval) = ev.remove("contour") {
+                    ev.insert("boundary".into(), cval);
+                }
+            }
             return vec![ev];
         };
 

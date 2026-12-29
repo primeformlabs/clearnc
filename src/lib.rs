@@ -247,10 +247,10 @@ fn validate_source_for_controller_with_auto(
     Vec<MultiToolPlanSummary>,
 ) {
     let mut report = ValidationReport::default();
-    let ast = match parse(source) {
+    let ast = match parser::parse_with_hint(source) {
         Ok(a) => a,
-        Err(e) => {
-            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, None);
+        Err((e, hint)) => {
+            report.add_error("CNC-SYN", "syntax_error", e.message, Some(e.span), None, None, hint.as_deref());
             return (report, None, Vec::new(), None, Vec::new());
         }
     };
