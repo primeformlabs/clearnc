@@ -36,6 +36,8 @@ pub mod lathe_opt;
 pub mod lathe_path;
 pub mod lexer;
 pub mod machines;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod mcp;
 pub mod motion;
 pub mod multi_tool_planner;
 pub mod op2_stock_clip;

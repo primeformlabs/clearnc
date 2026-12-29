@@ -3,6 +3,7 @@
 use std::env;
 use std::fs;
 use std::io::Read;
+#[cfg(feature = "serve")]
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,6 +44,7 @@ fn print_usage() {
          \x20 clearnc show <op|block|machine_id> [--json]\n\
          \x20 clearnc explain <CNC-CODE|list> [--json]\n\
          \x20 clearnc machines [--flavor mill_3axis|lathe|mill_5axis|mill_turn] [--dialect ID] [--json]\n\
+         \x20 clearnc mcp\n\
          \x20 clearnc verify-nc <file.nc> --controller <id> --tools <tools.json> --stock <stock.json> [--fixtures <fixtures.json>] [--work-offsets <offsets.json>] [--flavor mill_3axis|lathe] [--resolution standard|high|ultra] [--json]\n\
          \x20 clearnc setup-card <file.cnc|-> [--format md|json|text] [--machine|--controller ID] [--prove] [--safe-restart]\n\
          \x20 clearnc schema\n\
@@ -151,6 +153,20 @@ fn main() -> ExitCode {
     if matches!(cmd, "--version" | "-V" | "version") {
         println!("clearnc {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
+    }
+
+    if cmd == "mcp" {
+        if args.iter().skip(1).any(|a| a == "--help" || a == "-h") {
+            eprintln!("Usage: clearnc mcp\nStarts the zero-dependency ClearNC Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio.");
+            return ExitCode::SUCCESS;
+        }
+        return match clearnc::mcp::run_mcp_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("MCP server I/O error: {e}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if cmd == "guide" {
