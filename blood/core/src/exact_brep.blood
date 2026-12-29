@@ -2679,14 +2679,29 @@ priv fn apply_event_exact_brep(
         if ev.meridian_od.len() < 2u64 { return .Ok(cur.clone()) }
         let clear_r = ev.p2[0].max(0.5)
         let z_top = ev.p2[1]
-        let z_min = ev.meridian_od[0].0
-        for p in ev.meridian_od { if p.0 < z_min { z_min = p.0 } }
+        let m_asc: Vec<(f64, f64, u8)> = Vec.with_capacity(ev.meridian_od.len())
+        for p in ev.meridian_od { m_asc.push(p) }
+        if m_asc[0].0 > m_asc[m_asc.len() - 1u64].0 { m_asc.reverse() }
+        let z_min = m_asc[0].0
+        let z_max = m_asc[0].0
+        for p in m_asc {
+            if p.0 < z_min { z_min = p.0 }
+            if p.0 > z_max { z_max = p.0 }
+        }
+        let z_top_eff = z_top.max(z_max)
         let rz: Vec<(f64, f64)> = []
-        for p in ev.meridian_od {
+        for p in m_asc {
             let r_use = p.1.max(0.0).min(clear_r - 0.05)
             rz.push((r_use, p.0))
         }
-        rz.push((clear_r, z_top))
+        if z_top_eff > z_max + 1e-4 {
+            let last_r = m_asc[m_asc.len() - 1u64].1.max(0.0).min(clear_r - 0.05)
+            if last_r > 0.02 {
+                rz.push((0.0, z_max))
+            }
+            rz.push((0.0, z_top_eff))
+        }
+        rz.push((clear_r, z_top_eff))
         rz.push((clear_r, z_min))
         let sleeve = build_revol_solid_rz(ev.p0, v_norm(ev.p1), rz.view_of(), "revolved_boss_sleeve", mut fuel)?
         return brep_cut(cur, sleeve, "revolved_boss", mut fuel)

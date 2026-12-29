@@ -1142,3 +1142,80 @@ test "prof_to_bore_od_lc preserves exact stepped shoulder order for Z-descending
     assert (od[2].0 - (-53.97)).abs() < 1e-6 && (od[2].1 - 36.51).abs() < 1e-6
     assert (od[3].0 - 0.0).abs() < 1e-6 && (od[3].1 - 36.51).abs() < 1e-6
 }
+
+test "Law 2: tilted revolved_boss sweeps cleanly from outside stock along +W in live CAD and STEP export" {
+    let src = """
+    clearnc v1
+    program "Law2OverhangBoss" { flavor: mill_turn, units: metric, material: "4140", author: engineer }
+    machine { kinematics: integrex_mill_turn_bc, b_limits: -30deg..210deg, c_limits: -360deg..360deg, has_sub_spindle: false }
+    stock { form: round_bar, dia: 120mm, stick_out: 100mm }
+    tools {
+      tool bm6 { type: ball_end_mill, dia: 6mm, flutes: 4, flute_len: 20mm, reach: 30mm, holder_dia: 10mm, holder_len: 40mm, center_cutting: true }
+    }
+    profile boss_od (side: od) {
+      start dia 12mm, z 0mm
+      line  dia 20mm, z -6mm
+      line  dia 24mm, z -12mm
+    }
+    setup "Op1" {
+      workholding { main_chuck: hard_3jaw, grip_len: 10mm, jaw_face_z: -105mm, sub_spindle: false }
+      datum { work_offset: "G54" }
+      safety { safe_index: (dia 180mm, z 50mm), max_spindle: 6000 rpm, jaw_margin: 3mm, clearance_rad: 5mm }
+      step "BuriedNozzle" {
+        work_plane "Tilted_0" (tilt_b: 40.95deg, rotate_c: 0deg, origin: (20mm, 0mm, -50mm)) {
+          revolved_boss {
+            tool: bm6, profile: boss_od, clear_dia: dia 32mm,
+            z_top: 2.0mm, step_down: 2.0mm, step_over: 45%,
+            speed: 8000 rpm, feed: 900 mm/min, coolant: flood
+          }
+        }
+      }
+    }
+    """
+    let (p_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = p_opt else { assert false; return }
+    let plan = clearnc_core.compiler_millturn.compile_millturn(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+    let sess = build_exact_live_session_data(prog, sim)
+    assert !sess.setups.is_empty() && !sess.setups[0].events.is_empty()
+    let ev = sess.setups[0].events[0]
+    assert ev.kind == EV_REVOLVED_BOSS
+    // Must strictly exceed raw z_top=2.0mm and clear stock AABB corner along +W!
+    assert ev.p2[1] > 50.0
+
+    // Compare final volumes against an un-clamped buried z_top=2.0mm cut on the EXACT same stock bounds!
+    let sm = sess.setups[0].stock_min
+    let sx = sess.setups[0].stock_max
+    let smin = clearnc_core.ir.Point3.new(sm[0], sm[1], sm[2])
+    let smax = clearnc_core.ir.Point3.new(sx[0], sx[1], sx[2])
+    let stock_r = ((sx[0] - sm[0]).max(sx[1] - sm[1]) * 0.5).max(1.0)
+    let stock = clearnc_core.cad_csg3d.cylinder_solid(
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, sm[2]),
+        clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        stock_r, (sx[2] - sm[2]).max(1.0), 48, 0u8,
+    )
+    let b_rad = 40.95 * std.f64.PI / 180.0
+    let w = clearnc_core.cad_csg3d.Vec3.new(b_rad.sin(), 0.0, b_rad.cos()).normalize()
+    let v = clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0)
+    let u = v.cross(w).normalize()
+    let orig = clearnc_core.cad_csg3d.Vec3.new(20.0, 0.0, -50.0)
+    let prof_rz: Vec<(f64, f64)> = [(-12.0, 12.0), (-6.0, 10.0), (0.0, 6.0)]
+    let buried_cutter = clearnc_core.cad_csg3d.build_revolved_boss_annulus_solid(
+        prof_rz.view_of(), 16.0, 2.0, orig, u, v, w, 64, 1u8, 1u32,
+    )
+    let buried_vol = stock.subtract_fast(buried_cutter).volume_mm3()
+
+    let .Some(live_sol) = eval_final_csg_solid(prog, sim) else { assert false; return }
+    let step_sol = clearnc_core.step_export.build_millturn_final_csg(prog, prog.setups[0], "round_bar", smin, smax, .None)
+    let live_vol = live_sol.volume_mm3()
+    let step_vol = step_sol.volume_mm3()
+    // Sweeping through the overhanging bar removes thousands of mm^3 of solid metal above z_top=2mm.
+    assert live_vol < buried_vol - 5000.0
+    assert step_vol < buried_vol - 5000.0
+    // Live CAD uses adaptive_revolve_segs on stock while step_export uses 48-seg cylinder (~0.27% diff).
+    assert (live_vol - step_vol).abs() / step_vol < 0.005
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(step_sol)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}

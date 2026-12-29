@@ -1567,7 +1567,12 @@ pub fn build_exact_live_session_data(
                                 if pr.1 > max_r_p { max_r_p = pr.1 }
                                 m_od.push((pr.0 + op.transform.dz, pr.1, 1u8))
                             }
-                            let z_top = (map_f64_lc(op.fields, "z_top") ?? z_max_p) + op.transform.dz
+                            let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? z_max_p) + op.transform.dz
+                            let z_top = if is_undercut_tool_lc(prog, op_tn) {
+                                z_top_raw
+                            } else {
+                                z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                            }
                             let clear_dia = map_f64_lc(op.fields, "clear_dia") ?? (max_r_p * 2.0 + 12.0)
                             let clear_r = (clear_dia * 0.5).max(max_r_p + 0.1)
                             let segs = clearnc_core.cad_csg3d.adaptive_revolve_segs(clear_r).to_f64()
@@ -1584,11 +1589,16 @@ pub fn build_exact_live_session_data(
                     }
                 } else if op.kind == "face_mill" {
                     let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
+                    let (orig, u, v, w) = op_wp_basis_lc(op)
                     let default_top = if op.work_plane.is_some() { 0.0 } else { smax[2] }
-                    let z_top = (map_f64_lc(op.fields, "from_z") ?? (map_f64_lc(op.fields, "z_top") ?? default_top)) + op.transform.dz
+                    let z_top_raw = (map_f64_lc(op.fields, "from_z") ?? (map_f64_lc(op.fields, "z_top") ?? default_top)) + op.transform.dz
                     let z_bot = (map_f64_lc(op.fields, "to_z") ?? (map_f64_lc(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
+                    let z_top = if is_undercut_tool_lc(prog, op_tn) {
+                        z_top_raw
+                    } else {
+                        z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                    }
                     if z_top > z_bot + 1e-4 {
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
                         let orig_reach = orig[0].abs().max(orig[1].abs()).max(orig[2].abs())
                         let span_max = (smax[0] - smin[0]).max(smax[1] - smin[1]).max(smax[2] - smin[2]).max(20.0) + orig_reach + 20.0
                         let fpts: Vec<(f64, f64)> = [
@@ -1606,7 +1616,7 @@ pub fn build_exact_live_session_data(
                             p2: u,
                             p3: v,
                             pts2d: fpts,
-                            meridian_od: [(z_top, z_bot, 0u8)],
+                            meridian_od: [(z_top, z_bot, 1u8)],
                         })
                     }
                 } else if op.kind == "profile_outside" {
@@ -1871,6 +1881,7 @@ pub fn build_exact_live_session_data(
                         }
                         if z_top > z_mid + 0.05 {
                             let neck_rect = make_slot_rect_lc(x0, y0, x1, y1, neck_w)
+                            let neck_z_top = z_top.max(wp_stock_entry_z_lc(smin, smax, orig, w))
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_POCKET,
                                 tag: 1u8,
@@ -1880,7 +1891,7 @@ pub fn build_exact_live_session_data(
                                 p2: u,
                                 p3: v,
                                 pts2d: neck_rect,
-                                meridian_od: [(z_top, z_mid, 0u8)],
+                                meridian_od: [(neck_z_top, z_mid, 1u8)],
                             })
                         }
                     }
@@ -1978,8 +1989,13 @@ pub fn build_exact_live_session_data(
                             }
                         }
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, _) = op_wp_basis_lc(op)
-                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let z_top = if has_top_rows || is_undercut_tool_lc(prog, op_tn) {
+                            z_top_raw
+                        } else {
+                            z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                        }
                         step_evs.push(ExactLiveEvent {
                             kind: EV_PATCH_GRID,
                             tag: 1u8,
@@ -1997,13 +2013,20 @@ pub fn build_exact_live_session_data(
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
-                        let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
-                        let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? (z_top - 4.0)) + op.transform.dz
+                        let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                        let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? (z_top_raw - 4.0)) + op.transform.dz
+                        let is_undercut = is_undercut_tool_lc(prog, op_tn)
+                        let z_top = if is_undercut {
+                            z_top_raw
+                        } else {
+                            z_top_raw.max(wp_stock_entry_z_lc(smin, smax, orig, w))
+                        }
+                        let z_flag: u8 = if is_undercut { 0u8 } else { 1u8 }
                         let fillet_rad = op_tool_corner_rad_lc(prog, op_tn)
                         let sf_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
-                            [(z_top, z_bot, 0u8), (fillet_rad, 0.0, 0u8)]
+                            [(z_top, z_bot, z_flag), (fillet_rad, 0.0, 0u8)]
                         } else {
-                            [(z_top, z_bot, 0u8)]
+                            [(z_top, z_bot, z_flag)]
                         }
                         for pts2d in clist {
                             step_evs.push(ExactLiveEvent {
