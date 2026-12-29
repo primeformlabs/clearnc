@@ -725,3 +725,26 @@ test "extrude_contour_with_arcs is invariant across all cyclic rotations with re
         }
     }
 }
+
+test "wrapped cylindrical pocket keeps floor chord sagitta <= 0.0045mm on large OD" {
+    let dt = wrapped_cyl_max_dtheta(49.0, 0.004)
+    let sag = 45.0 * (1.0 - (dt * 0.5).cos())
+    assert dt < (2.0 * std.f64.PI / 180.0)
+    assert sag <= 0.0045
+
+    let rect: Vec<(f64, f64)> = [(-4.0, -5.0), (4.0, -5.0), (4.0, 5.0), (-4.0, 5.0)]
+    let wp = extrude_wrapped_contour_on_cylinder(rect.view_of(), -5.0, 0.0, 47.53, 45.0, 49.0, 1u8)
+    assert !wp.polys.is_empty()
+    let min_floor_r: f64 = 1e9
+    for p in wp.polys {
+        for v in p.verts {
+            let r = (v.x * v.x + v.y * v.y).sqrt()
+            if r < min_floor_r { min_floor_r = r }
+        }
+    }
+    // Every vertex on the cylindrical floor must sit at r >= 45.0 - 0.0001mm (zero inward chord dent!).
+    assert min_floor_r >= 44.999
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(wp)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}

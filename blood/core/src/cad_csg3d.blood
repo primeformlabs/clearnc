@@ -4792,6 +4792,15 @@ priv fn map_wrap_cyl_pt(pt: (f64, f64), z_origin: f64, c_base_rad: f64, r_ref: f
 /// Automatically strips both the interior triangulation and boundary walls along deterministic
 /// `ly` planes spaced `<= 5.0 deg` apart so floors/caps conform smoothly to true concentric
 /// cylinders with zero flat tangent-chord rise and zero T-junction cracks!
+priv fn wrapped_cyl_max_dtheta(r_eff: f64, chord_tol_mm: f64) -> f64 {
+    let r = r_eff.abs().max(0.5)
+    let tol = chord_tol_mm.max(1e-4).min(r * 0.25)
+    let dtheta = 2.0 * (1.0 - tol / r).clamp(-1.0, 1.0).acos()
+    let min_dt = 0.5 * std.f64.PI / 180.0
+    let max_dt = 5.0 * std.f64.PI / 180.0
+    dtheta.clamp(min_dt, max_dt)
+}
+
 pub fn extrude_wrapped_contour_on_cylinder(
     raw_pts: [(f64, f64)],
     z_origin: f64,
@@ -4860,18 +4869,18 @@ pub fn extrude_wrapped_contour_on_cylinder(
         if p.1 < ly_min { ly_min = p.1 }
         if p.1 > ly_max { ly_max = p.1 }
     }
-    let max_dtheta = 5.0 * std.f64.PI / 180.0
+    let max_dtheta = wrapped_cyl_max_dtheta(rr.max(r_hi), 0.004)
     let max_dly = rr * max_dtheta
-    // Align split planes to a global angular grid (multiples of 5 deg around c_base_rad = 0)
-    // so concentric offset fillet tiers share identical strip planes with zero grazing cracks!
+    // Align split planes to a global angular grid around c_base_rad = 0 so concentric
+    // offset fillet tiers share identical strip planes with zero grazing cracks!
     let k_lo = (ly_min / max_dly).floor().to_i64()
     let k_hi = (ly_max / max_dly).ceil().to_i64()
     let raw_strips = k_hi - k_lo
     let y_cuts: Vec<f64> = []
-    if raw_strips <= 1 || raw_strips > 36 {
+    if raw_strips <= 1 || raw_strips > 128 {
         let span_y = (ly_max - ly_min).max(1e-6)
         let n_st_i = (span_y / max_dly).ceil().to_i64()
-        let n_st: u64 = if n_st_i < 1 { 1 } else if n_st_i > 36 { 36 } else { n_st_i.to_u64() }
+        let n_st: u64 = if n_st_i < 1 { 1 } else if n_st_i > 128 { 128 } else { n_st_i.to_u64() }
         for s in 0..=n_st {
             y_cuts.push(ly_min + span_y * (s.to_f64() / n_st.to_f64()))
         }
@@ -5218,7 +5227,7 @@ pub fn build_filleted_wrapped_pocket_solid(
     let r_top_cap = (r_hi / half_theta_top.cos()).max(r_hi)
     ring_r[0] = r_top_cap
 
-    // Compute smooth `<= 5.5 deg` strip split lines from the floor ring R_last (`y_cuts`).
+    // Compute sagitta-adaptive strip split lines (`<= 0.004mm` chord error) from floor ring R_last (`y_cuts`).
     let floor_idx = rings2d.len() - 1
     let r_last = r_last_0
     let ly_min = r_last[0].1
@@ -5227,12 +5236,12 @@ pub fn build_filleted_wrapped_pocket_solid(
         if p.1 < ly_min { ly_min = p.1 }
         if p.1 > ly_max { ly_max = p.1 }
     }
-    let max_dly = rr * (5.5 * std.f64.PI / 180.0)
+    let max_dly = rr * wrapped_cyl_max_dtheta(rr.max(r_hi), 0.004)
     let k_lo = (ly_min / max_dly).floor().to_i64()
     let k_hi = (ly_max / max_dly).ceil().to_i64()
     let y_cuts: Vec<f64> = [ly_min]
     let min_edge_strip = max_dly * 0.20
-    if k_hi - k_lo > 1 && k_hi - k_lo <= 36 {
+    if k_hi - k_lo > 1 && k_hi - k_lo <= 128 {
         for kk in (k_lo + 1)..k_hi {
             let yc = kk.to_f64() * max_dly
             if yc > ly_min + min_edge_strip && yc < ly_max - min_edge_strip {
