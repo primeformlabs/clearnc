@@ -128,13 +128,13 @@ test "exact_brep routing gate dispatches Plane+Cyl+Cone vs swept 5-axis fallback
     let freeform = clearnc_core.exact_live_cad.ExactLiveSetup {
         events: [
             clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_DRILL },
-            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_PATCH_GRID },
+            clearnc_core.exact_live_cad.ExactLiveEvent { kind: clearnc_core.exact_live_cad.EV_SWARF },
         ],
     }
     let r2 = clearnc_core.exact_brep.classify_setup_for_exact_brep(freeform)
     assert r2.route == clearnc_core.exact_brep.ExactBrepRoute.FallbackCsg
     assert r2.eligible_events == 1u64 && r2.fallback_events == 1u64
-    assert r2.first_fallback_kind == clearnc_core.exact_live_cad.EV_PATCH_GRID
+    assert r2.first_fallback_kind == clearnc_core.exact_live_cad.EV_SWARF
 }
 
 test "exact_brep Phase C1.2 eval_session_exact_brep cuts block + pocket + drill via clearnc_brep" {
@@ -501,4 +501,71 @@ test "cad_csg3d drill_solid_with_tip matches exact cylinder + cone volume" {
     let flat_s = clearnc_core.cad_csg3d.drill_solid_with_tip(p0, ax, r, cyl_d, 0.0, 48u64, 2u8)
     let ref_s = clearnc_core.cad_csg3d.cylinder_solid(p0, ax, r, cyl_d, 48u64, 2u8)
     assert (clearnc_core.cad_csg3d.CsgSolid.volume_mm3(flat_s) - clearnc_core.cad_csg3d.CsgSolid.volume_mm3(ref_s)).abs() < 1e-6
+}
+
+test "exact_brep Wave 10A EV_PATCH_GRID Tier 2 smooth cubic NurbsSurf emits B_SPLINE_SURFACE_WITH_KNOTS" {
+    let nr = 5u64
+    let nc = 5u64
+    let pts2d: Vec<(f64, f64)> = Vec.with_capacity(nr * nc)
+    let zgrid: Vec<(f64, f64, u8)> = Vec.with_capacity(nr * nc)
+    for i in 0..nr {
+        let x = -12.0 + 24.0 * (i.to_f64() / (nr - 1u64).to_f64())
+        for j in 0..nc {
+            let y = -12.0 + 24.0 * (j.to_f64() / (nc - 1u64).to_f64())
+            let z = -1.5 - 0.012 * (x * x + y * y)
+            pts2d.push((x, y))
+            zgrid.push((z, 0.0, 0u8))
+        }
+    }
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-10.0, -10.0, -10.0],
+        stock_max: [10.0, 10.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_PATCH_GRID,
+                tag: 3u8,
+                p0: [nr.to_f64(), nc.to_f64(), 1.0],
+                p1: [0.0, 0.0, 0.0],
+                p2: [1.0, 0.0, 0.0],
+                p3: [0.0, 1.0, 0.0],
+                pts2d,
+                meridian_od: zgrid,
+            },
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                tag: 2u8,
+                p0: [0.0, 0.0, 1.0],
+                p1: [0.0, 0.0, -1.0],
+                p2: [3.0, 12.0, 32.0],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_3axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    // 5x5 Greville grid exact B-Rep dome (3034.9 mm3) - PI * 9 * (8.5 - 0.012 * 4.5) ~ 2796.1 mm3.
+    assert mp.volume_mm3 > 2780.0 && mp.volume_mm3 < 2840.0
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "w10a_patch_grid.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "W10APatchGrid", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("B_SPLINE_SURFACE_WITH_KNOTS")
+    assert txt.contains("CYLINDRICAL_SURFACE")
 }

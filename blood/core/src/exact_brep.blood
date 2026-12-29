@@ -1366,7 +1366,7 @@ pub struct ExactBrepEligibility {
 }
 
 /// Returns true iff an atomic ClearNC `ExactLiveEvent` kind is natively representable as
-/// exact `Plane + Cylinder + Cone` B-Rep geometry (Phase C1 scope).
+/// exact curved/NURBS B-Rep geometry (Phase C1 + Wave 10 scope).
 pub fn is_event_kind_exact_brep_eligible(kind: u8) -> bool {
     kind == clearnc_core.exact_live_cad.EV_TURN_REPLACE
         || kind == clearnc_core.exact_live_cad.EV_DRILL
@@ -1378,6 +1378,7 @@ pub fn is_event_kind_exact_brep_eligible(kind: u8) -> bool {
         || kind == clearnc_core.exact_live_cad.EV_PROFILE_OUTSIDE
         || kind == clearnc_core.exact_live_cad.EV_CHAMFER
         || kind == clearnc_core.exact_live_cad.EV_DOVETAIL
+        || kind == clearnc_core.exact_live_cad.EV_PATCH_GRID
 }
 
 /// Classifies an `ExactLiveSetup` for native `ExactBrepSolid` execution vs automatic fallback
@@ -1716,7 +1717,13 @@ priv fn brep_cut(
         .Ok(r) => move r,
         .Err(e) => return .Err("clearnc_brep.boolean_3d(.Cut) failed at ${stage}: ${e}"),
     }
-    validate_closed_brep(move raw, "${stage}_cut", mut fuel)
+    let val = validate_closed_brep(move raw, "${stage}_cut", mut fuel)?
+    // Drop tiny disconnected floating drop-out scrap slugs if the cut severed >1 closed shell,
+    // ensuring every exported `MANIFOLD_SOLID_BREP` is a single strictly connected `CLOSED_SHELL`.
+    if clearnc_brep.build.filter_disconnected_scrap_shells(val.snap) is .Some(single_raw) {
+        return validate_closed_brep(move single_raw, "${stage}_single_shell", mut fuel)
+    }
+    .Ok(move val)
 }
 
 priv fn dedup_rz_loop(pts: [(f64, f64)]) -> Vec<(f64, f64)> {
@@ -2418,7 +2425,46 @@ priv fn apply_event_exact_brep(
     if ek == clearnc_core.exact_live_cad.EV_CHAMFER {
         return apply_chamfer_exact_brep(cur, ev, mut fuel)
     }
-    .Err("event kind ${ek} requires CSG fallback in Phase C1.3")
+    if ek == clearnc_core.exact_live_cad.EV_PATCH_GRID {
+        let nr = ev.p0[0].round().to_u64()
+        let nc = ev.p0[1].round().to_u64()
+        let z_top = ev.p0[2]
+        if nr < 2u64 || nc < 2u64 || ev.pts2d.len() < nr * nc || ev.meridian_od.len() < nr * nc {
+            return .Ok(cur.clone())
+        }
+        let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
+        if has_top_loft {
+            return .Err("lofted 5-axis EV_PATCH_GRID deferred to Wave 10B")
+        }
+        let local_pts: Vec<clearnc_brep.geom.Pt3> = Vec.with_capacity(nr * nc)
+        for idx in 0..(nr * nc) {
+            local_pts.push(clearnc_brep.geom.Pt3.new(ev.pts2d[idx].0, ev.pts2d[idx].1, ev.meridian_od[idx].0))
+        }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let (orig, u_dir, v_dir, w_dir) = if u_len > 0.5 && v_len > 0.5 {
+            let u0 = clearnc_brep.geom.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
+            let v0 = clearnc_brep.geom.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
+            let w0 = u0.cross(v0)
+            (clearnc_brep.geom.Pt3.new(ev.p1[0], ev.p1[1], ev.p1[2]), u0, v0, w0)
+        } else {
+            (
+                clearnc_brep.geom.Pt3.origin(),
+                clearnc_brep.geom.Vec3.unit_x(),
+                clearnc_brep.geom.Vec3.unit_y(),
+                clearnc_brep.geom.Vec3.unit_z(),
+            )
+        }
+        let raw = match clearnc_brep.build.make_heightfield_patch_cutter(
+            orig, u_dir, v_dir, w_dir, nr, nc, local_pts.view_of(), z_top + 1.0, 0.005,
+        ) {
+            .Ok(r) => move r,
+            .Err(e) => return .Err("EV_PATCH_GRID make_heightfield_patch_cutter failed: ${e}"),
+        }
+        let cutter = validate_closed_brep(move raw, "patch_grid_cutter", mut fuel)?
+        return brep_cut(cur, cutter, "patch_grid", mut fuel)
+    }
+    .Err("event kind ${ek} requires CSG fallback in Phase C1.4")
 }
 
 priv fn eval_setup_exact_brep_chain(
