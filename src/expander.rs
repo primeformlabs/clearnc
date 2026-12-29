@@ -810,7 +810,7 @@ impl Expander {
         step: Option<&str>,
         report: &mut ValidationReport,
     ) -> HashMap<String, EvalVal> {
-        let mut out = HashMap::new();
+        let mut out = HashMap::with_capacity(raw.len() * 2);
         for (k, expr) in raw {
             out.insert(format!("_span_{k}"), encode_span_eval(expr.span()));
             match self.eval_expr(expr, env) {
@@ -904,7 +904,8 @@ impl Expander {
                     if !scope_defaults.is_empty() {
                         let allowed = crate::validator::allowed_op_keys(kind);
                         for (k, v) in &scope_defaults {
-                            if !ev.contains_key(k)
+                            if !k.starts_with('_')
+                                && !ev.contains_key(k)
                                 && allowed.map_or(true, |keys| keys.contains(&k.as_str()))
                             {
                                 ev.insert(k.clone(), v.clone());
@@ -2311,23 +2312,19 @@ fn check_contour_item_units(
 }
 
 fn encode_span_eval(span: SourceSpan) -> EvalVal {
-    EvalVal::Tuple(vec![
-        EvalVal::Qty(Quantity::count(span.line as f64)),
-        EvalVal::Qty(Quantity::count(span.column as f64)),
-    ])
+    let packed = ((span.line as u64) << 20) | ((span.column.min(0xFFFFF)) as u64);
+    EvalVal::Qty(Quantity::count(packed as f64))
 }
 
 fn decode_span_eval(val: &EvalVal) -> Option<SourceSpan> {
-    if let EvalVal::Tuple(t) = val {
-        if t.len() == 2 {
-            let line = t[0].as_qty()?.value.round() as usize;
-            let col = t[1].as_qty()?.value.round() as usize;
-            if line > 0 {
-                return Some(SourceSpan::new(line, col.max(1)));
-            }
-        }
+    let packed = val.as_qty()?.value.round() as u64;
+    let line = (packed >> 20) as usize;
+    let col = (packed & 0xFFFFF) as usize;
+    if line > 0 {
+        Some(SourceSpan::new(line, col.max(1)))
+    } else {
+        None
     }
-    None
 }
 
 /// Retrieve the exact source span recorded for field `key` (or fallback `_span` on the enclosing block).

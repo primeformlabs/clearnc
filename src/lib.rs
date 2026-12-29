@@ -4,6 +4,7 @@
 #![cfg_attr(not(all(feature = "wasm", target_arch = "wasm32")), forbid(unsafe_code))]
 
 pub mod adaptive_mill;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod agent_cli;
 pub mod ast;
 pub mod auto_params;

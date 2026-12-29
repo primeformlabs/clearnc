@@ -559,6 +559,9 @@ fn main() -> ExitCode {
         } else if args[i] == "--engine" && i + 1 < args.len() {
             certify_engine = Some(args[i + 1].as_str());
             i += 2;
+        } else if args[i] == "--require-lean4" {
+            certify_engine = Some("lean4");
+            i += 1;
         } else if args[i] == "--help" || args[i] == "-h" {
             print_usage();
             return ExitCode::SUCCESS;

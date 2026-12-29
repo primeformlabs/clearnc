@@ -798,7 +798,7 @@ tools {
 }
 
 contour key_slot {
-  polygon from: (-25mm, 0mm), to: (25mm, 0mm), width: 8mm
+  slot from: (-25mm, 0mm), to: (25mm, 0mm), width: 8mm
 }
 
 contour bore_pkt {
