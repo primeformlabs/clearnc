@@ -3914,19 +3914,26 @@ fn compile_mill3_inner(
                                 .collect();
 
                             let wall_pts = contour_polyline(cont, -eff_inset, &op.transform, true, cut_dir);
-                            let allow_open_narrow_pocket = op.kind == "pocket"
-                                && crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, Some(cur_rot))
+                            let allow_open_narrow_pocket = op.kind == "pocket" && {
+                                let spoly = crate::adaptive_mill::resolve_setup_stock_polygon_2d(
+                                    prog,
+                                    setup,
+                                    Some(cur_rot),
+                                );
+                                crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, Some(cur_rot))
                                     .is_some_and(|st| {
-                                        crate::adaptive_mill::resolve_open_pocket_edges(
+                                        crate::adaptive_mill::resolve_open_pocket_edges_with_poly(
                                             op,
                                             cont,
                                             &op.transform,
                                             st,
+                                            spoly.as_deref(),
                                             tdia,
                                             leave_w,
                                         )
                                         .any()
-                                    });
+                                    })
+                            };
                             if !wall_pts.is_empty() || allow_open_narrow_pocket {
                                 let entry_strategy = parse_entry_strategy(op, tdia);
                                 let (use_helix, req_helix_r, helix_ramp_deg) = match entry_strategy {
@@ -6104,6 +6111,18 @@ fn compile_mill3_inner(
                         if handled_multi_boss_rough {
                             // Combined gouge-free multi-boss open-stock clearing already emitted!
                         } else {
+                        let prior_outer_cleared_lw_before_op: Option<f64> = if op.kind == "profile_outside" {
+                            let ms_si = op
+                                .fields
+                                .get("_ms_stage_index")
+                                .and_then(EvalVal::as_qty)
+                                .map(|q| q.value.round() as usize);
+                            contour_name.and_then(|cn| {
+                                ipw.min_outer_profile_cleared_lw(cn, ms_si, z_top, z_bot)
+                            })
+                        } else {
+                            None
+                        };
                         let is_non_jaw_sides = op.kind == "profile_outside"
                             && !profile_sides_all
                             && !profile_sides_mask[0]
@@ -7096,11 +7115,127 @@ fn compile_mill3_inner(
                                     Some(EvalVal::Call { name, .. })
                                         if matches!(name.as_str(), "helix" | "ramp")
                                 );
+                            let wall_already_roughed = if matches!(
+                                op.kind.as_str(),
+                                "profile_outside" | "profile_inside"
+                            ) && passes.iter().all(|(_, is_fin)| *is_fin)
+                            {
+                                let fin_wall_cap = (0.10 * tdia).clamp(0.40, 1.0);
+                                let pocket_wall_cap = (0.20 * tdia).clamp(0.60, 2.0);
+                                let cand_eff_z_bot = |cand: &ExpandedOp| -> Option<f64> {
+                                    let czt = q_or(cand.fields.get("z_top"), 0.0);
+                                    let clf = q_or(cand.fields.get("leave_floor"), 0.0).max(0.0);
+                                    let czb = q_opt(cand.fields.get("z_bottom"))
+                                        .or_else(|| {
+                                            q_opt(cand.fields.get("depth")).map(|d| czt - d.abs())
+                                        })?;
+                                    Some(if clf > 0.0 && czb < czt {
+                                        (czb + clf).min(czt)
+                                    } else {
+                                        czb
+                                    })
+                                };
+                                let mut roughed = false;
+                                if op.kind == "profile_outside" {
+                                    if let Some(plw) = prior_outer_cleared_lw_before_op {
+                                        if leave_w <= 0.35 + 1e-4 && (plw - leave_w) <= fin_wall_cap + 1e-4 {
+                                            roughed = true;
+                                        }
+                                    }
+                                    if !roughed {
+                                        if let Some(cname) = contour_name {
+                                            let parent_opt = island_parent.get(cname).map(String::as_str);
+                                            'scan_out: for st_prev in &setup.steps {
+                                                for cand in &st_prev.ops {
+                                                    if std::ptr::eq(cand, op) {
+                                                        break 'scan_out;
+                                                    }
+                                                    let z_ok = cand_eff_z_bot(cand)
+                                                        .is_some_and(|czb| czb <= z_bot + 0.05);
+                                                    if !z_ok {
+                                                        continue;
+                                                    }
+                                                    let clw = q_or(cand.fields.get("leave_wall"), 0.0);
+                                                    if cand.kind == "profile_outside"
+                                                        && cand.fields.get("contour").and_then(EvalVal::as_str)
+                                                            == Some(cname)
+                                                        && leave_w <= 0.35 + 1e-4
+                                                        && (clw - leave_w) <= fin_wall_cap + 1e-4
+                                                    {
+                                                        roughed = true;
+                                                        break 'scan_out;
+                                                    }
+                                                    if let Some(pname) = parent_opt {
+                                                        if matches!(cand.kind.as_str(), "pocket" | "rest_pocket")
+                                                            && cand
+                                                                .fields
+                                                                .get("boundary")
+                                                                .or_else(|| cand.fields.get("contour"))
+                                                                .and_then(EvalVal::as_str)
+                                                                == Some(pname)
+                                                            && (clw - leave_w) <= pocket_wall_cap + 1e-4
+                                                        {
+                                                            roughed = true;
+                                                            break 'scan_out;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if let Some(cname) = contour_name {
+                                    // `profile_inside`: check if a preceding `pocket`, `rest_pocket`,
+                                    // or roughing `profile_inside` already cleared `cname` down to `z_bot`.
+                                    'scan_in: for st_prev in &setup.steps {
+                                        for cand in &st_prev.ops {
+                                            if std::ptr::eq(cand, op) {
+                                                break 'scan_in;
+                                            }
+                                            let z_ok = cand_eff_z_bot(cand)
+                                                .is_some_and(|czb| czb <= z_bot + 0.05);
+                                            if !z_ok {
+                                                continue;
+                                            }
+                                            let clw = q_or(cand.fields.get("leave_wall"), 0.0);
+                                            if matches!(cand.kind.as_str(), "pocket" | "rest_pocket")
+                                                && cand
+                                                    .fields
+                                                    .get("boundary")
+                                                    .or_else(|| cand.fields.get("contour"))
+                                                    .and_then(EvalVal::as_str)
+                                                    == Some(cname)
+                                                && (clw - leave_w) <= pocket_wall_cap + 1e-4
+                                            {
+                                                roughed = true;
+                                                break 'scan_in;
+                                            }
+                                            if cand.kind == "profile_inside"
+                                                && cand.fields.get("contour").and_then(EvalVal::as_str)
+                                                    == Some(cname)
+                                                && leave_w <= 0.35 + 1e-4
+                                                && (clw - leave_w) <= fin_wall_cap + 1e-4
+                                            {
+                                                roughed = true;
+                                                break 'scan_in;
+                                            }
+                                        }
+                                    }
+                                }
+                                roughed
+                            } else {
+                                false
+                            };
                             let helix_mode = if matches!(op.kind.as_str(), "profile_outside" | "profile_inside")
                                 && profile_sides_all
                                 && (prof_hem_cfg.is_none() || explicit_helix_requested)
                             {
-                                crate::profile_opt::resolve_profile_helix_mode(op, z_top, z_bot, step_down)
+                                crate::profile_opt::resolve_profile_helix_mode(
+                                    op,
+                                    z_top,
+                                    z_bot,
+                                    step_down,
+                                    wall_already_roughed,
+                                )
                             } else {
                                 crate::profile_opt::ProfileHelixMode {
                                     enabled: false,
@@ -19972,6 +20107,22 @@ fn compile_face_mill_op(
     let to_z = q_or(op.fields.get("to_z"), 0.0);
     let from_z = op2_clip.map_or(raw_from_z, |c| c.clip_face_mill_from_z(raw_from_z, to_z));
     let step_down = q_or(op.fields.get("step_down"), 1.0).max(0.1);
+    let gentle_skim_mode = op
+        .fields
+        .get("gentle_skim")
+        .and_then(EvalVal::as_bool)
+        == Some(true)
+        || op
+            .fields
+            .get("worn_insert")
+            .and_then(EvalVal::as_bool)
+            == Some(true)
+        || tool.get("worn_insert").and_then(EvalVal::as_bool) == Some(true);
+    let feed = if gentle_skim_mode && !op.fields.contains_key("feed") {
+        ((feed * 0.80) * 10.0).round() / 10.0
+    } else {
+        feed
+    };
     let default_so_pct = tool
         .get("max_step_over")
         .and_then(EvalVal::as_qty)
@@ -19986,13 +20137,18 @@ fn compile_face_mill_op(
         })
         .map(|m| m.clamp(10.0, 90.0).min(75.0))
         .unwrap_or(75.0);
+    let eff_default_so_pct = if gentle_skim_mode {
+        default_so_pct.min(55.0)
+    } else {
+        default_so_pct
+    };
     let max_ae = if let Some(h) = hem_cfg {
         h.effective_ae_mm
     } else {
         match op.fields.get("step_over").and_then(EvalVal::as_qty) {
             Some(q) if q.dimension == Dimension::Percent => tdia * (q.value.clamp(10.0, 95.0) / 100.0),
             Some(q) if q.dimension == Dimension::Length => q.value.clamp(1.0, tdia * 0.95),
-            _ => tdia * (default_so_pct / 100.0),
+            _ => tdia * (eff_default_so_pct / 100.0),
         }
         .max(1.0)
     };

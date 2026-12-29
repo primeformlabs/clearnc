@@ -364,9 +364,12 @@ Face-mill the top stock surface down to target Z in zig-zag passes
 | `stages` | `stage_list` | no | `—` | Optional allow-list of workholding stage names/indices to run this operation in |
 | `skip_stages` | `stage_list` | no | `—` | Optional deny-list of workholding stage names/indices to skip for this operation |
 | `step_down` | `mm` | no | `1.5mm` | Axial depth of cut per facing level (auto-derived if omitted) |
+| `equal_z_steps` | `bool` | no | `false` | When true, divides total facing depth into equal Z passes to eliminate shallow final Z-sliver passes *(choices: `false`, `true`)* |
 | `step_over` | `%` | no | `75%` | Lateral width-of-cut percentage of cutter diameter (auto-derived if omitted) |
 | `strategy` | `enum` | no | `auto` | Facing strategy: auto (auto-selects deep-flute HEM side-facing for solid endmills on thick stock), conventional, or hem *(choices: `auto`, `conventional`, `hem`)* |
 | `pattern` | `enum` | no | `zigzag` | Facing pass pattern: bidirectional zigzag (default) or unidirectional one_way climb *(choices: `zigzag`, `one_way`)* |
+| `gentle_skim` | `bool` | no | `false` | Gentle/light skim override: acknowledges shallow (< corner_rad / < 0.8mm) work-hardening facing skims and gently caps auto step-over & feed *(choices: `false`, `true`)* |
+| `worn_insert` | `bool` | no | `false` | Worn-insert facing override (alias of gentle_skim): suppresses shallow DOC plowing warning and gently derates auto step-over & feed *(choices: `false`, `true`)* |
 | `speed` | `rpm \| m/min` | no | `4000 rpm` | Spindle speed (rpm) or surface speed (m/min) — auto-derived if omitted |
 | `feed` | `mm/min \| mm/tooth` | no | `1600 mm/min` | Table feed rate (mm/min) or chip load (mm/tooth) — auto-derived if omitted |
 | `coolant` | `enum` | no | `flood` | Coolant delivery mode during cutting *(choices: `flood`, `through_spindle`, `mist`, `air`, `off`)* |
@@ -1418,6 +1421,7 @@ Tool table declaring every cutter referenced by setup steps (`tool <name> { ... 
 | `vc_max` | `m/min` | `300 m/min` | Optional manufacturer maximum cutting speed |
 | `wiper` | `bool` | `false` | Set true for wiper turning inserts rated for higher finishing feed per rev |
 | `high_feed` | `bool` | `false` | Set true for specialty high-feed cutters/inserts |
+| `worn_insert` | `bool` | `false` | Set true when running slightly worn face-mill inserts to allow gentle shallow skims and derate auto facing feed/step-over |
 | `referenced` | `bool` | `true` | Whether this tool is already referenced in the controller offset table; set false (per tool or at top of tools { referenced: false }) to auto-generate a companion one-time Tool Setup G-code program |
 | `station` | `count` | `1` | Explicit turret station number (lathe) matching the tool's loaded position in the machine (aliases: pocket, tool_number, index) |
 | `pocket` | `count` | `1` | Explicit ATC magazine pocket number (mill) matching the tool's loaded position in the machine (aliases: station, tool_number, index) |

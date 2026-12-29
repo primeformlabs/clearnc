@@ -23,7 +23,11 @@ fn fmt_num(v: f64) -> String {
         return "0.".into();
     }
     let s = format!("{r:.3}");
-    s.trim_end_matches('0').to_string()
+    let mut out = s.trim_end_matches('0').to_string();
+    if !out.contains('.') {
+        out.push('.');
+    }
+    out
 }
 
 fn comment(text: &str) -> String {

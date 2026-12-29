@@ -1036,6 +1036,120 @@ pub fn max_engagement_to_ae_mm(val: Option<&EvalVal>, tdia: f64) -> Option<f64> 
     }
 }
 
+/// Resolve setup-space 2D stock polygon vertices in ClearNC's internal unshifted frame
+/// when `stock` is a 2D extruded polygon (`stock { form: polygon, points: [...] }` or `contour:`).
+///
+/// Returns `None` for rectangular block or cylindrical stock so classic rectangular open-pocket
+/// behavior stays byte-for-byte identical.
+pub fn resolve_setup_stock_polygon_2d(
+    prog: &ExpandedProgram,
+    setup: &ExpandedSetup,
+    setup_rot: Option<Mat3i>,
+) -> Option<Vec<(f64, f64)>> {
+    if prog.stock.contains_key("size") {
+        return None;
+    }
+    let raw_pts: Vec<(f64, f64)> = if let Some(cname) = prog.stock.get("contour").and_then(EvalVal::as_str) {
+        let c = prog.contours.get(cname)?;
+        contour_to_polygon(c)?
+    } else if prog.stock.contains_key("points") || prog.stock.contains_key("vertices") {
+        let raw = prog.stock.get("points").or_else(|| prog.stock.get("vertices"));
+        let verts = crate::geom2d::parse_eval_vertices(raw, prog.stock.get("bulges"));
+        crate::geom2d::tessellate_loop(&verts, crate::geom2d::DEFAULT_ARC_SEGS)
+    } else {
+        return None;
+    };
+    let mut pts = raw_pts;
+    if pts.len() > 2 {
+        let first = pts[0];
+        if let Some(&last) = pts.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                pts.pop();
+            }
+        }
+    }
+    if pts.len() < 3 {
+        return None;
+    }
+    let rot = setup_rot.unwrap_or_else(|| {
+        let resolved_oris = crate::motion::resolve_setup_orientations(&prog.setups);
+        resolved_oris
+            .iter()
+            .find(|o| o.setup_index == setup.index)
+            .map(|o| o.rot)
+            .unwrap_or_else(|| crate::motion::default_rotation_for_axis(&setup.orientation))
+    });
+    let is_identity_xy = rot[0] == [1, 0, 0] && rot[1] == [0, 1, 0] && rot[2] == [0, 0, 1];
+    if !is_identity_xy {
+        // Only project XY directly when setup Z remains aligned with ±canonical Z;
+        // side-on 90° setups view the extruded thickness rectangle rather than the 2D polygon profile.
+        if rot[2][2].abs() != 1 {
+            return None;
+        }
+        let rot_inv = crate::motion::mat3i_transpose(rot);
+        for p in &mut pts {
+            let v = crate::motion::mat3i_apply_f64(rot_inv, [p.0, p.1, 0.0]);
+            *p = (v[0], v[1]);
+        }
+    }
+    Some(pts)
+}
+
+/// Signed outside clearance (mm) from `pt` to a 2D stock polygon:
+/// `> 0` when `pt` is strictly outside the stock polygon, `< 0` when inside.
+#[inline]
+pub fn stock_polygon_outside_clearance(pt: (f64, f64), stock_poly: &[(f64, f64)]) -> f64 {
+    -signed_dist_poly_world(pt, stock_poly)
+}
+
+/// Compute signed 2× area of a 2D polygon (`> 0` = CCW, `< 0` = CW).
+fn polygon_signed_area2(poly: &[(f64, f64)]) -> f64 {
+    let n = poly.len();
+    if n < 3 {
+        return 0.0;
+    }
+    let mut acc = 0.0;
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        acc += a.0 * b.1 - b.0 * a.1;
+    }
+    acc
+}
+
+/// Unit outward normal for edge `a -> b` given polygon orientation (`is_ccw`).
+#[inline]
+fn edge_outward_normal(a: (f64, f64), b: (f64, f64), is_ccw: bool) -> Option<(f64, f64)> {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len = dx.hypot(dy);
+    if len <= 1e-6 {
+        return None;
+    }
+    if is_ccw {
+        Some((dy / len, -dx / len))
+    } else {
+        Some((-dy / len, dx / len))
+    }
+}
+
+/// True when every sample along segment `a -> b` lies on or outside `stock_poly` (within `tol`).
+fn segment_on_or_outside_stock_poly(
+    a: (f64, f64),
+    b: (f64, f64),
+    stock_poly: &[(f64, f64)],
+    tol: f64,
+) -> bool {
+    for k in 0..=4 {
+        let t = (k as f64) * 0.25;
+        let p = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+        if signed_dist_poly_world(p, stock_poly) > tol {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolve setup-space 2D stock X/Y bounding box in ClearNC's internal stock-center frame
 /// `[-sx/2, +sx/2] × [-sy/2, +sy/2]` (accounting for setup orientation via `setup_rot`).
 ///
@@ -1055,6 +1169,16 @@ pub fn resolve_setup_stock_box_2d(
             y_min: -sy * 0.5,
             y_max: sy * 0.5,
         });
+    }
+    if let Some(poly) = resolve_setup_stock_polygon_2d(prog, setup, setup_rot) {
+        if let Some((x_min, x_max, y_min, y_max)) = polygon_bounds(&poly) {
+            return Some(StockBox2D {
+                x_min,
+                x_max,
+                y_min,
+                y_max,
+            });
+        }
     }
     if let Some(EvalVal::List(_)) = prog
         .stock
@@ -1130,6 +1254,86 @@ pub fn detect_open_pocket(
     open
 }
 
+/// Detect whether a pocket boundary extends to or past any stock X/Y face or sloped polygon stock edge.
+pub fn detect_open_pocket_with_poly(
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    stock_poly: Option<&[(f64, f64)]>,
+    tdia: f64,
+    leave_w: f64,
+) -> OpenEdges {
+    let mut open = detect_open_pocket(cont, tf, stock, tdia, leave_w);
+    let Some(spoly) = stock_poly else {
+        return open;
+    };
+    let Some((bx0, bx1, by0, by1)) = contour_world_bounds(cont, tf) else {
+        return open;
+    };
+    if bx1 <= stock.x_min + 0.5
+        || bx0 >= stock.x_max - 0.5
+        || by1 <= stock.y_min + 0.5
+        || by0 >= stock.y_max - 0.5
+    {
+        return open;
+    }
+    let Some(raw_poly) = contour_to_polygon(cont) else {
+        return open;
+    };
+    let mut world_poly: Vec<(f64, f64)> = raw_poly
+        .into_iter()
+        .map(|(lx, ly)| tf.apply_xy(lx, ly))
+        .collect();
+    if world_poly.len() > 2 {
+        let first = world_poly[0];
+        if let Some(&last) = world_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                world_poly.pop();
+            }
+        }
+    }
+    if world_poly.len() < 3 {
+        return open;
+    }
+    let is_ccw = polygon_signed_area2(&world_poly) >= 0.0;
+    let min_span = tdia + 2.0 * leave_w + 0.1;
+    let mut total_open_len = 0.0;
+    let mut dir_flags = OpenEdges::default();
+    let n = world_poly.len();
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let elen = (b.0 - a.0).hypot(b.1 - a.1);
+        if elen <= 1e-4 {
+            continue;
+        }
+        if segment_on_or_outside_stock_poly(a, b, spoly, OPEN_FACE_TOL_MM) {
+            if let Some(nout) = edge_outward_normal(a, b, is_ccw) {
+                total_open_len += elen;
+                if nout.0 < -0.15 {
+                    dir_flags.neg_x = true;
+                }
+                if nout.0 > 0.15 {
+                    dir_flags.pos_x = true;
+                }
+                if nout.1 < -0.15 {
+                    dir_flags.neg_y = true;
+                }
+                if nout.1 > 0.15 {
+                    dir_flags.pos_y = true;
+                }
+            }
+        }
+    }
+    if open.any() || total_open_len >= min_span {
+        open.neg_x |= dir_flags.neg_x;
+        open.pos_x |= dir_flags.pos_x;
+        open.neg_y |= dir_flags.neg_y;
+        open.pos_y |= dir_flags.pos_y;
+    }
+    open
+}
+
 /// Resolve active open sides for a `pocket` op, honoring explicit `open_sides: auto | [...]`.
 pub fn resolve_open_pocket_edges(
     op: &ExpandedOp,
@@ -1139,10 +1343,177 @@ pub fn resolve_open_pocket_edges(
     tdia: f64,
     leave_w: f64,
 ) -> OpenEdges {
+    resolve_open_pocket_edges_with_poly(op, cont, tf, stock, None, tdia, leave_w)
+}
+
+/// Resolve active open sides for a `pocket` op against both `StockBox2D` and optional `stock_poly`.
+pub fn resolve_open_pocket_edges_with_poly(
+    op: &ExpandedOp,
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    stock_poly: Option<&[(f64, f64)]>,
+    tdia: f64,
+    leave_w: f64,
+) -> OpenEdges {
     match parse_open_sides(op.fields.get("open_sides")) {
         Ok(OpenSidesSpec::Explicit(edges)) => edges,
-        Ok(OpenSidesSpec::Auto) | Err(_) => detect_open_pocket(cont, tf, stock, tdia, leave_w),
+        Ok(OpenSidesSpec::Auto) | Err(_) => {
+            detect_open_pocket_with_poly(cont, tf, stock, stock_poly, tdia, leave_w)
+        }
     }
+}
+
+/// Extrude open edges (including sloped polygon stock edges!) of `world_poly` outward by `ext`
+/// while keeping all closed interior walls colinear and geometrically intact.
+fn extrude_open_polygon_with_stock_poly(
+    world_poly: &[(f64, f64)],
+    stock: StockBox2D,
+    spoly: &[(f64, f64)],
+    open: OpenEdges,
+    ext: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let n = world_poly.len();
+    if n < 3 {
+        return None;
+    }
+    let (pbx0, pbx1, pby0, pby1) = polygon_bounds(world_poly)
+        .unwrap_or((stock.x_min, stock.x_max, stock.y_min, stock.y_max));
+    let ref_x_min = stock.x_min.max(pbx0);
+    let ref_x_max = stock.x_max.min(pbx1);
+    let ref_y_min = stock.y_min.max(pby0);
+    let ref_y_max = stock.y_max.min(pby1);
+    let is_ccw = polygon_signed_area2(world_poly) >= 0.0;
+
+    let mut edge_open_normals: Vec<Option<(f64, f64)>> = Vec::with_capacity(n);
+    let mut any_open_edge = false;
+    for i in 0..n {
+        let a = world_poly[i];
+        let b = world_poly[(i + 1) % n];
+        let axis_norm = if open.neg_x
+            && a.0 <= ref_x_min + OPEN_FACE_TOL_MM
+            && b.0 <= ref_x_min + OPEN_FACE_TOL_MM
+        {
+            Some((-1.0, 0.0))
+        } else if open.pos_x
+            && a.0 >= ref_x_max - OPEN_FACE_TOL_MM
+            && b.0 >= ref_x_max - OPEN_FACE_TOL_MM
+        {
+            Some((1.0, 0.0))
+        } else if open.neg_y
+            && a.1 <= ref_y_min + OPEN_FACE_TOL_MM
+            && b.1 <= ref_y_min + OPEN_FACE_TOL_MM
+        {
+            Some((0.0, -1.0))
+        } else if open.pos_y
+            && a.1 >= ref_y_max - OPEN_FACE_TOL_MM
+            && b.1 >= ref_y_max + OPEN_FACE_TOL_MM - 2.0 * OPEN_FACE_TOL_MM
+        {
+            Some((0.0, 1.0))
+        } else {
+            None
+        };
+        let poly_norm = axis_norm.or_else(|| {
+            if !segment_on_or_outside_stock_poly(a, b, spoly, OPEN_FACE_TOL_MM) {
+                return None;
+            }
+            // When ±Y open faces are disabled (e.g. vise jaws gripping ±Y), do not open edges that cross beyond jaw Y limits
+            if !open.neg_y && (a.1 < stock.y_min - OPEN_FACE_TOL_MM || b.1 < stock.y_min - OPEN_FACE_TOL_MM) {
+                return None;
+            }
+            if !open.pos_y && (a.1 > stock.y_max + OPEN_FACE_TOL_MM || b.1 > stock.y_max + OPEN_FACE_TOL_MM) {
+                return None;
+            }
+            let nout = edge_outward_normal(a, b, is_ccw)?;
+            let dir_enabled = (nout.0 < -0.15 && open.neg_x)
+                || (nout.0 > 0.15 && open.pos_x)
+                || (nout.1 < -0.15 && open.neg_y)
+                || (nout.1 > 0.15 && open.pos_y);
+            dir_enabled.then_some(nout)
+        });
+        if poly_norm.is_some() {
+            any_open_edge = true;
+        }
+        edge_open_normals.push(poly_norm);
+    }
+    if !any_open_edge {
+        return None;
+    }
+
+    let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 12);
+    let mut push_dedup = |p: (f64, f64)| {
+        if ext_poly
+            .last()
+            .is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6)
+        {
+            ext_poly.push(p);
+        }
+    };
+
+    for i in 0..n {
+        let prev_idx = (i + n - 1) % n;
+        let next_idx = (i + 1) % n;
+        let u = world_poly[prev_idx];
+        let v = world_poly[i];
+        let w = world_poly[next_idx];
+        match (edge_open_normals[prev_idx], edge_open_normals[i]) {
+            (None, None) => {
+                push_dedup(v);
+            }
+            (None, Some(n_next)) => {
+                // Closed wall `u -> v` transitions into open edge: extend colinearly along `u -> v`
+                // so the closed wall continues straight into open air without any corner kink!
+                push_dedup(v);
+                let dx = v.0 - u.0;
+                let dy = v.1 - u.1;
+                let len = dx.hypot(dy);
+                let dir = if len > 1e-6 && (dx * n_next.0 + dy * n_next.1) >= -0.25 * len {
+                    (dx / len, dy / len)
+                } else {
+                    n_next
+                };
+                let p_ext = (v.0 + dir.0 * ext, v.1 + dir.1 * ext);
+                push_dedup(p_ext);
+            }
+            (Some(n_prev), None) => {
+                // Open edge returns to closed wall `v -> w`: approach colinearly along `w -> v` into exact `v`!
+                let dx = v.0 - w.0;
+                let dy = v.1 - w.1;
+                let len = dx.hypot(dy);
+                let dir = if len > 1e-6 && (dx * n_prev.0 + dy * n_prev.1) >= -0.25 * len {
+                    (dx / len, dy / len)
+                } else {
+                    n_prev
+                };
+                let p_ext = (v.0 + dir.0 * ext, v.1 + dir.1 * ext);
+                push_dedup(p_ext);
+                push_dedup(v);
+            }
+            (Some(n1), Some(n2)) => {
+                let bx = n1.0 + n2.0;
+                let by = n1.1 + n2.1;
+                let blen = bx.hypot(by);
+                if blen > 1e-4 {
+                    let bdir = (bx / blen, by / blen);
+                    let cos_half = (bdir.0 * n1.0 + bdir.1 * n1.1).max(0.45);
+                    let dist = (ext / cos_half).min(2.2 * ext);
+                    push_dedup((v.0 + bdir.0 * dist, v.1 + bdir.1 * dist));
+                } else {
+                    push_dedup((v.0 + n1.0 * ext, v.1 + n1.1 * ext));
+                    push_dedup((v.0 + n2.0 * ext, v.1 + n2.1 * ext));
+                }
+            }
+        }
+    }
+    if ext_poly.len() > 2 {
+        let first = ext_poly[0];
+        if let Some(&last) = ext_poly.last() {
+            if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                ext_poly.pop();
+            }
+        }
+    }
+    (ext_poly.len() >= 3).then_some(ext_poly)
 }
 
 /// Build an open-extended signed-distance query for a pocket boundary.
@@ -1159,10 +1530,46 @@ pub fn open_pocket_signed_dist(
     open: OpenEdges,
     tdia: f64,
 ) -> Option<f64> {
+    open_pocket_signed_dist_with_poly(world_pt, cont, tf, stock, None, open, tdia)
+}
+
+/// Polygon-stock-aware open-pocket signed distance query.
+pub fn open_pocket_signed_dist_with_poly(
+    world_pt: (f64, f64),
+    cont: &EvaluatedContour,
+    tf: &Transform2D,
+    stock: StockBox2D,
+    stock_poly: Option<&[(f64, f64)]>,
+    open: OpenEdges,
+    tdia: f64,
+) -> Option<f64> {
     if !open.any() {
         return signed_dist_contour(world_pt, cont, tf);
     }
     let ext = (tdia * 2.5 + 12.0).max(20.0);
+
+    if let Some(spoly) = stock_poly {
+        if !(cont.items.len() == 1 && cont.items[0].kind == "rect") {
+            let raw_poly = contour_to_polygon(cont)?;
+            let mut world_poly: Vec<(f64, f64)> = raw_poly
+                .into_iter()
+                .map(|(lx, ly)| tf.apply_xy(lx, ly))
+                .collect();
+            if world_poly.len() > 2 {
+                let first = world_poly[0];
+                if let Some(&last) = world_poly.last() {
+                    if (first.0 - last.0).hypot(first.1 - last.1) < 1e-6 {
+                        world_poly.pop();
+                    }
+                }
+            }
+            if let Some(ext_poly) =
+                extrude_open_polygon_with_stock_poly(&world_poly, stock, spoly, open, ext)
+            {
+                return Some(signed_dist_poly_world(world_pt, &ext_poly));
+            }
+        }
+    }
 
     // Fast exact analytic extension for axis-aligned `rect` contours without rotation
     let is_axis_aligned = tf.b.abs() < 1e-6 && tf.c.abs() < 1e-6;
@@ -1371,9 +1778,26 @@ pub fn pocket_wall_signed_dist(
 ) -> Option<f64> {
     let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
     if let Some(stock) = resolve_setup_stock_box_2d(prog, setup, None) {
-        let open = resolve_open_pocket_edges(op, cont, &op.transform, stock, tdia, leave_w);
+        let stock_poly = resolve_setup_stock_polygon_2d(prog, setup, None);
+        let open = resolve_open_pocket_edges_with_poly(
+            op,
+            cont,
+            &op.transform,
+            stock,
+            stock_poly.as_deref(),
+            tdia,
+            leave_w,
+        );
         if open.any() {
-            return open_pocket_signed_dist(world_pt, cont, &op.transform, stock, open, tdia);
+            return open_pocket_signed_dist_with_poly(
+                world_pt,
+                cont,
+                &op.transform,
+                stock,
+                stock_poly.as_deref(),
+                open,
+                tdia,
+            );
         }
     }
     signed_dist_contour(world_pt, cont, &op.transform)
@@ -1513,8 +1937,18 @@ pub(crate) fn is_geom_open_pocket(
         return false;
     };
     let leave_w = q_or(op.fields.get("leave_wall"), 0.0);
+    let stock_poly = resolve_setup_stock_polygon_2d(prog, setup, None);
     resolve_setup_stock_box_2d(prog, setup, None).is_some_and(|stock_box| {
-        resolve_open_pocket_edges(op, cont, &op.transform, stock_box, tdia, leave_w).any()
+        resolve_open_pocket_edges_with_poly(
+            op,
+            cont,
+            &op.transform,
+            stock_box,
+            stock_poly.as_deref(),
+            tdia,
+            leave_w,
+        )
+        .any()
     })
 }
 
@@ -2179,6 +2613,7 @@ struct PocketRegion<'a> {
     tf: &'a Transform2D,
     islands: &'a [&'a EvaluatedContour],
     stock: Option<StockBox2D>,
+    stock_poly: Option<&'a [(f64, f64)]>,
     open: OpenEdges,
     tdia: f64,
     keep: f64,
@@ -2188,7 +2623,15 @@ impl<'a> PocketRegion<'a> {
     /// Clearance of a world-space tool-center point to all closed walls & islands (`>= 0` is valid).
     fn clearance(&self, pt: (f64, f64)) -> f64 {
         let wall_sd = if let Some(st) = self.stock.filter(|_| self.open.any()) {
-            open_pocket_signed_dist(pt, self.cont, self.tf, st, self.open, self.tdia)
+            open_pocket_signed_dist_with_poly(
+                pt,
+                self.cont,
+                self.tf,
+                st,
+                self.stock_poly,
+                self.open,
+                self.tdia,
+            )
         } else {
             signed_dist_contour(pt, self.cont, self.tf)
         };
@@ -2249,6 +2692,11 @@ impl StockGrid {
                 // Only cells inside actual stock AND inside pocket boundary (outside islands) start as stock
                 if let Some(st) = region.stock {
                     if !st.contains_pt((cx, cy), 0.05) {
+                        continue;
+                    }
+                }
+                if let Some(spoly) = region.stock_poly {
+                    if signed_dist_poly_world((cx, cy), spoly) < -0.05 {
                         continue;
                     }
                 }
@@ -3123,6 +3571,124 @@ fn clip_contour_path_to_box(
     runs
 }
 
+/// Clip a 2D `ContourPath2D` to stay within `open_ext` outside `stock_poly`
+/// (`signed_dist_poly_world(p, stock_poly) >= -open_ext`), trimming dead-air segments
+/// far outside sloped/polygon stock faces while keeping closed walls extending `tr + 2.0mm`
+/// past the actual polygon stock boundary.
+fn clip_contour_path_to_stock_poly(
+    path: &ContourPath2D,
+    stock_poly: &[(f64, f64)],
+    open_ext: f64,
+) -> Vec<ContourPath2D> {
+    let inside_ext = |p: (f64, f64)| -> bool {
+        signed_dist_poly_world(p, stock_poly) >= -(open_ext + 1e-3)
+    };
+    let mut runs: Vec<ContourPath2D> = Vec::new();
+    let mut push_seg = |start_pt: (f64, f64), seg: PathSeg2D| {
+        if let Some(last) = runs.last_mut() {
+            let le = last.end();
+            if (le.0 - start_pt.0).hypot(le.1 - start_pt.1) < 1e-3 {
+                last.segs.push(seg);
+                return;
+            }
+        }
+        runs.push(ContourPath2D {
+            start: start_pt,
+            segs: vec![seg],
+        });
+    };
+
+    let mut cur = path.start;
+    for seg in &path.segs {
+        match *seg {
+            PathSeg2D::Line { to } => {
+                let len = (to.0 - cur.0).hypot(to.1 - cur.1);
+                if len <= 1e-6 {
+                    cur = to;
+                    continue;
+                }
+                if inside_ext(cur) && inside_ext(to) {
+                    push_seg(cur, PathSeg2D::Line { to });
+                } else {
+                    let steps = ((len / 0.5).ceil() as usize).clamp(4, 240);
+                    let mut active_start: Option<(f64, f64)> = None;
+                    let mut prev_pt = cur;
+                    let mut prev_in = inside_ext(cur);
+                    if prev_in {
+                        active_start = Some(cur);
+                    }
+                    for k in 1..=steps {
+                        let t = (k as f64) / (steps as f64);
+                        let pt = (cur.0 + (to.0 - cur.0) * t, cur.1 + (to.1 - cur.1) * t);
+                        let cur_in = inside_ext(pt);
+                        if !prev_in && cur_in {
+                            // Binary refine entry point
+                            let mut lo = prev_pt;
+                            let mut hi = pt;
+                            for _ in 0..8 {
+                                let mid = (0.5 * (lo.0 + hi.0), 0.5 * (lo.1 + hi.1));
+                                if inside_ext(mid) {
+                                    hi = mid;
+                                } else {
+                                    lo = mid;
+                                }
+                            }
+                            active_start = Some(hi);
+                        } else if prev_in && !cur_in {
+                            // Binary refine exit point
+                            let mut lo = prev_pt;
+                            let mut hi = pt;
+                            for _ in 0..8 {
+                                let mid = (0.5 * (lo.0 + hi.0), 0.5 * (lo.1 + hi.1));
+                                if inside_ext(mid) {
+                                    lo = mid;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            if let Some(s_pt) = active_start.take() {
+                                if (lo.0 - s_pt.0).hypot(lo.1 - s_pt.1) > 1e-4 {
+                                    push_seg(s_pt, PathSeg2D::Line { to: lo });
+                                }
+                            }
+                        }
+                        prev_pt = pt;
+                        prev_in = cur_in;
+                    }
+                    if let Some(s_pt) = active_start.take() {
+                        if (to.0 - s_pt.0).hypot(to.1 - s_pt.1) > 1e-4 {
+                            push_seg(s_pt, PathSeg2D::Line { to });
+                        }
+                    }
+                }
+                cur = to;
+            }
+            PathSeg2D::Arc { to, center, ccw } => {
+                let r = (cur.0 - center.0).hypot(cur.1 - center.1);
+                let a0 = (cur.1 - center.1).atan2(cur.0 - center.0);
+                let a1 = (to.1 - center.1).atan2(to.0 - center.0);
+                let mut sweep = a1 - a0;
+                if ccw {
+                    while sweep <= 0.0 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                } else {
+                    while sweep >= 0.0 {
+                        sweep -= std::f64::consts::TAU;
+                    }
+                }
+                let mid_ang = a0 + 0.5 * sweep;
+                let mid = (center.0 + r * mid_ang.cos(), center.1 + r * mid_ang.sin());
+                if inside_ext(cur) && inside_ext(to) && inside_ext(mid) {
+                    push_seg(cur, PathSeg2D::Arc { to, center, ccw });
+                }
+                cur = to;
+            }
+        }
+    }
+    runs
+}
+
 /// Build continuous climb-milled closed-wall cleanup paths for an open pocket, extending
 /// `tool_r + OPEN_SIDE_EXTRA_MARGIN_MM` past every unblocked open edge (zero wall scallops,
 /// exact closed-corner fillets, zero open-edge thin sliver).
@@ -3131,6 +3697,7 @@ fn build_open_pocket_wall_cleanup_paths(
     cont: &EvaluatedContour,
     tf: &Transform2D,
     stock: StockBox2D,
+    stock_poly: Option<&[(f64, f64)]>,
     open: OpenEdges,
     tr: f64,
     keep: f64,
@@ -3244,84 +3811,92 @@ fn build_open_pocket_wall_cleanup_paths(
             }
             let n = world_poly.len();
             if n >= 3 {
-                let ref_x_min = stock.x_min.max(bx0);
-                let ref_x_max = stock.x_max.min(bx1);
-                let ref_y_min = stock.y_min.max(by0);
-                let ref_y_max = stock.y_max.min(by1);
                 let ext_p = open_ext + keep + 2.0;
+                let poly_ext_opt = stock_poly.and_then(|spoly| {
+                    extrude_open_polygon_with_stock_poly(&world_poly, stock, spoly, open, ext_p)
+                });
+                let ext_poly = if let Some(ep) = poly_ext_opt {
+                    ep
+                } else {
+                    let ref_x_min = stock.x_min.max(bx0);
+                    let ref_x_max = stock.x_max.min(bx1);
+                    let ref_y_min = stock.y_min.max(by0);
+                    let ref_y_max = stock.y_max.min(by1);
 
-                #[derive(Clone, Copy, PartialEq, Eq)]
-                enum OFace {
-                    None,
-                    NegX,
-                    PosX,
-                    NegY,
-                    PosY,
-                }
-                let mut efaces = Vec::with_capacity(n);
-                for i in 0..n {
-                    let a = world_poly[i];
-                    let b = world_poly[(i + 1) % n];
-                    let f = if open.neg_x && a.0 <= ref_x_min + OPEN_FACE_TOL_MM && b.0 <= ref_x_min + OPEN_FACE_TOL_MM {
-                        OFace::NegX
-                    } else if open.pos_x && a.0 >= ref_x_max - OPEN_FACE_TOL_MM && b.0 >= ref_x_max - OPEN_FACE_TOL_MM {
-                        OFace::PosX
-                    } else if open.neg_y && a.1 <= ref_y_min + OPEN_FACE_TOL_MM && b.1 <= ref_y_min + OPEN_FACE_TOL_MM {
-                        OFace::NegY
-                    } else if open.pos_y && a.1 >= ref_y_max - OPEN_FACE_TOL_MM && b.1 >= ref_y_max - OPEN_FACE_TOL_MM {
-                        OFace::PosY
-                    } else {
-                        OFace::None
+                    #[derive(Clone, Copy, PartialEq, Eq)]
+                    enum OFace {
+                        None,
+                        NegX,
+                        PosX,
+                        NegY,
+                        PosY,
+                    }
+                    let mut efaces = Vec::with_capacity(n);
+                    for i in 0..n {
+                        let a = world_poly[i];
+                        let b = world_poly[(i + 1) % n];
+                        let f = if open.neg_x && a.0 <= ref_x_min + OPEN_FACE_TOL_MM && b.0 <= ref_x_min + OPEN_FACE_TOL_MM {
+                            OFace::NegX
+                        } else if open.pos_x && a.0 >= ref_x_max - OPEN_FACE_TOL_MM && b.0 >= ref_x_max - OPEN_FACE_TOL_MM {
+                            OFace::PosX
+                        } else if open.neg_y && a.1 <= ref_y_min + OPEN_FACE_TOL_MM && b.1 <= ref_y_min + OPEN_FACE_TOL_MM {
+                            OFace::NegY
+                        } else if open.pos_y && a.1 >= ref_y_max - OPEN_FACE_TOL_MM && b.1 >= ref_y_max - OPEN_FACE_TOL_MM {
+                            OFace::PosY
+                        } else {
+                            OFace::None
+                        };
+                        efaces.push(f);
+                    }
+                    let proj = |p: (f64, f64), f: OFace| -> (f64, f64) {
+                        match f {
+                            OFace::NegX => (p.0.min(stock.x_min) - ext_p, p.1),
+                            OFace::PosX => (p.0.max(stock.x_max) + ext_p, p.1),
+                            OFace::NegY => (p.0, p.1.min(stock.y_min) - ext_p),
+                            OFace::PosY => (p.0, p.1.max(stock.y_max) + ext_p),
+                            OFace::None => p,
+                        }
                     };
-                    efaces.push(f);
-                }
-                let proj = |p: (f64, f64), f: OFace| -> (f64, f64) {
-                    match f {
-                        OFace::NegX => (p.0.min(stock.x_min) - ext_p, p.1),
-                        OFace::PosX => (p.0.max(stock.x_max) + ext_p, p.1),
-                        OFace::NegY => (p.0, p.1.min(stock.y_min) - ext_p),
-                        OFace::PosY => (p.0, p.1.max(stock.y_max) + ext_p),
-                        OFace::None => p,
-                    }
-                };
-                let mut ext_poly: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
-                let mut push_d = |p: (f64, f64)| {
-                    if ext_poly.last().is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6) {
-                        ext_poly.push(p);
-                    }
-                };
-                for i in 0..n {
-                    let v = world_poly[i];
-                    let pf = efaces[(i + n - 1) % n];
-                    let nf = efaces[i];
-                    match (pf, nf) {
-                        (OFace::None, OFace::None) => push_d(v),
-                        (OFace::None, f) => {
-                            push_d(v);
-                            push_d(proj(v, f));
+                    let mut ep: Vec<(f64, f64)> = Vec::with_capacity(n + 8);
+                    let mut push_d = |p: (f64, f64)| {
+                        if ep.last().is_none_or(|&q| (p.0 - q.0).hypot(p.1 - q.1) > 1e-6) {
+                            ep.push(p);
                         }
-                        (f, OFace::None) => {
-                            push_d(proj(v, f));
-                            push_d(v);
-                        }
-                        (f1, f2) if f1 == f2 => push_d(proj(v, f1)),
-                        (f1, f2) => {
-                            let is_opp = matches!(
-                                (f1, f2),
-                                (OFace::NegX, OFace::PosX)
-                                    | (OFace::PosX, OFace::NegX)
-                                    | (OFace::NegY, OFace::PosY)
-                                    | (OFace::PosY, OFace::NegY)
-                            );
-                            if is_opp {
-                                push_d(proj(v, f1));
-                                push_d(proj(v, f2));
-                            } else {
-                                push_d(proj(proj(v, f1), f2));
+                    };
+                    for i in 0..n {
+                        let v = world_poly[i];
+                        let pf = efaces[(i + n - 1) % n];
+                        let nf = efaces[i];
+                        match (pf, nf) {
+                            (OFace::None, OFace::None) => push_d(v),
+                            (OFace::None, f) => {
+                                push_d(v);
+                                push_d(proj(v, f));
+                            }
+                            (f, OFace::None) => {
+                                push_d(proj(v, f));
+                                push_d(v);
+                            }
+                            (f1, f2) if f1 == f2 => push_d(proj(v, f1)),
+                            (f1, f2) => {
+                                let is_opp = matches!(
+                                    (f1, f2),
+                                    (OFace::NegX, OFace::PosX)
+                                        | (OFace::PosX, OFace::NegX)
+                                        | (OFace::NegY, OFace::PosY)
+                                        | (OFace::PosY, OFace::NegY)
+                                );
+                                if is_opp {
+                                    push_d(proj(v, f1));
+                                    push_d(proj(v, f2));
+                                } else {
+                                    push_d(proj(proj(v, f1), f2));
+                                }
                             }
                         }
                     }
-                }
+                    ep
+                };
                 if ext_poly.len() >= 3 {
                     let pts_eval = EvalVal::List(
                         ext_poly
@@ -3352,15 +3927,22 @@ fn build_open_pocket_wall_cleanup_paths(
 
     let mut out = Vec::new();
     for rp in raw_paths {
-        for clipped in clip_contour_path_to_box(&rp, clip_x0, clip_x1, clip_y0, clip_y1) {
-            let isl_clipped = if island_keepouts.is_empty() {
-                vec![clipped]
-            } else {
-                wall_loop_outside_island_refs(&clipped, island_keepouts).unwrap_or_else(|| vec![clipped])
+        for box_clipped in clip_contour_path_to_box(&rp, clip_x0, clip_x1, clip_y0, clip_y1) {
+            let poly_clipped = match stock_poly {
+                Some(spoly) => clip_contour_path_to_stock_poly(&box_clipped, spoly, open_ext),
+                None => vec![box_clipped],
             };
-            for p in isl_clipped {
-                if !p.segs.is_empty() {
-                    out.push(p);
+            for clipped in poly_clipped {
+                let isl_clipped = if island_keepouts.is_empty() {
+                    vec![clipped]
+                } else {
+                    wall_loop_outside_island_refs(&clipped, island_keepouts)
+                        .unwrap_or_else(|| vec![clipped])
+                };
+                for p in isl_clipped {
+                    if !p.segs.is_empty() {
+                        out.push(p);
+                    }
                 }
             }
         }
@@ -3424,11 +4006,90 @@ fn emit_directional_peel_slices(
         let slice_origin = (origin_ref.0 + n_dir.0 * s, origin_ref.1 + n_dir.1 * s);
         let spans = valid_scan_intervals(region, slice_origin, t_dir, t_min, t_max, scan_step);
         for (ta, tb) in spans {
-            let p_start = (slice_origin.0 + t_dir.0 * ta, slice_origin.1 + t_dir.1 * ta);
-            let p_end = (slice_origin.0 + t_dir.0 * tb, slice_origin.1 + t_dir.1 * tb);
+            let mut p_start = (slice_origin.0 + t_dir.0 * ta, slice_origin.1 + t_dir.1 * ta);
+            let mut p_end = (slice_origin.0 + t_dir.0 * tb, slice_origin.1 + t_dir.1 * tb);
             // Skip air-only slices that have no uncut stock remaining
             if !grid.segment_cuts_material(p_start, p_end, tr + 0.05) {
                 continue;
+            }
+            // Polygon / sloped stock open-air plunge margin & dead-air lead-in trim:
+            // 1. If `p_start` is closer than `tr + OPEN_SIDE_EXTRA_MARGIN_MM` to `stock_poly`
+            //    (or inside `stock_poly`!), back `p_start` out along `-t_dir` into open air
+            //    so vertical plunges NEVER drop onto a sloped stock edge or solid corner!
+            // 2. If `p_start` is far out in empty air beyond `tr + OPEN_SIDE_EXTRA_MARGIN_MM`
+            //    outside `stock_poly` (e.g. rectangular or over-extended pocket over a sawed
+            //    trapezoid), advance `p_start` forward along `+t_dir` up to `tr + 2.0mm`
+            //    outside `stock_poly` so the cutter skips dead-air travel!
+            if let Some(spoly) = region.stock_poly {
+                let req_clear = tr + OPEN_SIDE_EXTRA_MARGIN_MM;
+                let cur_clear = stock_polygon_outside_clearance(p_start, spoly);
+                if cur_clear < req_clear - 1e-3 {
+                    let max_back = (2.5 * region.tdia + 20.0).max(15.0);
+                    let mut best = p_start;
+                    let mut d_back = 0.5;
+                    while d_back <= max_back {
+                        let cand = (p_start.0 - t_dir.0 * d_back, p_start.1 - t_dir.1 * d_back);
+                        if !region.is_valid(cand)
+                            || point_blocked_by_clamps(cand, z_next, tool, active_clamps)
+                            || !region.segment_valid(cand, p_start)
+                        {
+                            break;
+                        }
+                        best = cand;
+                        if stock_polygon_outside_clearance(cand, spoly) >= req_clear {
+                            break;
+                        }
+                        d_back += 0.5;
+                    }
+                    p_start = best;
+                } else if cur_clear > req_clear + 1.0 {
+                    let span_len = (tb - ta).max(0.0);
+                    let mut best = p_start;
+                    let mut d_fwd = 0.5;
+                    while d_fwd + 0.5 < span_len {
+                        let cand = (p_start.0 + t_dir.0 * d_fwd, p_start.1 + t_dir.1 * d_fwd);
+                        if stock_polygon_outside_clearance(cand, spoly) < req_clear {
+                            break;
+                        }
+                        if grid.segment_cuts_material(p_start, cand, tr + 0.05) {
+                            break;
+                        }
+                        if region.is_valid(cand)
+                            && !point_blocked_by_clamps(cand, z_next, tool, active_clamps)
+                        {
+                            best = cand;
+                        } else {
+                            break;
+                        }
+                        d_fwd += 0.5;
+                    }
+                    p_start = best;
+                }
+                // Similarly trim dead-air exit tail on `p_end` when exiting into open air past `stock_poly`
+                let end_clear = stock_polygon_outside_clearance(p_end, spoly);
+                if end_clear > req_clear + 1.0 {
+                    let cur_len = (p_end.0 - p_start.0).hypot(p_end.1 - p_start.1);
+                    let mut best_end = p_end;
+                    let mut d_back_end = 0.5;
+                    while d_back_end + 0.5 < cur_len {
+                        let cand = (p_end.0 - t_dir.0 * d_back_end, p_end.1 - t_dir.1 * d_back_end);
+                        if stock_polygon_outside_clearance(cand, spoly) < req_clear {
+                            break;
+                        }
+                        if grid.segment_cuts_material(cand, p_end, tr + 0.05) {
+                            break;
+                        }
+                        if region.is_valid(cand)
+                            && !point_blocked_by_clamps(cand, z_next, tool, active_clamps)
+                        {
+                            best_end = cand;
+                        } else {
+                            break;
+                        }
+                        d_back_end += 0.5;
+                    }
+                    p_end = best_end;
+                }
             }
             if segment_blocked_by_clamps(p_start, p_end, z_next, tool, active_clamps) {
                 continue;
@@ -3627,8 +4288,19 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
     };
     let mat_env = crate::turning_geom::material_cutting_envelope(&prog.material);
     let stock = resolve_setup_stock_box_2d(prog, setup, setup_rot);
+    let stock_poly = resolve_setup_stock_polygon_2d(prog, setup, setup_rot);
     let open_edges = stock
-        .map(|st| resolve_open_pocket_edges(op, cont, &op.transform, st, tdia, leave_w))
+        .map(|st| {
+            resolve_open_pocket_edges_with_poly(
+                op,
+                cont,
+                &op.transform,
+                st,
+                stock_poly.as_deref(),
+                tdia,
+                leave_w,
+            )
+        })
         .unwrap_or_default();
     let troch_slot = if island_contours.is_empty() && !open_edges.any() {
         detect_narrow_troch_slot(cont, &op.transform, tdia, eff_inset)
@@ -3679,6 +4351,7 @@ pub(crate) fn try_compile_adaptive_or_open_pocket(
         tf: &op.transform,
         islands: island_contours,
         stock,
+        stock_poly: stock_poly.as_deref(),
         open: open_edges,
         tdia,
         keep: eff_inset,
@@ -3938,6 +4611,7 @@ fn compile_open_pocket_levels(
         tf: region.tf,
         islands: region.islands,
         stock: region.stock,
+        stock_poly: region.stock_poly,
         open: eff_open,
         tdia: region.tdia,
         keep: region.keep,
@@ -4085,11 +4759,64 @@ fn compile_open_pocket_levels(
         };
         let spans = valid_scan_intervals(&eff_region, entry_origin, t_dir, t_min, t_max, 0.5);
         if let Some(&(ta, tb)) = spans.first() {
-            let t_pick = ta.clamp(t_min, t_max).min(0.5 * (ta + tb));
-            let cand_pt = (
+            let mut t_pick = ta.clamp(t_min, t_max).min(0.5 * (ta + tb));
+            if let Some(spoly) = eff_region.stock_poly {
+                // Align open-air entry along `t_dir` near the actual polygon stock face (`tr + 2.0mm` clear)
+                // rather than dropping way out at an empty bounding-box corner, and verify >= `tr + 2.0mm`
+                // outside clearance from the actual stock polygon!
+                let req_clear = tr + OPEN_SIDE_EXTRA_MARGIN_MM;
+                let ae_first_chk = cfg.effective_ae_mm.min(tr).max(0.15);
+                let n_steps_chk = (((s_end - s_start) / ae_first_chk).ceil() as usize).max(1);
+                let ds_chk = (s_end - s_start) / (n_steps_chk as f64);
+                // Scan across peel slices to find the first slice `s` that intersects `spoly`, and align `t_pick`
+                // right outside `spoly` at that slice!
+                'find_first_poly_hit: for k in 1..=n_steps_chk {
+                    let s_k = s_start + (k as f64) * ds_chk;
+                    let s_orig = (origin_ref.0 + n_dir.0 * s_k, origin_ref.1 + n_dir.1 * s_k);
+                    let mut t_scan = ta;
+                    while t_scan <= tb + 1e-6 {
+                        let pt_k = (s_orig.0 + t_dir.0 * t_scan, s_orig.1 + t_dir.1 * t_scan);
+                        if stock_polygon_outside_clearance(pt_k, spoly) <= tr + 0.05 {
+                            let t_backed = (t_scan - req_clear).clamp(ta, tb);
+                            let cand_e = (
+                                entry_origin.0 + t_dir.0 * t_backed,
+                                entry_origin.1 + t_dir.1 * t_backed,
+                            );
+                            if eff_region.is_valid(cand_e)
+                                && stock_polygon_outside_clearance(cand_e, spoly) >= req_clear - 1e-3
+                            {
+                                t_pick = t_backed;
+                            }
+                            break 'find_first_poly_hit;
+                        }
+                        t_scan += 1.0;
+                    }
+                }
+            }
+            let mut cand_pt = (
                 entry_origin.0 + t_dir.0 * t_pick,
                 entry_origin.1 + t_dir.1 * t_pick,
             );
+            if let Some(spoly) = eff_region.stock_poly {
+                let req_clear = tr + OPEN_SIDE_EXTRA_MARGIN_MM;
+                let mut d_push = 0.0;
+                while stock_polygon_outside_clearance(cand_pt, spoly) < req_clear - 1e-3
+                    && d_push < 2.5 * eff_region.tdia + 20.0
+                {
+                    d_push += 0.5;
+                    let pushed = (cand_pt.0 - n_dir.0 * 0.5, cand_pt.1 - n_dir.1 * 0.5);
+                    if eff_region.is_valid(pushed)
+                        && !point_blocked_by_clamps(pushed, target_bot, tool, active_clamps)
+                    {
+                        cand_pt = pushed;
+                    } else {
+                        break;
+                    }
+                }
+                if stock_polygon_outside_clearance(cand_pt, spoly) < tr - 1e-3 {
+                    continue;
+                }
+            }
             let ae_first = cfg.effective_ae_mm.min(tr).max(0.15);
             let n_steps = (((s_end - s_start) / ae_first).ceil() as usize).max(1);
             let ds_first = (s_end - s_start) / (n_steps as f64);
@@ -4127,6 +4854,7 @@ fn compile_open_pocket_levels(
         cont,
         &op.transform,
         stock,
+        eff_region.stock_poly,
         eff_open,
         tr,
         eff_region.keep,

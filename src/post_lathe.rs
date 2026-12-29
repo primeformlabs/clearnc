@@ -42,11 +42,15 @@ fn emit_thread_z_shift(lines: &mut Vec<String>, zp: f64, front_z: f64) {
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
     let trimmed = raw.trim_end_matches('0');
-    if trimmed.is_empty() || trimmed == "0." || trimmed == "-0." {
+    let mut out: String = if trimmed.is_empty() || trimmed == "0." || trimmed == "-0." {
         "0.".into()
     } else {
         trimmed.to_string()
+    };
+    if !out.contains('.') {
+        out.push('.');
     }
+    out
 }
 
 fn comment(text: &str) -> String {
