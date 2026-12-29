@@ -1384,6 +1384,17 @@ priv fn run_expander(
                 err => add_eval_err(mut report, err, .None, .None)
             }
         }
+        if contours.get_view(c.name).is_some() {
+            report.add_error(
+                "CNC-U16",
+                "duplicate_contour",
+                "Duplicate contour declaration '${c.name}' would overwrite an earlier contour with the same name.",
+                .Some(c.span),
+                .None,
+                .None,
+                .Some("Give every contour a unique name."),
+            )
+        }
         contours.insert(c.name.clone(), move evaluated)
     }
     exp.contours = contours.clone()
