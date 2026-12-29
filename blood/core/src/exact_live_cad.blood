@@ -502,6 +502,43 @@ priv fn op_wp_basis_lc(op: clearnc_core.ir.ExpandedOp) -> ([f64; 3], [f64; 3], [
     }
 }
 
+/// Opt-in drill point-cone geometry: only activates when a `twist_drill` tool explicitly
+/// declares `point_angle` `< 179deg` (preserving exact flat-bottom cylinders for all other tools).
+/// Returns `(cyl_depth, tip_h, eff_rad)` in mm, honoring `depth_ref: full_dia|shoulder` vs `tip`.
+priv fn eval_drill_tip_lc(
+    prog: clearnc_core.ir.ExpandedProgram,
+    op: clearnc_core.ir.ExpandedOp,
+    tool_name: str,
+    rad: f64,
+    depth: f64,
+) -> (f64, f64, f64) {
+    let .Some(td) = prog.tools.get_view(tool_name) else {
+        return (depth, 0.0, rad)
+    }
+    let tt = map_str_lc(td.fields, "type") ?? ""
+    if tt != "twist_drill" { return (depth, 0.0, rad) }
+    let .Some(pa_raw) = map_f64_lc(td.fields, "point_angle") else {
+        return (depth, 0.0, rad)
+    }
+    if pa_raw >= 179.0 || pa_raw <= 10.0 { return (depth, 0.0, rad) }
+    let half_rad = pa_raw.clamp(60.0, 179.0) * 0.5 * std.f64.PI / 180.0
+    let t_half = std.f64.tan(half_rad)
+    if t_half <= 1e-6 { return (depth, 0.0, rad) }
+    let full_tip_h = rad / t_half
+    let dref = match map_str_lc(op.fields, "depth_ref") {
+        .Some(s) => s,
+        .None => map_str_lc(td.fields, "depth_ref") ?? "",
+    }
+    let is_full_dia = dref == "full_dia" || dref == "shoulder"
+    if is_full_dia {
+        return (depth, full_tip_h, rad)
+    }
+    if depth <= full_tip_h {
+        return (0.0, depth, (depth * t_half).max(0.05))
+    }
+    (depth - full_tip_h, full_tip_h, rad)
+}
+
 priv fn eval_drill_pts_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp) -> Vec<(f64, f64)> {
     let pts = clearnc_core.validator.resolve_op_points(op, prog)
     if pts.is_empty() { pts.push(op.transform.apply_xy(0.0, 0.0)) }
@@ -1298,6 +1335,12 @@ pub fn build_exact_live_session_data(
                             .None => 10.0,
                         }
                         let depth = (map_f64_lc(op.fields, "depth") ?? 20.0).abs()
+                        let (cyl_d, tip_h, eff_rad) = eval_drill_tip_lc(prog, op, op_tn, dia * 0.5, depth)
+                        let tip_m: Vec<(f64, f64, u8)> = if tip_h > 1e-4 {
+                            [(tip_h, eff_rad, 0u8)]
+                        } else {
+                            []
+                        }
                         events.push(ExactLiveEvent {
                             start_seg: range_s0,
                             end_seg: range_s1,
@@ -1306,7 +1349,8 @@ pub fn build_exact_live_session_data(
                             op_id,
                             p0: [0.0, 0.0, (map_f64_lc(op.fields, "z_top") ?? 0.0) + 0.005],
                             p1: [0.0, 0.0, -1.0],
-                            p2: [dia * 0.5, depth + 0.005, clearnc_core.cad_csg3d.adaptive_hole_segs(dia * 0.5).to_f64()],
+                            p2: [eff_rad, cyl_d + 0.005, clearnc_core.cad_csg3d.adaptive_hole_segs(eff_rad).to_f64()],
+                            meridian_od: tip_m,
                         })
                     } else if op.kind == "face" {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
@@ -2053,15 +2097,22 @@ pub fn build_exact_live_session_data(
                     }
                     let rad = (dia * 0.5).max(0.1)
                     let depth = (map_f64_lc(op.fields, "depth") ?? 10.0).abs().max(0.5)
-                    let segs: f64 = clearnc_core.cad_csg3d.adaptive_hole_segs(rad).to_f64()
+                    let (cyl_d, tip_h, eff_rad) = eval_drill_tip_lc(prog, op, op_tn, rad, depth)
+                    let segs: f64 = clearnc_core.cad_csg3d.adaptive_hole_segs(eff_rad).to_f64()
                     if on_sub_spindle && op.work_plane.is_none() {
+                        let tip_m: Vec<(f64, f64, u8)> = if tip_h > 1e-4 {
+                            [(tip_h, eff_rad, 0u8)]
+                        } else {
+                            []
+                        }
                         step_evs.push(ExactLiveEvent {
                             kind: EV_DRILL,
                             tag: 2u8,
                             op_id,
                             p0: [0.0, 0.0, cur_rear_z - 1.5],
                             p1: [0.0, 0.0, 1.0],
-                            p2: [rad, depth + 1.5, segs],
+                            p2: [eff_rad, cyl_d + 1.5, segs],
+                            meridian_od: tip_m,
                         })
                     } else {
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
@@ -2073,13 +2124,19 @@ pub fn build_exact_live_session_data(
                                 orig[1] + u[1] * xy.0 + v[1] * xy.1 + w[1] * (z_top + 0.005),
                                 orig[2] + u[2] * xy.0 + v[2] * xy.1 + w[2] * (z_top + 0.005),
                             ]
+                            let tip_m: Vec<(f64, f64, u8)> = if tip_h > 1e-4 {
+                                [(tip_h, eff_rad, 0u8)]
+                            } else {
+                                []
+                            }
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_DRILL,
                                 tag: 2u8,
                                 op_id,
                                 p0: pt_top,
                                 p1: [-w[0], -w[1], -w[2]],
-                                p2: [rad, depth + 0.005, segs],
+                                p2: [eff_rad, cyl_d + 0.005, segs],
+                                meridian_od: tip_m,
                             })
                         }
                     }
@@ -2626,10 +2683,25 @@ priv fn apply_event_at_progress(
         let p_top = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
         let dir = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
         let rad = ev.p2[0]
-        let full_d = ev.p2[1]
+        let full_cyl = ev.p2[1]
+        let tip_h = if !ev.meridian_od.is_empty() && ev.meridian_od[0].0 > 1e-4 { ev.meridian_od[0].0 } else { 0.0 }
         let segs = if ev.p2[2] < 8.0 { clearnc_core.cad_csg3d.adaptive_hole_segs(rad) } else { ev.p2[2].round().to_u64() }
-        let live_d = if t >= 0.999 { full_d } else { (0.005 + (full_d - 0.005) * t).max(0.05) }
-        let cutter = clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, live_d, segs, ev.tag).with_op_id(ev.op_id)
+        let cutter = if tip_h > 1e-4 {
+            let total_d = full_cyl + tip_h
+            let (live_r, live_cyl, live_tip) = if t >= 0.999 {
+                (rad, full_cyl, tip_h)
+            } else {
+                let lt = (0.005 + (total_d - 0.005) * t).max(0.05)
+                let tip_part = lt.min(tip_h)
+                let cyl_part = (lt - tip_part).max(0.0)
+                let r_part = if tip_part < tip_h { (rad * tip_part / tip_h).max(0.05) } else { rad }
+                (r_part, cyl_part, tip_part)
+            }
+            clearnc_core.cad_csg3d.drill_solid_with_tip(p_top, dir, live_r, live_cyl, live_tip, segs, ev.tag).with_op_id(ev.op_id)
+        } else {
+            let live_d = if t >= 0.999 { full_cyl } else { (0.005 + (full_cyl - 0.005) * t).max(0.05) }
+            clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, live_d, segs, ev.tag).with_op_id(ev.op_id)
+        }
         return cur.subtract_fast(cutter)
     }
     if ev.kind == EV_CHAMFER {
@@ -4112,9 +4184,14 @@ priv fn apply_event_to_sub_lc(
         let p_top = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
         let dir = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
         let rad = ev.p2[0]
-        let full_d = ev.p2[1]
+        let full_cyl = ev.p2[1]
+        let tip_h = if !ev.meridian_od.is_empty() && ev.meridian_od[0].0 > 1e-4 { ev.meridian_od[0].0 } else { 0.0 }
         let segs = if ev.p2[2] < 8.0 { clearnc_core.cad_csg3d.adaptive_hole_segs(rad) } else { ev.p2[2].round().to_u64() }
-        let cutter = clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, full_d, segs, ev.tag).with_op_id(ev.op_id)
+        let cutter = if tip_h > 1e-4 {
+            clearnc_core.cad_csg3d.drill_solid_with_tip(p_top, dir, rad, full_cyl, tip_h, segs, ev.tag).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.cylinder_solid(p_top, dir, rad, full_cyl, segs, ev.tag).with_op_id(ev.op_id)
+        }
         sub.subtract(cutter)
         return true
     }

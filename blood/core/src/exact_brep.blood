@@ -2258,19 +2258,35 @@ priv fn apply_event_exact_brep(
     if ek == clearnc_core.exact_live_cad.EV_DRILL {
         let dir = v_norm(ev.p1)
         let rad = ev.p2[0]
-        let full_d = ev.p2[1]
-        if rad <= 1e-4 || full_d <= 1e-4 { return .Ok(cur.clone()) }
-        let .Ok(f) = clearnc_brep.geom.Frame3.from_origin_z(
-            clearnc_brep.geom.Pt3.new(ev.p0[0], ev.p0[1], ev.p0[2]),
-            clearnc_brep.geom.Vec3.new(dir[0], dir[1], dir[2]),
-        ) else {
-            return .Err("EV_DRILL frame failed")
+        let full_cyl = ev.p2[1]
+        let tip_h = if !ev.meridian_od.is_empty() && ev.meridian_od[0].0 > 1e-4 { ev.meridian_od[0].0 } else { 0.0 }
+        if rad <= 1e-4 || (full_cyl + tip_h) <= 1e-4 { return .Ok(cur.clone()) }
+        let origin = clearnc_brep.geom.Pt3.new(ev.p0[0], ev.p0[1], ev.p0[2])
+        let axis_dir = clearnc_brep.geom.Vec3.new(dir[0], dir[1], dir[2])
+        let raw = if tip_h > 1e-4 {
+            let prof_pts: Vec<clearnc_brep.geom.Pt2> = [clearnc_brep.geom.Pt2.new(0.0, 0.0), clearnc_brep.geom.Pt2.new(rad, 0.0)]
+            if full_cyl > 1e-4 {
+                prof_pts.push(clearnc_brep.geom.Pt2.new(rad, full_cyl))
+            }
+            prof_pts.push(clearnc_brep.geom.Pt2.new(0.0, full_cyl + tip_h))
+            let wire = match clearnc_brep.build.ProfileWire2.from_polygon(prof_pts.view_of()) {
+                .Ok(w) => move w,
+                .Err(e) => return .Err("EV_DRILL tip wire failed: ${e}"),
+            }
+            match clearnc_brep.build.make_revol(origin, axis_dir, wire, std.f64.TAU) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err("EV_DRILL make_revol failed: ${e}"),
+            }
+        } else {
+            let .Ok(f) = clearnc_brep.geom.Frame3.from_origin_z(origin, axis_dir) else {
+                return .Err("EV_DRILL frame failed")
+            }
+            match clearnc_brep.build.make_cylinder(f, rad, full_cyl, std.f64.TAU) {
+                .Ok(r) => move r,
+                .Err(e) => return .Err("EV_DRILL make_cylinder failed: ${e}"),
+            }
         }
-        let raw = match clearnc_brep.build.make_cylinder(f, rad, full_d, std.f64.TAU) {
-            .Ok(r) => move r,
-            .Err(e) => return .Err("EV_DRILL make_cylinder failed: ${e}"),
-        }
-        let cutter = validate_closed_brep(move raw, "drill_cyl", mut fuel)?
+        let cutter = validate_closed_brep(move raw, if tip_h > 1e-4 { "drill_tip" } else { "drill_cyl" }, mut fuel)?
         return brep_cut(cur, cutter, "drill", mut fuel)
     }
     if ek == clearnc_core.exact_live_cad.EV_POCKET {

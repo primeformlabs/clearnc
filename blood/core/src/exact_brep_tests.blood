@@ -438,3 +438,67 @@ test "exact_brep contour_arcs_to_profile_wire stitches tiny Arc-Arc and Line-Arc
     }
     assert val.is_manifold_closed
 }
+
+test "exact_brep EV_DRILL with point_angle cone tip emits exact CONICAL_SURFACE" {
+    let r = 3.0
+    let cyl_d = 8.0
+    let tip_h = r / std.f64.tan(118.0 * 0.5 * std.f64.PI / 180.0)
+    let setup = clearnc_core.exact_live_cad.ExactLiveSetup {
+        setup_index: 1u64,
+        stock_form: "block",
+        stock_min: [-10.0, -10.0, -20.0],
+        stock_max: [10.0, 10.0, 0.0],
+        events: [
+            clearnc_core.exact_live_cad.ExactLiveEvent {
+                kind: clearnc_core.exact_live_cad.EV_DRILL,
+                tag: 2u8,
+                p0: [0.0, 0.0, 0.005],
+                p1: [0.0, 0.0, -1.0],
+                p2: [r, cyl_d + 0.005, 32.0],
+                meridian_od: [(tip_h, r, 0u8)],
+            },
+        ],
+    }
+    let sess = clearnc_core.exact_live_cad.ExactLiveSessionData {
+        flavor: "mill_3axis",
+        setups: [setup],
+    }
+    let val = match clearnc_core.exact_brep.eval_session_exact_brep(sess) {
+        .Ok(v) => v,
+        .Err(e) => {
+            assert "${e}" == ""
+            return
+        }
+    }
+    assert val.is_manifold_closed
+    let .Ok(mp) = clearnc_brep.measure.compute_mass_properties(val, 1e-5) else {
+        assert false; return
+    }
+    let stock_v = 20.0 * 20.0 * 20.0
+    let hole_v = std.f64.PI * r * r * (cyl_d + tip_h / 3.0)
+    assert (mp.volume_mm3 - (stock_v - hole_v)).abs() < 1e-3
+    let hdr = clearnc_brep.step_writer.ExportHeader { file_name: "drill_tip.step" }
+    let body = clearnc_brep.step_writer.ExportBody {
+        name: "DrillTip", brep: move val, color_rgba: .None, layer: "PART",
+    }
+    let .Ok(txt) = clearnc_brep.step_writer.export_step_string([body], hdr) else {
+        assert false; return
+    }
+    assert txt.contains("CYLINDRICAL_SURFACE")
+    assert txt.contains("CONICAL_SURFACE")
+}
+
+test "cad_csg3d drill_solid_with_tip matches exact cylinder + cone volume" {
+    let r = 2.5
+    let cyl_d = 6.0
+    let tip_h = r / std.f64.tan(118.0 * 0.5 * std.f64.PI / 180.0)
+    let p0 = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 0.0)
+    let ax = clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0)
+    let tip_s = clearnc_core.cad_csg3d.drill_solid_with_tip(p0, ax, r, cyl_d, tip_h, 48u64, 2u8)
+    let want_v = std.f64.PI * r * r * (cyl_d + tip_h / 3.0)
+    let got_v = clearnc_core.cad_csg3d.CsgSolid.volume_mm3(tip_s)
+    assert (got_v - want_v).abs() / want_v < 0.01
+    let flat_s = clearnc_core.cad_csg3d.drill_solid_with_tip(p0, ax, r, cyl_d, 0.0, 48u64, 2u8)
+    let ref_s = clearnc_core.cad_csg3d.cylinder_solid(p0, ax, r, cyl_d, 48u64, 2u8)
+    assert (clearnc_core.cad_csg3d.CsgSolid.volume_mm3(flat_s) - clearnc_core.cad_csg3d.CsgSolid.volume_mm3(ref_s)).abs() < 1e-6
+}

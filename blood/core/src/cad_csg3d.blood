@@ -625,6 +625,76 @@ pub fn cylinder_solid(start: Vec3, axis: Vec3, radius: f64, height: f64, segs: u
     CsgSolid { polys, arcs }
 }
 
+/// Creates a CSG blind drill cutter along `axis` starting at `start`:
+/// a cylinder of length `cyl_height` followed by a pointed cone tip of height `tip_height`.
+/// When `tip_height <= 1e-4`, delegates directly to `cylinder_solid`.
+pub fn drill_solid_with_tip(
+    start: Vec3,
+    axis: Vec3,
+    radius: f64,
+    cyl_height: f64,
+    tip_height: f64,
+    segs: u64,
+    tag: u8,
+) -> CsgSolid {
+    if tip_height <= 1e-4 {
+        return cylinder_solid(start, axis, radius, cyl_height, segs, tag)
+    }
+    let n = if segs == 0 {
+        adaptive_hole_segs(radius)
+    } else if segs < 8 {
+        8
+    } else {
+        segs
+    }
+    let r = radius.abs()
+    if r < 1e-5 || (cyl_height + tip_height) < 1e-5 { return CsgSolid {} }
+    let ax = axis.normalize()
+    let up = if ax.z.abs() < 0.9 { Vec3.new(0.0, 0.0, 1.0) } else { Vec3.new(1.0, 0.0, 0.0) }
+    let u = ax.cross(up).normalize()
+    let v = ax.cross(u).normalize()
+    let r0: Vec<Vec3> = Vec.with_capacity(n)
+    let has_cyl = cyl_height > 1e-5
+    let shoulder = if has_cyl { start.add(ax.scale(cyl_height)) } else { start }
+    let r1: Vec<Vec3> = Vec.with_capacity(n)
+    for k in 0..n {
+        let a = std.f64.TAU * k.to_f64() / n.to_f64()
+        let off = u.scale(r * a.cos()).add(v.scale(r * a.sin()))
+        r0.push(start.add(off))
+        if has_cyl { r1.push(shoulder.add(off)) }
+    }
+    let apex = shoulder.add(ax.scale(tip_height))
+    let polys: Vec<CsgPoly> = []
+    // Flat entry cap (-axis outward)
+    let top_rev = r0.clone()
+    top_rev.reverse()
+    if CsgPoly.from_verts(move top_rev, tag) is .Some(bp) { polys.push(move bp) }
+    let arcs: Vec<ArcSurf> = []
+    if has_cyl {
+        arcs.push(ArcSurf { center: start, axis: ax, radius: r, op_id: 0u32 })
+        for k in 0..n {
+            let kn = (k + 1) % n
+            if CsgPoly.from_verts_op_arc([r0[k], r0[kn], r1[kn], r1[k]], tag, 0u32, 1u32) is .Some(sp) {
+                polys.push(move sp)
+            }
+        }
+        for k in 0..n {
+            let kn = (k + 1) % n
+            if CsgPoly.from_verts([r1[k], r1[kn], apex], tag) is .Some(cp) {
+                polys.push(move cp)
+            }
+        }
+    } else {
+        for k in 0..n {
+            let kn = (k + 1) % n
+            if CsgPoly.from_verts([r0[k], r0[kn], apex], tag) is .Some(cp) {
+                polys.push(move cp)
+            }
+        }
+    }
+    CsgSolid { polys, arcs }
+}
+
 /// Creates a hollow tube (outer cylinder minus inner bore).
 pub fn tube_solid(
     start: Vec3,
