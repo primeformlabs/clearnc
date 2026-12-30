@@ -1927,7 +1927,7 @@ priv fn split_poly_against_indexed(
     for ci in 0..cutter_ids.len() {
         if live_cnt == 0u64 { break }
         let j = cutter_ids[ci]
-        let cb = all_bbs[j]
+        let cb = bbox_pad(all_bbs[j], 1e-3)
         let cn = all_cutters[j].normal
         let cw = all_cutters[j].w
         let n_cur = frags.len()
@@ -2032,7 +2032,7 @@ priv fn frag_sample_eps_cleared_indexed(
     let pn = p.normal
     for oi in 0..opp_ids.len() {
         let j = opp_ids[oi]
-        let bb = all_bbs[j]
+        let bb = bbox_pad(all_bbs[j], 1e-3)
         if c.x < bb.min.x - best_t || c.x > bb.max.x + best_t
             || c.y < bb.min.y - best_t || c.y > bb.max.y + best_t
             || c.z < bb.min.z - best_t || c.z > bb.max.z + best_t
@@ -2838,7 +2838,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let b_hits: Vec<u64> = []
             bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut b_hits)
             for j in b_hits {
-                if pa_bb.overlaps(b_bbs[j]) { b_ids.push(j) }
+                if pa_bb.overlaps(bbox_pad(b_bbs[j], 1e-3)) { b_ids.push(j) }
             }
         } else if use_bn_bvh {
             let b_hits: Vec<u64> = []
@@ -2919,7 +2919,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
         let a_ids: Vec<u64> = []
         for k in a_hits {
-            if pb_bb.overlaps(s.bbs_ray[k]) {
+            if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
                 a_ids.push(k)
             }
         }
