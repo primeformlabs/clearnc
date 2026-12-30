@@ -4798,9 +4798,10 @@ pub fn eval_resume_csg_solid_with_provenance_opt(
             su1.carry_flip,
         )
         let map0 = merge_setup_prov_lc(mut merged_prov, su0.provenance.view_of())
-        cur_solid = eval_setup_events_filtered_with_prov(
+        cur_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 0u64, cur_solid, 0u64, su0.events.len(),
             map0.view_of(), merged_prov.view_of(), skip0.view_of(),
+            if n_new1 > 0 { false } else { merge_final },
         )
         cur_solid = flip_carry_solid(
             cur_solid,
