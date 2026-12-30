@@ -1924,31 +1924,78 @@ priv fn split_poly_against_indexed(
     let alive_f: Vec<bool> = [true]
     let live_cnt: u64 = 1u64
     let dead_cnt: u64 = 0u64
+    let poly_vs = poly.verts
+    let split_ids: Vec<u64> = Vec.with_capacity(16)
+    let frag_bvh = CsgBvh { nodes: [], order: [] }
+    let frag_pend: Vec<u64> = []
+    let frag_stk: Vec<u64> = Vec.with_capacity(64)
+    let frag_hits: Vec<u64> = Vec.with_capacity(64)
     for ci in 0..cutter_ids.len() {
         if live_cnt == 0u64 { break }
         let j = cutter_ids[ci]
-        let cb = bbox_pad(all_bbs[j], 1e-3)
         let cn = all_cutters[j].normal
         let cw = all_cutters[j].w
-        let n_cur = frags.len()
-        let split_ids: Vec<u64> = []
-        for fi in 0..n_cur {
-            if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
-            let has_pos = false
-            let has_neg = false
-            for v in frags[fi].verts {
-                let d = cn.dot(v) - cw
-                if d > BSP_EPS { has_pos = true }
-                else if d < -BSP_EPS { has_neg = true }
-                if has_pos && has_neg { break }
+        // Convex hull pre-check: any cutter plane that does not strictly straddle the original
+        // convex `poly` can never split `poly` or any sub-fragment of `poly`.
+        let p_pos = false
+        let p_neg = false
+        for pv in poly_vs {
+            let pd = cn.dot(pv) - cw
+            if pd > BSP_EPS { p_pos = true }
+            else if pd < -BSP_EPS { p_neg = true }
+            if p_pos && p_neg { break }
+        }
+        if !(p_pos && p_neg) { continue }
+        let cb = bbox_pad(all_bbs[j], 1e-3)
+        split_ids.clear()
+        if live_cnt > 48u64 && cutter_ids.len() > 48u64 {
+            let flush_lim = max_u64_csg(64u64, live_cnt / 4u64)
+            if frag_bvh.nodes.is_empty() || frag_pend.len() > flush_lim {
+                frag_bvh = build_csg_bvh_alive(frag_bbs.view_of(), alive_f.view_of(), true)
+                frag_pend.clear()
             }
-            if has_pos && has_neg {
-                split_ids.push(fi)
+            frag_hits.clear()
+            bvh_query_overlaps(frag_bvh, frag_bbs.view_of(), alive_f.view_of(), true, cb, mut frag_stk, mut frag_hits)
+            for pk in frag_pend {
+                if alive_f[pk] && frag_bbs[pk].overlaps(cb) {
+                    frag_hits.push(pk)
+                }
+            }
+            for fi in frag_hits {
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = cn.dot(v) - cw
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_ids.push(fi)
+                }
+            }
+        } else {
+            let n_cur = frags.len()
+            for fi in 0..n_cur {
+                if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = cn.dot(v) - cw
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_ids.push(fi)
+                }
             }
         }
         if split_ids.is_empty() { continue }
+        let use_fbvh = !frag_bvh.nodes.is_empty()
         for si in 0..split_ids.len() {
             let fi = split_ids[si]
+            if !alive_f[fi] { continue }
             alive_f[fi] = false
             live_cnt -= 1u64
             dead_cnt += 1u64
@@ -1960,36 +2007,44 @@ priv fn split_poly_against_indexed(
             for pf in cop_f {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in cop_b {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in front {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in back {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
@@ -2008,6 +2063,8 @@ priv fn split_poly_against_indexed(
             frags = move cf
             frag_bbs = move cb2
             alive_f = move ca
+            frag_bvh = CsgBvh { nodes: [], order: [] }
+            frag_pend.clear()
             dead_cnt = 0u64
         }
     }
@@ -2621,19 +2678,51 @@ priv fn refine_frags_by_coplanar_seams(
     let f0 = frags[0]
     let f0n = f0.normal
     let f0c = poly_centroid(f0)
+    let lo_x = f0.verts[0].x; let lo_y = f0.verts[0].y; let lo_z = f0.verts[0].z
+    let hi_x = lo_x; let hi_y = lo_y; let hi_z = lo_z
+    for fv in frags {
+        let fb = fv.bbox()
+        if fb.min.x < lo_x { lo_x = fb.min.x }
+        if fb.min.y < lo_y { lo_y = fb.min.y }
+        if fb.min.z < lo_z { lo_z = fb.min.z }
+        if fb.max.x > hi_x { hi_x = fb.max.x }
+        if fb.max.y > hi_y { hi_y = fb.max.y }
+        if fb.max.z > hi_z { hi_z = fb.max.z }
+    }
+    let frags_bb = BBox3 {
+        min: Vec3.new(lo_x - 2e-4, lo_y - 2e-4, lo_z - 2e-4),
+        max: Vec3.new(hi_x + 2e-4, hi_y + 2e-4, hi_z + 2e-4),
+    }
+    let has_shifted = false
     for k in a_ids {
+        if !all_a_bbs[k].overlaps(frags_bb) { continue }
         let pa = all_a[k]
         if pa.verts.len() < 3 || pa.verts.len() > 24 { continue }
         if f0n.dot(pa.normal).abs() < 0.999999 { continue }
-        if (pa.normal.dot(f0c) - pa.w).abs() > 2e-4 { continue }
+        let d_cop = (pa.normal.dot(f0c) - pa.w).abs()
+        if d_cop > 2e-4 { continue }
+        if d_cop > 1e-8 { has_shifted = true }
         cop_ids.push(k)
     }
-    if cop_ids.is_empty() { return frags }
+    if cop_ids.is_empty() || !has_shifted { return frags }
+
+    let fv_bbs: Vec<BBox3> = Vec.with_capacity(frags.len())
+    for fv in frags { fv_bbs.push(fv.bbox()) }
 
     for k in cop_ids {
         if frags.len() >= 256 { break }
         let pa = all_a[k]
         let pbb = bbox_pad(all_a_bbs[k], 2e-4)
+        // Compute per-fragment eligibility ONCE per `k` (zero cloning when nothing needs splitting!).
+        let need_any = false
+        let eligible: Vec<bool> = Vec.with_capacity(frags.len())
+        for fi in 0..frags.len() {
+            let ok = fv_bbs[fi].overlaps(pbb) && !poly_covers_coplanar_csg(pa, frags[fi], 2e-4)
+            eligible.push(ok)
+            if ok { need_any = true }
+        }
+        if !need_any { continue }
+
         let pn = pa.normal
         let pv = pa.verts
         let pm = pv.len()
@@ -2649,10 +2738,35 @@ priv fn refine_frags_by_coplanar_seams(
             if enl < 1e-12 { continue }
             let enu = en.scale(1.0 / enl)
             let ew = enu.dot(ea)
+
+            // Zero-alloc pre-scan: skip edge plane immediately if no eligible fragment straddles it!
+            let split_any = false
+            for fi in 0..frags.len() {
+                if !eligible[fi] { continue }
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = enu.dot(v) - ew
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_any = true
+                    break
+                }
+            }
+            if !split_any { continue }
+
             let next: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
-            for fv in frags {
-                if !fv.bbox().overlaps(pbb) || poly_covers_coplanar_csg(pa, fv, 2e-4) {
+            let next_bbs: Vec<BBox3> = Vec.with_capacity(frags.len() + 2)
+            let next_elig: Vec<bool> = Vec.with_capacity(frags.len() + 2)
+            for fi in 0..frags.len() {
+                let fv = frags[fi]
+                if !eligible[fi] {
                     next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(false)
                     continue
                 }
                 let has_pos = false
@@ -2665,6 +2779,8 @@ priv fn refine_frags_by_coplanar_seams(
                 }
                 if !(has_pos && has_neg) {
                     next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
                     continue
                 }
                 let cop_f: Vec<CsgPoly> = []
@@ -2674,22 +2790,50 @@ priv fn refine_frags_by_coplanar_seams(
                 split_poly_by_plane(enu, ew, fv, mut cop_f, mut cop_b, mut front, mut back)
                 let kept_any = false
                 for pf in cop_f {
-                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
                 }
                 for pf in cop_b {
-                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
                 }
                 for pf in front {
-                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
                 }
                 for pf in back {
-                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
                 }
                 if !kept_any {
                     next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
                 }
             }
             frags = move next
+            fv_bbs = move next_bbs
+            eligible = move next_elig
         }
     }
     frags
@@ -2699,14 +2843,18 @@ priv fn is_dup_of_surviving_a_csg(
     fb: CsgPoly,
     c: Vec3,
     s_polys: [CsgPoly],
+    s_bbs: [BBox3],
     a_ids: [u64],
     retire_ids: [u64],
+    ret_map: Map<u64, bool>,
+    use_ret_map: bool,
     new_polys: [CsgPoly],
     step1_len: u64,
 ) -> bool {
     let fbn = fb.normal
     let has_cop = false
     for k in a_ids {
+        if !point_in_bbox_pad(c, s_bbs[k], 1e-4) { continue }
         let pa = s_polys[k]
         if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
             has_cop = true
@@ -2715,11 +2863,17 @@ priv fn is_dup_of_surviving_a_csg(
     }
     if !has_cop { return false }
     for k in a_ids {
+        if !point_in_bbox_pad(c, s_bbs[k], 1e-4) { continue }
         let pa = s_polys[k]
         if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
-            let is_ret = false
-            for rk in retire_ids {
-                if rk == k { is_ret = true; break }
+            let is_ret = if use_ret_map {
+                ret_map.lookup(k) is .Some(_)
+            } else {
+                let r = false
+                for rk in retire_ids {
+                    if rk == k { r = true; break }
+                }
+                r
             }
             if !is_ret && poly_covers_coplanar_csg(pa, fb, 1e-5) {
                 return true
@@ -3155,6 +3309,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup preserving
     //    `s.bvh` order + lossless connected-component parity flood-fill across `no_ov` polys!).
     let step1_len = new_polys.len()
+    let use_ret_map = retire_ids.len() > 16u64
+    let ret_map: Map<u64, bool> = Map.new()
+    if use_ret_map {
+        for rk in retire_ids {
+            ret_map.insert(rk, true)
+        }
+    }
     let bn = b_near.len()
     let a_ids_per_b: Vec<Vec<u64>> = Vec.with_capacity(bn)
     let is_no_ov: Vec<bool> = Vec.with_capacity(bn)
@@ -3272,7 +3433,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             }
             if keep_fb {
                 if !is_dup_of_surviving_a_csg(
-                    fb, c, s.polys.view_of(), a_ids, retire_ids.view_of(), new_polys.view_of(), step1_len,
+                    fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids, retire_ids.view_of(),
+                    ret_map, use_ret_map, new_polys.view_of(), step1_len,
                 ) {
                     new_polys.push(fb.flipped())
                 }
