@@ -247,15 +247,28 @@ priv fn split_poly_by_plane(
     mut front: Vec<CsgPoly>,
     mut back: Vec<CsgPoly>,
 ) {
+    split_poly_by_plane_eps(p_norm, p_w, poly, BSP_EPS, mut coplanar_front, mut coplanar_back, mut front, mut back)
+}
+
+priv fn split_poly_by_plane_eps(
+    p_norm: Vec3,
+    p_w: f64,
+    poly: CsgPoly,
+    eps: f64,
+    mut coplanar_front: Vec<CsgPoly>,
+    mut coplanar_back: Vec<CsgPoly>,
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
     let has_f = false
     let has_b = false
     let types: Vec<u8> = Vec.with_capacity(poly.verts.len())
     for v in poly.verts {
         let t = p_norm.dot(v) - p_w
-        if t < -BSP_EPS {
+        if t < -eps {
             has_b = true
             types.push(2u8)
-        } else if t > BSP_EPS {
+        } else if t > eps {
             has_f = true
             types.push(1u8)
         } else {
@@ -1908,7 +1921,7 @@ priv fn frag_sample_eps_cleared(
         let t_hit = dist / denom
         if t_hit < best_t { best_t = t_hit }
     }
-    (best_t * 0.25).clamp(5e-7, eps)
+    (best_t * 0.25).clamp(1e-9, eps)
 }
 
 /// Zero-clone indexed variant: reads cutter planes `(normal, w)` and AABBs directly from
@@ -1937,15 +1950,22 @@ priv fn split_poly_against_indexed(
         let cw = all_cutters[j].w
         // Convex hull pre-check: any cutter plane that does not strictly straddle the original
         // convex `poly` can never split `poly` or any sub-fragment of `poly`.
-        let p_pos = false
-        let p_neg = false
+        // On strictly near-parallel planes (`|dot| > 0.999999`, <=0.08 deg), a ±10nm crossing maps
+        // to a huge lateral wedge (`0.2..0.5mm` open hole), so tighten the split threshold to `1e-7`.
+        let near_par = poly.normal.dot(cn).abs() > 0.999999
+        let p_min: f64 = 1e30
+        let p_max: f64 = -1e30
         for pv in poly_vs {
             let pd = cn.dot(pv) - cw
-            if pd > BSP_EPS { p_pos = true }
-            else if pd < -BSP_EPS { p_neg = true }
-            if p_pos && p_neg { break }
+            if pd < p_min { p_min = pd }
+            if pd > p_max { p_max = pd }
         }
-        if !(p_pos && p_neg) { continue }
+        let use_eps = if near_par && p_min < -1e-7 && p_max > 1e-7 && (p_max - p_min) > 1e-6 {
+            1e-7
+        } else {
+            BSP_EPS
+        }
+        if !(p_max > use_eps && p_min < -use_eps) { continue }
         let cb = bbox_pad(all_bbs[j], 1e-3)
         split_ids.clear()
         if live_cnt > 48u64 && cutter_ids.len() > 48u64 {
@@ -1966,8 +1986,8 @@ priv fn split_poly_against_indexed(
                 let has_neg = false
                 for v in frags[fi].verts {
                     let d = cn.dot(v) - cw
-                    if d > BSP_EPS { has_pos = true }
-                    else if d < -BSP_EPS { has_neg = true }
+                    if d > use_eps { has_pos = true }
+                    else if d < -use_eps { has_neg = true }
                     if has_pos && has_neg { break }
                 }
                 if has_pos && has_neg {
@@ -1982,8 +2002,8 @@ priv fn split_poly_against_indexed(
                 let has_neg = false
                 for v in frags[fi].verts {
                     let d = cn.dot(v) - cw
-                    if d > BSP_EPS { has_pos = true }
-                    else if d < -BSP_EPS { has_neg = true }
+                    if d > use_eps { has_pos = true }
+                    else if d < -use_eps { has_neg = true }
                     if has_pos && has_neg { break }
                 }
                 if has_pos && has_neg {
@@ -2003,7 +2023,7 @@ priv fn split_poly_against_indexed(
             let cop_b: Vec<CsgPoly> = []
             let front: Vec<CsgPoly> = []
             let back: Vec<CsgPoly> = []
-            split_poly_by_plane(cn, cw, frags[fi], mut cop_f, mut cop_b, mut front, mut back)
+            split_poly_by_plane_eps(cn, cw, frags[fi], use_eps, mut cop_f, mut cop_b, mut front, mut back)
             for pf in cop_f {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
@@ -2104,7 +2124,7 @@ priv fn frag_sample_eps_cleared_indexed(
         let t_hit = dist / denom
         if t_hit < best_t { best_t = t_hit }
     }
-    (best_t * 0.25).clamp(5e-7, eps)
+    (best_t * 0.25).clamp(1e-9, eps)
 }
 
 /// Exact BVH-accelerated polyhedral boolean difference (`a \ b`), backed by `CsgSubtractor` (`CsgBvh`).
