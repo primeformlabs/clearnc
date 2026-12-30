@@ -1193,6 +1193,123 @@ priv fn merge_eval_maps(
     out
 }
 
+priv fn rot_xy_around(x: f64, y: f64, cx: f64, cy: f64, ang_rad: f64) -> (f64, f64) {
+    let cs = ang_rad.cos()
+    let sn = ang_rad.sin()
+    let dx = x - cx
+    let dy = y - cy
+    (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs)
+}
+
+priv fn make_xy_tuple(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
+    .Tuple([
+        .Qty(clearnc_core.units.Quantity.mm(x)),
+        .Qty(clearnc_core.units.Quantity.mm(y)),
+    ])
+}
+
+priv fn expand_contour_polar_repeat(
+    name: str,
+    sector_items: [clearnc_core.ir.EvaluatedContourItem],
+    n_rep: u64,
+    cx: f64,
+    cy: f64,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<Vec<clearnc_core.ir.EvaluatedContourItem>> {
+    let m = sector_items.len()
+    if m < 2 || sector_items[0].kind != "start" {
+        report.add_error(
+            "CNC-U17",
+            "polar_repeat_invalid_sector",
+            "Contour '${name}' with polar_repeat must start with 'start' followed by one or more 'line'/'arc' segments.",
+            .Some(span),
+            .None,
+            .None,
+            .Some("Define a single open sector using `start`, `line`, and `arc` items."),
+        )
+        return .None
+    }
+    for j in 1..m {
+        if sector_items[j].kind != "line" && sector_items[j].kind != "arc" {
+            report.add_error(
+                "CNC-U17",
+                "polar_repeat_invalid_sector",
+                "Contour '${name}' polar_repeat only supports 'line' and 'arc' segments in the repeating sector (got '${sector_items[j].kind}').",
+                .Some(span),
+                .None,
+                .None,
+                .Some("Use `apply rotate` for repeating closed shapes."),
+            )
+            return .None
+        }
+    }
+    let p0_opt: Option<(f64, f64)> = match sector_items[0].fields.get_view("point") {
+        .Some(pv) => (try { as_xy_mm(pv, span)? }).ok(),
+        .None => .None,
+    }
+    let pe_opt: Option<(f64, f64)> = match sector_items[m - 1].fields.get_view("point") {
+        .Some(pv) => (try { as_xy_mm(pv, span)? }).ok(),
+        .None => .None,
+    }
+    let (.Some((x0, y0)), .Some((xe, ye))) = (p0_opt, pe_opt) else {
+        report.add_error(
+            "CNC-U17",
+            "polar_repeat_invalid_sector",
+            "Contour '${name}' polar_repeat sector start/end points must be valid (x, y) mm tuples.",
+            .Some(span),
+            .None,
+            .None,
+            .None,
+        )
+        return .None
+    }
+
+    let step_abs = std.f64.TAU / n_rep.to_f64()
+    let (px_pos, py_pos) = rot_xy_around(x0, y0, cx, cy, step_abs)
+    let (px_neg, py_neg) = rot_xy_around(x0, y0, cx, cy, -step_abs)
+    let d_pos = (px_pos - xe).hypot(py_pos - ye)
+    let d_neg = (px_neg - xe).hypot(py_neg - ye)
+    let step = if d_pos <= d_neg { step_abs } else { -step_abs }
+    let best_gap = if d_pos <= d_neg { d_pos } else { d_neg }
+    let (exp_x, exp_y) = if d_pos <= d_neg { (px_pos, py_pos) } else { (px_neg, py_neg) }
+    if best_gap > 0.05 {
+        report.add_error(
+            "CNC-U17",
+            "polar_repeat_closure",
+            "Contour '${name}' polar_repeat (${n_rep}x) sector end (${xe}, ${ye}) misses rotated start (${exp_x}, ${exp_y}) by ${best_gap}mm (tolerance 0.05mm).",
+            .Some(span),
+            .None,
+            .None,
+            .Some("Adjust the sector end point to match start rotated by +/-${step_abs * 180.0 / std.f64.PI}deg around (${cx}, ${cy})."),
+        )
+        return .None
+    }
+
+    let out: Vec<clearnc_core.ir.EvaluatedContourItem> = Vec.with_capacity(1 + n_rep * (m - 1))
+    out.push(sector_items[0].clone())
+    for k in 0..n_rep {
+        let ang = k.to_f64() * step
+        for j in 1..m {
+            let src_item = sector_items[j]
+            let new_f = src_item.fields.clone()
+            if k == n_rep - 1 && j == m - 1 {
+                new_f.insert("point", make_xy_tuple(x0, y0))
+            } else if src_item.fields.get_view("point") is .Some(pv) {
+                if (try { as_xy_mm(pv, span)? }) is .Ok((sx, sy)) {
+                    let (rx, ry) = rot_xy_around(sx, sy, cx, cy, ang)
+                    new_f.insert("point", make_xy_tuple(rx, ry))
+                }
+            }
+            out.push(clearnc_core.ir.EvaluatedContourItem {
+                kind: src_item.kind.clone(),
+                fields: move new_f,
+            })
+        }
+    }
+    .Some(out)
+}
+
 priv fn validate_contour_nondegenerate(
     cont: clearnc_core.ir.EvaluatedContour,
     mut report: clearnc_core.diagnostics.ValidationReport,
@@ -1363,6 +1480,34 @@ priv fn run_expander(
                 shift_contour_fields(mut f, ox, oy)
             }
             items.push(clearnc_core.ir.EvaluatedContourItem { kind: it.kind.clone(), fields: move f })
+        }
+        if c.polar_repeat is .Some(pr_expr) {
+            try {
+                let prv = eval_expr(exp, pr_expr, exp.global_env)?
+                let .Some(pq) = prv.as_qty() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Contour '${c.name}' polar_repeat must be a dimensionless integer.", span: pr_expr.span() }
+                }
+                if pq.dimension != .Count || (pq.value - pq.value.round()).abs() > 1e-6 {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Contour '${c.name}' polar_repeat must be a dimensionless integer.", span: pr_expr.span() }
+                }
+                let n_i = pq.value.round().to_i64()
+                if n_i < 2i64 || n_i > 1000i64 {
+                    fail EvalErr { code: "CNC-U03", rule: "bounded_loop", msg: "Contour '${c.name}' polar_repeat (${n_i}) must be in range 2..1000.", span: pr_expr.span() }
+                }
+                let (cx, cy): (f64, f64) = match c.center {
+                    .Some(ce) => {
+                        let cv = eval_expr(exp, ce, exp.global_env)?
+                        let (raw_cx, raw_cy) = as_xy_mm(cv, ce.span())?
+                        (raw_cx - ox, raw_cy - oy)
+                    }
+                    .None => (-ox, -oy),
+                }
+                if expand_contour_polar_repeat(c.name, items.view_of(), n_i.to_u64(), cx, cy, c.span, mut report) is .Some(expanded_items) {
+                    items = move expanded_items
+                }
+            } catch {
+                err => add_eval_err(mut report, err, .None, .None)
+            }
         }
         let evaluated = clearnc_core.ir.EvaluatedContour {
             name: c.name.clone(),

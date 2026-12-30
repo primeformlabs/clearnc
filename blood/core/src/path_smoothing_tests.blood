@@ -84,3 +84,51 @@ test "add_finish_overlap inserts tangent overlap before arc_lead_out" {
     // Overlap extends to X = 20.75 before rolling off!
     assert ((plan.setups[0].moves[2].x ?? 0.0) - 20.75).abs() < 1e-2
 }
+
+test "optimize_inter_op_links lowers redundant retract_z on repeated cuts and preserves full retract over clamps" {
+    let moves: Vec<clearnc_core.ir.Move> = [
+        // Cut A at (-20, 0), ending at z=-5
+        clearnc_core.ir.Move { kind: "linear", x: .Some(-20.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(800.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        // Bridge 1: (-20, 0) -> (-10, 0) (CLEAR of clamp at x=+10)
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "rapid", x: .Some(-10.0), y: .Some(0.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(2.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        // Cut B at (-10, 0), ending at z=-5
+        clearnc_core.ir.Move { kind: "linear", x: .Some(-10.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(800.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        // Bridge 2: (-10, 0) -> (+20, 0) (CROSSES clamp at center (5, 0), size (8, 8), z_top 16!)
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(25.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "rapid", x: .Some(20.0), y: .Some(0.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        clearnc_core.ir.Move { kind: "rapid", z: .Some(2.0), tool_name: .Some("em6"), op_kind: "pocket" },
+        // Cut C at (+20, 0)
+        clearnc_core.ir.Move { kind: "linear", x: .Some(20.0), y: .Some(0.0), z: .Some(-5.0), feed: .Some(800.0), tool_name: .Some("em6"), op_kind: "pocket" },
+    ]
+    let plan = clearnc_core.ir.MotionPlan {
+        program_name: "LinkOptTest",
+        flavor: "mill_3axis",
+        setups: [clearnc_core.ir.SetupMotion { index: 1, title: "Op1", moves }],
+    }
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    let tf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf.insert("dia", .Qty(clearnc_core.units.Quantity.mm(6.0)))
+    prog.tools.insert("em6", clearnc_core.ir.ToolDef { name: "em6", fields: move tf })
+    let safety: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    safety.insert("retract_z", .Qty(clearnc_core.units.Quantity.mm(25.0)))
+    safety.insert("clearance_z", .Qty(clearnc_core.units.Quantity.mm(2.0)))
+    let clamp_kw: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    clamp_kw.insert("center", .Tuple([.Qty(clearnc_core.units.Quantity.mm(5.0)), .Qty(clearnc_core.units.Quantity.mm(0.0))]))
+    clamp_kw.insert("size", .Tuple([.Qty(clearnc_core.units.Quantity.mm(8.0)), .Qty(clearnc_core.units.Quantity.mm(8.0))]))
+    clamp_kw.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(16.0)))
+    let wh: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    wh.insert("keep_out", .List([.Call { name: "clamp", args: [], kwargs: move clamp_kw }]))
+    prog.setups = [clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", safety: move safety, workholding: move wh }]
+
+    let (opt, skim, direct, saved) = optimize_inter_op_links(mut plan, .Some(prog))
+    assert opt == 1
+    assert skim == 1
+    assert direct == 0
+    assert saved > 40.0
+    // Bridge 1 lowered to z_skim = 2.0mm; Bridge 2 preserved at full retract_z = 25.0mm over clamp!
+    assert ((plan.setups[0].moves[1].z ?? 0.0) - 2.0).abs() < 1e-4
+    assert ((plan.setups[0].moves[5].z ?? 0.0) - 25.0).abs() < 1e-4
+    assert plan.setups[0].moves[2].meta.extra_bool.lookup("inter_op_skim_link") == .Some(true)
+}

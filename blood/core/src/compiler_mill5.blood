@@ -2777,7 +2777,7 @@ pub fn compile_mill5_with_pickup_mode(
         })
     }
 
-    clearnc_core.ir.MotionPlan {
+    let plan = clearnc_core.ir.MotionPlan {
         program_name: prog.name.clone(),
         flavor: prog.flavor.clone(),
         material: prog.material.clone(),
@@ -2786,6 +2786,8 @@ pub fn compile_mill5_with_pickup_mode(
         tool_declared_slots: prog.tool_declared_slots.clone(),
         setups,
     }
+    let _ = clearnc_core.path_smoothing.optimize_inter_op_links(mut plan, .Some(prog.clone()))
+    plan
 }
 
 /// Compile a 5-axis milling program and wrap the resulting `MotionPlan` in the

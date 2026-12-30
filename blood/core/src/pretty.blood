@@ -472,6 +472,12 @@ pub fn format_program(ast: clearnc_core.ast.ProgramAst) -> str {
         if c.mirror is .Some(m) {
             mods.push("mirror: ${fmt_expr(m)}")
         }
+        if c.polar_repeat is .Some(pr) {
+            mods.push("polar_repeat: ${fmt_expr(pr)}")
+        }
+        if c.center is .Some(ct) {
+            mods.push("center: ${fmt_expr(ct)}")
+        }
         if mods.is_empty() {
             out.push_str("\ncontour ")
             out.push_str(c.name)
@@ -498,8 +504,14 @@ pub fn format_program(ast: clearnc_core.ast.ProgramAst) -> str {
                     match kv.key {
                         "point" => {}
                         "rad" => {
-                            out.push_str(", rad ")
-                            out.push_str(fmt_expr(kv.value))
+                            let rv = fmt_expr(kv.value)
+                            if rv.starts_with("rad ") {
+                                out.push_str(", ")
+                                out.push_str(rv)
+                            } else {
+                                out.push_str(", rad ")
+                                out.push_str(rv)
+                            }
                         }
                         "bulge" => {
                             out.push_str(", bulge ")

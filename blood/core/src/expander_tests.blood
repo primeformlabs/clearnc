@@ -675,3 +675,102 @@ setup "Op1" (axis: +Z) {
     }
     assert found
 }
+
+test "contour polar_repeat expands 10-tooth sector into closed continuous Arc+Line contour and round-trips pretty" {
+    let src = """
+clearnc v1
+program "PulleyPolarRepeat" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools {
+  tool em4 { type: flat_end_mill, dia: 4mm, flutes: 3, flute_len: 12mm, reach: 20mm, center_cutting: true }
+}
+contour pulley_outer (polar_repeat: 10, center: (0mm, 0mm)) {
+  start (10.0mm, 0.0mm)
+  line to (12.0mm, 1.0mm)
+  arc to (11.5mm, 3.0mm) rad 2.5mm ccw
+  line to (8.0901699mm, 5.8778525mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Outer" {
+    profile_outside { tool: em4, contour: pulley_outer, z_top: 0mm, z_bottom: -6mm, step_down: 3mm }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let .Some(cont) = prog.contours.get_view("pulley_outer") else { assert false; return }
+    // 1 start + 10 * 3 segments = 31 items, exact closure to start point
+    assert cont.items.len() == 31
+    assert cont.items[0].kind == "start"
+    assert cont.items[2].kind == "arc"
+    assert cont.items[30].kind == "line"
+    let .Some(p0_v) = cont.items[0].fields.get_view("point") else { assert false; return }
+    let .Some(pe_v) = cont.items[30].fields.get_view("point") else { assert false; return }
+    let .Some((x0, y0)) = (try { as_xy_mm(p0_v, cont.span)? }).ok() else { assert false; return }
+    let .Some((xe, ye)) = (try { as_xy_mm(pe_v, cont.span)? }).ok() else { assert false; return }
+    assert (xe - x0).abs() < 1e-12 && (ye - y0).abs() < 1e-12
+    // Verify ArcSurf segments survive contour_to_polygon_with_arcs
+    let poly_arcs = clearnc_core.geom2d.contour_to_polygon_with_arcs(cont)
+    assert poly_arcs.is_some()
+
+    // Verify pretty-print round-trip parses identically
+    let .Some(ast) = (try { clearnc_core.parser.parse(src)? }).ok() else { assert false; return }
+    let printed = clearnc_core.pretty.format_program(ast)
+    assert printed.contains("polar_repeat:")
+    let (rt_opt, rt_rep) = parse_and_expand(printed)
+    assert rt_rep.ok()
+    let .Some(rt_prog) = rt_opt else { assert false; return }
+    let .Some(rt_cont) = rt_prog.contours.get_view("pulley_outer") else { assert false; return }
+    assert rt_cont.items.len() == 31
+
+    // Verify CNC-U17 closure error when sector misses rotated start by > 0.05mm
+    let bad_gap = """
+clearnc v1
+program "BadGap" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour bad (polar_repeat: 4, center: (0mm, 0mm)) {
+  start (10mm, 0mm)
+  line to (1mm, 10mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" { profile_outside { tool: em4, contour: bad, z_top: 0mm, z_bottom: -2mm } }
+}
+"""
+    let (_, gap_rep) = parse_and_expand(bad_gap)
+    assert !gap_rep.ok()
+    let saw_u17 = false
+    for d in gap_rep.diagnostics {
+        if d.code == "CNC-U17" && d.rule == "polar_repeat_closure" { saw_u17 = true }
+    }
+    assert saw_u17
+
+    // Verify CNC-U03 bounded loop error when polar_repeat < 2 or > 1000
+    let bad_n = """
+clearnc v1
+program "BadN" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour bad (polar_repeat: 1, center: (0mm, 0mm)) {
+  start (10mm, 0mm)
+  line to (10mm, 0mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" { profile_outside { tool: em4, contour: bad, z_top: 0mm, z_bottom: -2mm } }
+}
+"""
+    let (_, n_rep) = parse_and_expand(bad_n)
+    assert !n_rep.ok()
+    let saw_u03 = false
+    for d in n_rep.diagnostics {
+        if d.code == "CNC-U03" && d.rule == "bounded_loop" { saw_u03 = true }
+    }
+    assert saw_u03
+}
