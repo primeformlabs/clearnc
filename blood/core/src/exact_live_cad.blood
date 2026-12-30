@@ -4495,6 +4495,22 @@ priv fn eval_setup_events_filtered_with_prov(
     prov: [ProvenanceEntry],
     skip_ev: [bool],
 ) -> clearnc_core.cad_csg3d.CsgSolid {
+    eval_setup_events_filtered_with_prov_opt(
+        sess, si, base_solid, start_ev, done_count, op_id_map, prov, skip_ev, true,
+    )
+}
+
+priv fn eval_setup_events_filtered_with_prov_opt(
+    sess: ExactLiveSessionData,
+    si: u64,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    start_ev: u64,
+    done_count: u64,
+    op_id_map: [u32],
+    prov: [ProvenanceEntry],
+    skip_ev: [bool],
+    merge_final: bool,
+) -> clearnc_core.cad_csg3d.CsgSolid {
     let su = sess.setups[si]
     let has_skip = !skip_ev.is_empty()
     let loop_start = start_ev
@@ -4529,7 +4545,7 @@ priv fn eval_setup_events_filtered_with_prov(
         let ev_raw = su.events[ei]
         if ev_raw.kind == EV_FLUTE {
             solid = match move sub_opt {
-                .Some(sb) => sb.finish(),
+                .Some(sb) => sb.finish_raw(),
                 .None => move solid,
             }
             sub_opt = .None
@@ -4582,11 +4598,11 @@ priv fn eval_setup_events_filtered_with_prov(
                 ei += 1
                 continue
             }
-            solid = cur_sub.finish()
+            solid = cur_sub.finish_raw()
             sub_opt = .None
         } else {
             solid = match move sub_opt {
-                .Some(sb) => sb.finish(),
+                .Some(sb) => sb.finish_raw(),
                 .None => move solid,
             }
             sub_opt = .None
@@ -4600,7 +4616,7 @@ priv fn eval_setup_events_filtered_with_prov(
         ei += 1
     }
     match move sub_opt {
-        .Some(sb) => sb.finish(),
+        .Some(sb) => if merge_final { sb.finish() } else { sb.finish_raw() },
         .None => solid.clone(),
     }
 }
@@ -4615,7 +4631,8 @@ priv fn eval_setup_initial_with_carry(
         let prev_si = su.carry_from_setup - 1
         let prev_su = sess.setups[prev_si]
         let (prev_init, prev_prov, prev_cur_map) = eval_setup_initial_with_carry(sess, prev_si, depth + 1)
-        let prev_solid = eval_setup_events_with_prov(
+        let empty_skip: [bool] = []
+        let prev_solid = eval_setup_events_filtered_with_prov_opt(
             sess,
             prev_si,
             prev_init,
@@ -4623,6 +4640,8 @@ priv fn eval_setup_initial_with_carry(
             prev_su.events.len(),
             prev_cur_map.view_of(),
             prev_prov.view_of(),
+            empty_skip,
+            false,
         )
         let (prev_clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(prev_solid, .None)
         let carried_src = if prev_clean.polys.is_empty() { prev_solid } else { prev_clean }
@@ -4692,6 +4711,18 @@ pub fn eval_resume_csg_solid_with_provenance(
     base_prov: [ProvenanceEntry],
     skip_last_steps: u64,
 ) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    eval_resume_csg_solid_with_provenance_opt(base_prog_opt, prog, sim, base_solid, base_prov, skip_last_steps, true)
+}
+
+pub fn eval_resume_csg_solid_with_provenance_opt(
+    base_prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    base_prov: [ProvenanceEntry],
+    skip_last_steps: u64,
+    merge_final: bool,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
     if base_solid.polys.is_empty() { return .None }
     let sess = build_exact_live_session_data(prog, sim)
     let ns = sess.setups.len()
@@ -4731,9 +4762,9 @@ pub fn eval_resume_csg_solid_with_provenance(
             return .Some((base_solid.clone(), merged_prov))
         }
         let cur_map = merge_setup_prov_lc(mut merged_prov, su.provenance.view_of())
-        let out_solid = eval_setup_events_filtered_with_prov(
+        let out_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 0u64, base_solid, 0u64, su.events.len(),
-            cur_map.view_of(), merged_prov.view_of(), skip.view_of(),
+            cur_map.view_of(), merged_prov.view_of(), skip.view_of(), merge_final,
         )
         let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(out_solid, .None)
         return if clean.polys.is_empty() { .None } else { .Some((clean, merged_prov)) }
@@ -4780,9 +4811,9 @@ pub fn eval_resume_csg_solid_with_provenance(
     }
     if n_new1 > 0 {
         let map1 = merge_setup_prov_lc(mut merged_prov, su1.provenance.view_of())
-        cur_solid = eval_setup_events_filtered_with_prov(
+        cur_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 1u64, cur_solid, 0u64, su1.events.len(),
-            map1.view_of(), merged_prov.view_of(), skip1.view_of(),
+            map1.view_of(), merged_prov.view_of(), skip1.view_of(), merge_final,
         )
     }
     let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(cur_solid, .None)
@@ -4796,12 +4827,21 @@ pub fn eval_final_csg_solid_with_provenance(
     prog: clearnc_core.ir.ExpandedProgram,
     sim: clearnc_core.simulate.SimulationResult,
 ) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    eval_final_csg_solid_with_provenance_opt(prog, sim, true)
+}
+
+pub fn eval_final_csg_solid_with_provenance_opt(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    merge_final: bool,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
     let sess = build_exact_live_session_data(prog, sim)
     if sess.setups.is_empty() { return .None }
     let last_si = sess.setups.len() - 1
     let su = sess.setups[last_si]
     let (init_solid, merged_prov, cur_map) = eval_setup_initial_with_carry(sess, last_si, 0u64)
-    let solid = eval_setup_events_with_prov(
+    let empty_skip: [bool] = []
+    let solid = eval_setup_events_filtered_with_prov_opt(
         sess,
         last_si,
         init_solid,
@@ -4809,6 +4849,8 @@ pub fn eval_final_csg_solid_with_provenance(
         su.events.len(),
         cur_map.view_of(),
         merged_prov.view_of(),
+        empty_skip,
+        merge_final,
     )
     // Physical invariant: NO METAL IN AIR — prune any detached trepanned floating slugs.
     let (clean_solid, _) = clearnc_core.cad_csg3d.prune_detached_islands(solid, .None)

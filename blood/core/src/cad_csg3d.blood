@@ -3143,7 +3143,10 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 }
 
-pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
+/// Returns live polygons without running `merge_coplanar_convex_polys` (required for intermediate
+/// `--save-csg` / `--resume-csg` checkpoints fed back into `CsgSubtractor.subtract` so merged
+/// T-junctions never cause coplanar ray-parity flips on subsequent cuts).
+pub fn CsgSubtractor.finish_raw(s: CsgSubtractor) -> CsgSolid {
     let live_n = s.polys.len() - s.dead_count
     let out: Vec<CsgPoly> = Vec.with_capacity(live_n)
     for k in 0..s.polys.len() {
@@ -3151,10 +3154,18 @@ pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
             out.push(s.polys[k].clone())
         }
     }
-    if out.len() > 16000 {
-        out = merge_coplanar_convex_polys(move out, 3u64)
-    }
     CsgSolid { polys: move out, arcs: s.arcs.clone() }
+}
+
+/// Applies the final coplanar convex merge pass once a solid will no longer be subtracted against.
+pub fn CsgSolid.merge_coplanar(s: CsgSolid) -> CsgSolid {
+    if s.polys.len() <= 16000 { return s.clone() }
+    let out = merge_coplanar_convex_polys(s.polys.clone(), 3u64)
+    CsgSolid { polys: move out, arcs: s.arcs.clone() }
+}
+
+pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
+    s.finish_raw().merge_coplanar()
 }
 
 /// Localized AABB-filtered CSG difference (`a \ b`), backed by `subtract_exact`.
