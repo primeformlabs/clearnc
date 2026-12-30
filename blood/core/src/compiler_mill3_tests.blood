@@ -1372,3 +1372,84 @@ test "setup_opt engagement modulation evaluates moves and populates SetupMotion.
     assert eng.max_engagement_ratio > 0.2
     assert eng.modulated_moves > 0
 }
+
+test "draft_angle offsets pocket inward and profile_outside outward across Z levels and validates bounds" {
+    let src = """
+clearnc v1
+program "DraftGcode" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 25mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 18mm, reach: 22mm } }
+contour pkt { rect center: (0mm, 0mm), size: (40mm, 30mm) }
+contour boss { rect center: (0mm, 0mm), size: (20mm, 16mm) }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "DraftPkt" {
+    pocket { tool: em4, boundary: pkt, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, step_over: 50%, draft_angle: 15deg, speed: 6000rpm, feed: 1200mm/min }
+  }
+  step "DraftBoss" {
+    profile_outside { tool: em4, contour: boss, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, draft_angle: 15deg, speed: 6000rpm, feed: 1200mm/min }
+  }
+}
+"""
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+    let pkt_top_x: f64 = 0.0
+    let pkt_bot_x: f64 = 0.0
+    let boss_top_x: f64 = 0.0
+    let boss_bot_x: f64 = 0.0
+    for mv in moves {
+        if mv.kind == "linear" {
+            if mv.x is .Some(mx) && mv.z is .Some(mz) {
+                let ax = mx.abs()
+                if mv.op_kind == "pocket" {
+                    if (mz + 5.0).abs() < 0.05 && ax > pkt_top_x { pkt_top_x = ax }
+                    if (mz + 10.0).abs() < 0.05 && ax > pkt_bot_x { pkt_bot_x = ax }
+                } else if mv.op_kind == "profile_outside" {
+                    if (mz + 5.0).abs() < 0.05 && ax > boss_top_x { boss_top_x = ax }
+                    if (mz + 10.0).abs() < 0.05 && ax > boss_bot_x { boss_bot_x = ax }
+                }
+            }
+        }
+    }
+    let step_dr = 5.0 * (15.0 * std.f64.PI / 180.0).tan()
+    assert pkt_top_x > 16.0 && pkt_bot_x > 10.0
+    assert (pkt_top_x - pkt_bot_x - step_dr).abs() < 0.05
+    assert boss_top_x > 12.0 && boss_bot_x > boss_top_x + step_dr - 0.05
+
+    // Validate bad unit (CNC-U01), out-of-range (CNC-U03), and pinched collapse (CNC-U18)
+    let bad = """
+clearnc v1
+program "BadDraft" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 25mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm, flute_len: 18mm, reach: 22mm } }
+contour tiny { rect center: (0mm, 0mm), size: (10mm, 10mm) }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    pocket { tool: em4, boundary: tiny, z_top: 0mm, z_bottom: -10mm, draft_angle: 15mm }
+    pocket { tool: em4, boundary: tiny, z_top: 0mm, z_bottom: -10mm, draft_angle: 75deg }
+    pocket { tool: em4, boundary: tiny, z_top: 0mm, z_bottom: -10mm, draft_angle: 45deg }
+  }
+}
+"""
+    let (bp_opt, _) = clearnc_core.expander.parse_and_expand(bad)
+    let .Some(bp) = bp_opt else { assert false; return }
+    let brep = clearnc_core.validator.validate_expanded(bp, .None)
+    assert !brep.ok()
+    let saw_u01 = false
+    let saw_u03 = false
+    let saw_u18 = false
+    for d in brep.diagnostics {
+        if d.code == "CNC-U01" { saw_u01 = true }
+        if d.code == "CNC-U03" && d.rule == "draft_angle_out_of_range" { saw_u03 = true }
+        if d.code == "CNC-U18" && d.rule == "draft_collapsed" { saw_u18 = true }
+    }
+    assert saw_u01 && saw_u03 && saw_u18
+}
