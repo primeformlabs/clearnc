@@ -693,7 +693,15 @@ priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram
                 }
             }
             if !resampled {
-                if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                let poly_opt: Option<Vec<clearnc_core.geom2d.Vec2>> = if is_open {
+                    match clearnc_core.geom2d.contour_to_open_polyline(cont) {
+                        .Some(p) => .Some(move p),
+                        .None => clearnc_core.geom2d.contour_to_polygon(cont),
+                    }
+                } else {
+                    clearnc_core.geom2d.contour_to_polygon(cont)
+                }
+                if poly_opt is .Some(poly) {
                     let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
                     for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
                     let min_n: u64 = if is_open { 2u64 } else { 3u64 }
