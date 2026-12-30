@@ -635,7 +635,11 @@ priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram
     if op.fields.get_view("path") is .Some(.LinePath { start_x, start_y, end_x, end_y }) {
         let p0 = op.transform.apply_xy(start_x, start_y)
         let p1 = op.transform.apply_xy(end_x, end_y)
-        out.push(([p0, p1], true))
+        if op.transform.is_reflected() {
+            out.push(([p1, p0], true))
+        } else {
+            out.push(([p0, p1], true))
+        }
         return out
     }
     let names: Vec<str> = []
@@ -705,6 +709,9 @@ priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram
                     let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
                     for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
                     let min_n: u64 = if is_open { 2u64 } else { 3u64 }
+                    if is_open && op.transform.is_reflected() {
+                        pts.reverse()
+                    }
                     if pts.len() >= min_n { out.push((move pts, is_open)) }
                 }
             }
