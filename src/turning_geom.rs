@@ -1524,13 +1524,35 @@ pub fn material_mechanics(material_str: &str) -> MaterialMechanics {
             specific_cutting_force_n_mm2: 180.0,
         }
     } else {
-        // EN8, 1018, 1045, C45, S45C, A36, mild/carbon steel default
+        // EN8, 1018, 1045, C45, S45C, A36, E250, IS2062, mild/carbon steel default
         MaterialMechanics {
             name: "Carbon / Mild Steel",
             youngs_modulus_gpa: 205.0,
             specific_cutting_force_n_mm2: 1900.0,
         }
     }
+}
+
+/// Returns `true` for ductile low-carbon (< 0.25% C) structural/mild steels
+/// (`E250`, `IS2062`, `1018`, `1020`, `A36`, `S235`, `S275`, `SS400`, `mild steel`)
+/// that form long stringy/gummy ribbons under thin-feed HSS drilling (unlike medium-carbon
+/// `EN8` / `1045` / `C45` which break chips cleanly).
+pub fn is_low_carbon_gummy_steel(material_str: &str) -> bool {
+    let m = material_str.to_ascii_lowercase();
+    m.contains("e250")
+        || m.contains("is2062")
+        || m.contains("is 2062")
+        || m.contains("1018")
+        || m.contains("1020")
+        || m.contains("1010")
+        || m.contains("1015")
+        || m.contains("1022")
+        || m.contains("a36")
+        || m.contains("s235")
+        || m.contains("s275")
+        || m.contains("ss400")
+        || m.contains("st37")
+        || m.contains("mild")
 }
 
 /// Evaluated Euler-Bernoulli radial deflection and slenderness ($L/D$) result for a lathe workpiece.

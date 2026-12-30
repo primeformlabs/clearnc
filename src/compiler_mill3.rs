@@ -8710,12 +8710,24 @@ fn compile_mill3_inner(
                                 )
                                 .ok()
                                 .flatten();
-                                Some(crate::cycle_opt::resolve_peck_mode(
-                                    explicit_pm,
-                                    &prog.material,
-                                    live_cycle_depth,
-                                    hole_dia,
-                                ))
+                                let is_oversized_counter_drill = op.kind == "drill"
+                                    && pts.iter().any(|&(px, py)| {
+                                        drilled_pilots.iter().any(|&(dx, dy, pd, _, _)| {
+                                            (dx - px).hypot(dy - py) <= 0.15
+                                                && pd < hole_dia - 0.05
+                                                && pd > 0.35 * hole_dia
+                                        })
+                                    });
+                                if explicit_pm.is_none() && is_oversized_counter_drill {
+                                    Some(crate::cycle_opt::PeckMode::ChipBreak)
+                                } else {
+                                    Some(crate::cycle_opt::resolve_peck_mode(
+                                        explicit_pm,
+                                        &prog.material,
+                                        live_cycle_depth,
+                                        hole_dia,
+                                    ))
+                                }
                             } else {
                                 None
                             };

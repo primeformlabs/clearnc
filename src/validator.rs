@@ -13555,6 +13555,13 @@ fn validate_mill3(
                         let mut warned_spot_dia = false;
                         let mut warned_spot_angle = false;
                         let mut warned_udrill_prior = false;
+                        let mut warned_oversized_pilot = false;
+                        let mut warned_mill_scale_entry = false;
+                        let is_gummy_mild_m3 = crate::turning_geom::is_low_carbon_gummy_steel(&prog.material);
+                        let is_hss_sub = matches!(
+                            crate::process_health::tool_substrate_class(tool),
+                            "hss" | "hss_oxide" | "hss_co"
+                        );
                         if is_udrill_m3 {
                             validate_udrill_common_safety(
                                 op,
@@ -13588,7 +13595,52 @@ fn validate_mill3(
                                         Some("Remove the prior spot_drill/pilot drill at U-drill hole coordinates and start directly on a flat solid face."),
                                     );
                                 }
-                            } else if let Some((spot_dia, spot_angle, spot_dep, spot_tool)) = spotted_holes.get(&key) {
+                            } else {
+                                if !warned_oversized_pilot {
+                                    if let Some(&(prev_d, prev_dep, _)) = drilled_holes.get(&key) {
+                                        if prev_dep > 0.5 && tdia > 0.5 && prev_d < tdia - 0.05 && prev_d > 0.35 * tdia {
+                                            warned_oversized_pilot = true;
+                                            let pct = (prev_d / tdia) * 100.0;
+                                            let rec_pilot = (tdia * 0.30 * 10.0).floor() / 10.0;
+                                            report.add_warning(
+                                                "CNC-M16",
+                                                "drill_oversized_pilot_chatter",
+                                                format!(
+                                                    "Twist drill '{tool_name}' (Ø{tdia:.1}mm) counter-drills over prior Ø{prev_d:.1}mm pilot ({pct:.0}% of D > 35% chisel web) at ({px:.2}mm, {py:.2}mm) — chisel edge floats in air, causing severe outer-corner chatter and chipping."
+                                                ),
+                                                Some(op.span),
+                                                Some(s_title),
+                                                Some(st_title),
+                                                Some(&format!(
+                                                    "Open the hole with `bore` using an end mill, or keep pilot drill <= Ø{rec_pilot:.1}mm (<= 30% of D) with chip-break pecks (`peck_mode: chip_break`)."
+                                                )),
+                                            );
+                                        }
+                                    }
+                                }
+                                if !warned_mill_scale_entry
+                                    && is_gummy_mild_m3
+                                    && is_hss_sub
+                                    && tip_angle <= 125.0
+                                    && htop >= -0.05
+                                    && !spotted_holes.contains_key(&key)
+                                    && !drilled_holes.contains_key(&key)
+                                {
+                                    warned_mill_scale_entry = true;
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "unspotted_hss_mill_scale_entry",
+                                        format!(
+                                            "Unspotted {tip_angle:.0}° HSS drill '{tool_name}' enters raw hot-rolled {} top surface directly at ({px:.2}mm, {py:.2}mm) — black mill scale (~50 HRC) causes drill walk and premature outer-corner wear.",
+                                            prog.material
+                                        ),
+                                        Some(op.span),
+                                        Some(s_title),
+                                        Some(st_title),
+                                        Some("Add a `spot_drill` (or `face_mill` off the mill scale, or use a 135°–140° split-point drill / helical `bore`)."),
+                                    );
+                                }
+                                if let Some((spot_dia, spot_angle, spot_dep, spot_tool)) = spotted_holes.get(&key) {
                                 // For tapped holes, spotting up to tap_major + 1.2mm is an intentional 45-deg thread lead-in chamfer.
                                 let max_ok_spot_dia = tapped_hole_major
                                     .get(&key)
@@ -13623,6 +13675,7 @@ fn validate_mill3(
                                         Some("Use a spot drill with point angle >= the following twist drill angle (e.g. 120°/140° spot drill for 118°/135° twist drills), or skip spotting for split-point carbide drills."),
                                     );
                                 }
+                            }
                             }
                             drilled_holes
                                 .entry(key)
