@@ -13599,22 +13599,51 @@ fn validate_mill3(
                                 if !warned_oversized_pilot {
                                     if let Some(&(prev_d, prev_dep, _)) = drilled_holes.get(&key) {
                                         if prev_dep > 0.5 && tdia > 0.5 && prev_d < tdia - 0.05 && prev_d > 0.35 * tdia {
-                                            warned_oversized_pilot = true;
-                                            let pct = (prev_d / tdia) * 100.0;
-                                            let rec_pilot = (tdia * 0.30 * 10.0).floor() / 10.0;
-                                            report.add_warning(
-                                                "CNC-M16",
-                                                "drill_oversized_pilot_chatter",
-                                                format!(
-                                                    "Twist drill '{tool_name}' (Ø{tdia:.1}mm) counter-drills over prior Ø{prev_d:.1}mm pilot ({pct:.0}% of D > 35% chisel web) at ({px:.2}mm, {py:.2}mm) — chisel edge floats in air, causing severe outer-corner chatter and chipping."
-                                                ),
-                                                Some(op.span),
-                                                Some(s_title),
-                                                Some(st_title),
-                                                Some(&format!(
-                                                    "Open the hole with `bore` using an end mill, or keep pilot drill <= Ø{rec_pilot:.1}mm (<= 30% of D) with chip-break pecks (`peck_mode: chip_break`)."
-                                                )),
-                                            );
+                                            // If the user explicitly provided BOTH a >=20% derated RPM AND a gentle
+                                            // peck (<= 0.30×D or `peck_mode: chip_break`), they have already mitigated
+                                            // piloted corner chatter (e.g. Issue #43 Ø6.5 -> Ø9.0 @ S230 F22 Q1.2).
+                                            let is_auto_speed = op
+                                                .fields
+                                                .get("_auto_speed")
+                                                .and_then(EvalVal::as_bool)
+                                                == Some(true);
+                                            let explicit_derated_rpm = !is_auto_speed
+                                                && op.fields.get("speed").and_then(EvalVal::as_qty).is_some_and(|sp| {
+                                                    let (_vc_min, vc_max) = crate::process_health::mill_vc_window_for(
+                                                        &prog.material,
+                                                        "drill",
+                                                        Some(tool),
+                                                        crate::process_health::is_tsc_coolant(op, Some(tool)),
+                                                    );
+                                                    let max_rpm = (1000.0 * vc_max) / (std::f64::consts::PI * tdia.max(0.5));
+                                                    let prog_rpm = match sp.dimension {
+                                                        Dimension::SpindleSpeed => sp.value,
+                                                        Dimension::SurfaceSpeed => (1000.0 * sp.value) / (std::f64::consts::PI * tdia.max(0.5)),
+                                                        _ => max_rpm,
+                                                    };
+                                                    prog_rpm <= max_rpm * 0.85 + 1e-3
+                                                });
+                                            let gentle_peck = q_val(op.fields.get("peck"), &[Dimension::Length])
+                                                .is_some_and(|q| q <= 0.30 * tdia + 1e-3)
+                                                || op.fields.get("peck_mode").and_then(EvalVal::as_str) == Some("chip_break");
+                                            if !(explicit_derated_rpm && gentle_peck) {
+                                                warned_oversized_pilot = true;
+                                                let pct = (prev_d / tdia) * 100.0;
+                                                let rec_pilot = (tdia * 0.30 * 10.0).floor() / 10.0;
+                                                report.add_warning(
+                                                    "CNC-M16",
+                                                    "drill_oversized_pilot_chatter",
+                                                    format!(
+                                                        "Twist drill '{tool_name}' (Ø{tdia:.1}mm) counter-drills over prior Ø{prev_d:.1}mm pilot ({pct:.0}% of D > 35% chisel web) at ({px:.2}mm, {py:.2}mm) — chisel edge floats in air, causing severe outer-corner chatter and chipping."
+                                                    ),
+                                                    Some(op.span),
+                                                    Some(s_title),
+                                                    Some(st_title),
+                                                    Some(&format!(
+                                                        "Open the hole with `bore` using an end mill, or keep pilot drill <= Ø{rec_pilot:.1}mm (<= 30% of D) with chip-break pecks (`peck_mode: chip_break`)."
+                                                    )),
+                                                );
+                                            }
                                         }
                                     }
                                 }

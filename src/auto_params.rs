@@ -1030,6 +1030,7 @@ pub fn apply_milling_auto_params(
                         "speed".into(),
                         EvalVal::Qty(Quantity::new(chosen_rpm, Dimension::SpindleSpeed)),
                     );
+                    op.fields.insert("_auto_speed".into(), EvalVal::Bool(true));
                     fields_log.push(AutoDerivedField {
                         field: "speed".into(),
                         value: format!("{chosen_rpm:.0} rpm"),
@@ -2806,6 +2807,7 @@ pub fn apply_turning_auto_params(
                         "speed".into(),
                         EvalVal::Qty(Quantity::new(chosen_rpm, Dimension::SpindleSpeed)),
                     );
+                    op.fields.insert("_auto_speed".into(), EvalVal::Bool(true));
                     let reason = if kind == "thread" {
                         let pitch = op
                             .fields
