@@ -1911,6 +1911,145 @@ priv fn frag_sample_eps_cleared(
     (best_t * 0.25).clamp(5e-7, eps)
 }
 
+/// Zero-clone indexed variant: reads cutter planes `(normal, w)` and AABBs directly from
+/// `all_cutters` / `all_bbs` via `cutter_ids`, avoiding heap-cloning `CsgPoly` structs into `sub_a`/`sub_b`.
+priv fn split_poly_against_indexed(
+    poly: CsgPoly,
+    all_cutters: [CsgPoly],
+    all_bbs: [BBox3],
+    cutter_ids: [u64],
+) -> Vec<CsgPoly> {
+    let frags: Vec<CsgPoly> = [poly.clone()]
+    let frag_bbs: Vec<BBox3> = [bbox_pad(poly.bbox(), 1e-4)]
+    let alive_f: Vec<bool> = [true]
+    let live_cnt: u64 = 1u64
+    let dead_cnt: u64 = 0u64
+    for ci in 0..cutter_ids.len() {
+        if live_cnt == 0u64 { break }
+        let j = cutter_ids[ci]
+        let cb = all_bbs[j]
+        let cn = all_cutters[j].normal
+        let cw = all_cutters[j].w
+        let n_cur = frags.len()
+        let split_ids: Vec<u64> = []
+        for fi in 0..n_cur {
+            if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
+            let has_pos = false
+            let has_neg = false
+            for v in frags[fi].verts {
+                let d = cn.dot(v) - cw
+                if d > BSP_EPS { has_pos = true }
+                else if d < -BSP_EPS { has_neg = true }
+                if has_pos && has_neg { break }
+            }
+            if has_pos && has_neg {
+                split_ids.push(fi)
+            }
+        }
+        if split_ids.is_empty() { continue }
+        for si in 0..split_ids.len() {
+            let fi = split_ids[si]
+            alive_f[fi] = false
+            live_cnt -= 1u64
+            dead_cnt += 1u64
+            let cop_f: Vec<CsgPoly> = []
+            let cop_b: Vec<CsgPoly> = []
+            let front: Vec<CsgPoly> = []
+            let back: Vec<CsgPoly> = []
+            split_poly_by_plane(cn, cw, frags[fi], mut cop_f, mut cop_b, mut front, mut back)
+            for pf in cop_f {
+                if poly_area_csg(pf) >= 1e-7 {
+                    let bb = bbox_pad(pf.bbox(), 1e-4)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
+                }
+            }
+            for pf in cop_b {
+                if poly_area_csg(pf) >= 1e-7 {
+                    let bb = bbox_pad(pf.bbox(), 1e-4)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
+                }
+            }
+            for pf in front {
+                if poly_area_csg(pf) >= 1e-7 {
+                    let bb = bbox_pad(pf.bbox(), 1e-4)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
+                }
+            }
+            for pf in back {
+                if poly_area_csg(pf) >= 1e-7 {
+                    let bb = bbox_pad(pf.bbox(), 1e-4)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
+                }
+            }
+        }
+        if dead_cnt > 128u64 && dead_cnt > live_cnt {
+            let cf: Vec<CsgPoly> = Vec.with_capacity(live_cnt)
+            let cb2: Vec<BBox3> = Vec.with_capacity(live_cnt)
+            let ca: Vec<bool> = Vec.with_capacity(live_cnt)
+            for fi in 0..frags.len() {
+                if alive_f[fi] {
+                    cf.push(frags[fi].clone())
+                    cb2.push(frag_bbs[fi])
+                    ca.push(true)
+                }
+            }
+            frags = move cf
+            frag_bbs = move cb2
+            alive_f = move ca
+            dead_cnt = 0u64
+        }
+    }
+    if dead_cnt == 0u64 { return frags }
+    let out: Vec<CsgPoly> = Vec.with_capacity(live_cnt)
+    for fi in 0..frags.len() {
+        if alive_f[fi] { out.push(frags[fi].clone()) }
+    }
+    out
+}
+
+priv fn frag_sample_eps_cleared_indexed(
+    p: CsgPoly,
+    c: Vec3,
+    all_opp: [CsgPoly],
+    all_bbs: [BBox3],
+    opp_ids: [u64],
+) -> f64 {
+    let eps = frag_sample_eps(p)
+    if opp_ids.is_empty() { return eps }
+    let best_t = eps * 4.0
+    let pn = p.normal
+    for oi in 0..opp_ids.len() {
+        let j = opp_ids[oi]
+        let bb = all_bbs[j]
+        if c.x < bb.min.x - best_t || c.x > bb.max.x + best_t
+            || c.y < bb.min.y - best_t || c.y > bb.max.y + best_t
+            || c.z < bb.min.z - best_t || c.z > bb.max.z + best_t
+        {
+            continue
+        }
+        let q = all_opp[j]
+        let denom = pn.dot(q.normal).abs()
+        if denom < 1e-4 { continue }
+        let dist = (q.normal.dot(c) - q.w).abs()
+        if dist <= 1e-9 { continue }
+        let t_hit = dist / denom
+        if t_hit < best_t { best_t = t_hit }
+    }
+    (best_t * 0.25).clamp(5e-7, eps)
+}
+
 /// Exact BVH-accelerated polyhedral boolean difference (`a \ b`), backed by `CsgSubtractor` (`CsgBvh`).
 pub fn subtract_exact(a: CsgSolid, b: CsgSolid) -> CsgSolid {
     if a.polys.is_empty() || b.polys.is_empty() { return a.clone() }
@@ -2689,37 +2828,33 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     let new_polys: Vec<CsgPoly> = Vec.with_capacity(b_near.len() + 32)
     let retire_ids: Vec<u64> = []
 
-    // 1. Keep fragments of A whose inner side is NOT inside B; leave untouched polys alive in-place.
+    // 1. Keep fragments of A whose inner side is NOT inside B; zero-clone indexed cutter lookup!
     for orig_k in a_near_ids {
         let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
-        let sub_b: Vec<CsgPoly> = []
-        let sub_b_bbs: Vec<BBox3> = []
+        let b_ids: Vec<u64> = []
+        let use_full_b = false
         if b_all_near && use_b_bvh {
+            use_full_b = true
             let b_hits: Vec<u64> = []
             bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut b_hits)
             for j in b_hits {
-                sub_b.push(b.polys[j].clone())
-                sub_b_bbs.push(bbox_pad(b_bbs[j], 1e-3))
+                if pa_bb.overlaps(b_bbs[j]) { b_ids.push(j) }
             }
         } else if use_bn_bvh {
             let b_hits: Vec<u64> = []
             bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut b_hits)
             for j in b_hits {
-                sub_b.push(b_near[j].clone())
-                sub_b_bbs.push(b_near_bbs[j])
+                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
             }
         } else {
             for j in 0..b_near.len() {
-                if pa_bb.overlaps(b_near_bbs[j]) {
-                    sub_b.push(b_near[j].clone())
-                    sub_b_bbs.push(b_near_bbs[j])
-                }
+                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
             }
         }
-        if sub_b.is_empty() {
+        if b_ids.is_empty() {
             let pa = s.polys[orig_k]
             let c = poly_centroid(pa)
-            let eps = frag_sample_eps_cleared(pa, c, sub_b.view_of(), sub_b_bbs.view_of())
+            let eps = frag_sample_eps(pa)
             let p_in = c.sub(pa.normal.scale(eps))
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
@@ -2739,10 +2874,18 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
         retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
-        let frags = split_poly_against_overlapping(pa, sub_b.view_of(), sub_b_bbs.view_of())
+        let frags = if use_full_b {
+            split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+        } else {
+            split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+        }
         for fa in frags {
             let c = poly_centroid(fa)
-            let eps = frag_sample_eps_cleared(fa, c, sub_b.view_of(), sub_b_bbs.view_of())
+            let eps = if use_full_b {
+                frag_sample_eps_cleared_indexed(fa, c, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+            } else {
+                frag_sample_eps_cleared_indexed(fa, c, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+            }
             let p_in = c.sub(fa.normal.scale(eps))
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
@@ -2761,7 +2904,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2. Keep flipped fragments of B strictly inside A (O(log |s|) Dual-BVH overlap + ray parity!).
+    // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup + Dual-BVH ray parity!).
     for pb in b_near {
         let pb_bb = bbox_pad(pb.bbox(), 1e-3)
         let a_hits: Vec<u64> = []
@@ -2774,30 +2917,31 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 a_hits.push(pk)
             }
         }
-        let sub_a: Vec<CsgPoly> = Vec.with_capacity(a_hits.len())
-        let sub_a_bbs: Vec<BBox3> = Vec.with_capacity(a_hits.len())
+        let a_ids: Vec<u64> = []
         for k in a_hits {
-            let sbb = bbox_pad(s.bbs[k], 1e-3)
-            if pb_bb.overlaps(sbb) {
-                sub_a.push(s.polys[k].clone())
-                sub_a_bbs.push(sbb)
+            if pb_bb.overlaps(s.bbs_ray[k]) {
+                a_ids.push(k)
             }
         }
-        let no_ov = sub_a.is_empty()
+        let no_ov = a_ids.is_empty()
         let frags: Vec<CsgPoly> = if no_ov {
             [pb.clone()]
         } else {
-            split_poly_against_overlapping(pb, sub_a.view_of(), sub_a_bbs.view_of())
+            split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids.view_of())
         }
         for fb in frags {
             let c = poly_centroid(fb)
-            let eps = frag_sample_eps_cleared(fb, c, sub_a.view_of(), sub_a_bbs.view_of())
+            let eps = if no_ov {
+                frag_sample_eps(fb)
+            } else {
+                frag_sample_eps_cleared_indexed(fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids.view_of())
+            }
             let p_solid = c.add(fb.normal.scale(eps))
             let keep_fb = point_in_bvh_exact_dual(
                 s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
                 s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
             )
-            // When `sub_a` is empty, `p_solid` and `p_void` lie in the same region (1 ray query instead of 2!).
+            // When `a_ids` is empty, `p_solid` and `p_void` lie in the same region (1 ray query instead of 2!).
             if keep_fb && !no_ov {
                 let p_void = c.sub(fb.normal.scale(eps))
                 keep_fb = point_in_bvh_exact_dual(

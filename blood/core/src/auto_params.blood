@@ -214,7 +214,7 @@ priv fn is_auto_milling_op(
     }
     if op.fields.contains("_mt_invalid") { return false }
     let ok = match op.kind {
-        "face_mill" | "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
+        "face_mill" | "pocket" | "open_pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
         | "slot" | "keyway" | "drill" | "spot_drill" | "countersink" | "ream" | "bore"
         | "tap" | "chamfer" | "edge_break" | "level_rough" | "surface_finish" | "thread_mill"
         | "mill_flat" | "polygon" | "cross_drill" | "axial_drill" | "t_slot" | "engrave"
@@ -520,7 +520,7 @@ pub fn apply_milling_auto_params(
                 }
                 let is_pitch_locked = kind == "tap"
                 let uses_step_down = is_helical_bore || match kind {
-                    "face_mill" | "pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
+                    "face_mill" | "pocket" | "open_pocket" | "rest_pocket" | "profile_inside" | "profile_outside"
                     | "slot" | "keyway" | "level_rough" | "mill_flat" | "polygon" | "revolved_boss" => true,
                     _ => false,
                 }
@@ -747,7 +747,7 @@ pub fn apply_milling_auto_params(
                 }
                 if wants_auto_secondary
                     && !prog.setups[si].steps[sti].ops[oi].fields.contains("step_over")
-                    && (kind == "face_mill" || kind == "pocket" || kind == "rest_pocket" || kind == "level_rough")
+                    && (kind == "face_mill" || kind == "pocket" || kind == "open_pocket" || kind == "rest_pocket" || kind == "level_rough")
                 {
                     let pct: f64 = if kind == "face_mill" {
                         let tool_cap = if tmap.get_view("max_step_over") is .Some(mv) {
@@ -888,7 +888,16 @@ pub fn apply_milling_auto_params(
                         }
                     }
 
-                    let ap_out = round_doc(target_ap.max(0.2))
+                    // Law 3 safety invariant: never exceed tool flute_len on auto step_down.
+                    let has_flute_len = q_len(tmap, "flute_len")
+                    if has_flute_len is .Some(fl) && fl > 0.0 && target_ap > fl {
+                        target_ap = fl
+                    }
+
+                    let ap_out = round_doc(target_ap.max(0.1))
+                    if has_flute_len is .Some(fl) && fl > 0.0 && ap_out > fl {
+                        ap_out = fl
+                    }
                     prog.setups[si].steps[sti].ops[oi].fields.insert(
                         "step_down",
                         .Qty(clearnc_core.units.Quantity.mm(ap_out)),

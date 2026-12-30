@@ -382,7 +382,7 @@ pub fn tessellate_arc_rad(p0: Vec2, p1: Vec2, radius: f64, cw: bool, arc_segs: u
     }
     let base_segs = if arc_segs > 4 { arc_segs } else { 4 }
     let raw_segs = (sweep.abs() * base_segs.to_f64() / std.f64.HALF_PI).ceil().to_u64()
-    let sag_segs = if chord >= 0.05 { arc_sagitta_segs(r_eff, sweep.abs(), 0.015) } else { 1u64 }
+    let sag_segs = if chord >= 0.05 { arc_sagitta_segs(r_eff, sweep.abs(), 0.004) } else { 1u64 }
     let want_segs = if sag_segs > raw_segs { sag_segs } else { raw_segs }
     let segs = if chord < 0.05 { 1u64 } else if want_segs < 2 { 2u64 } else if want_segs > 256 { 256u64 } else { want_segs }
     let out: Vec<Vec2> = Vec.with_capacity(segs)
@@ -876,16 +876,22 @@ pub fn contour_to_polygon_with_arcs(cont: clearnc_core.ir.EvaluatedContour) -> O
                     let acys: [f64; 4] = [c.y - hy + cr, c.y + hy - cr, c.y + hy - cr, c.y - hy + cr]
                     let a0s: [f64; 4] = [-std.f64.HALF_PI, 0.0, std.f64.HALF_PI, std.f64.PI]
                     let a1s: [f64; 4] = [0.0, std.f64.HALF_PI, std.f64.PI, 1.5 * std.f64.PI]
+                    let raw_c_segs = arc_sagitta_segs(cr, std.f64.HALF_PI, 0.004)
+                    let corner_segs = if raw_c_segs > DEFAULT_CORNER_ARC_SEGS {
+                        if raw_c_segs > 64u64 { 64u64 } else { raw_c_segs }
+                    } else {
+                        DEFAULT_CORNER_ARC_SEGS
+                    }
                     for c_idx in 0..4u64 {
                         let acx = acxs[c_idx]
                         let acy = acys[c_idx]
                         let a0 = a0s[c_idx]
                         let a1 = a1s[c_idx]
                         let grp = (c_idx + 1).to_u32()
-                        for s in 0..=DEFAULT_CORNER_ARC_SEGS {
-                            let a = a0 + (a1 - a0) * s.to_f64() / DEFAULT_CORNER_ARC_SEGS.to_f64()
+                        for s in 0..=corner_segs {
+                            let a = a0 + (a1 - a0) * s.to_f64() / corner_segs.to_f64()
                             let np = Vec2.new(acx + cr * a.cos(), acy + cr * a.sin())
-                            let ea = if s < DEFAULT_CORNER_ARC_SEGS {
+                            let ea = if s < corner_segs {
                                 ArcEdge2D { cx: acx, cy: acy, radius: cr, group: grp }
                             } else {
                                 ArcEdge2D {}
@@ -923,7 +929,7 @@ pub fn contour_to_polygon_with_arcs(cont: clearnc_core.ir.EvaluatedContour) -> O
                 }
                 let eff_dia = dia.max(0.2)
                 let rad = eff_dia * 0.5
-                let sag_n = arc_sagitta_segs(rad, std.f64.TAU, 0.015)
+                let sag_n = arc_sagitta_segs(rad, std.f64.TAU, 0.004)
                 let n_segs = if sag_n > DEFAULT_CIRCLE_SEGS { sag_n } else { DEFAULT_CIRCLE_SEGS }
                 let pts = circle_polygon(c.x, c.y, eff_dia, n_segs)
                 let arcs: Vec<ArcEdge2D> = Vec.with_capacity(pts.len())

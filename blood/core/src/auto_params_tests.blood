@@ -491,3 +491,43 @@ test "intent-only swarf, revolved_boss, helical_channel, and part_transfer auto-
     }
     assert pt_feed >= f_po.0 - 0.01 && pt_feed <= f_po.1 + 0.01
 }
+
+test "auto_params clamps step_down <= flute_len (Law 3) and supports open_pocket" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Law3ClampTest"
+    prog.flavor = "mill_5axis"
+    prog.material = "6061-T6"
+    // Short flute_len (3.0mm) on D10 endmill with deep relieved neck reach (25.0mm)
+    prog.tools.insert("em10_rel", mk_mill_tool("em10_rel", "flat_end_mill", 10.0, 3.0, 3.0, 25.0, "coated_carbide"))
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("tool", .Ident("em10_rel"))
+    f1.insert("depth", .Qty(clearnc_core.units.Quantity.mm(20.0)))
+    let f2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f2.insert("tool", .Ident("em10_rel"))
+    f2.insert("depth", .Qty(clearnc_core.units.Quantity.mm(18.0)))
+    f2.insert("strategy", .Ident("adaptive"))
+    prog.setups = [clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep {
+            index: 1,
+            title: "Deep",
+            ops: [
+                clearnc_core.ir.ExpandedOp { kind: "pocket", fields: move f1, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(10, 1) },
+                clearnc_core.ir.ExpandedOp { kind: "open_pocket", fields: move f2, step_index: 1, op_index: 2, span: clearnc_core.diagnostics.SourceSpan.new(15, 1) },
+            ],
+        }],
+    }]
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()))
+    assert derived.len() == 2
+    for i in 0..2u64 {
+        let op = prog.setups[0].steps[0].ops[i]
+        assert op.fields.contains("step_down")
+        assert op.fields.contains("step_over")
+        let ap = match op.fields.get_view("step_down") {
+            .Some(v) => v.as_f64() ?? 99.0,
+            .None => 99.0,
+        }
+        assert ap > 0.0 && ap <= 3.0 + 1e-9
+    }
+}

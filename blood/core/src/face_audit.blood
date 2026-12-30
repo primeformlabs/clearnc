@@ -856,6 +856,10 @@ priv fn detect_reverse_deviations(
             corner_op_rbound.insert(key, r_bound)
         }
     }
+    let corner_grid_n: u64 = 32u64
+    let cg_mn_x: f64 = 0.0; let cg_mn_y: f64 = 0.0
+    let cg_inv_dx: f64 = 0.0; let cg_inv_dy: f64 = 0.0
+    let corner_buckets: Vec<Vec<u64>> = []
     if !corner_op_rbound.is_empty() {
         for j in 0..lo_tri_op.len() {
             let tk = lo_tri_op[j]
@@ -868,6 +872,45 @@ priv fn detect_reverse_deviations(
                     corner_rb.push(rb)
                 }
             }
+        }
+        if !corner_cx.is_empty() {
+            cg_mn_x = corner_cx[0]; let cg_mx_x = corner_cx[0]
+            cg_mn_y = corner_cy[0]; let cg_mx_y = corner_cy[0]
+            for c in 1..corner_cx.len() {
+                if corner_cx[c] < cg_mn_x { cg_mn_x = corner_cx[c] }
+                if corner_cx[c] > cg_mx_x { cg_mx_x = corner_cx[c] }
+                if corner_cy[c] < cg_mn_y { cg_mn_y = corner_cy[c] }
+                if corner_cy[c] > cg_mx_y { cg_mx_y = corner_cy[c] }
+            }
+            let span_x = (cg_mx_x - cg_mn_x).max(1.0)
+            let span_y = (cg_mx_y - cg_mn_y).max(1.0)
+            cg_inv_dx = corner_grid_n.to_f64() / span_x
+            cg_inv_dy = corner_grid_n.to_f64() / span_y
+            let total_cells = corner_grid_n * corner_grid_n
+            for _ in 0..total_cells {
+                corner_buckets.push([])
+            }
+            for c in 0..corner_cx.len() {
+                let bx_f = ((corner_cx[c] - cg_mn_x) * cg_inv_dx).floor().to_i64()
+                let by_f = ((corner_cy[c] - cg_mn_y) * cg_inv_dy).floor().to_i64()
+                let bx = (if bx_f < 0i64 { 0i64 } else if bx_f >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { bx_f }).to_u64()
+                let by = (if by_f < 0i64 { 0i64 } else if by_f >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { by_f }).to_u64()
+                corner_buckets[by * corner_grid_n + bx].push(c)
+            }
+        }
+    }
+
+    let op_lo_indices: Map<u64, Vec<u64>> = Map.new()
+    if !corner_cx.is_empty() {
+        for j in 0..lo_tri_op.len() {
+            let tk = lo_tri_op[j]
+            if corner_op_rbound.lookup(tk) is .Some(_) { continue }
+            let lst = match op_lo_indices.lookup(tk) {
+                .Some(v) => v,
+                .None => [],
+            }
+            lst.push(j)
+            op_lo_indices.insert(tk, move lst)
         }
     }
 
@@ -893,32 +936,47 @@ priv fn detect_reverse_deviations(
         if !(corner_op_rbound.lookup(key) is .Some(_)) && !corner_cx.is_empty() {
             let all_covered = true
             let seen_any = false
-            for j in 0..lo_tri_op.len() {
-                if lo_tri_op[j] != key { continue }
-                seen_any = true
-                if lo_tri_vert[j] {
-                    all_covered = false
-                    break
-                }
-                let px = lo_tri_x[j]; let py = lo_tri_y[j]; let pz = lo_tri_z[j]
-                let td = lo_tri_d[j]
-                let covered = false
-                for c in 0..corner_cx.len() {
-                    let rb = corner_rb[c]
-                    if td > rb { continue }
-                    let dx = px - corner_cx[c]
-                    let dy = py - corner_cy[c]
-                    if (dx * dx + dy * dy) <= (rb + 0.15) * (rb + 0.15)
-                        && pz >= corner_zlo[c] - 0.10
-                        && pz <= corner_zhi[c] + 0.10
-                    {
-                        covered = true
+            if op_lo_indices.get_view(key) is .Some(jlist) {
+                for ji in 0..jlist.len() {
+                    let j = jlist[ji]
+                    seen_any = true
+                    if lo_tri_vert[j] {
+                        all_covered = false
                         break
                     }
-                }
-                if !covered {
-                    all_covered = false
-                    break
+                    let px = lo_tri_x[j]; let py = lo_tri_y[j]; let pz = lo_tri_z[j]
+                    let td = lo_tri_d[j]
+                    let covered = false
+                    let bx_f = ((px - cg_mn_x) * cg_inv_dx).floor().to_i64()
+                    let by_f = ((py - cg_mn_y) * cg_inv_dy).floor().to_i64()
+                    let x0 = (if bx_f - 1i64 < 0i64 { 0i64 } else if bx_f - 1i64 >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { bx_f - 1i64 }).to_u64()
+                    let x1 = (if bx_f + 1i64 < 0i64 { 0i64 } else if bx_f + 1i64 >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { bx_f + 1i64 }).to_u64()
+                    let y0 = (if by_f - 1i64 < 0i64 { 0i64 } else if by_f - 1i64 >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { by_f - 1i64 }).to_u64()
+                    let y1 = (if by_f + 1i64 < 0i64 { 0i64 } else if by_f + 1i64 >= corner_grid_n.to_i64() { corner_grid_n.to_i64() - 1i64 } else { by_f + 1i64 }).to_u64()
+                    for by in y0..=y1 {
+                        if covered { break }
+                        for bx in x0..=x1 {
+                            if covered { break }
+                            let bkt = corner_buckets[by * corner_grid_n + bx]
+                            for c in bkt {
+                                let rb = corner_rb[c]
+                                if td > rb { continue }
+                                let dx = px - corner_cx[c]
+                                let dy = py - corner_cy[c]
+                                if (dx * dx + dy * dy) <= (rb + 0.15) * (rb + 0.15)
+                                    && pz >= corner_zlo[c] - 0.10
+                                    && pz <= corner_zhi[c] + 0.10
+                                {
+                                    covered = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !covered {
+                        all_covered = false
+                        break
+                    }
                 }
             }
             is_corner_cap_sliver = seen_any && all_covered
