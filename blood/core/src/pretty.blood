@@ -525,6 +525,18 @@ pub fn format_program(ast: clearnc_core.ast.ProgramAst) -> str {
                     }
                 }
                 out.push_byte('\n')
+            } else if it.kind == "offset" {
+                let src_s = ""
+                let by_s = ""
+                for kv in it.fields {
+                    if kv.key == "source" { src_s = fmt_expr(kv.value) }
+                    else if kv.key == "by" || kv.key == "distance" { by_s = fmt_expr(kv.value) }
+                }
+                out.push_str("  offset ")
+                out.push_str(src_s)
+                out.push_str(", ")
+                out.push_str(by_s)
+                out.push_byte('\n')
             } else {
                 let parts: Vec<str> = []
                 for kv in it.fields {

@@ -565,6 +565,22 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
                     let _ = match_kind(mut p, .Comma)
                 }
             }
+            "offset" => {
+                if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                    while peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                        let fk = advance_tok(mut p).value
+                        let _ = advance_tok(mut p)
+                        fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
+                        let _ = match_kind(mut p, .Comma)
+                    }
+                } else {
+                    let src_expr = parse_expr(mut p)?
+                    fields.push(clearnc_core.ast.KeyExpr { key: "source", value: src_expr })
+                    let _ = match_kind(mut p, .Comma)
+                    let by_expr = parse_expr(mut p)?
+                    fields.push(clearnc_core.ast.KeyExpr { key: "by", value: by_expr })
+                }
+            }
             "start" | "line" | "arc" => {
                 let _ = match_ident(mut p, "to")
                 fields.push(clearnc_core.ast.KeyExpr { key: "point", value: parse_expr(mut p)? })

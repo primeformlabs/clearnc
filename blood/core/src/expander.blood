@@ -1208,6 +1208,183 @@ priv fn make_xy_tuple(x: f64, y: f64) -> clearnc_core.ir.EvalVal {
     ])
 }
 
+priv fn make_rect_pt_map(px: f64, py: f64) -> Map<str, clearnc_core.ir.EvalVal> {
+    let m: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    m.insert("point", make_xy_tuple(px, py))
+    m
+}
+
+priv fn make_rect_arc_map(px: f64, py: f64, r: f64) -> Map<str, clearnc_core.ir.EvalVal> {
+    let m: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    m.insert("point", make_xy_tuple(px, py))
+    m.insert("rad", .Qty(clearnc_core.units.Quantity.mm(r)))
+    m.insert("direction", .Str("ccw"))
+    m
+}
+
+priv fn make_rounded_rect_items(cx: f64, cy: f64, w: f64, h: f64, cr: f64) -> Vec<clearnc_core.ir.EvaluatedContourItem> {
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let x0 = cx - hx; let x1 = cx + hx
+    let y0 = cy - hy; let y1 = cy + hy
+    let out: Vec<clearnc_core.ir.EvaluatedContourItem> = Vec.with_capacity(9)
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "start", fields: make_rect_pt_map(x0 + cr, y0) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "line", fields: make_rect_pt_map(x1 - cr, y0) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "arc", fields: make_rect_arc_map(x1, y0 + cr, cr) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "line", fields: make_rect_pt_map(x1, y1 - cr) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "arc", fields: make_rect_arc_map(x1 - cr, y1, cr) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "line", fields: make_rect_pt_map(x0 + cr, y1) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "arc", fields: make_rect_arc_map(x0, y1 - cr, cr) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "line", fields: make_rect_pt_map(x0, y0 + cr) })
+    out.push(clearnc_core.ir.EvaluatedContourItem { kind: "arc", fields: make_rect_arc_map(x0 + cr, y0, cr) })
+    out
+}
+
+priv fn expand_contour_offset(
+    c_name: str,
+    src_name: str,
+    delta: f64,
+    contours: Map<str, clearnc_core.ir.EvaluatedContour>,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) -> Option<Vec<clearnc_core.ir.EvaluatedContourItem>> {
+    let .Some(src) = contours.get_view(src_name) else {
+        report.add_error(
+            "CNC-U18",
+            "offset_unknown_source",
+            "Contour '${c_name}' offset references unknown or later contour '${src_name}'.",
+            .Some(span),
+            .None,
+            .None,
+            .None,
+        )
+        return .None
+    }
+    if delta.abs() < 1e-6 {
+        let out: Vec<clearnc_core.ir.EvaluatedContourItem> = []
+        for si in src.items {
+            out.push(clearnc_core.ir.EvaluatedContourItem { kind: si.kind.clone(), fields: si.fields.clone() })
+        }
+        return .Some(out)
+    }
+    // 1. Exact circle offset (preserves ArcSurf B-Rep face).
+    if src.items.len() == 1 && src.items[0].kind == "circle" {
+        let sf = src.items[0].fields
+        let dia: f64 = match sf.get_view("dia") {
+            .Some(v) => v.as_f64() ?? 0.0,
+            .None => match sf.get_view("rad") {
+                .Some(v) => (v.as_f64() ?? 0.0) * 2.0,
+                .None => match sf.get_view("radius") {
+                    .Some(v) => (v.as_f64() ?? 0.0) * 2.0,
+                    .None => 0.0,
+                },
+            },
+        }
+        let new_dia = dia + 2.0 * delta
+        if new_dia <= 0.1 {
+            report.add_error(
+                "CNC-U18",
+                "offset_collapsed",
+                "Contour '${c_name}' offset (${delta}mm) collapses circle '${src_name}' (dia ${dia}mm -> ${new_dia}mm).",
+                .Some(span),
+                .None,
+                .None,
+                .None,
+            )
+            return .None
+        }
+        let nf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        if sf.get_view("center") is .Some(cv) { nf.insert("center", cv.to_owned()) }
+        nf.insert("dia", .Qty(clearnc_core.units.Quantity.mm(new_dia)))
+        return .Some([clearnc_core.ir.EvaluatedContourItem { kind: "circle", fields: move nf }])
+    }
+    // 2. Exact rect offset (preserves sharp corners or exact corner_rad).
+    if src.items.len() == 1 && src.items[0].kind == "rect" {
+        let sf = src.items[0].fields
+        let (cx, cy, w, h): (f64, f64, f64, f64) = if sf.get_view("from") is .Some(fv) && sf.get_view("to") is .Some(tv) {
+            match (try { (as_xy_mm(fv, span)?, as_xy_mm(tv, span)?) }) {
+                .Ok(((ax, ay), (bx, by))) => ((ax + bx) * 0.5, (ay + by) * 0.5, (bx - ax).abs(), (by - ay).abs()),
+                .Err(_) => (0.0, 0.0, 0.0, 0.0),
+            }
+        } else {
+            let (ccx, ccy): (f64, f64) = match sf.get_view("center") {
+                .Some(cv) => match (try { as_xy_mm(cv, span)? }) { .Ok(t) => t, .Err(_) => (0.0, 0.0) },
+                .None => (0.0, 0.0),
+            }
+            let (sw, sh): (f64, f64) = match sf.get_view("size") {
+                .Some(sv) => match (try { as_xy_mm(sv, span)? }) { .Ok(t) => t, .Err(_) => (0.0, 0.0) },
+                .None => (0.0, 0.0),
+            }
+            (ccx, ccy, sw, sh)
+        }
+        let new_w = w + 2.0 * delta
+        let new_h = h + 2.0 * delta
+        if new_w <= 0.1 || new_h <= 0.1 {
+            report.add_error(
+                "CNC-U18",
+                "offset_collapsed",
+                "Contour '${c_name}' offset (${delta}mm) collapses rect '${src_name}' (${w}x${h}mm -> ${new_w}x${new_h}mm).",
+                .Some(span),
+                .None,
+                .None,
+                .None,
+            )
+            return .None
+        }
+        let cr: f64 = match sf.get_view("corner_rad") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+        let new_cr: f64 = if cr > 0.0 {
+            let raw_cr = cr + delta
+            let max_cr = 0.5 * (if new_w < new_h { new_w } else { new_h })
+            if raw_cr <= 0.0 { 0.0 } else if raw_cr > max_cr { max_cr } else { raw_cr }
+        } else {
+            0.0
+        }
+        if new_cr > 0.0 && new_cr <= 0.25 {
+            return .Some(make_rounded_rect_items(cx, cy, new_w, new_h, new_cr))
+        }
+        let nf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+        nf.insert("center", make_xy_tuple(cx, cy))
+        nf.insert("size", make_xy_tuple(new_w, new_h))
+        if new_cr > 0.0 {
+            nf.insert("corner_rad", .Qty(clearnc_core.units.Quantity.mm(new_cr)))
+        }
+        return .Some([clearnc_core.ir.EvaluatedContourItem { kind: "rect", fields: move nf }])
+    }
+    // 3. General contour offset via geom2d.offset_polygon.
+    let .Some(pts) = clearnc_core.geom2d.contour_to_polygon(src) else {
+        report.add_error(
+            "CNC-U18",
+            "offset_collapsed",
+            "Contour '${c_name}' could not polygonize source '${src_name}' for offset.",
+            .Some(span),
+            .None,
+            .None,
+            .None,
+        )
+        return .None
+    }
+    let off_pts = clearnc_core.geom2d.offset_polygon(pts.view_of(), delta)
+    if off_pts.len() < 3 {
+        report.add_error(
+            "CNC-U18",
+            "offset_collapsed",
+            "Contour '${c_name}' offset (${delta}mm) collapses contour '${src_name}'.",
+            .Some(span),
+            .None,
+            .None,
+            .None,
+        )
+        return .None
+    }
+    let plist: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(off_pts.len())
+    for p in off_pts {
+        plist.push(make_xy_tuple(p.x, p.y))
+    }
+    let nf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    nf.insert("points", .List(move plist))
+    .Some([clearnc_core.ir.EvaluatedContourItem { kind: "polygon", fields: move nf }])
+}
+
 priv fn expand_contour_polar_repeat(
     name: str,
     sector_items: [clearnc_core.ir.EvaluatedContourItem],
@@ -1475,6 +1652,62 @@ priv fn run_expander(
         let oy = if centered { 0.0 } else { exp.coord_origin_y }
         let items: Vec<clearnc_core.ir.EvaluatedContourItem> = []
         for it in c.items {
+            if it.kind == "offset" {
+                let src_name = ""
+                let by_expr_opt: Option<clearnc_core.ast.Expr> = .None
+                for kv in it.fields {
+                    match kv.key {
+                        "source" => {
+                            match kv.value {
+                                .Ident { name: n, .. } => src_name = n.clone(),
+                                .Str { value: s, .. } => src_name = s.clone(),
+                                _ => {}
+                            }
+                        }
+                        "by" | "distance" => by_expr_opt = .Some(kv.value.clone()),
+                        _ => {}
+                    }
+                }
+                if src_name.is_empty() {
+                    report.add_error(
+                        "CNC-U18",
+                        "offset_invalid",
+                        "Contour '${c.name}' offset requires source contour name and distance (e.g. offset outer_rim, -3mm).",
+                        .Some(it.span),
+                        .None,
+                        .None,
+                        .None,
+                    )
+                    continue
+                }
+                let .Some(by_expr) = by_expr_opt else {
+                    report.add_error(
+                        "CNC-U18",
+                        "offset_invalid",
+                        "Contour '${c.name}' offset requires source contour name and distance (e.g. offset outer_rim, -3mm).",
+                        .Some(it.span),
+                        .None,
+                        .None,
+                        .None,
+                    )
+                    continue
+                }
+                try {
+                    let bv = eval_expr(exp, by_expr, exp.global_env)?
+                    let .Some(bq) = bv.as_qty() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Contour '${c.name}' offset distance must be a length in mm/in.", span: by_expr.span() }
+                    }
+                    if bq.dimension != .Length {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "Contour '${c.name}' offset distance must be a length in mm/in.", span: by_expr.span() }
+                    }
+                    if expand_contour_offset(c.name, src_name, bq.value, contours, it.span, mut report) is .Some(off_items) {
+                        for oi in off_items { items.push(oi.clone()) }
+                    }
+                } catch {
+                    err => add_eval_err(mut report, err, .None, .None)
+                }
+                continue
+            }
             let f = eval_fields(exp, it.fields.view_of(), exp.global_env, .None, .None, mut report)
             if ox.abs() > 1e-9 || oy.abs() > 1e-9 {
                 shift_contour_fields(mut f, ox, oy)
