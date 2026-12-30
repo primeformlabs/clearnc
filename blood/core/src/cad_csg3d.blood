@@ -2607,6 +2607,94 @@ priv fn poly_covers_coplanar_csg(q: CsgPoly, fb: CsgPoly, tol: f64) -> bool {
     true
 }
 
+priv fn refine_frags_by_coplanar_seams(
+    move frags_in: Vec<CsgPoly>,
+    all_a: [CsgPoly],
+    all_a_bbs: [BBox3],
+    a_ids: [u64],
+) -> Vec<CsgPoly> {
+    if a_ids.is_empty() || frags_in.is_empty() { return frags_in }
+    let frags = move frags_in
+    // Collect near-coplanar A faces (rare: handles stacked coplanar T-junction seams where
+    // an upper A face survived and a lower A face was retired without an intervening cap).
+    let cop_ids: Vec<u64> = []
+    let f0 = frags[0]
+    let f0n = f0.normal
+    let f0c = poly_centroid(f0)
+    for k in a_ids {
+        let pa = all_a[k]
+        if pa.verts.len() < 3 || pa.verts.len() > 24 { continue }
+        if f0n.dot(pa.normal).abs() < 0.999999 { continue }
+        if (pa.normal.dot(f0c) - pa.w).abs() > 2e-4 { continue }
+        cop_ids.push(k)
+    }
+    if cop_ids.is_empty() { return frags }
+
+    for k in cop_ids {
+        if frags.len() >= 256 { break }
+        let pa = all_a[k]
+        let pbb = bbox_pad(all_a_bbs[k], 2e-4)
+        let pn = pa.normal
+        let pv = pa.verts
+        let pm = pv.len()
+        for ei in 0..pm {
+            if frags.len() >= 256 { break }
+            let ea = pv[ei]
+            let eb = pv[(ei + 1) % pm]
+            let ed = eb.sub(ea)
+            let el = ed.len()
+            if el < 1e-6 { continue }
+            let en = ed.cross(pn)
+            let enl = en.len()
+            if enl < 1e-12 { continue }
+            let enu = en.scale(1.0 / enl)
+            let ew = enu.dot(ea)
+            let next: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
+            for fv in frags {
+                if !fv.bbox().overlaps(pbb) || poly_covers_coplanar_csg(pa, fv, 2e-4) {
+                    next.push(fv.clone())
+                    continue
+                }
+                let has_pos = false
+                let has_neg = false
+                for v in fv.verts {
+                    let d = enu.dot(v) - ew
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if !(has_pos && has_neg) {
+                    next.push(fv.clone())
+                    continue
+                }
+                let cop_f: Vec<CsgPoly> = []
+                let cop_b: Vec<CsgPoly> = []
+                let front: Vec<CsgPoly> = []
+                let back: Vec<CsgPoly> = []
+                split_poly_by_plane(enu, ew, fv, mut cop_f, mut cop_b, mut front, mut back)
+                let kept_any = false
+                for pf in cop_f {
+                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                }
+                for pf in cop_b {
+                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                }
+                for pf in front {
+                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                }
+                for pf in back {
+                    if poly_area_csg(pf) >= 1e-7 { next.push(pf.clone()); kept_any = true }
+                }
+                if !kept_any {
+                    next.push(fv.clone())
+                }
+            }
+            frags = move next
+        }
+    }
+    frags
+}
+
 priv fn is_dup_of_surviving_a_csg(
     fb: CsgPoly,
     c: Vec3,
@@ -3165,7 +3253,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             continue
         }
         let a_ids = a_ids_per_b[bi].view_of()
-        let frags = split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
+        let frags_raw = split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
+        let frags = refine_frags_by_coplanar_seams(move frags_raw, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
         for fb in frags {
             let c = poly_centroid(fb)
             let eps = frag_sample_eps_cleared_indexed(fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
