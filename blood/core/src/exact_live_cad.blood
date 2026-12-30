@@ -626,7 +626,18 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
     out
 }
 
-priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp, side_str: str) -> Vec<Vec<(f64, f64)>> {
+priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp, side_str: str) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let force_open = match map_bool_lc(op.fields, "closed") {
+        .Some(c) => !c,
+        .None => false,
+    }
+    let out: Vec<(Vec<(f64, f64)>, bool)> = []
+    if op.fields.get_view("path") is .Some(.LinePath { start_x, start_y, end_x, end_y }) {
+        let p0 = op.transform.apply_xy(start_x, start_y)
+        let p1 = op.transform.apply_xy(end_x, end_y)
+        out.push(([p0, p1], true))
+        return out
+    }
     let names: Vec<str> = []
     for key in ["boundary", "contour", "contours"] {
         if op.fields.get_view(key) is .Some(v) {
@@ -646,13 +657,11 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
         }
         if !names.is_empty() { break }
     }
-    let out: Vec<Vec<(f64, f64)>> = []
     for cname in names {
         if prog.contours.get_view(cname) is .Some(cont) {
-            // For circular edge_break/chamfer contours, match `adaptive_revolve_segs(rad)` (64..=128)
-            // so turned OD/ID chamfers align vertex-for-vertex with `turn_finish` revolves (zero seam wobble!).
+            let is_open = force_open
             let resampled = false
-            if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+            if !is_open && cont.items.len() == 1 && cont.items[0].kind == "circle" {
                 let it = cont.items[0]
                 let (cx, cy): (f64, f64) = match it.fields.get_view("center") {
                     .Some(cv) => cv.as_xy() ?? (0.0, 0.0),
@@ -679,7 +688,7 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
                     pts.push(op.transform.apply_xy(cx + rad * a.cos(), cy + rad * a.sin()))
                 }
                 if pts.len() >= 3 {
-                    out.push(move pts)
+                    out.push((move pts, false))
                     resampled = true
                 }
             }
@@ -687,7 +696,8 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
                 if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
                     let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
                     for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
-                    if pts.len() >= 3 { out.push(move pts) }
+                    let min_n: u64 = if is_open { 2u64 } else { 3u64 }
+                    if pts.len() >= min_n { out.push((move pts, is_open)) }
                 }
             }
         }
@@ -1766,7 +1776,7 @@ pub fn build_exact_live_session_data(
                     }
                 } else if op.kind == "edge_break" || op.kind == "chamfer" {
                     let side_str_eb = map_str_lc(op.fields, "side") ?? "outside"
-                    let clist = eval_edge_break_contour_list_lc(prog, op, side_str_eb)
+                    let clist = eval_edge_break_contour_list_ex_lc(prog, op, side_str_eb)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
@@ -1792,16 +1802,25 @@ pub fn build_exact_live_session_data(
                             },
                         }
                         let half_angle_rad = (raw_inc_deg * 0.5).clamp(15.0, 75.0) * std.f64.PI / 180.0
-                        let ch_meta: Vec<(f64, f64, u8)> = if !is_fillet && (half_angle_rad - std.f64.PI * 0.25).abs() > 1e-4 {
-                            [(z_face, sz, side_flag), (half_angle_rad, 0.0, 0u8)]
-                        } else {
-                            [(z_face, sz, side_flag)]
-                        }
+                        let side_sign: f64 = if side_str == "inside" { 1.0 } else { -1.0 }
                         if sz >= 0.02 {
                             let arc_opt = eval_contour_pts_with_arcs_lc(prog, op)
                             for ci in 0..clist.len() {
-                                let pts2d = clist[ci]
-                                let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = if clist.len() == 1u64 {
+                                let pts2d = clist[ci].0
+                                let is_open = clist[ci].1
+                                let ev_flag: u8 = if is_open {
+                                    if is_fillet { 5u8 } else { 4u8 }
+                                } else {
+                                    side_flag
+                                }
+                                let ch_meta: Vec<(f64, f64, u8)> = if is_open {
+                                    [(z_face, sz, ev_flag), (half_angle_rad, side_sign, 0u8)]
+                                } else if !is_fillet && (half_angle_rad - std.f64.PI * 0.25).abs() > 1e-4 {
+                                    [(z_face, sz, ev_flag), (half_angle_rad, 0.0, 0u8)]
+                                } else {
+                                    [(z_face, sz, ev_flag)]
+                                }
+                                let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = if !is_open && clist.len() == 1u64 {
                                     match arc_opt {
                                         .Some((apts, aa)) => {
                                             if apts.len() == pts2d.len() && aa.len() == pts2d.len() {
@@ -1825,7 +1844,7 @@ pub fn build_exact_live_session_data(
                                     p3: v,
                                     pts2d: pts2d.clone(),
                                     arc_edges: earcs,
-                                    meridian_od: ch_meta.clone(),
+                                    meridian_od: ch_meta,
                                 })
                             }
                         }
@@ -2528,6 +2547,36 @@ pub fn prev_completed_od_with_ops_before(
     (cur, cur_ops)
 }
 
+priv fn transform_grid_to_wp_lc(
+    rows: [Vec<clearnc_core.cad_csg3d.Vec3>],
+    orig: clearnc_core.cad_csg3d.Vec3,
+    u: clearnc_core.cad_csg3d.Vec3,
+    v: clearnc_core.cad_csg3d.Vec3,
+    w: clearnc_core.cad_csg3d.Vec3,
+) -> Vec<Vec<clearnc_core.cad_csg3d.Vec3>> {
+    let out: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let nr: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(r.len())
+        for p in r {
+            nr.push(orig.add(u.scale(p.x)).add(v.scale(p.y)).add(w.scale(p.z)))
+        }
+        out.push(move nr)
+    }
+    out
+}
+
+priv fn wp_is_non_identity_lc(
+    orig: clearnc_core.cad_csg3d.Vec3,
+    u: clearnc_core.cad_csg3d.Vec3,
+    v: clearnc_core.cad_csg3d.Vec3,
+    w: clearnc_core.cad_csg3d.Vec3,
+) -> bool {
+    orig.x.abs() > 1e-12 || orig.y.abs() > 1e-12 || orig.z.abs() > 1e-12
+        || (u.x - 1.0).abs() > 1e-12 || u.y.abs() > 1e-12 || u.z.abs() > 1e-12
+        || v.x.abs() > 1e-12 || (v.y - 1.0).abs() > 1e-12 || v.z.abs() > 1e-12
+        || w.x.abs() > 1e-12 || w.y.abs() > 1e-12 || (w.z - 1.0).abs() > 1e-12
+}
+
 priv fn apply_event_at_progress(
     cur: clearnc_core.cad_csg3d.CsgSolid,
     ev: ExactLiveEvent,
@@ -2739,14 +2788,29 @@ priv fn apply_event_at_progress(
         return cur.subtract_fast(cutter)
     }
     if ev.kind == EV_CHAMFER {
-        if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return cur.clone() }
+        if ev.meridian_od.is_empty() { return cur.clone() }
+        let flag = ev.meridian_od[0].2
+        let is_open = flag == 4u8 || flag == 5u8
+        let min_pts: u64 = if is_open { 2u64 } else { 3u64 }
+        if ev.pts2d.len() < min_pts { return cur.clone() }
         let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
         let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
         let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_face = ev.meridian_od[0].0
         let sz = ev.meridian_od[0].1
-        let flag = ev.meridian_od[0].2
+        if is_open {
+            let side_str: str = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].1 > 0.0 { "inside" } else { "outside" }
+            if flag == 5u8 {
+                return clearnc_core.cad_csg3d.subtract_open_fillet_edge_break(
+                    cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), orig, u, v, w, ev.tag, ev.op_id,
+                )
+            }
+            let ha: f64 = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 0.05 { ev.meridian_od[1].0 } else { std.f64.PI * 0.25 }
+            return clearnc_core.cad_csg3d.subtract_open_chamfer_edge_break(
+                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), ha, orig, u, v, w, ev.tag, ev.op_id,
+            )
+        }
         if flag == 2u8 || flag == 3u8 {
             let side_str: str = if flag == 3u8 { "inside" } else { "outside" }
             return clearnc_core.cad_csg3d.subtract_fillet_edge_break(
@@ -2819,6 +2883,9 @@ priv fn apply_event_at_progress(
             }
             rows.push(move row)
         }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let has_wp = u_len > 0.5 && v_len > 0.5
         let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
         let cutter = if has_top_loft {
             let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
@@ -2830,13 +2897,29 @@ priv fn apply_event_at_progress(
                 }
                 top_rows.push(move trow)
             }
-            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
-                rows.view_of(), top_rows.view_of(), ev.tag,
-            ).with_op_id(ev.op_id)
+            if has_wp {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                if wp_is_non_identity_lc(orig, u, v, w) {
+                    let w_bot = transform_grid_to_wp_lc(rows.view_of(), orig, u, v, w)
+                    let w_top = transform_grid_to_wp_lc(top_rows.view_of(), orig, u, v, w)
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        w_bot.view_of(), w_top.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                } else {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        rows.view_of(), top_rows.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                }
+            } else {
+                clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                    rows.view_of(), top_rows.view_of(), ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         } else {
-            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-            if u_len > 0.5 && v_len > 0.5 {
+            if has_wp {
                 let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
                 let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
                 let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
@@ -4338,6 +4421,9 @@ priv fn apply_event_to_sub_lc(
             }
             rows.push(move row)
         }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let has_wp = u_len > 0.5 && v_len > 0.5
         let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
         let cutter = if has_top_loft {
             let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
@@ -4349,13 +4435,29 @@ priv fn apply_event_to_sub_lc(
                 }
                 top_rows.push(move trow)
             }
-            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
-                rows.view_of(), top_rows.view_of(), ev.tag,
-            ).with_op_id(ev.op_id)
+            if has_wp {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                if wp_is_non_identity_lc(orig, u, v, w) {
+                    let w_bot = transform_grid_to_wp_lc(rows.view_of(), orig, u, v, w)
+                    let w_top = transform_grid_to_wp_lc(top_rows.view_of(), orig, u, v, w)
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        w_bot.view_of(), w_top.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                } else {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        rows.view_of(), top_rows.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                }
+            } else {
+                clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                    rows.view_of(), top_rows.view_of(), ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         } else {
-            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-            if u_len > 0.5 && v_len > 0.5 {
+            if has_wp {
                 let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
                 let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
                 let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()

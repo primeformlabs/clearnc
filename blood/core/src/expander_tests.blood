@@ -1050,3 +1050,63 @@ setup "Op1" (axis: +Z) {
     let (_, brep) = parse_and_expand(bad)
     assert !brep.ok()
 }
+
+test "analytic surface_finish bakes apply mirror_x and grid transforms with reflection row flip" {
+    let src = """
+clearnc v1
+program "FoldSF" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 80mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "MirrorSF" {
+    apply mirror_x {
+      surface_finish {
+        tool: b6
+        surface: cylinder(
+          origin: (20mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+          rad: 5mm, convex: false, u: 0deg..90deg, v: 0mm..8mm,
+          nu: 3, nv: 2, clearance: 1mm
+        )
+      }
+    }
+  }
+  step "GridSF" {
+    apply grid(nx: 2, ny: 1, dx: 40mm, dy: 0mm) {
+      surface_finish {
+        tool: b6
+        surface: cylinder(
+          origin: (-20mm, 15mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+          rad: 4mm, convex: false, u: 0deg..90deg, v: 0mm..6mm,
+          nu: 2, nv: 2, clearance: 1mm
+        )
+      }
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let mops = prog.setups[0].steps[0].ops
+    assert mops.len() == 2
+    let .Some(.List(p0)) = mops[0].fields.get_view("patch_rows") else { assert false; return }
+    let .List(r0_0) = p0[0] else { assert false; return }
+    let .Tuple(t0_0) = r0_0[0] else { assert false; return }
+    assert ((t0_0[0].as_f64() ?? 0.0) - 25.0).abs() < 1e-6
+
+    let .Some(.List(p1)) = mops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(r1_0) = p1[0] else { assert false; return }
+    let .Tuple(t1_0) = r1_0[0] else { assert false; return }
+    assert ((t1_0[0].as_f64() ?? 0.0) + 20.0).abs() < 1e-6
+    assert ((t1_0[1].as_f64() ?? 0.0) - 5.0).abs() < 1e-6
+    assert (mops[1].transform.a - 1.0).abs() < 1e-9
+
+    let gops = prog.setups[0].steps[1].ops
+    assert gops.len() == 2
+    let .Some(.List(gp1)) = gops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(gr1_0) = gp1[0] else { assert false; return }
+    let .Tuple(gt1_0) = gr1_0[0] else { assert false; return }
+    assert ((gt1_0[0].as_f64() ?? 0.0) - 24.0).abs() < 1e-6
+}

@@ -1020,6 +1020,72 @@ priv fn expand_analytic_surface_op(
     }
 }
 
+priv fn transform_sf_rows(
+    rows_v: [clearnc_core.ir.EvalVal],
+    tf: clearnc_core.ir.Transform2D,
+    flip_rows: bool,
+) -> clearnc_core.ir.EvalVal {
+    let out_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(rows_v.len())
+    let nr = rows_v.len()
+    for ri in 0..nr {
+        let src_ri = if flip_rows { nr - 1u64 - ri } else { ri }
+        if rows_v[src_ri] is .List(cols) {
+            let out_cols: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(cols.len())
+            for cv in cols {
+                if cv is .Tuple(pt) && pt.len() >= 3 {
+                    let px = pt[0].as_f64() ?? 0.0
+                    let py = pt[1].as_f64() ?? 0.0
+                    let pz = pt[2].as_f64() ?? 0.0
+                    let (nx, ny) = tf.apply_xy(px, py)
+                    out_cols.push(sf_pt_val((nx, ny, pz + tf.dz)))
+                } else {
+                    out_cols.push(cv.clone())
+                }
+            }
+            out_rows.push(.List(move out_cols))
+        } else {
+            out_rows.push(rows_v[src_ri].clone())
+        }
+    }
+    .List(move out_rows)
+}
+
+/// Bakes `Transform2D` (`apply mirror_x/y`, `grid`, `bolt_circle`, `translate`, `rotate`) directly
+/// into `surface_finish` `patch_rows`/`top_rows`/`z_top`/`z_bottom`, reversing row order when
+/// reflected so outward patch winding stays right-handed across CSG, 5X G-code, and WASM.
+priv fn bake_surface_transform(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    tf: clearnc_core.ir.Transform2D,
+) -> bool {
+    let is_id = (tf.a - 1.0).abs() < 1e-12 && tf.b.abs() < 1e-12 && tf.tx.abs() < 1e-12
+        && tf.c.abs() < 1e-12 && (tf.d - 1.0).abs() < 1e-12 && tf.ty.abs() < 1e-12
+        && tf.dz.abs() < 1e-12
+    if is_id { return false }
+    if !op_ev.contains("patch_rows") { return false }
+    let flip_rows = tf.is_reflected()
+    if op_ev.get_view("patch_rows") is .Some(.List(prows)) {
+        let np = transform_sf_rows(prows, tf, flip_rows)
+        op_ev.insert("patch_rows", move np)
+    }
+    if op_ev.get_view("top_rows") is .Some(.List(trows)) {
+        let nt = transform_sf_rows(trows, tf, flip_rows)
+        op_ev.insert("top_rows", move nt)
+    }
+    if tf.dz.abs() >= 1e-12 {
+        if op_ev.get_view("z_top") is .Some(ztv) {
+            if ztv.as_f64() is .Some(zt) {
+                op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(zt + tf.dz)))
+            }
+        }
+        if op_ev.get_view("z_bottom") is .Some(zbv) {
+            if zbv.as_f64() is .Some(zb) {
+                op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(zb + tf.dz)))
+            }
+        }
+    }
+    true
+}
+
 priv fn expand_multi_contour(
     kind: str,
     move ev: Map<str, clearnc_core.ir.EvalVal>,
@@ -1134,15 +1200,22 @@ priv fn expand_stmts(
                             })
                         }
                     } else {
+                        let out_ev = op_ev.clone()
+                        let out_tf = transform.clone()
+                        if kind == "surface_finish" && out_ev.contains("patch_rows") {
+                            if bake_surface_transform(mut out_ev, out_tf.clone()) {
+                                out_tf = clearnc_core.ir.Transform2D.identity()
+                            }
+                        }
                         exp.op_counter += 1
                         out_ops.push(clearnc_core.ir.ExpandedOp {
                             kind: kind.clone(),
-                            fields: op_ev.clone(),
+                            fields: move out_ev,
                             setup_title: setup_title.clone(),
                             step_title: step_title.clone(),
                             step_index,
                             op_index: exp.op_counter,
-                            transform: transform.clone(),
+                            transform: move out_tf,
                             work_plane: work_plane.clone(),
                             macro_trace: vec_str_from_slice(macro_stack),
                             span,

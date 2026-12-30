@@ -854,3 +854,40 @@ test "drafted_prism_inward_outward_and_tangent_fillet_watertight_exact_volume" {
     assert ok3 && nm3 == 0 && fe3 == 0
     assert fil_s.volume_mm3() > 0.0 && fil_s.volume_mm3() < a_top * 12.0
 }
+
+test "open_chain_chamfer_and_fillet_edge_break_exact_volume" {
+    let blk = box_solid(Vec3.new(0.0, 0.0, -20.0), Vec3.new(40.0, 40.0, 0.0), 0u8)
+    let orig = Vec3.new(0.0, 0.0, 0.0)
+    let u = Vec3.new(1.0, 0.0, 0.0)
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let w = Vec3.new(0.0, 0.0, 1.0)
+    // Single open edge along y=0, x in [0, 40], outside (air normal (0, -1))
+    let line_pts: Vec<(f64, f64)> = [(0.0, 0.0), (40.0, 0.0)]
+    let ch = subtract_open_chamfer_edge_break(
+        blk.clone(), line_pts.view_of(), "outside", 0.0, 2.0, std.f64.PI * 0.25, orig, u, v, w, 1u8, 50u32,
+    )
+    // Exact removed volume = 40 * (0.5 * 2 * 2) = 80 mm^3
+    assert (ch.volume_mm3() - (32000.0 - 80.0)).abs() < 0.2
+    let fil = subtract_open_fillet_edge_break(
+        blk.clone(), line_pts.view_of(), "outside", 0.0, 2.0, orig, u, v, w, 1u8, 51u32,
+    )
+    // Exact removed volume = 40 * (2^2 - pi * 2^2 / 4) = 40 * (4 - pi) = 34.336 mm^3
+    let exp_fil = 32000.0 - 40.0 * (4.0 - std.f64.PI)
+    assert (fil.volume_mm3() - exp_fil).abs() < 0.5
+    // Mitered 2-segment L-chain along x=0 and y=0 (air normals (-1, 0) and (0, -1))
+    let l_pts: Vec<(f64, f64)> = [(0.0, 20.0), (0.0, 0.0), (20.0, 0.0)]
+    let l_ch = subtract_open_chamfer_edge_break(
+        blk.clone(), l_pts.view_of(), "outside", 0.0, 2.0, std.f64.PI * 0.25, orig, u, v, w, 1u8, 52u32,
+    )
+    let p_a: Vec<(f64, f64)> = [(0.0, 20.0), (0.0, 0.0)]
+    let p_b: Vec<(f64, f64)> = [(0.0, 0.0), (20.0, 0.0)]
+    let ca = subtract_open_chamfer_edge_break(blk.clone(), p_a.view_of(), "outside", 0.0, 2.0, std.f64.PI * 0.25, orig, u, v, w, 1u8, 53u32)
+    let cb = subtract_open_chamfer_edge_break(blk.clone(), p_b.view_of(), "outside", 0.0, 2.0, std.f64.PI * 0.25, orig, u, v, w, 1u8, 54u32)
+    assert ca.volume_mm3() < 31961.0
+    assert cb.volume_mm3() < 31961.0
+    // Removed volume = 20*2 + 20*2 - corner_overlap (8/3 mm^3) = 77.333
+    assert (l_ch.volume_mm3() - (32000.0 - 77.333333)).abs() < 0.5
+    let lm = clearnc_core.step_export.csg_solid_to_manifold(l_ch)
+    let (lok, _, lnm, lfe, _) = clearnc_core.step_export.check_balanced_closed(lm)
+    assert lok && lnm == 0 && lfe == 0
+}

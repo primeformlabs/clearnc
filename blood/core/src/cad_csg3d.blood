@@ -5059,6 +5059,212 @@ pub fn subtract_fillet_edge_break(
     next_s
 }
 
+/// Builds a closed watertight swept prism solid along one open edge segment `p0 -> p1` in work
+/// plane `(origin, u, v, w)` with mitered air-normal frames `(m0, sc0)` at `p0` and `(m1, sc1)`
+/// at `p1`. `prof_sz` is a star-shaped polygon around vertex `0` in `(signed_air_offset, z)` coords.
+priv fn build_swept_edge_profile_seg_solid(
+    p0: (f64, f64),
+    m0: (f64, f64),
+    sc0: f64,
+    p1: (f64, f64),
+    m1: (f64, f64),
+    sc1: f64,
+    prof_sz: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let k = prof_sz.len()
+    if k < 3 { return .None }
+    let r0: Vec<Vec3> = Vec.with_capacity(k)
+    let r1: Vec<Vec3> = Vec.with_capacity(k)
+    for pt in prof_sz {
+        let s0 = pt.0 * sc0
+        let s1 = pt.0 * sc1
+        let a = origin.add(u.scale(p0.0 + m0.0 * s0)).add(v.scale(p0.1 + m0.1 * s0)).add(w.scale(pt.1))
+        let b = origin.add(u.scale(p1.0 + m1.0 * s1)).add(v.scale(p1.1 + m1.1 * s1)).add(w.scale(pt.1))
+        r0.push(a)
+        r1.push(b)
+    }
+    let tris: Vec<(Vec3, Vec3, Vec3)> = Vec.with_capacity(k * 2 + (k - 2) * 2)
+    // Side walls
+    for i in 0..k {
+        let j = (i + 1) % k
+        tris.push((r0[i], r1[i], r1[j]))
+        tris.push((r0[i], r1[j], r0[j]))
+    }
+    // Star-fan end caps from vertex 0 (opposite half-edge winding to side walls).
+    for i in 1..(k - 1) {
+        tris.push((r0[0], r0[i], r0[i + 1]))
+        tris.push((r1[0], r1[i + 1], r1[i]))
+    }
+    let vol6: f64 = 0.0
+    for tr in tris {
+        vol6 += tr.0.cross(tr.1).dot(tr.2)
+    }
+    if vol6.abs() < 1e-6 { return .None }
+    let flip = vol6 < 0.0
+    let polys: Vec<CsgPoly> = Vec.with_capacity(tris.len())
+    for tr in tris {
+        let vs: Vec<Vec3> = if flip { [tr.0, tr.2, tr.1] } else { [tr.0, tr.1, tr.2] }
+        if CsgPoly.from_verts_op(vs, tag, op_id) is .Some(p) {
+            polys.push(move p)
+        }
+    }
+    if polys.len() < 4 { .None } else { .Some(CsgSolid { polys }) }
+}
+
+priv fn subtract_open_edge_break_profile(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    prof_sz: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    if cur.polys.is_empty() || raw_pts.len() < 2 || prof_sz.len() < 3 { return cur.clone() }
+    let pts: Vec<(f64, f64)> = []
+    for p in raw_pts {
+        if pts.is_empty() {
+            pts.push(p)
+        } else {
+            let last = pts[pts.len() - 1]
+            let dx = p.0 - last.0; let dy = p.1 - last.1
+            if dx * dx + dy * dy > 1e-8 { pts.push(p) }
+        }
+    }
+    let m = pts.len()
+    if m < 2 { return cur.clone() }
+    let seg_n: Vec<(f64, f64)> = Vec.with_capacity(m - 1)
+    let left_air = side == "inside"
+    for i in 0..(m - 1) {
+        let dx = pts[i + 1].0 - pts[i].0
+        let dy = pts[i + 1].1 - pts[i].1
+        let l = (dx * dx + dy * dy).sqrt()
+        if l <= 1e-8 { return cur.clone() }
+        let nx = if left_air { -dy / l } else { dy / l }
+        let ny = if left_air { dx / l } else { -dx / l }
+        seg_n.push((nx, ny))
+    }
+    let miter: Vec<(f64, f64)> = Vec.with_capacity(m)
+    let mscale: Vec<f64> = Vec.with_capacity(m)
+    for k in 0..m {
+        if k == 0 {
+            miter.push(seg_n[0])
+            mscale.push(1.0)
+        } else if k + 1 == m {
+            miter.push(seg_n[m - 2])
+            mscale.push(1.0)
+        } else {
+            let n0 = seg_n[k - 1]
+            let n1 = seg_n[k]
+            let bx = n0.0 + n1.0
+            let by = n0.1 + n1.1
+            let bl = (bx * bx + by * by).sqrt()
+            if bl < 1e-4 {
+                miter.push(n1)
+                mscale.push(1.0)
+            } else {
+                let ux = bx / bl
+                let uy = by / bl
+                let denom = (ux * n1.0 + uy * n1.1).max(0.25)
+                miter.push((ux, uy))
+                mscale.push((1.0 / denom).clamp(1.0, 2.5))
+            }
+        }
+    }
+    let sub = CsgSubtractor.new(cur)
+    let any_cut = false
+    for i in 0..(m - 1) {
+        if build_swept_edge_profile_seg_solid(
+            pts[i], miter[i], mscale[i],
+            pts[i + 1], miter[i + 1], mscale[i + 1],
+            prof_sz, origin, u, v, w, tag, op_id,
+        ) is .Some(seg_s) {
+            sub.subtract(seg_s)
+            any_cut = true
+        }
+    }
+    if any_cut { sub.finish() } else { cur.clone() }
+}
+
+/// Subtracts an open-chain angled chamfer bevel along polyline `raw_pts` (`len >= 2`) at `z_face`.
+/// Air normal points right of travel for `side == "outside"`, left for `side == "inside"`.
+pub fn subtract_open_chamfer_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    size: f64,
+    half_angle_rad: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sz = size.abs()
+    if sz < 0.02 || cur.polys.is_empty() { return cur.clone() }
+    let ha = if half_angle_rad > 0.05 {
+        half_angle_rad.clamp(15.0 * std.f64.PI / 180.0, 75.0 * std.f64.PI / 180.0)
+    } else {
+        std.f64.PI * 0.25
+    }
+    let tan_a = ha.tan()
+    let dz = sz / tan_a
+    let eps = 0.05
+    let dr_eps = eps * tan_a
+    let prof: Vec<(f64, f64)> = [
+        (eps, z_face + eps),
+        (-sz - dr_eps, z_face + eps),
+        (eps, z_face - dz - eps),
+    ]
+    subtract_open_edge_break_profile(cur, raw_pts, side, prof.view_of(), origin, u, v, w, tag, op_id)
+}
+
+/// Subtracts an open-chain convex quarter-round edge fillet along polyline `raw_pts` (`len >= 2`) at `z_face`.
+/// Air normal points right of travel for `side == "outside"`, left for `side == "inside"`.
+pub fn subtract_open_fillet_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    rad: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let rr = rad.abs()
+    if rr < 0.05 || cur.polys.is_empty() { return cur.clone() }
+    let n_steps = fillet_adaptive_steps(rr)
+    let eps: f64 = 0.05
+    let prof: Vec<(f64, f64)> = Vec.with_capacity(n_steps + 3)
+    // Vertex 0 is top-air corner so fan triangulation covers the entire concave fillet spandrel.
+    let p0: (f64, f64) = (eps, z_face + eps)
+    prof.push(p0)
+    let p1: (f64, f64) = (-rr, z_face + eps)
+    prof.push(p1)
+    for k in 0..=n_steps {
+        let phi = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let sx = -rr + rr * phi.sin()
+        let sz = z_face - rr + rr * phi.cos()
+        prof.push((sx, sz))
+    }
+    prof.push((eps, z_face - rr))
+    subtract_open_edge_break_profile(cur, raw_pts, side, prof.view_of(), origin, u, v, w, tag, op_id)
+}
+
 /// Builds a closed watertight trapezoidal dovetail undercut ribbon solid in work plane
 /// `(origin, u, v, w)` centered on segment `(x0, y0) -> (x1, y1)`, with narrow top half-width
 /// `top_hw` at `z_top` and wider bottom half-width `bot_hw` at `z_bot` (`z_top > z_bot`).
