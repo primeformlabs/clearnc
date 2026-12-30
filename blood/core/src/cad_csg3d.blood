@@ -2633,8 +2633,32 @@ priv fn point_in_bvh_exact_dual(
     mut stk: Vec<u64>,
 ) -> bool {
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
-    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0, mut stk)
-    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1, mut stk)
+    // Cast the 2 shortest-escape signed axes toward the nearest faces of `solid_bb` first so rays
+    // exit into empty air immediately instead of traversing across the entire solid (100% exact parity).
+    let dx_lo = p.x - solid_bb.min.x
+    let dx_hi = solid_bb.max.x - p.x
+    let dy_lo = p.y - solid_bb.min.y
+    let dy_hi = solid_bb.max.y - p.y
+    let dz_lo = p.z - solid_bb.min.z
+    let dz_hi = solid_bb.max.z - p.z
+    let ex = if dx_lo < dx_hi { dx_lo } else { dx_hi }
+    let ey = if dy_lo < dy_hi { dy_lo } else { dy_hi }
+    let ez = if dz_lo < dz_hi { dz_lo } else { dz_hi }
+    let sx = if dx_lo < dx_hi { -1.0 } else { 1.0 }
+    let sy = if dy_lo < dy_hi { -1.0 } else { 1.0 }
+    let sz = if dz_lo < dz_hi { -1.0 } else { 1.0 }
+    let ax_d = d0.scale(sx); let ax_i = inv0.scale(sx)
+    let ay_d = d1.scale(sy); let ay_i = inv1.scale(sy)
+    let az_d = d2.scale(sz); let az_i = inv2.scale(sz)
+    let (rd0, ri0, rd1, ri1, rd2, ri2) = if ex >= ey && ex >= ez {
+        (ay_d, ay_i, az_d, az_i, ax_d, ax_i)
+    } else if ey >= ex && ey >= ez {
+        (ax_d, ax_i, az_d, az_i, ay_d, ay_i)
+    } else {
+        (ax_d, ax_i, ay_d, ay_i, az_d, az_i)
+    }
+    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd0, ri0, mut stk)
+    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd1, ri1, mut stk)
     // Fast path (99%+): both primary rays are strictly clean-interior and agree!
     if !bad0 && !bad1 && r0 == r1 { return r0 }
 
@@ -2647,7 +2671,7 @@ priv fn point_in_bvh_exact_dual(
     if r0 { all_in += 1u64; if !bad0 { clean_in += 1u64 } } else { all_out += 1u64; if !bad0 { clean_out += 1u64 } }
     if r1 { all_in += 1u64; if !bad1 { clean_in += 1u64 } } else { all_out += 1u64; if !bad1 { clean_out += 1u64 } }
 
-    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2, mut stk)
+    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd2, ri2, mut stk)
     if r2 { all_in += 1u64; if !bad2 { clean_in += 1u64 } } else { all_out += 1u64; if !bad2 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
