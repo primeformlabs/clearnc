@@ -981,3 +981,72 @@ setup "Op1" (axis: +Z) {
     let (_, brep) = parse_and_expand(bad)
     assert !brep.ok()
 }
+
+test "analytic surface_finish supports 1D (nv) and 2D (nu x nv) off_bot lists" {
+    let src = """
+clearnc v1
+program "VecOffBot" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (80mm, 80mm, 40mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Vec" {
+    surface_finish {
+      tool: b6
+      surface: torus(
+        origin: (0mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        major_r: 15mm, minor_r: 5mm, convex: false, u: 0deg..90deg, v: -90deg..0deg,
+        nu: 3, nv: 3, clearance: 1mm, off_bot: [0mm, 0.25mm, 0.5mm]
+      )
+    }
+    surface_finish {
+      tool: b6
+      surface: cylinder(
+        origin: (0mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        rad: 10mm, convex: false, u: 0deg..90deg, v: 0mm..10mm,
+        nu: 2, nv: 2, clearance: 0mm, off_bot: [[0mm, 0.1mm], [0.2mm, 0.3mm]]
+      )
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let ops = prog.setups[0].steps[0].ops
+    // Torus at u=0, v=-90deg (ci=0, ob=0) -> (-15? no, +15, 0, -15)
+    // Torus at u=0, v=0deg (ci=2, ob=0.5, convex=false -> normal (-1,0,0)) -> x = 20 - 0.5 = 19.5
+    let .Some(.List(tp)) = ops[0].fields.get_view("patch_rows") else { assert false; return }
+    let .List(tr0) = tp[0] else { assert false; return }
+    let .Tuple(tc0) = tr0[0] else { assert false; return }
+    let .Tuple(tc2) = tr0[2] else { assert false; return }
+    assert ((tc0[0].as_f64() ?? 0.0) - 15.0).abs() < 1e-6
+    assert ((tc0[2].as_f64() ?? 0.0) + 15.0).abs() < 1e-6
+    assert ((tc2[0].as_f64() ?? 0.0) - 19.5).abs() < 1e-6
+    // Cylinder 2D off_bot at u=90deg (ri=1), v=10 (ci=1), ob=0.3, convex=false -> y = 10 - 0.3 = 9.7
+    let .Some(.List(cp)) = ops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(cr1) = cp[1] else { assert false; return }
+    let .Tuple(cc1) = cr1[1] else { assert false; return }
+    assert ((cc1[1].as_f64() ?? 0.0) - 9.7).abs() < 1e-6
+
+    // Bad length emits CNC-U03
+    let bad = """
+clearnc v1
+program "BadOffBot" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (80mm, 80mm, 40mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    surface_finish {
+      tool: b6
+      surface: cylinder(rad: 10mm, u: 0deg..90deg, v: 0mm..10mm, nu: 2, nv: 3, off_bot: [0mm, 0.1mm])
+    }
+  }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+}

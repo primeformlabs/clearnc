@@ -861,8 +861,58 @@ priv fn expand_analytic_surface_op(
         if clearance < 0.0 {
             fail EvalErr { code: "CNC-U03", rule: "surface_invalid_clearance", msg: "surface 'clearance' must be >= 0mm", span }
         }
-        let off_bot = sf_get_f64(kwargs, "off_bot", .Some(0.0), span)?
         let has_top = clearance > 1e-6
+
+        // `off_bot`: scalar mm, 1D list of length `nv` (varying across `v`), or 2D list `nu x nv`.
+        let off_bot_scalar: f64 = 0.0
+        let off_bot_1d: Vec<f64> = []
+        let off_bot_2d: Vec<Vec<f64>> = []
+        let off_bot_mode: u8 = 0u8
+        if kwargs.get_view("off_bot") is .Some(obv) {
+            match obv {
+                .Qty(q) => {
+                    off_bot_scalar = q.value
+                }
+                .List(items) => {
+                    if !items.is_empty() && items[0] is .List(_) {
+                        if items.len() != nu {
+                            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' must have ${nu} rows (nu), got ${items.len()}", span }
+                        }
+                        for row_v in items {
+                            let .List(rcols) = row_v else {
+                                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "2D 'off_bot' rows must be numeric lists", span }
+                            }
+                            if rcols.len() != nv {
+                                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' row must have ${nv} cols (nv), got ${rcols.len()}", span }
+                            }
+                            let rr: Vec<f64> = Vec.with_capacity(nv)
+                            for cv in rcols {
+                                let .Some(x) = cv.as_f64() else {
+                                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                                }
+                                rr.push(x)
+                            }
+                            off_bot_2d.push(move rr)
+                        }
+                        off_bot_mode = 2u8
+                    } else {
+                        if items.len() != nv {
+                            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "1D 'off_bot' must have length ${nv} (nv), got ${items.len()}", span }
+                        }
+                        for cv in items {
+                            let .Some(x) = cv.as_f64() else {
+                                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                            }
+                            off_bot_1d.push(x)
+                        }
+                        off_bot_mode = 1u8
+                    }
+                }
+                _ => {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface 'off_bot' must be a numeric quantity or list", span }
+                }
+            }
+        }
 
         let (u0, u1) = sf_get_range(kwargs, "u", true, span)?
         let v_is_angle = s_kind == "torus" || s_kind == "sphere"
@@ -932,7 +982,14 @@ priv fn expand_analytic_surface_op(
                     (p, sd)
                 }
                 let nrm = sf_v3_scale(n_out, n_sign)
-                let p_eff = sf_v3_add(pt, sf_v3_scale(nrm, off_bot))
+                let ob = if off_bot_mode == 2u8 {
+                    off_bot_2d[ri][ci]
+                } else if off_bot_mode == 1u8 {
+                    off_bot_1d[ci]
+                } else {
+                    off_bot_scalar
+                }
+                let p_eff = sf_v3_add(pt, sf_v3_scale(nrm, ob))
                 if p_eff.2 < min_z { min_z = p_eff.2 }
                 if p_eff.2 > max_z { max_z = p_eff.2 }
                 prow.push(sf_pt_val(p_eff))
