@@ -64,6 +64,10 @@ setup "Op 1 - Two-Clamping Strap Setup" (axis: +Z) {
   step "Pause to move strap clamps inward" {
     clamp_swap {
       release_clamps: ["left_strap", "right_strap"]
+      install_clamps: [
+        clamp(name: "inner_left",  center: (-40mm, 0mm), size: (30mm, 70mm), z_top: 18mm),
+        clamp(name: "inner_right", center: (40mm, 0mm),  size: (30mm, 70mm), z_top: 18mm)
+      ]
       pause_reason:   "Move strap clamps to center tapped holes"
     }
   }

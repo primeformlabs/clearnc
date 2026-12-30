@@ -11653,6 +11653,21 @@ fn validate_mill3(
                             active_clamps.insert(k, v);
                         }
                     }
+                    let strap_setup = matches!(
+                        setup.workholding.get("type").and_then(EvalVal::as_str),
+                        Some("strap_clamps" | "toe_clamps")
+                    );
+                    if strap_setup && active_clamps.is_empty() {
+                        report.add_warning(
+                            "CNC-M20",
+                            "clamp_swap_without_new_clamps",
+                            "clamp_swap releases every clamp and gives no new clamp positions: collision and holding checks see an unclamped part after it.".to_string(),
+                            Some(op.span),
+                            Some(s_title),
+                            Some(st_title),
+                            Some("List where the clamps go next: `install_clamps: [clamp(name: ..., center: ..., size: ..., z_top: ...)]`."),
+                        );
+                    }
                     continue;
                 }
 

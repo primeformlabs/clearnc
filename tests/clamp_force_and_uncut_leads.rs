@@ -78,3 +78,15 @@ fn split_finish_pass_enters_straight_at_a_wall_end_hidden_by_a_clamp() {
     // Stage 1B starts on wall that 1A already cut, so it keeps the tangential blend.
     assert!(leads("[1B") > 0);
 }
+
+const SWAP: &str = include_str!("../examples/clamp_swap_plate_mill3.cnc");
+
+#[test]
+fn clamp_swap_without_new_clamps_is_reported() {
+    let kinds = |src: &str| compile(src)["validation"]["diagnostics"].to_string();
+    assert!(!kinds(SWAP).contains("gives no new clamp positions"));
+    let start = SWAP.find("      install_clamps: [").expect("example installs clamps");
+    let end = start + SWAP[start..].find("      ]\n").unwrap() + "      ]\n".len();
+    let without = format!("{}{}", &SWAP[..start], &SWAP[end..]);
+    assert!(kinds(&without).contains("gives no new clamp positions"));
+}
