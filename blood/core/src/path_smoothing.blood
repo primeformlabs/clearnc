@@ -31,6 +31,10 @@ pub struct PathSmoothingSummary {
     pub corners_modulated: u64 = 0,
     pub corners_rolled: u64 = 0,
     pub finish_overlaps_added: u64 = 0,
+    pub links_optimized: u64 = 0,
+    pub skim_links: u64 = 0,
+    pub direct_links: u64 = 0,
+    pub z_travel_saved_mm: f64 = 0.0,
 }
 
 @derive(Copy, Eq, Show)
@@ -657,6 +661,338 @@ pub fn add_finish_overlap(mut plan: clearnc_core.ir.MotionPlan) -> u64 {
     added
 }
 
+/// Exact 2D Liang-Barsky segment vs expanded keep-out clamp box check at link height `z_link_um`.
+priv fn seg_hits_keep_out_2d(
+    b: KeepOutBoxUm,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    pad_mm: f64,
+    z_link_um: i64,
+) -> bool {
+    if !(b.x_min <= b.x_max && b.y_min <= b.y_max && b.z_min <= b.z_max) {
+        return false
+    }
+    if b.z_max <= z_link_um {
+        return false
+    }
+    let pad = mm_to_um(pad_mm).to_f64()
+    let mn_x = b.x_min.to_f64() - pad
+    let mx_x = b.x_max.to_f64() + pad
+    let mn_y = b.y_min.to_f64() - pad
+    let mx_y = b.y_max.to_f64() + pad
+    let sx = mm_to_um(x0).to_f64()
+    let sy = mm_to_um(y0).to_f64()
+    let dx = mm_to_um(x1).to_f64() - sx
+    let dy = mm_to_um(y1).to_f64() - sy
+    let t0: f64 = 0.0
+    let t1: f64 = 1.0
+    if dx.abs() < 1e-9 {
+        if sx < mn_x || sx > mx_x { return false }
+    } else {
+        let tx0 = (mn_x - sx) / dx
+        let tx1 = (mx_x - sx) / dx
+        t0 = t0.max(tx0.min(tx1))
+        t1 = t1.min(tx0.max(tx1))
+        if t1 < t0 { return false }
+    }
+    if dy.abs() < 1e-9 {
+        if sy < mn_y || sy > mx_y { return false }
+    } else {
+        let ty0 = (mn_y - sy) / dy
+        let ty1 = (mx_y - sy) / dy
+        t0 = t0.max(ty0.min(ty1))
+        t1 = t1.min(ty0.max(ty1))
+        if t1 < t0 { return false }
+    }
+    t1 >= t0
+}
+
+priv fn setup_link_params(
+    setup_opt: Option<clearnc_core.ir.ExpandedSetup>,
+) -> (f64, f64, Vec<KeepOutBoxUm>) {
+    let .Some(setup) = setup_opt else {
+        return (2.0, 0.0, [])
+    }
+    let clr_z = match setup.safety.get_view("clearance_z") {
+        .Some(v) => v.as_f64() ?? 2.0,
+        .None => 2.0,
+    }
+    let top_z: f64 = 0.0
+    for st in setup.steps {
+        for op in st.ops {
+            if op.fields.get_view("z_top") is .Some(zv) {
+                if zv.as_f64() is .Some(zt) {
+                    if zt > top_z { top_z = zt }
+                }
+            }
+            if op.fields.get_view("from_z") is .Some(fv) {
+                if fv.as_f64() is .Some(fz) {
+                    if fz > top_z { top_z = fz }
+                }
+            }
+        }
+    }
+    (clr_z.max(0.5), top_z, extract_setup_keep_outs(setup))
+}
+
+priv fn lookup_tool_dia(
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+    tool_name: str,
+) -> f64 {
+    if tool_name.is_empty() { return 10.0 }
+    if prog_opt is .Some(prog) {
+        if prog.tools.get_view(tool_name) is .Some(td) {
+            if td.fields.get_view("dia") is .Some(dv) {
+                if dv.as_f64() is .Some(d) {
+                    if d > 0.1 { return d }
+                }
+            }
+        }
+    }
+    10.0
+}
+
+priv fn is_milling_link_op(op_kind: str) -> bool {
+    match op_kind {
+        "pocket" | "rest_pocket" | "profile_outside" | "profile_inside" | "slot" | "keyway"
+        | "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "chamfer" | "edge_break"
+        | "face_mill" | "mill_flat" | "polygon" | "t_slot" | "engrave" | "revolved_boss"
+        | "cross_drill" | "axial_drill" => true,
+        _ => false,
+    }
+}
+
+priv fn corridor_cleared_floor_z(
+    rs: clearnc_core.rest_stock2d.RestStock2D,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    tool_r: f64,
+    top_z: f64,
+) -> Option<f64> {
+    if rs.records.is_empty() { return .None }
+    let dist = (x1 - x0).hypot(y1 - y0)
+    let step = (tool_r * 0.5).max(0.5)
+    let raw_n = (dist / step).ceil().to_u64()
+    let n_samples: u64 = if raw_n < 2u64 { 2u64 } else if raw_n > 64u64 { 64u64 } else { raw_n }
+    let shallowest = std.f64.NEG_INFINITY
+    for k in 0..=n_samples {
+        let t = k.to_f64() / n_samples.to_f64()
+        let sx = x0 + (x1 - x0) * t
+        let sy = y0 + (y1 - y0) * t
+        let .Some(fz) = clearnc_core.cycle_opt.cleared_floor_under_disk(rs, sx, sy, tool_r, top_z) else {
+            return .None
+        }
+        if fz > shallowest { shallowest = fz }
+    }
+    if shallowest.is_finite() { .Some(shallowest) } else { .None }
+}
+
+/// Two-tier provably collision-free inter-instance linking optimizer for repeated operations
+/// (`apply rotate`, `bolt_circle`, `grid`, and consecutive same-tool/same-work-plane milling cuts).
+///
+/// - **Tier 1 (Low-Clearance Skim Link):** replaces full `retract_z` bounce between instances with
+///   `z_skim = max(stock_top_z + clearance_z, z_app)` whenever the swept XY segment clears all
+///   fixture/clamp `KeepOutBoxUm` boxes.
+/// - **Tier 2 (Direct Cleared-Air Link):** when `rest_stock_opt` proves the entire swept corridor is
+///   already cleared down to `z_clr`, links at `max(z_clr + live_z_gap(clearance_z), min(zA, zB))`.
+///
+/// Returns `(links_optimized, skim_links, direct_links, z_travel_saved_mm)`.
+pub fn optimize_inter_op_links_with_stock(
+    mut plan: clearnc_core.ir.MotionPlan,
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+    rest_stock_opt: Option<clearnc_core.rest_stock2d.RestStock2D>,
+) -> (u64, u64, u64, f64) {
+    let total_opt: u64 = 0
+    let skim_cnt: u64 = 0
+    let direct_cnt: u64 = 0
+    let z_saved: f64 = 0.0
+
+    for s_idx in 0..plan.setups.len() {
+        let setup_opt: Option<clearnc_core.ir.ExpandedSetup> = if prog_opt is .Some(prog) {
+            if s_idx < prog.setups.len() { .Some(prog.setups[s_idx].clone()) } else { .None }
+        } else {
+            .None
+        }
+        let (clr_z, top_z, keep_outs) = setup_link_params(setup_opt)
+        let moves = plan.setups[s_idx].moves.clone()
+        let n = moves.len()
+        if n < 3 { continue }
+
+        let cur_x: f64 = 0.0
+        let cur_y: f64 = 0.0
+        let cur_z: f64 = top_z + 25.0
+        let cur_tool: str = ""
+        let cur_wp: str = ""
+        let i: u64 = 0
+
+        while i < n {
+            let m0 = moves[i]
+            let is_z_ret0 = m0.kind == "rapid"
+                && m0.x.is_none() && m0.y.is_none() && m0.z.is_some()
+                && is_milling_link_op(m0.op_kind)
+            if is_z_ret0 {
+                // Collapse 1+ consecutive Z-only retract rapids (`[Z25, (Z25...), XY, Z2]`)
+                // emitted at op boundaries (`compile_pocket` end + next `compile_pocket` start).
+                let z_end = i + 1
+                let max_z_ret = m0.z ?? cur_z
+                let eff_tool: str = match m0.tool_name {
+                    .Some(t0) => t0.clone(),
+                    .None => cur_tool.clone(),
+                }
+                let m0_wp: str = match m0.work_plane { .Some(wp) => wp.clone(), .None => "" }
+                let all_ok = !eff_tool.is_empty() && (cur_wp.is_empty() || m0_wp == cur_wp)
+                while z_end < n && all_ok {
+                    let mz = moves[z_end]
+                    if mz.kind == "rapid" && mz.x.is_none() && mz.y.is_none() && mz.z.is_some() {
+                        let zv = mz.z ?? max_z_ret
+                        // Stop if Z starts plunging downward (not a retract plateau).
+                        if zv < max_z_ret - 0.5 { break }
+                        let t_ok = match mz.tool_name {
+                            .Some(tz) => tz == eff_tool,
+                            .None => true,
+                        }
+                        if !t_ok || !is_milling_link_op(mz.op_kind) || mz.work_plane != m0.work_plane
+                            || mz.tx != m0.tx || mz.ty != m0.ty || mz.tz != m0.tz
+                        {
+                            all_ok = false
+                            break
+                        }
+                        if zv > max_z_ret { max_z_ret = zv }
+                        z_end += 1
+                    } else {
+                        break
+                    }
+                }
+                if all_ok && z_end + 1 < n {
+                    let xy_idx = z_end
+                    let app_idx = z_end + 1
+                    let m1 = moves[xy_idx]
+                    let m2 = moves[app_idx]
+                    let m1_t_ok = match m1.tool_name { .Some(t1) => t1 == eff_tool, .None => true }
+                    let m2_t_ok = match m2.tool_name { .Some(t2) => t2 == eff_tool, .None => true }
+                    let m2_wp: str = match m2.work_plane { .Some(wp) => wp.clone(), .None => "" }
+                    let same_wp = m0.work_plane == m1.work_plane
+                        && m1.work_plane == m2.work_plane
+                        && m0.tx == m1.tx && m0.ty == m1.ty && m0.tz == m1.tz
+                        && m1.tx == m2.tx && m1.ty == m2.ty && m1.tz == m2.tz
+                    let is_bridge = m1.kind == "rapid"
+                        && (m1.x.is_some() || m1.y.is_some())
+                        && m2.kind == "rapid"
+                        && m2.x.is_none() && m2.y.is_none() && m2.z.is_some()
+                        && m1_t_ok && m2_t_ok
+                        && same_wp
+                        && is_milling_link_op(m2.op_kind)
+                    if is_bridge {
+                        let z_ret = max_z_ret
+                        let tx = m1.x ?? cur_x
+                        let ty = m1.y ?? cur_y
+                        let z_app = m2.z ?? z_ret
+                        let m1_z_ok = match m1.z {
+                            .Some(mz) => (mz - z_ret).abs() < 1e-3,
+                            .None => true,
+                        }
+                        if m1_z_ok && z_ret > cur_z + 1.0 && z_app < z_ret - 0.5 {
+                            let tool_d = lookup_tool_dia(prog_opt, eff_tool)
+                            let tool_r = tool_d * 0.5
+                            let chosen_z = z_ret
+                            let is_direct = false
+
+                            // Tier 2: direct cleared-air link when rest_stock proves corridor cleared.
+                            if rest_stock_opt is .Some(rs) {
+                                if corridor_cleared_floor_z(rs, cur_x, cur_y, tx, ty, tool_r + 0.35, top_z) is .Some(z_clr) {
+                                    let gap = clearnc_core.cycle_opt.live_z_gap(clr_z)
+                                    let lo_end = cur_z.min(z_app)
+                                    let z_dir = round3((z_clr + gap).max(lo_end))
+                                    if z_dir < z_ret - 1.0 {
+                                        let z_dir_um = mm_to_um(z_dir)
+                                        let hit = false
+                                        for ko in keep_outs {
+                                            if seg_hits_keep_out_2d(ko, cur_x, cur_y, tx, ty, tool_r + 0.5, z_dir_um) {
+                                                hit = true
+                                                break
+                                            }
+                                        }
+                                        if !hit {
+                                            chosen_z = z_dir
+                                            is_direct = true
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Tier 1: universal low-clearance skim link above stock_top + clearance_z.
+                            if !is_direct {
+                                let z_skim = round3((top_z + clr_z).max(z_app))
+                                if z_skim < z_ret - 1.0 {
+                                    let z_skim_um = mm_to_um(z_skim)
+                                    let hit = false
+                                    for ko in keep_outs {
+                                        if seg_hits_keep_out_2d(ko, cur_x, cur_y, tx, ty, tool_r + 0.5, z_skim_um) {
+                                            hit = true
+                                            break
+                                        }
+                                    }
+                                    if !hit {
+                                        chosen_z = z_skim
+                                    }
+                                }
+                            }
+
+                            if chosen_z < z_ret - 1.0 {
+                                let saved = (z_ret - chosen_z) + ((z_ret - z_app) - (chosen_z - z_app).max(0.0))
+                                for zi in i..z_end {
+                                    plan.setups[s_idx].moves[zi].z = .Some(chosen_z)
+                                }
+                                if plan.setups[s_idx].moves[xy_idx].z.is_some() {
+                                    plan.setups[s_idx].moves[xy_idx].z = .Some(chosen_z)
+                                }
+                                if is_direct {
+                                    plan.setups[s_idx].moves[xy_idx].meta.extra_bool.insert("inter_op_direct_link", true)
+                                    direct_cnt += 1
+                                } else {
+                                    plan.setups[s_idx].moves[xy_idx].meta.extra_bool.insert("inter_op_skim_link", true)
+                                    skim_cnt += 1
+                                }
+                                total_opt += 1
+                                z_saved += saved.max(0.0)
+                                cur_x = tx
+                                cur_y = ty
+                                cur_z = z_app
+                                cur_tool = eff_tool
+                                cur_wp = m2_wp.clone()
+                                i = app_idx + 1
+                                continue
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mv = moves[i]
+            if mv.x is .Some(x) { cur_x = x }
+            if mv.y is .Some(y) { cur_y = y }
+            if mv.z is .Some(z) { cur_z = z }
+            if mv.tool_name is .Some(tn) { cur_tool = tn.clone() }
+            if mv.kind == "tool_change" { cur_wp = "" }
+            else if mv.work_plane is .Some(wp) { cur_wp = wp.clone() }
+            i += 1
+        }
+    }
+    (total_opt, skim_cnt, direct_cnt, z_saved)
+}
+
+/// Convenience wrapper running Tier 1 low-clearance skim link optimization without `RestStock2D`.
+pub fn optimize_inter_op_links(
+    mut plan: clearnc_core.ir.MotionPlan,
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+) -> (u64, u64, u64, f64) {
+    optimize_inter_op_links_with_stock(mut plan, prog_opt, .None)
+}
+
 /// Runs the full geometry-safe 3-axis path-smoothing optimization pipeline in place.
 pub fn optimize_mill3_plan(
     mut plan: clearnc_core.ir.MotionPlan,
@@ -665,14 +1001,19 @@ pub fn optimize_mill3_plan(
     if plan.flavor != "mill_3axis" {
         return PathSmoothingSummary {}
     }
-    let (arcs_fitted, linear_moves_compressed) = fit_arcs_in_plan(mut plan, prog_opt)
+    let (arcs_fitted, linear_moves_compressed) = fit_arcs_in_plan(mut plan, prog_opt.clone())
     let finish_overlaps_added = add_finish_overlap(mut plan)
     let corners_modulated = smooth_corners_in_plan(mut plan)
+    let (links_optimized, skim_links, direct_links, z_travel_saved_mm) = optimize_inter_op_links(mut plan, prog_opt)
     PathSmoothingSummary {
         arcs_fitted,
         linear_moves_compressed,
         corners_modulated,
         corners_rolled: 0,
         finish_overlaps_added,
+        links_optimized,
+        skim_links,
+        direct_links,
+        z_travel_saved_mm,
     }
 }

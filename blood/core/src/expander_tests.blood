@@ -675,3 +675,194 @@ setup "Op1" (axis: +Z) {
     }
     assert found
 }
+
+test "contour polar_repeat expands 10-tooth sector into closed continuous Arc+Line contour and round-trips pretty" {
+    let src = """
+clearnc v1
+program "PulleyPolarRepeat" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools {
+  tool em4 { type: flat_end_mill, dia: 4mm, flutes: 3, flute_len: 12mm, reach: 20mm, center_cutting: true }
+}
+contour pulley_outer (polar_repeat: 10, center: (0mm, 0mm)) {
+  start (10.0mm, 0.0mm)
+  line to (12.0mm, 1.0mm)
+  arc to (11.5mm, 3.0mm) rad 2.5mm ccw
+  line to (8.0901699mm, 5.8778525mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Outer" {
+    profile_outside { tool: em4, contour: pulley_outer, z_top: 0mm, z_bottom: -6mm, step_down: 3mm }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let .Some(cont) = prog.contours.get_view("pulley_outer") else { assert false; return }
+    // 1 start + 10 * 3 segments = 31 items, exact closure to start point
+    assert cont.items.len() == 31
+    assert cont.items[0].kind == "start"
+    assert cont.items[2].kind == "arc"
+    assert cont.items[30].kind == "line"
+    let .Some(p0_v) = cont.items[0].fields.get_view("point") else { assert false; return }
+    let .Some(pe_v) = cont.items[30].fields.get_view("point") else { assert false; return }
+    let .Some((x0, y0)) = (try { as_xy_mm(p0_v, cont.span)? }).ok() else { assert false; return }
+    let .Some((xe, ye)) = (try { as_xy_mm(pe_v, cont.span)? }).ok() else { assert false; return }
+    assert (xe - x0).abs() < 1e-12 && (ye - y0).abs() < 1e-12
+    // Verify ArcSurf segments survive contour_to_polygon_with_arcs
+    let poly_arcs = clearnc_core.geom2d.contour_to_polygon_with_arcs(cont)
+    assert poly_arcs.is_some()
+
+    // Verify pretty-print round-trip parses identically
+    let .Some(ast) = (try { clearnc_core.parser.parse(src)? }).ok() else { assert false; return }
+    let printed = clearnc_core.pretty.format_program(ast)
+    assert printed.contains("polar_repeat:")
+    let (rt_opt, rt_rep) = parse_and_expand(printed)
+    assert rt_rep.ok()
+    let .Some(rt_prog) = rt_opt else { assert false; return }
+    let .Some(rt_cont) = rt_prog.contours.get_view("pulley_outer") else { assert false; return }
+    assert rt_cont.items.len() == 31
+
+    // Verify CNC-U17 closure error when sector misses rotated start by > 0.05mm
+    let bad_gap = """
+clearnc v1
+program "BadGap" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour bad (polar_repeat: 4, center: (0mm, 0mm)) {
+  start (10mm, 0mm)
+  line to (1mm, 10mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" { profile_outside { tool: em4, contour: bad, z_top: 0mm, z_bottom: -2mm } }
+}
+"""
+    let (_, gap_rep) = parse_and_expand(bad_gap)
+    assert !gap_rep.ok()
+    let saw_u17 = false
+    for d in gap_rep.diagnostics {
+        if d.code == "CNC-U17" && d.rule == "polar_repeat_closure" { saw_u17 = true }
+    }
+    assert saw_u17
+
+    // Verify CNC-U03 bounded loop error when polar_repeat < 2 or > 1000
+    let bad_n = """
+clearnc v1
+program "BadN" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour bad (polar_repeat: 1, center: (0mm, 0mm)) {
+  start (10mm, 0mm)
+  line to (10mm, 0mm)
+}
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" { profile_outside { tool: em4, contour: bad, z_top: 0mm, z_bottom: -2mm } }
+}
+"""
+    let (_, n_rep) = parse_and_expand(bad_n)
+    assert !n_rep.ok()
+    let saw_u03 = false
+    for d in n_rep.diagnostics {
+        if d.code == "CNC-U03" && d.rule == "bounded_loop" { saw_u03 = true }
+    }
+    assert saw_u03
+}
+
+test "derived offset contours support circle, rect, small cr, chaining, pretty round-trip, and CNC-U18" {
+    let src = """
+clearnc v1
+program "OffsetTest" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (60mm, 60mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour outer_c { circle center: (0mm, 0mm), dia: 40mm }
+contour inner_c { offset outer_c, -3mm }
+contour out_rebate { offset source: outer_c, by: 2.5mm }
+contour chain_c { offset inner_c, -2mm }
+contour outer_r { rect center: (5mm, -2mm), size: (30mm, 20mm) }
+contour inner_r { offset outer_r, -3mm }
+contour round_r { rect center: (0mm, 0mm), size: (20mm, 20mm), corner_rad: 0.5mm }
+contour tiny_cr { offset round_r, -0.3mm }
+contour outer_p { polygon points: [(-10mm, -10mm), (10mm, -10mm), (10mm, 10mm), (-10mm, 10mm)] }
+contour inner_p { offset outer_p, -2mm }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" {
+    pocket { tool: em4, boundary: inner_c, z_top: 0mm, z_bottom: -2mm }
+    pocket { tool: em4, boundary: out_rebate, islands: [outer_c], z_top: 0mm, z_bottom: -1mm }
+    pocket { tool: em4, boundary: chain_c, z_top: 0mm, z_bottom: -3mm }
+    pocket { tool: em4, boundary: inner_r, z_top: 0mm, z_bottom: -2mm }
+    pocket { tool: em4, boundary: tiny_cr, z_top: 0mm, z_bottom: -2mm }
+    pocket { tool: em4, boundary: inner_p, z_top: 0mm, z_bottom: -2mm }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    // Circle inward (-3mm): exact circle dia = 34mm
+    let .Some(ic) = prog.contours.get_view("inner_c") else { assert false; return }
+    assert ic.items.len() == 1 && ic.items[0].kind == "circle"
+    let ic_dia = match ic.items[0].fields.get_view("dia") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    assert (ic_dia - 34.0).abs() < 1e-6
+    // Circle outward (+2.5mm) via kwarg syntax: exact circle dia = 45mm
+    let .Some(oc) = prog.contours.get_view("out_rebate") else { assert false; return }
+    assert oc.items.len() == 1 && oc.items[0].kind == "circle"
+    let oc_dia = match oc.items[0].fields.get_view("dia") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    assert (oc_dia - 45.0).abs() < 1e-6
+    // Chained circle offset (-2mm from 34mm): dia = 30mm
+    let .Some(cc) = prog.contours.get_view("chain_c") else { assert false; return }
+    let cc_dia = match cc.items[0].fields.get_view("dia") { .Some(v) => v.as_f64() ?? 0.0, .None => 0.0 }
+    assert (cc_dia - 30.0).abs() < 1e-6
+    // Sharp rect offset (-3mm from 30x20): exact rect 24x14
+    let .Some(ir) = prog.contours.get_view("inner_r") else { assert false; return }
+    assert ir.items.len() == 1 && ir.items[0].kind == "rect"
+    let .Some(ir_pts) = clearnc_core.geom2d.contour_to_polygon(ir) else { assert false; return }
+    assert (clearnc_core.geom2d.polygon_signed_area(ir_pts.view_of()).abs() - 336.0).abs() < 0.1
+    // Small corner_rad (0.5 - 0.3 = 0.2 <= 0.25): exact start/line/arc loop preserving arcs!
+    let .Some(tc) = prog.contours.get_view("tiny_cr") else { assert false; return }
+    assert tc.items.len() == 9 && tc.items[0].kind == "start" && tc.items[2].kind == "arc"
+    // Polygon offset (-2mm from 20x20 = 16x16 = 256mm2)
+    let .Some(ip) = prog.contours.get_view("inner_p") else { assert false; return }
+    let .Some(ip_pts) = clearnc_core.geom2d.contour_to_polygon(ip) else { assert false; return }
+    assert (clearnc_core.geom2d.polygon_signed_area(ip_pts.view_of()).abs() - 256.0).abs() < 0.1
+
+    // Pretty round-trip preserves terse offset syntax
+    let .Ok(ast) = (try { clearnc_core.parser.parse(src)? }) else { assert false; return }
+    let printed = clearnc_core.pretty.format_program(ast)
+    assert printed.contains("offset outer_c, -3mm")
+    let (_, rep2) = parse_and_expand(printed)
+    assert rep2.ok()
+
+    // CNC-U18: unknown / forward ref and collapse
+    let bad = """
+clearnc v1
+program "BadOff" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 12mm) }
+tools { tool em4 { type: flat_end_mill, dia: 4mm } }
+contour fwd { offset later, -1mm }
+contour later { circle center: (0mm, 0mm), dia: 10mm }
+contour dead { offset later, -6mm }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Cut" { pocket { tool: em4, boundary: later, z_top: 0mm, z_bottom: -1mm } }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+    let saw_unk = false
+    let saw_col = false
+    for d in brep.diagnostics {
+        if d.code == "CNC-U18" && d.rule == "offset_unknown_source" { saw_unk = true }
+        if d.code == "CNC-U18" && d.rule == "offset_collapsed" { saw_col = true }
+    }
+    assert saw_unk && saw_col
+}

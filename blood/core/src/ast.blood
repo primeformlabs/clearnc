@@ -120,6 +120,8 @@ pub struct ContourDecl {
     pub name: str,
     pub mirror: Option<Expr> = .None,
     pub coords: Option<str> = .None,
+    pub polar_repeat: Option<Expr> = .None,
+    pub center: Option<Expr> = .None,
     pub items: Vec<ContourItem> = [],
     pub span: clearnc_core.diagnostics.SourceSpan = clearnc_core.diagnostics.SourceSpan {},
 }

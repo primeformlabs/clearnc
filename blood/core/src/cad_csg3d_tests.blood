@@ -69,18 +69,21 @@ test "adaptive circle tessellation yields smooth >= 24-seg holes and <= 0.05 mm 
     assert n16 >= 32
     assert (360.0 / n16.to_f64()) <= 11.25
 
-    // Revolved OD/ID cylinders use 64..128 segments (< 5.625 deg per facet) and < 0.020 mm up to D132 mm
+    // Revolved OD/ID cylinders use 64..512 segments (< 5.625 deg per facet) and <= 0.008 mm sagitta
     let n_rev27 = adaptive_revolve_segs(27.45)
-    assert n_rev27 >= 64 && n_rev27 <= 128
-    assert 27.45 * (1.0 - (std.f64.PI / n_rev27.to_f64()).cos()) < 0.02
+    assert n_rev27 >= 64 && n_rev27 <= 512
+    assert 27.45 * (1.0 - (std.f64.PI / n_rev27.to_f64()).cos()) <= 0.0085
     let n_rev40 = adaptive_revolve_segs(40.0)
-    assert n_rev40 >= 64 && n_rev40 <= 128
-    assert 40.0 * (1.0 - (std.f64.PI / n_rev40.to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 128
-    assert 50.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(50.0).to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(66.0) >= 64 && adaptive_revolve_segs(66.0) <= 128
-    assert 66.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(66.0).to_f64()).cos()) < 0.02
-    assert adaptive_revolve_segs(100.0) >= 64 && adaptive_revolve_segs(100.0) <= 128
+    assert n_rev40 >= 64 && n_rev40 <= 512
+    assert 40.0 * (1.0 - (std.f64.PI / n_rev40.to_f64()).cos()) <= 0.0085
+    assert adaptive_revolve_segs(50.0) >= 64 && adaptive_revolve_segs(50.0) <= 512
+    assert 50.0 * (1.0 - (std.f64.PI / adaptive_revolve_segs(50.0).to_f64()).cos()) <= 0.0085
+    let n_rev66 = adaptive_revolve_segs(66.675)
+    assert n_rev66 > 128 && n_rev66 <= 512
+    assert 66.675 * (1.0 - (std.f64.PI / n_rev66.to_f64()).cos()) <= 0.0085
+    let n_rev100 = adaptive_revolve_segs(100.0)
+    assert n_rev100 > 128 && n_rev100 <= 512
+    assert 100.0 * (1.0 - (std.f64.PI / n_rev100.to_f64()).cos()) <= 0.0085
 
     // cylinder_solid with segs=0 uses adaptive_hole_segs: D16.2mm has n16 side quads + 2 caps
     let cyl = cylinder_solid(Vec3.new(0.0, 0.0, 0.0), Vec3.new(0.0, 0.0, 1.0), 8.1, 10.0, 0, 2u8)
@@ -721,4 +724,52 @@ test "extrude_contour_with_arcs is invariant across all cyclic rotations with re
             assert (vol - ref_vol).abs() < 1e-2
         }
     }
+}
+
+test "wrapped cylindrical pocket keeps floor chord sagitta <= 0.0045mm on large OD" {
+    let dt = wrapped_cyl_max_dtheta(49.0, 0.004)
+    let sag = 45.0 * (1.0 - (dt * 0.5).cos())
+    assert dt < (2.0 * std.f64.PI / 180.0)
+    assert sag <= 0.0045
+
+    let rect: Vec<(f64, f64)> = [(-4.0, -5.0), (4.0, -5.0), (4.0, 5.0), (-4.0, 5.0)]
+    let wp = extrude_wrapped_contour_on_cylinder(rect.view_of(), -5.0, 0.0, 47.53, 45.0, 49.0, 1u8)
+    assert !wp.polys.is_empty()
+    let min_floor_r: f64 = 1e9
+    for p in wp.polys {
+        for v in p.verts {
+            let r = (v.x * v.x + v.y * v.y).sqrt()
+            if r < min_floor_r { min_floor_r = r }
+        }
+    }
+    // Every vertex on the cylindrical floor must sit at r >= 45.0 - 0.0001mm (zero inward chord dent!).
+    assert min_floor_r >= 44.999
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(wp)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}
+
+test "try_build_prism_with_holes_multi_island_watertight_and_exact_volume" {
+    let outer: Vec<(f64, f64)> = [(-30.0, -20.0), (30.0, -20.0), (30.0, 20.0), (-30.0, 20.0)]
+    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+    let h1: Vec<(f64, f64)> = [(-20.0, -8.0), (-6.0, -8.0), (-6.0, 8.0), (-20.0, 8.0)]
+    let h2: Vec<(f64, f64)> = [(5.0, -6.0), (22.0, -6.0), (22.0, 10.0), (5.0, 10.0)]
+    let holes: Vec<Vec<(f64, f64)>> = [move h1, move h2]
+    let h_arcs: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = []
+    let orig = Vec3.new(1.0, 2.0, 3.0)
+    let u = Vec3.new(1.0, 0.0, 0.0)
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let w = Vec3.new(0.0, 0.0, 1.0)
+    let .Some(solid) = try_build_prism_with_holes_in_work_plane(
+        outer.view_of(), empty_a, holes.view_of(), h_arcs.view_of(),
+        orig, u, v, w, 12.0, 2.0, 1u8, 7u32,
+    ) else {
+        assert false
+        return
+    }
+    let expected = (60.0 * 40.0 - 14.0 * 16.0 - 17.0 * 16.0) * 10.0
+    assert (solid.volume_mm3() - expected).abs() < 1e-2
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
 }

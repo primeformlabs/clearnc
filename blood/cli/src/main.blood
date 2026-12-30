@@ -13,7 +13,7 @@ Usage:
   clearnc-blood validate <file> [--controller <id>] [--json]
   clearnc-blood compile <file> [--controller <id>] [--out <dir>] [--emit-step <path.step>] [--emit-ipw-dir <dir>] [--resolution <res>] [--json] [--no-optimize]
   clearnc-blood export-step <file> [--controller <id>] [--resolution <res>] [-o <out.step>] [--exact-brep] [--json]
-  clearnc-blood audit-faces [<file>] --faces <faces.json> [--controller <id>] [--resolution <res>] [--save-csg <cache.json>] [--load-csg <cache.json>] [--json]
+  clearnc-blood audit-faces [<file>] --faces <faces.json> [--controller <id>] [--resolution <res>] [--save-csg <cache.json>] [--load-csg <cache.json>] [--resume-csg <stageA.csg>] [--resume-from <stageA.cnc>] [--skip-steps <N>] [--json]
   clearnc-blood simulate <file> [--controller <id>] [--resolution low|standard|high|ultra] [--json]
   clearnc-blood certify <file> [--controller <id>] [--json]
   clearnc-blood certify --gcode <nc_file> [--flavor <f>] [--controller <id>] [--json]
@@ -40,6 +40,9 @@ priv struct ParsedFlags {
     faces_file: str = "",
     save_csg: str = "",
     load_csg: str = "",
+    resume_csg: str = "",
+    resume_from: str = "",
+    skip_steps: u64 = 0,
     gcode_file: str = "",
     format: str = "md",
     resolution: str = "high",
@@ -102,6 +105,21 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
         } else if a == "--load-csg" {
             if i + 1 >= args.len() { return .Err("--load-csg requires a cache file path") }
             f.load_csg = args[i + 1].clone()
+            i += 2
+        } else if a == "--resume-csg" {
+            if i + 1 >= args.len() { return .Err("--resume-csg requires a cache file path") }
+            f.resume_csg = args[i + 1].clone()
+            i += 2
+        } else if a == "--resume-from" {
+            if i + 1 >= args.len() { return .Err("--resume-from requires a base .cnc file path") }
+            f.resume_from = args[i + 1].clone()
+            i += 2
+        } else if a == "--skip-steps" {
+            if i + 1 >= args.len() { return .Err("--skip-steps requires a non-negative integer") }
+            match parse_u64_flag(args[i + 1]) {
+                .Some(v) => { f.skip_steps = v }
+                .None => { return .Err("invalid --skip-steps value '${args[i + 1]}'") }
+            }
             i += 2
         } else if a == "--gcode" {
             if i + 1 >= args.len() { return .Err("--gcode requires an NC file path") }
@@ -594,7 +612,39 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
             std.sys.Stdio.eprintln("error: audit-faces failed: empty setups")
             return 1
         }
-        match clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog.clone(), sim.clone()) {
+        let resumed_opt: Option<(str, clearnc_core.cad_csg3d.CsgSolid, Vec<clearnc_core.face_audit.AuditProvEntry>)> = if !flags.resume_csg.is_empty() {
+            match read_source_file(flags.resume_csg) {
+                .Ok(cache_text) => match clearnc_core.face_audit.decode_audit_cache_json(cache_text) {
+                    .Ok((_, base_solid, base_aprov)) => {
+                        let base_prog_opt: Option<clearnc_core.ir.ExpandedProgram> = if !flags.resume_from.is_empty() {
+                            match read_source_file(flags.resume_from) {
+                                .Ok(bsrc) => {
+                                    let (bp_opt, _) = clearnc_core.expander.parse_and_expand(bsrc)
+                                    bp_opt
+                                }
+                                .Err(_) => .None,
+                            }
+                        } else {
+                            .None
+                        }
+                        let base_prov = clearnc_core.face_audit.audit_entries_to_prov(base_aprov.view_of())
+                        match clearnc_core.exact_live_cad.eval_resume_csg_solid_with_provenance(
+                            base_prog_opt, prog.clone(), sim.clone(), base_solid, base_prov.view_of(), flags.skip_steps,
+                        ) {
+                            .Some((s, pv)) => .Some((sim.flavor.clone(), s, clearnc_core.face_audit.prov_to_audit_entries(pv.view_of()))),
+                            .None => .None,
+                        }
+                    }
+                    .Err(_) => .None,
+                },
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        }
+        let (fl_out, sol_out, pv_out): (str, clearnc_core.cad_csg3d.CsgSolid, Vec<clearnc_core.face_audit.AuditProvEntry>) = match resumed_opt {
+            .Some(t) => t,
+            .None => match clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog.clone(), sim.clone()) {
             .Some((s, pv)) => (sim.flavor.clone(), s, clearnc_core.face_audit.prov_to_audit_entries(pv.view_of())),
             .None => {
                 let su = sim.setups[sim.setups.len() - 1]
@@ -616,7 +666,10 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                 }
                 (sim.flavor.clone(), fb_s, [])
             }
+        },
         }
+        clearnc_core.face_audit.populate_prov_tool_radii(mut pv_out, prog.tools)
+        (fl_out, sol_out, pv_out)
     }
     if !flags.save_csg.is_empty() {
         let encoded = clearnc_core.face_audit.encode_audit_cache_json(flavor.clone(), solid.clone(), prov.view_of())
@@ -634,7 +687,7 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
         let _ = write_stdout("${std.json.encode(resp)}\n")
     } else {
         let pct = if resp.total_count > 0 { (resp.exact_count.to_f64() * 100.0) / resp.total_count.to_f64() } else { 0.0 }
-        let _ = write_stdout("AUDIT: ${resp.exact_count} / ${resp.total_count} (${pct}%) exact (${resp.gouged_count} gouged, ${resp.missed_count} uncut, ${resp.phantom_cuts_count} phantom) maxG=${resp.max_gouge_mm}mm maxL=${resp.max_leftover_mm}mm vol=${resp.volume_mm3}mm3\n")
+        let _ = write_stdout("AUDIT: ${resp.exact_count} / ${resp.total_count} (${pct}%) exact (${resp.gouged_count} gouged, ${resp.missed_count} uncut, ${resp.phantom_cuts_count} phantom, ${resp.output_leftover_count} leftover [${resp.corner_fillet_leftover_count} corner]) maxG=${resp.max_gouge_mm}mm maxL=${resp.max_leftover_mm}mm maxOutL=${resp.max_output_leftover_mm}mm vol=${resp.volume_mm3}mm3\n")
     }
     0
 }

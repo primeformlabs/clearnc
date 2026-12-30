@@ -513,6 +513,8 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
     let name = expect_kind(mut p, .Ident)?.value
     let mirror: Option<clearnc_core.ast.Expr> = .None
     let coords: Option<str> = .None
+    let polar_repeat: Option<clearnc_core.ast.Expr> = .None
+    let center: Option<clearnc_core.ast.Expr> = .None
 
     if match_kind(mut p, .LParen).is_some() {
         while match_kind(mut p, .RParen).is_none() {
@@ -521,6 +523,8 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
             match mk.value {
                 "mirror" => mirror = .Some(parse_expr(mut p)?),
                 "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                "polar_repeat" => polar_repeat = .Some(parse_expr(mut p)?),
+                "center" => center = .Some(parse_expr(mut p)?),
                 other => fail ParseError {
                     message: "Unknown contour modifier '${other}'",
                     span: mk.span,
@@ -539,6 +543,8 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
             match mk.value {
                 "mirror" => mirror = .Some(parse_expr(mut p)?),
                 "coords" => coords = .Some(expect_str_or_ident(mut p)?),
+                "polar_repeat" => polar_repeat = .Some(parse_expr(mut p)?),
+                "center" => center = .Some(parse_expr(mut p)?),
                 other => fail ParseError {
                     message: "Unknown contour directive '${other}'",
                     span: mk.span,
@@ -557,6 +563,22 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
                     let _ = advance_tok(mut p)
                     fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
                     let _ = match_kind(mut p, .Comma)
+                }
+            }
+            "offset" => {
+                if peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                    while peek_tok(p, 0).kind == .Ident && peek_tok(p, 1).kind == .Colon {
+                        let fk = advance_tok(mut p).value
+                        let _ = advance_tok(mut p)
+                        fields.push(clearnc_core.ast.KeyExpr { key: fk, value: parse_expr(mut p)? })
+                        let _ = match_kind(mut p, .Comma)
+                    }
+                } else {
+                    let src_expr = parse_expr(mut p)?
+                    fields.push(clearnc_core.ast.KeyExpr { key: "source", value: src_expr })
+                    let _ = match_kind(mut p, .Comma)
+                    let by_expr = parse_expr(mut p)?
+                    fields.push(clearnc_core.ast.KeyExpr { key: "by", value: by_expr })
                 }
             }
             "start" | "line" | "arc" => {
@@ -608,7 +630,7 @@ priv fn parse_contour(mut p: Parser) -> clearnc_core.ast.ContourDecl fails { Par
         items.push(clearnc_core.ast.ContourItem { kind: k_tok.value, fields, span: k_tok.span })
     }
 
-    clearnc_core.ast.ContourDecl { name, mirror, coords, items, span: c.span }
+    clearnc_core.ast.ContourDecl { name, mirror, coords, polar_repeat, center, items, span: c.span }
 }
 
 priv fn parse_points(mut p: Parser) -> clearnc_core.ast.PointsDecl fails { ParseError } {

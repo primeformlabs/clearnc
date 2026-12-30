@@ -408,3 +408,126 @@ setup "Op 1" {
     let health = clearnc_core.process_health.evaluate_process_health(prog, .Some(clearnc_core.process_health.MachineEnvelope.default_lathe()), .None)
     assert health.ops.len() == 5
 }
+
+test "intent-only swarf, revolved_boss, helical_channel, and part_transfer auto-populate material-matched physics defaults" {
+    // 1. Mill-5axis: swarf, revolved_boss, helical_channel omit speed, feed, coolant, step_down
+    let prog5 = clearnc_core.ir.ExpandedProgram.empty()
+    prog5.name = "Intent_Only_5Axis_Extras"
+    prog5.flavor = "mill_5axis"
+    prog5.material = "SUS304"
+    prog5.tools.insert("em_8", mk_mill_tool("em_8", "flat_end_mill", 8.0, 4.0, 20.0, 24.0, "coated_carbide"))
+    prog5.tools.insert("bn_6", mk_mill_tool("bn_6", "ball_end_mill", 6.0, 4.0, 14.0, 20.0, "coated_carbide"))
+
+    let f_swarf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_swarf.insert("tool", .Ident("em_8"))
+    let f_rb: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_rb.insert("tool", .Ident("bn_6"))
+    f_rb.insert("depth", .Qty(clearnc_core.units.Quantity.mm(6.0)))
+    let f_hc: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f_hc.insert("tool", .Ident("em_8"))
+
+    let ops5: Vec<clearnc_core.ir.ExpandedOp> = [
+        clearnc_core.ir.ExpandedOp { kind: "swarf", fields: move f_swarf, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(10, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "revolved_boss", fields: move f_rb, step_index: 1, op_index: 2, span: clearnc_core.diagnostics.SourceSpan.new(15, 1) },
+        clearnc_core.ir.ExpandedOp { kind: "helical_channel", fields: move f_hc, step_index: 1, op_index: 3, span: clearnc_core.diagnostics.SourceSpan.new(20, 1) },
+    ]
+    prog5.setups = [clearnc_core.ir.ExpandedSetup { index: 1, title: "Op 1", steps: [clearnc_core.ir.ExpandedStep { index: 1, title: "5X", ops: move ops5 }] }]
+
+    let d5 = apply_auto_params(mut prog5, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()))
+    assert d5.len() == 3
+    for i in 0..3u64 {
+        let op = prog5.setups[0].steps[0].ops[i]
+        assert op.fields.contains("speed")
+        assert op.fields.contains("feed")
+        assert op.fields.contains("coolant")
+    }
+    assert prog5.setups[0].steps[0].ops[1].fields.contains("step_down")
+
+    // 2. Mill-turn: part_transfer shares conservative part_off Vc and feed windows
+    let vc_po = clearnc_core.process_health.lathe_vc_window_for("SUS304", "part_off", .None)
+    let vc_pt = clearnc_core.process_health.lathe_vc_window_for("SUS304", "part_transfer", .None)
+    assert (vc_pt.0 - vc_po.0).abs() < 1e-6
+    assert (vc_pt.1 - vc_po.1).abs() < 1e-6
+    let f_po = clearnc_core.process_health.lathe_feed_window_for("SUS304", "part_off", 4.0)
+    let f_pt = clearnc_core.process_health.lathe_feed_window_for("SUS304", "part_transfer", 4.0)
+    assert (f_pt.0 - f_po.0).abs() < 1e-6
+    assert (f_pt.1 - f_po.1).abs() < 1e-6
+
+    let prog_mt = clearnc_core.ir.ExpandedProgram.empty()
+    prog_mt.name = "Intent_Only_Part_Transfer"
+    prog_mt.flavor = "mill_turn"
+    prog_mt.material = "SUS304"
+    prog_mt.stock.insert("dia", .Qty(clearnc_core.units.Quantity.dia(40.0)))
+    let tf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    tf.insert("type", .Ident("part_off"))
+    tf.insert("width", .Qty(clearnc_core.units.Quantity.mm(3.0)))
+    prog_mt.tools.insert("cutoff", clearnc_core.ir.ToolDef { name: "cutoff", fields: move tf })
+    let fpt: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    fpt.insert("part_off_tool", .Ident("cutoff"))
+    fpt.insert("at_z", .Qty(clearnc_core.units.Quantity.mm(-30.0)))
+    prog_mt.setups = [clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep {
+            index: 1,
+            title: "Transfer",
+            ops: [clearnc_core.ir.ExpandedOp { kind: "part_transfer", fields: move fpt, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(30, 1) }],
+        }],
+    }]
+    let dmt = apply_auto_params(mut prog_mt, .Some(clearnc_core.process_health.MachineEnvelope.default_mill_turn()))
+    assert dmt.len() == 1
+    let pt_op = prog_mt.setups[0].steps[0].ops[0]
+    assert pt_op.fields.contains("speed")
+    assert pt_op.fields.contains("feed")
+    assert pt_op.fields.contains("coolant")
+    let pt_vc = match pt_op.fields.get_view("speed") {
+        .Some(sv) => sv.as_f64() ?? 999.0,
+        .None => 999.0,
+    }
+    assert pt_vc >= vc_po.0 - 5.0 && pt_vc <= vc_po.1 + 5.0
+    let pt_feed = match pt_op.fields.get_view("feed") {
+        .Some(fv) => fv.as_f64() ?? 9.0,
+        .None => 9.0,
+    }
+    assert pt_feed >= f_po.0 - 0.01 && pt_feed <= f_po.1 + 0.01
+}
+
+test "auto_params clamps step_down <= flute_len (Law 3) and supports open_pocket" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.name = "Law3ClampTest"
+    prog.flavor = "mill_5axis"
+    prog.material = "6061-T6"
+    // Short flute_len (3.0mm) on D10 endmill with deep relieved neck reach (25.0mm)
+    prog.tools.insert("em10_rel", mk_mill_tool("em10_rel", "flat_end_mill", 10.0, 3.0, 3.0, 25.0, "coated_carbide"))
+    let f1: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f1.insert("tool", .Ident("em10_rel"))
+    f1.insert("depth", .Qty(clearnc_core.units.Quantity.mm(20.0)))
+    let f2: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f2.insert("tool", .Ident("em10_rel"))
+    f2.insert("depth", .Qty(clearnc_core.units.Quantity.mm(18.0)))
+    f2.insert("strategy", .Ident("adaptive"))
+    prog.setups = [clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep {
+            index: 1,
+            title: "Deep",
+            ops: [
+                clearnc_core.ir.ExpandedOp { kind: "pocket", fields: move f1, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(10, 1) },
+                clearnc_core.ir.ExpandedOp { kind: "open_pocket", fields: move f2, step_index: 1, op_index: 2, span: clearnc_core.diagnostics.SourceSpan.new(15, 1) },
+            ],
+        }],
+    }]
+    let derived = apply_auto_params(mut prog, .Some(clearnc_core.process_health.MachineEnvelope.default_mill()))
+    assert derived.len() == 2
+    for i in 0..2u64 {
+        let op = prog.setups[0].steps[0].ops[i]
+        assert op.fields.contains("step_down")
+        assert op.fields.contains("step_over")
+        let ap = match op.fields.get_view("step_down") {
+            .Some(v) => v.as_f64() ?? 99.0,
+            .None => 99.0,
+        }
+        assert ap > 0.0 && ap <= 3.0 + 1e-9
+    }
+}

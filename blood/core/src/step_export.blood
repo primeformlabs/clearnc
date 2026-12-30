@@ -2732,13 +2732,43 @@ priv fn op_tool_corner_rad_se(prog: clearnc_core.ir.ExpandedProgram, op: clearnc
     0.0
 }
 
+priv fn is_undercut_tool_se(prog: clearnc_core.ir.ExpandedProgram, tool_name: str) -> bool {
+    let .Some(td) = prog.tools.get_view(tool_name) else { return false }
+    let ttype = map_str_se(td.fields, "type") ?? ""
+    ttype == "t_slot" || ttype == "woodruff" || ttype == "lollipop"
+        || ttype == "undercut" || ttype == "dovetail" || ttype == "keyseat"
+}
+
+priv fn wp_stock_entry_z_se(
+    smin: [f64; 3],
+    smax: [f64; 3],
+    orig: clearnc_core.cad_csg3d.Vec3,
+    w: clearnc_core.cad_csg3d.Vec3,
+) -> f64 {
+    let best: f64 = -1e30
+    for ix in 0..2u64 {
+        let x = if ix == 0u64 { smin[0] } else { smax[0] }
+        for iy in 0..2u64 {
+            let y = if iy == 0u64 { smin[1] } else { smax[1] }
+            for iz in 0..2u64 {
+                let z = if iz == 0u64 { smin[2] } else { smax[2] }
+                let d = (x - orig.x) * w.x + (y - orig.y) * w.y + (z - orig.z) * w.z
+                if d > best { best = d }
+            }
+        }
+    }
+    best + 1.0
+}
+
 priv fn apply_live_mill_op_to_csg(
     cur: clearnc_core.cad_csg3d.CsgSolid,
     prog: clearnc_core.ir.ExpandedProgram,
     op: clearnc_core.ir.ExpandedOp,
     stock_r: f64,
+    smin: [f64; 3],
+    smax: [f64; 3],
 ) -> (clearnc_core.cad_csg3d.CsgSolid, bool) {
-    apply_live_mill_op_to_csg_ex(cur, prog, op, stock_r, true)
+    apply_live_mill_op_to_csg_ex(cur, prog, op, stock_r, smin, smax, true)
 }
 
 priv fn apply_live_mill_op_to_csg_ex(
@@ -2746,6 +2776,8 @@ priv fn apply_live_mill_op_to_csg_ex(
     prog: clearnc_core.ir.ExpandedProgram,
     op: clearnc_core.ir.ExpandedOp,
     stock_r: f64,
+    smin: [f64; 3],
+    smax: [f64; 3],
     allow_fillets: bool,
 ) -> (clearnc_core.cad_csg3d.CsgSolid, bool) {
     let k = op.kind
@@ -2843,10 +2875,16 @@ priv fn apply_live_mill_op_to_csg_ex(
             if pr.1 > max_r_p { max_r_p = pr.1 }
             pts_rz.push((zz, pr.1))
         }
-        let z_top = (map_f64_se(op.fields, "z_top") ?? z_max_p) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? z_max_p) + op.transform.dz
         let clear_dia = map_f64_se(op.fields, "clear_dia") ?? (max_r_p * 2.0 + 12.0)
         let clear_r = (clear_dia * 0.5).max(max_r_p + 0.1)
         let (orig, u, v, w) = op_work_plane_basis(op)
+        let rb_tool = map_str_se(op.fields, "tool") ?? ""
+        let z_top = if is_undercut_tool_se(prog, rb_tool) {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
         let segs = clearnc_core.cad_csg3d.adaptive_revolve_segs(clear_r)
         let cutter = clearnc_core.cad_csg3d.build_revolved_boss_annulus_solid(
             pts_rz.view_of(),
@@ -2864,15 +2902,21 @@ priv fn apply_live_mill_op_to_csg_ex(
     }
 
     if k == "face_mill" {
-        let z_top = (map_f64_se(op.fields, "from_z") ?? (map_f64_se(op.fields, "z_top") ?? 1.0)) + op.transform.dz
-        let z_bot = (map_f64_se(op.fields, "to_z") ?? (map_f64_se(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
-        if z_top <= z_bot + 1e-4 { return (cur.clone(), false) }
         let (orig, u, v, w) = op_work_plane_basis(op)
+        let z_top_raw = (map_f64_se(op.fields, "from_z") ?? (map_f64_se(op.fields, "z_top") ?? 1.0)) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "to_z") ?? (map_f64_se(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
+        let fm_tool = map_str_se(op.fields, "tool") ?? ""
+        let z_top = if is_undercut_tool_se(prog, fm_tool) {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        if z_top <= z_bot + 1e-4 { return (cur.clone(), false) }
         let orig_reach = orig.x.abs().max(orig.y.abs()).max(orig.z.abs())
         let pad = stock_r * 2.5 + orig_reach * 1.5 + 40.0
         let fpts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            fpts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+            fpts.view_of(), orig, u, v, w, z_top, z_bot, 1u8,
         )
         return (cur.subtract_fast(cutter), true)
     }
@@ -2880,11 +2924,20 @@ priv fn apply_live_mill_op_to_csg_ex(
     if k == "profile_outside" {
         let .Some(pts2d) = eval_contour_pts2d(prog, op) else { return (cur.clone(), false) }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
         let z_bot = match map_f64_se(op.fields, "z_bottom") {
             .Some(zb) => zb + op.transform.dz,
-            .None => z_top - (map_f64_se(op.fields, "depth") ?? 20.0).abs(),
+            .None => z_top_raw - (map_f64_se(op.fields, "depth") ?? 20.0).abs(),
         }
+        let po_tool = map_str_se(op.fields, "tool") ?? ""
+        let is_uc = is_undercut_tool_se(prog, po_tool)
+        let z_top = if is_uc {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        let z_pad: f64 = if is_uc { 1.5 } else { 0.0 }
+        let inner_pad: f64 = if is_uc { 2.0 } else { 0.5 }
         let orig_reach = orig.x.abs().max(orig.y.abs()).max(orig.z.abs())
         let pts_max: f64 = 0.0
         for pt in pts2d {
@@ -2894,10 +2947,10 @@ priv fn apply_live_mill_op_to_csg_ex(
         let pad = (stock_r * 2.5 + orig_reach * 1.5 + 40.0).max(pts_max + 20.0)
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+            outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, 1u8,
         )
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            pts2d.view_of(), orig, u, v, w, z_top + 2.0, z_bot - 0.5, 1u8,
+            pts2d.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, 1u8,
         )
         return (cur.subtract_fast(outer_slab.subtract(inner_kept)), true)
     }
@@ -2905,10 +2958,10 @@ priv fn apply_live_mill_op_to_csg_ex(
     if k == "pocket" || k == "rest_pocket" || k == "slot" || k == "profile_inside" {
         let .Some(pts2d) = eval_contour_pts2d(prog, op) else { return (cur.clone(), false) }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
         let z_bot = match map_f64_se(op.fields, "z_bottom") {
             .Some(zb) => zb + op.transform.dz,
-            .None => z_top - (map_f64_se(op.fields, "depth") ?? 5.0).abs(),
+            .None => z_top_raw - (map_f64_se(op.fields, "depth") ?? 5.0).abs(),
         }
         let fillet_rad = if allow_fillets { op_tool_corner_rad_se(prog, op) } else { 0.0 }
         if map_f64_se(op.fields, "wrap_dia") is .Some(wd) {
@@ -2919,7 +2972,7 @@ priv fn apply_live_mill_op_to_csg_ex(
                 .Some(fd) => (fd * 0.5).max(0.5),
                 .None => (orig_r + z_bot).max(0.5),
             }
-            let r_top = (orig_r + z_top + 1.5).max(r_floor + 0.2)
+            let r_top = (orig_r + z_top_raw + 1.5).max(r_floor + 0.2)
             let c_base_rad = match op.work_plane {
                 .Some(wp) => wp.rotate_c_deg * std.f64.PI / 180.0,
                 .None => 0.0,
@@ -2950,6 +3003,14 @@ priv fn apply_live_mill_op_to_csg_ex(
             )
             return (cur.subtract_fast(cutter), true)
         }
+        let pk_tool = map_str_se(op.fields, "tool") ?? ""
+        let is_uc = is_undercut_tool_se(prog, pk_tool)
+        let z_top = if is_uc {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        let z_pad: f64 = if is_uc { 1.5 } else { 0.0 }
         let islands = eval_island_pts_se(prog, op)
         if !islands.is_empty() {
             let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
@@ -2958,7 +3019,7 @@ priv fn apply_live_mill_op_to_csg_ex(
                 u,
                 v,
                 w,
-                z_top + 1.5,
+                z_top + z_pad,
                 z_bot,
                 1u8,
             )
@@ -2971,7 +3032,7 @@ priv fn apply_live_mill_op_to_csg_ex(
                         u,
                         v,
                         w,
-                        z_top + 2.0,
+                        z_top + z_pad + 0.5,
                         z_bot - 0.5,
                         1u8,
                         0u32,
@@ -2988,7 +3049,7 @@ priv fn apply_live_mill_op_to_csg_ex(
                 u,
                 v,
                 w,
-                z_top + 1.5,
+                z_top + z_pad,
                 z_bot,
                 fillet_rad,
                 1u8,
@@ -3002,7 +3063,7 @@ priv fn apply_live_mill_op_to_csg_ex(
             u,
             v,
             w,
-            z_top + 1.5,
+            z_top + z_pad,
             z_bot,
             1u8,
         )
@@ -3082,8 +3143,9 @@ priv fn apply_live_mill_op_to_csg_ex(
             )
         }
         if z_top > z_mid + 0.05 {
+            let neck_z_top = z_top.max(wp_stock_entry_z_se(smin, smax, orig, w))
             next_s = next_s.subtract_fast(
-                clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(x0, y0, x1, y1, neck_w * 0.5, orig, u, v, w, z_top + 0.5, z_mid, 1u8),
+                clearnc_core.cad_csg3d.build_stroke_ribbon_in_work_plane(x0, y0, x1, y1, neck_w * 0.5, orig, u, v, w, neck_z_top, z_mid, 1u8),
             )
         }
         return (next_s, true)
@@ -3148,14 +3210,22 @@ priv fn apply_live_mill_op_to_csg_ex(
                         }
                     }
                 }
-                let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                let sf_tool = map_str_se(op.fields, "tool") ?? ""
                 let cutter = if top_rows.len() >= 2 {
                     clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(rows.view_of(), top_rows.view_of(), 1u8)
-                } else if op.work_plane.is_some() {
-                    let (orig, u, v, w) = op_work_plane_basis(op)
-                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
                 } else {
-                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                    let (orig, u, v, w) = op_work_plane_basis(op)
+                    let z_top = if is_undercut_tool_se(prog, sf_tool) {
+                        z_top_raw
+                    } else {
+                        z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+                    }
+                    if op.work_plane.is_some() {
+                        clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
+                    } else {
+                        clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                    }
                 }
                 return (cur.subtract_fast(cutter), true)
             }
@@ -3163,19 +3233,25 @@ priv fn apply_live_mill_op_to_csg_ex(
         let clist = eval_contour_list_se(prog, op)
         if clist.is_empty() { return (cur.clone(), false) }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
-        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? (z_top - 4.0)) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? (z_top_raw - 4.0)) + op.transform.dz
+        let sf_tool = map_str_se(op.fields, "tool") ?? ""
+        let z_top = if is_undercut_tool_se(prog, sf_tool) {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
         let fillet_rad = if allow_fillets { op_tool_corner_rad_se(prog, op) } else { 0.0 }
         let next_s = cur.clone()
         for pts2d in clist {
             next_s = if fillet_rad >= 0.15 {
                 clearnc_core.cad_csg3d.subtract_filleted_planar_pocket(
-                    next_s, pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, fillet_rad, 1u8, 0u32,
+                    next_s, pts2d.view_of(), orig, u, v, w, z_top, z_bot, fillet_rad, 1u8, 0u32,
                 )
             } else {
                 next_s.subtract_fast(
                     clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-                        pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, 1u8,
+                        pts2d.view_of(), orig, u, v, w, z_top, z_bot, 1u8,
                     ),
                 )
             }
@@ -3410,7 +3486,7 @@ pub fn build_millturn_exact_cad_model(
                         }
                     }
                 } else if is_live_mill_op(op) {
-                    let (ns, did) = apply_live_mill_op_to_csg(cur_solid, prog, op, stock_r)
+                    let (ns, did) = apply_live_mill_op_to_csg(cur_solid, prog, op, stock_r, smin, smax)
                     cur_solid = ns
                     if did { step_changed = true }
                 } else if op.kind == "drill" {
@@ -3739,7 +3815,7 @@ priv fn build_millturn_final_csg_impl(
                     }
                 }
             } else if is_live_mill_op(op) {
-                let (ns, _) = apply_live_mill_op_to_csg_ex(cur, prog, op, stock_r, allow_fillets)
+                let (ns, _) = apply_live_mill_op_to_csg_ex(cur, prog, op, stock_r, smin, smax, allow_fillets)
                 cur = ns
             } else if on_sub && op.kind == "drill" {
                 let tn = map_str_se(op.fields, "tool") ?? ""
@@ -3824,9 +3900,9 @@ pub fn build_mill5_exact_cad_model_with_init(
         let changed = false
         for op in st.ops {
             if is_live_mill_op(op) {
-                if !apply_live_mill_op_to_sub_se(mut sub, prog, op, stock_r, true) {
+                if !apply_live_mill_op_to_sub_se(mut sub, prog, op, stock_r, smin, smax, true) {
                     let tmp = sub.finish()
-                    let (ns, did) = apply_live_mill_op_to_csg(tmp, prog, op, stock_r)
+                    let (ns, did) = apply_live_mill_op_to_csg(tmp, prog, op, stock_r, smin, smax)
                     sub = clearnc_core.cad_csg3d.CsgSubtractor.new(ns)
                     if did { changed = true }
                 } else {
@@ -3877,6 +3953,8 @@ priv fn apply_live_mill_op_to_sub_se(
     prog: clearnc_core.ir.ExpandedProgram,
     op: clearnc_core.ir.ExpandedOp,
     stock_r: f64,
+    smin: [f64; 3],
+    smax: [f64; 3],
     allow_fillets: bool,
 ) -> bool {
     let k = op.kind
@@ -3939,14 +4017,22 @@ priv fn apply_live_mill_op_to_sub_se(
                         }
                     }
                 }
-                let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+                let sf_tool = map_str_se(op.fields, "tool") ?? ""
                 let cutter = if top_rows.len() >= 2 {
                     clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(rows.view_of(), top_rows.view_of(), 1u8)
-                } else if op.work_plane.is_some() {
-                    let (orig, u, v, w) = op_work_plane_basis(op)
-                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
                 } else {
-                    clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                    let (orig, u, v, w) = op_work_plane_basis(op)
+                    let z_top = if is_undercut_tool_se(prog, sf_tool) {
+                        z_top_raw
+                    } else {
+                        z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+                    }
+                    if op.work_plane.is_some() {
+                        clearnc_core.cad_csg3d.build_surface_patch_cutter_solid_in_work_plane(rows.view_of(), orig, u, v, w, z_top + 1.0, 1u8)
+                    } else {
+                        clearnc_core.cad_csg3d.build_surface_patch_cutter_solid(rows.view_of(), z_top + 1.0, 1u8)
+                    }
                 }
                 sub.subtract(cutter)
                 return true
@@ -3955,17 +4041,23 @@ priv fn apply_live_mill_op_to_sub_se(
         let clist = eval_contour_list_se(prog, op)
         if clist.is_empty() { return true }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
-        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? (z_top - 4.0)) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "z_bottom") ?? (z_top_raw - 4.0)) + op.transform.dz
+        let sf_tool = map_str_se(op.fields, "tool") ?? ""
+        let z_top = if is_undercut_tool_se(prog, sf_tool) {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
         let fillet_rad = if allow_fillets { op_tool_corner_rad_se(prog, op) } else { 0.0 }
         for pts2d in clist {
             if fillet_rad >= 0.15 {
                 clearnc_core.cad_csg3d.subtract_filleted_planar_pocket_sub(
-                    mut sub, pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, fillet_rad, 1u8, 0u32,
+                    mut sub, pts2d.view_of(), orig, u, v, w, z_top, z_bot, fillet_rad, 1u8, 0u32,
                 )
             } else {
                 sub.subtract(clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-                    pts2d.view_of(), orig, u, v, w, z_top + 1.0, z_bot, 1u8,
+                    pts2d.view_of(), orig, u, v, w, z_top, z_bot, 1u8,
                 ))
             }
         }
@@ -3975,21 +4067,29 @@ priv fn apply_live_mill_op_to_sub_se(
         if map_f64_se(op.fields, "wrap_dia").is_some() { return false }
         let .Some(pts2d) = eval_contour_pts2d(prog, op) else { return true }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
         let z_bot = match map_f64_se(op.fields, "z_bottom") {
             .Some(zb) => zb + op.transform.dz,
-            .None => z_top - (map_f64_se(op.fields, "depth") ?? 5.0).abs(),
+            .None => z_top_raw - (map_f64_se(op.fields, "depth") ?? 5.0).abs(),
         }
+        let pk_tool = map_str_se(op.fields, "tool") ?? ""
+        let is_uc = is_undercut_tool_se(prog, pk_tool)
+        let z_top = if is_uc {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        let z_pad: f64 = if is_uc { 1.5 } else { 0.0 }
         let fillet_rad = if allow_fillets { op_tool_corner_rad_se(prog, op) } else { 0.0 }
         let islands = eval_island_pts_se(prog, op)
         if !islands.is_empty() {
             let cutter = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-                pts2d.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+                pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, 1u8,
             )
             for isl_pts in islands {
                 if isl_pts.len() >= 3 {
                     cutter = clearnc_core.cad_csg3d.subtract_island_in_work_plane(
-                        cutter, isl_pts.view_of(), orig, u, v, w, z_top + 2.0, z_bot - 0.5, 1u8, 0u32,
+                        cutter, isl_pts.view_of(), orig, u, v, w, z_top + z_pad + 0.5, z_bot - 0.5, 1u8, 0u32,
                     )
                 }
             }
@@ -3998,12 +4098,12 @@ priv fn apply_live_mill_op_to_sub_se(
         }
         if fillet_rad >= 0.15 {
             clearnc_core.cad_csg3d.subtract_filleted_planar_pocket_sub(
-                mut sub, pts2d.view_of(), orig, u, v, w, z_top + 1.5, z_bot, fillet_rad, 1u8, 0u32,
+                mut sub, pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, 1u8, 0u32,
             )
             return true
         }
         sub.subtract(clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            pts2d.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+            pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, 1u8,
         ))
         return true
     }
@@ -4028,26 +4128,41 @@ priv fn apply_live_mill_op_to_sub_se(
         return true
     }
     if k == "face_mill" {
-        let z_top = (map_f64_se(op.fields, "from_z") ?? (map_f64_se(op.fields, "z_top") ?? 1.0)) + op.transform.dz
-        let z_bot = (map_f64_se(op.fields, "to_z") ?? (map_f64_se(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
-        if z_top <= z_bot + 1e-4 { return true }
         let (orig, u, v, w) = op_work_plane_basis(op)
+        let z_top_raw = (map_f64_se(op.fields, "from_z") ?? (map_f64_se(op.fields, "z_top") ?? 1.0)) + op.transform.dz
+        let z_bot = (map_f64_se(op.fields, "to_z") ?? (map_f64_se(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
+        let fm_tool = map_str_se(op.fields, "tool") ?? ""
+        let z_top = if is_undercut_tool_se(prog, fm_tool) {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        if z_top <= z_bot + 1e-4 { return true }
         let orig_reach = orig.x.abs().max(orig.y.abs()).max(orig.z.abs())
         let pad = stock_r * 2.5 + orig_reach * 1.5 + 40.0
         let fpts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         sub.subtract(clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            fpts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+            fpts.view_of(), orig, u, v, w, z_top, z_bot, 1u8,
         ))
         return true
     }
     if k == "profile_outside" {
         let .Some(pts2d) = eval_contour_pts2d(prog, op) else { return true }
         let (orig, u, v, w) = op_work_plane_basis(op)
-        let z_top = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
+        let z_top_raw = (map_f64_se(op.fields, "z_top") ?? 0.0) + op.transform.dz
         let z_bot = match map_f64_se(op.fields, "z_bottom") {
             .Some(zb) => zb + op.transform.dz,
-            .None => z_top - (map_f64_se(op.fields, "depth") ?? 20.0).abs(),
+            .None => z_top_raw - (map_f64_se(op.fields, "depth") ?? 20.0).abs(),
         }
+        let po_tool = map_str_se(op.fields, "tool") ?? ""
+        let is_uc = is_undercut_tool_se(prog, po_tool)
+        let z_top = if is_uc {
+            z_top_raw
+        } else {
+            z_top_raw.max(wp_stock_entry_z_se(smin, smax, orig, w))
+        }
+        let z_pad: f64 = if is_uc { 1.5 } else { 0.0 }
+        let inner_pad: f64 = if is_uc { 2.0 } else { 0.5 }
         let orig_reach = orig.x.abs().max(orig.y.abs()).max(orig.z.abs())
         let pts_max: f64 = 0.0
         for pt in pts2d {
@@ -4057,10 +4172,10 @@ priv fn apply_live_mill_op_to_sub_se(
         let pad = (stock_r * 2.5 + orig_reach * 1.5 + 40.0).max(pts_max + 20.0)
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            outer_pts.view_of(), orig, u, v, w, z_top + 1.5, z_bot, 1u8,
+            outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, 1u8,
         )
         let inner_kept = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
-            pts2d.view_of(), orig, u, v, w, z_top + 2.0, z_bot - 0.5, 1u8,
+            pts2d.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, 1u8,
         )
         sub.subtract(outer_slab.subtract(inner_kept))
         return true
@@ -4101,9 +4216,9 @@ priv fn build_mill5_final_csg_impl(
     let sub = clearnc_core.cad_csg3d.CsgSubtractor.new(cur)
     for st in exp_setup.steps {
         for op in st.ops {
-            if !apply_live_mill_op_to_sub_se(mut sub, prog, op, stock_r, allow_fillets) {
+            if !apply_live_mill_op_to_sub_se(mut sub, prog, op, stock_r, smin, smax, allow_fillets) {
                 let tmp = sub.finish()
-                let (ns, _) = apply_live_mill_op_to_csg_ex(tmp, prog, op, stock_r, allow_fillets)
+                let (ns, _) = apply_live_mill_op_to_csg_ex(tmp, prog, op, stock_r, smin, smax, allow_fillets)
                 sub = clearnc_core.cad_csg3d.CsgSubtractor.new(ns)
             }
         }
