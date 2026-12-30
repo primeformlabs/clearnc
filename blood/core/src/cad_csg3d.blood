@@ -2586,6 +2586,69 @@ priv fn point_in_bvh_exact(
     )
 }
 
+priv fn poly_covers_coplanar_csg(q: CsgPoly, fb: CsgPoly, tol: f64) -> bool {
+    let qn = q.normal
+    let qv = q.verts
+    let m = qv.len()
+    if m < 3 { return false }
+    for p in fb.verts {
+        if (qn.dot(p) - q.w).abs() > tol { return false }
+        for i in 0..m {
+            let a = qv[i]
+            let b = qv[(i + 1) % m]
+            let e = b.sub(a)
+            let el = e.len()
+            if el < 1e-12 { continue }
+            if e.cross(p.sub(a)).dot(qn) < -tol * el {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn is_dup_of_surviving_a_csg(
+    fb: CsgPoly,
+    c: Vec3,
+    s_polys: [CsgPoly],
+    a_ids: [u64],
+    retire_ids: [u64],
+    new_polys: [CsgPoly],
+    step1_len: u64,
+) -> bool {
+    let fbn = fb.normal
+    let has_cop = false
+    for k in a_ids {
+        let pa = s_polys[k]
+        if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
+            has_cop = true
+            break
+        }
+    }
+    if !has_cop { return false }
+    for k in a_ids {
+        let pa = s_polys[k]
+        if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
+            let is_ret = false
+            for rk in retire_ids {
+                if rk == k { is_ret = true; break }
+            }
+            if !is_ret && poly_covers_coplanar_csg(pa, fb, 1e-5) {
+                return true
+            }
+        }
+    }
+    for ni in 0..step1_len {
+        let qa = new_polys[ni]
+        if fbn.dot(qa.normal) < -0.999999 && (qa.normal.dot(c) - qa.w).abs() < 1e-5 {
+            if poly_covers_coplanar_csg(qa, fb, 1e-5) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 /// Persistent incremental exact CSG difference engine (`a := a \ b_1 \ b_2 \ ...`).
 /// Backed by a 3D midpoint-split BVH (`CsgBvh`) with zero grid-cell overflow on flat plates
 /// and zero `seen[]` stamp buffers — O(log N) overlap & ray-parity queries.
@@ -3003,6 +3066,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
 
     // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup preserving
     //    `s.bvh` order + lossless connected-component parity flood-fill across `no_ov` polys!).
+    let step1_len = new_polys.len()
     let bn = b_near.len()
     let a_ids_per_b: Vec<Vec<u64>> = Vec.with_capacity(bn)
     let is_no_ov: Vec<bool> = Vec.with_capacity(bn)
@@ -3118,7 +3182,11 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 )
             }
             if keep_fb {
-                new_polys.push(fb.flipped())
+                if !is_dup_of_surviving_a_csg(
+                    fb, c, s.polys.view_of(), a_ids, retire_ids.view_of(), new_polys.view_of(), step1_len,
+                ) {
+                    new_polys.push(fb.flipped())
+                }
             }
         }
     }
