@@ -2356,7 +2356,49 @@ priv fn bvh_query_overlaps(
     }
 }
 
-priv fn ray_hits_bvh_count(
+/// Returns: 0 = miss (clean), 1 = hit (clean), 2 = miss (grazing/edge), 3 = hit (grazing/edge).
+/// Flags rays that graze a near-parallel face, triangle edge/vertex, or near-origin sliver so
+/// `point_in_bvh_exact_dual` discards suspect rays and votes only on clean-interior rays.
+priv fn ray_hits_tri_safe(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> u8 {
+    let e1 = v1.sub(v0)
+    let e2 = v2.sub(v0)
+    let h = d.cross(e2)
+    let det = e1.dot(h)
+    let l1_sq = e1.dot(e1)
+    let l2_sq = e2.dot(e2)
+    let s = o.sub(v0)
+    if det.abs() < 1e-12 {
+        let n = e1.cross(e2)
+        let n_sq = n.dot(n)
+        if n_sq > 1e-24 {
+            let pd = s.dot(n)
+            if pd * pd < 1e-10 * n_sq {
+                return 2u8
+            }
+        }
+        return 0u8
+    }
+    let inv_det = 1.0 / det
+    let u = inv_det * s.dot(h)
+    if u < -1e-5 || u > 1.0 + 1e-5 { return 0u8 }
+    let q = s.cross(e1)
+    let v = inv_det * d.dot(q)
+    if v < -1e-5 || u + v > 1.0 + 1e-5 { return 0u8 }
+    let t = inv_det * e2.dot(q)
+    if t <= -1e-6 { return 0u8 }
+    let w = 1.0 - u - v
+    let grazing = (det * det < 1e-12 * l1_sq * l2_sq)
+        || (u < 1e-5) || (v < 1e-5) || (w < 1e-5)
+        || (t < 1e-7)
+    let is_hit = (u >= -1e-9 && u <= 1.0 + 1e-9 && v >= -1e-9 && u + v <= 1.0 + 1e-9 && t > 1e-9)
+    if is_hit {
+        if grazing { 3u8 } else { 1u8 }
+    } else {
+        if grazing { 2u8 } else { 0u8 }
+    }
+}
+
+priv fn ray_hits_bvh_count_safe(
     bvh: CsgBvh,
     polys: [CsgPoly],
     bbs: [BBox3],
@@ -2365,9 +2407,10 @@ priv fn ray_hits_bvh_count(
     o: Vec3,
     d: Vec3,
     inv_d: Vec3,
-) -> u64 {
-    if bvh.nodes.is_empty() { return 0u64 }
+) -> (u64, bool) {
+    if bvh.nodes.is_empty() { return (0u64, false) }
     let hits: u64 = 0
+    let bad = false
     let stk: Vec<u64> = Vec.with_capacity(64)
     stk.push(0u64)
     while !stk.is_empty() {
@@ -2399,9 +2442,9 @@ priv fn ray_hits_bvh_count(
                 if nv < 3 { continue }
                 let v0 = vs[0]
                 for i in 1..(nv - 1) {
-                    if ray_hits_tri(o, d, v0, vs[i], vs[i + 1]) {
-                        hits += 1
-                    }
+                    let rc = ray_hits_tri_safe(o, d, v0, vs[i], vs[i + 1])
+                    if (rc & 1u8) != 0u8 { hits += 1 }
+                    if rc >= 2u8 { bad = true }
                 }
             }
         } else {
@@ -2409,7 +2452,45 @@ priv fn ray_hits_bvh_count(
             stk.push(n.right_or_count)
         }
     }
-    hits
+    (hits, bad)
+}
+
+priv fn cast_parity_ray_safe(
+    bvh: CsgBvh,
+    pbvh: CsgBvh,
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    alive: [bool],
+    use_alive: bool,
+    pending: [u64],
+    p: Vec3,
+    d: Vec3,
+    inv_d: Vec3,
+) -> (bool, bool) {
+    let (h, bad) = ray_hits_bvh_count_safe(bvh, polys, bbs, alive, use_alive, p, d, inv_d)
+    if !pbvh.nodes.is_empty() {
+        let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d)
+        h += hp
+        if bp { bad = true }
+    }
+    if !pending.is_empty() {
+        for k in pending {
+            if use_alive && !alive[k] { continue }
+            if ray_hits_aabb_inv(bbs[k], p, inv_d) {
+                let vs = polys[k].verts
+                let nv = vs.len()
+                if nv >= 3 {
+                    let v0 = vs[0]
+                    for i in 1..(nv - 1) {
+                        let rc = ray_hits_tri_safe(p, d, v0, vs[i], vs[i + 1])
+                        if (rc & 1u8) != 0u8 { h += 1 }
+                        if rc >= 2u8 { bad = true }
+                    }
+                }
+            }
+        }
+    }
+    ((h & 1u64) == 1u64, bad)
 }
 
 priv fn point_in_bvh_exact_dual(
@@ -2427,60 +2508,41 @@ priv fn point_in_bvh_exact_dual(
     d2: Vec3, inv2: Vec3,
 ) -> bool {
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
-    let h0 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d0, inv0)
-    let h1 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d1, inv1)
-    if !pbvh.nodes.is_empty() {
-        h0 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d0, inv0)
-        h1 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d1, inv1)
+    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0)
+    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1)
+    // Fast path (99%+): both primary rays are strictly clean-interior and agree!
+    if !bad0 && !bad1 && r0 == r1 { return r0 }
+
+    // Slow safe path: at least one primary ray grazed a plane/edge/vertex/sliver or disagreed.
+    // Vote strictly on clean-interior rays across well-separated orthogonal & diagonal axes.
+    let clean_in: u64 = 0u64
+    let clean_out: u64 = 0u64
+    let all_in: u64 = 0u64
+    let all_out: u64 = 0u64
+    if r0 { all_in += 1u64; if !bad0 { clean_in += 1u64 } } else { all_out += 1u64; if !bad0 { clean_out += 1u64 } }
+    if r1 { all_in += 1u64; if !bad1 { clean_in += 1u64 } } else { all_out += 1u64; if !bad1 { clean_out += 1u64 } }
+
+    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2)
+    if r2 { all_in += 1u64; if !bad2 { clean_in += 1u64 } } else { all_out += 1u64; if !bad2 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let fdirs: [Vec3; 4] = [
+        Vec3.new(-0.99917, -0.03613, -0.01871).normalize(),
+        Vec3.new(-0.03417, -0.99911, 0.02473).normalize(),
+        Vec3.new(0.02891, -0.02173, -0.99935).normalize(),
+        Vec3.new(0.57319, -0.58127, 0.57751).normalize(),
+    ]
+    for fi in 0..4 {
+        let df = fdirs[fi]
+        let invf = Vec3.new(1.0 / df.x, 1.0 / df.y, 1.0 / df.z)
+        let (rf, badf) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, df, invf)
+        if rf { all_in += 1u64; if !badf { clean_in += 1u64 } } else { all_out += 1u64; if !badf { clean_out += 1u64 } }
+        if clean_in >= 2u64 { return true }
+        if clean_out >= 2u64 { return false }
     }
-    if !pending.is_empty() {
-        for k in pending {
-            if use_alive && !alive[k] { continue }
-            if ray_hits_aabb_inv(bbs[k], p, inv0) {
-                let vs = polys[k].verts
-                let nv = vs.len()
-                if nv >= 3 {
-                    let v0 = vs[0]
-                    for i in 1..(nv - 1) {
-                        if ray_hits_tri(p, d0, v0, vs[i], vs[i + 1]) { h0 += 1 }
-                    }
-                }
-            }
-            if ray_hits_aabb_inv(bbs[k], p, inv1) {
-                let vs = polys[k].verts
-                let nv = vs.len()
-                if nv >= 3 {
-                    let v0 = vs[0]
-                    for i in 1..(nv - 1) {
-                        if ray_hits_tri(p, d1, v0, vs[i], vs[i + 1]) { h1 += 1 }
-                    }
-                }
-            }
-        }
-    }
-    let r0 = (h0 & 1u64) == 1u64
-    let r1 = (h1 & 1u64) == 1u64
-    if r0 == r1 { return r0 }
-    let h2 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d2, inv2)
-    if !pbvh.nodes.is_empty() {
-        h2 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d2, inv2)
-    }
-    if !pending.is_empty() {
-        for k in pending {
-            if use_alive && !alive[k] { continue }
-            if ray_hits_aabb_inv(bbs[k], p, inv2) {
-                let vs = polys[k].verts
-                let nv = vs.len()
-                if nv >= 3 {
-                    let v0 = vs[0]
-                    for i in 1..(nv - 1) {
-                        if ray_hits_tri(p, d2, v0, vs[i], vs[i + 1]) { h2 += 1 }
-                    }
-                }
-            }
-        }
-    }
-    (h2 & 1u64) == 1u64
+    if clean_in != clean_out { return clean_in > clean_out }
+    all_in > all_out
 }
 
 priv fn point_in_bvh_exact(
@@ -2544,8 +2606,8 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
     }
     let bvh = build_csg_bvh_alive(bbs_ray.view_of(), alive.view_of(), false)
     let d0 = Vec3.new(0.99943, 0.02917, 0.01683).normalize()
-    let d1 = Vec3.new(-0.99917, -0.03613, -0.01871).normalize()
-    let d2 = Vec3.new(0.03179, 0.99923, -0.02291).normalize()
+    let d1 = Vec3.new(0.03179, 0.99923, -0.02291).normalize()
+    let d2 = Vec3.new(-0.02341, 0.03719, 0.99903).normalize()
     let inv0 = Vec3.new(1.0 / d0.x, 1.0 / d0.y, 1.0 / d0.z)
     let inv1 = Vec3.new(1.0 / d1.x, 1.0 / d1.y, 1.0 / d1.z)
     let inv2 = Vec3.new(1.0 / d2.x, 1.0 / d2.y, 1.0 / d2.z)
@@ -2577,6 +2639,16 @@ priv fn mix_u64_csg(x: u64) -> u64 {
     let z = x ^ (x >> 30u64)
     let y = z ^ (z << 17u64)
     y ^ (y >> 23u64)
+}
+
+priv fn edge_undir_hash_csg(u: Vec3, v: Vec3) -> u64 {
+    let a = pack_v3_hash_csg(u)
+    let b = pack_v3_hash_csg(v)
+    if a <= b {
+        mix_u64_csg(a ^ ((b << 31u64) | (b >> 33u64)))
+    } else {
+        mix_u64_csg(b ^ ((a << 31u64) | (a >> 33u64)))
+    }
 }
 
 priv fn edge_dir_hash_csg(u: Vec3, v: Vec3) -> u64 {
@@ -2782,14 +2854,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 
     // 2-tier LSM-BVH: keep main `s.bvh` frozen until `pending_ids` hits `clamp(polys/32, 4096, 12288)`;
-    // rebuild tiny `pending_bvh` only when the unindexed tail exceeds 256 polys (zero 40K-poly churn!).
+    // rebuild tiny `pending_bvh` only when unindexed tail exceeds max(256, pending_bvh_len/8) to curb churn.
     let main_flush_thresh = max_u64_csg(4096u64, if s.polys.len() / 32u64 < 12288u64 { s.polys.len() / 32u64 } else { 12288u64 })
+    let pend_step = max_u64_csg(256u64, s.pending_bvh_len / 8u64)
     if s.pending_ids.len() > main_flush_thresh {
         s.bvh = build_csg_bvh_alive(s.bbs_ray.view_of(), s.alive.view_of(), true)
         s.pending_ids = []
         s.pending_bvh = CsgBvh { nodes: [], order: [] }
         s.pending_bvh_len = 0u64
-    } else if s.pending_ids.len() > s.pending_bvh_len + 256u64 {
+    } else if s.pending_ids.len() > s.pending_bvh_len + pend_step {
         s.pending_bvh = build_csg_bvh_subset(s.bbs_ray.view_of(), s.alive.view_of(), s.pending_ids.view_of())
         s.pending_bvh_len = s.pending_ids.len()
     }
@@ -2904,45 +2977,116 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup + Dual-BVH ray parity!).
-    for pb in b_near {
-        let pb_bb = bbox_pad(pb.bbox(), 1e-3)
-        let a_hits: Vec<u64> = []
-        bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
-        if !s.pending_bvh.nodes.is_empty() {
-            bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
-        }
-        for pk in pend_tail {
-            if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                a_hits.push(pk)
-            }
-        }
+    // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup preserving
+    //    `s.bvh` order + lossless connected-component parity flood-fill across `no_ov` polys!).
+    let bn = b_near.len()
+    let a_ids_per_b: Vec<Vec<u64>> = Vec.with_capacity(bn)
+    let is_no_ov: Vec<bool> = Vec.with_capacity(bn)
+    let uf_parent: Vec<u64> = Vec.with_capacity(bn)
+    let uf_rank: Vec<u8> = Vec.with_capacity(bn)
+    let no_ov_cnt: u64 = 0u64
+    for bi in 0..bn {
+        uf_parent.push(bi)
+        uf_rank.push(0u8)
+        let pb_bb = bbox_pad(b_near[bi].bbox(), 1e-3)
         let a_ids: Vec<u64> = []
-        for k in a_hits {
-            if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
-                a_ids.push(k)
+        if !a_near_ids.is_empty() {
+            let a_hits: Vec<u64> = []
+            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+            if !s.pending_bvh.nodes.is_empty() {
+                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+            }
+            for pk in pend_tail {
+                if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
+                    a_hits.push(pk)
+                }
+            }
+            for k in a_hits {
+                if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
+                    a_ids.push(k)
+                }
             }
         }
-        let no_ov = a_ids.is_empty()
-        let frags: Vec<CsgPoly> = if no_ov {
-            [pb.clone()]
-        } else {
-            split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids.view_of())
+        let empty = a_ids.is_empty()
+        if empty { no_ov_cnt += 1u64 }
+        is_no_ov.push(empty)
+        a_ids_per_b.push(move a_ids)
+    }
+
+    // Union adjacent `no_ov` polygons sharing an edge (each has a 2e-3mm face-free halo > 1.5e-4mm eps).
+    let comp_res: Vec<u8> = Vec.with_capacity(bn)
+    for _ in 0..bn { comp_res.push(0u8) }
+    if no_ov_cnt > 1u64 {
+        let edge_map: Map<u64, u64> = Map.new()
+        for bi in 0..bn {
+            if !is_no_ov[bi] { continue }
+            let vs = b_near[bi].verts
+            let m = vs.len()
+            if m < 3 || m > 16 { continue }
+            let bn_cur = b_near[bi].normal
+            for ei in 0..m {
+                let u = vs[ei]
+                let v = vs[(ei + 1) % m]
+                let h = edge_undir_hash_csg(u, v)
+                match edge_map.lookup(h) {
+                    .None => {
+                        edge_map.insert(h, (bi << 8u64) | ei)
+                    }
+                    .Some(packed) => {
+                        let obi = packed >> 8u64
+                        let oei = packed & 0xFFu64
+                        if bn_cur.dot(b_near[obi].normal) > -0.5 {
+                            let ovs = b_near[obi].verts
+                            let om = ovs.len()
+                            let ou = ovs[oei]
+                            let ov = ovs[(oei + 1) % om]
+                            let match_fwd = u.sub(ou).len() <= 1e-6 && v.sub(ov).len() <= 1e-6
+                            let match_rev = u.sub(ov).len() <= 1e-6 && v.sub(ou).len() <= 1e-6
+                            if match_fwd || match_rev {
+                                uf_union_csg(mut uf_parent, mut uf_rank, bi, obi)
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    for bi in 0..bn {
+        let pb = b_near[bi]
+        let no_ov = is_no_ov[bi]
+        if no_ov {
+            let root = if no_ov_cnt > 1u64 { uf_find_csg(mut uf_parent, bi) } else { bi }
+            let cached = comp_res[root]
+            let keep_fb = if cached != 0u8 {
+                cached == 2u8
+            } else {
+                let c = poly_centroid(pb)
+                let eps = frag_sample_eps(pb)
+                let p_solid = c.add(pb.normal.scale(eps))
+                let res = point_in_bvh_exact_dual(
+                    s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
+                    s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                )
+                comp_res[root] = if res { 2u8 } else { 1u8 }
+                res
+            }
+            if keep_fb {
+                new_polys.push(pb.flipped())
+            }
+            continue
+        }
+        let a_ids = a_ids_per_b[bi].view_of()
+        let frags = split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
         for fb in frags {
             let c = poly_centroid(fb)
-            let eps = if no_ov {
-                frag_sample_eps(fb)
-            } else {
-                frag_sample_eps_cleared_indexed(fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids.view_of())
-            }
+            let eps = frag_sample_eps_cleared_indexed(fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
             let p_solid = c.add(fb.normal.scale(eps))
             let keep_fb = point_in_bvh_exact_dual(
                 s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
                 s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
             )
-            // When `a_ids` is empty, `p_solid` and `p_void` lie in the same region (1 ray query instead of 2!).
-            if keep_fb && !no_ov {
+            if keep_fb {
                 let p_void = c.sub(fb.normal.scale(eps))
                 keep_fb = point_in_bvh_exact_dual(
                     s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
@@ -5073,29 +5217,63 @@ pub fn build_surface_patch_cutter_solid_in_work_plane(
             }
         }
     }
-    // 4 outer perimeter skirt walls — outward-oriented CCW edges around boundary
-    // Edge (i=0, j=0..nc-1): top CCW traversal is j decreasing when !flip
-    for j in 0..(nc - 1) {
-        let (a, b) = if flip { (j, j + 1) } else { (j + 1, j) }
-        if CsgPoly.from_verts([bot[a], bot[b], top[b], top[a]], tag) is .Some(sf) { polys.push(move sf) }
-    }
-    // Edge (i=nr-1, j=0..nc-1)
+    // 4 outer perimeter skirt walls — outward-oriented CCW edges with lossless 3D-collinear merging
+    let skirt_seq: Vec<u64> = Vec.with_capacity(nc)
+    for j in 0..nc { skirt_seq.push(if flip { j } else { nc - 1 - j }) }
+    emit_merged_skirt_chain(mut polys, bot.view_of(), top.view_of(), skirt_seq.view_of(), tag)
+
     let rbase = (nr - 1) * nc
-    for j in 0..(nc - 1) {
-        let (a, b) = if flip { (rbase + j + 1, rbase + j) } else { (rbase + j, rbase + j + 1) }
-        if CsgPoly.from_verts([bot[a], bot[b], top[b], top[a]], tag) is .Some(sf) { polys.push(move sf) }
-    }
-    // Edge (j=0, i=0..nr-1)
-    for i in 0..(nr - 1) {
-        let (a, b) = if flip { ((i + 1) * nc, i * nc) } else { (i * nc, (i + 1) * nc) }
-        if CsgPoly.from_verts([bot[a], bot[b], top[b], top[a]], tag) is .Some(sf) { polys.push(move sf) }
-    }
-    // Edge (j=nc-1, i=0..nr-1)
-    for i in 0..(nr - 1) {
-        let (a, b) = if flip { (i * nc + nc - 1, (i + 1) * nc + nc - 1) } else { ((i + 1) * nc + nc - 1, i * nc + nc - 1) }
-        if CsgPoly.from_verts([bot[a], bot[b], top[b], top[a]], tag) is .Some(sf) { polys.push(move sf) }
-    }
+    let skirt_seq2: Vec<u64> = Vec.with_capacity(nc)
+    for j in 0..nc { skirt_seq2.push(if flip { rbase + nc - 1 - j } else { rbase + j }) }
+    emit_merged_skirt_chain(mut polys, bot.view_of(), top.view_of(), skirt_seq2.view_of(), tag)
+
+    let skirt_seq3: Vec<u64> = Vec.with_capacity(nr)
+    for i in 0..nr { skirt_seq3.push(if flip { (nr - 1 - i) * nc } else { i * nc }) }
+    emit_merged_skirt_chain(mut polys, bot.view_of(), top.view_of(), skirt_seq3.view_of(), tag)
+
+    let skirt_seq4: Vec<u64> = Vec.with_capacity(nr)
+    for i in 0..nr { skirt_seq4.push(if flip { i * nc + nc - 1 } else { (nr - 1 - i) * nc + nc - 1 }) }
+    emit_merged_skirt_chain(mut polys, bot.view_of(), top.view_of(), skirt_seq4.view_of(), tag)
     CsgSolid { polys }
+}
+
+priv fn emit_merged_skirt_chain(
+    mut polys: Vec<CsgPoly>,
+    bot: [Vec3],
+    top: [Vec3],
+    seq: [u64],
+    tag: u8,
+) {
+    let m = seq.len()
+    if m < 2 { return }
+    let s0: u64 = 0u64
+    while s0 < m - 1 {
+        let a = seq[s0]
+        let s1 = s0 + 1
+        let b0 = bot[a]
+        let t0 = top[a]
+        let b_dir = bot[seq[s1]].sub(b0)
+        let t_dir = top[seq[s1]].sub(t0)
+        let bl = b_dir.len()
+        let tl = t_dir.len()
+        while s1 + 1 < m && bl > 1e-12 && tl > 1e-12 {
+            let nxt = seq[s1 + 1]
+            let nb = bot[nxt].sub(b0)
+            let nt = top[nxt].sub(t0)
+            let nbl = nb.len()
+            let ntl = nt.len()
+            let col_b = nbl > 1e-12 && b_dir.cross(nb).len() <= 1e-9 * bl * nbl && b_dir.dot(nb) > 0.0
+            let col_t = ntl > 1e-12 && t_dir.cross(nt).len() <= 1e-9 * tl * ntl && t_dir.dot(nt) > 0.0
+            if col_b && col_t {
+                s1 += 1
+            } else {
+                break
+            }
+        }
+        let b = seq[s1]
+        if CsgPoly.from_verts([bot[a], bot[b], top[b], top[a]], tag) is .Some(sf) { polys.push(move sf) }
+        s0 = s1
+    }
 }
 
 priv fn emit_merged_grid_shell(
