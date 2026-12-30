@@ -2680,30 +2680,7 @@ priv fn edge_dir_hash_csg(u: Vec3, v: Vec3) -> u64 {
     h1 ^ ((h2 << 11u64) | (h2 >> 53u64))
 }
 
-priv fn strip_collinear_verts_poly(p: CsgPoly) -> CsgPoly {
-    let m = p.verts.len()
-    if m <= 3 { return p.clone() }
-    let clean: Vec<Vec3> = Vec.with_capacity(m)
-    let rem = m
-    for i in 0..m {
-        let a = p.verts[(i + m - 1) % m]
-        let b = p.verts[i]
-        let c = p.verts[(i + 1) % m]
-        let ab = b.sub(a)
-        let bc = c.sub(b)
-        let ab_len = ab.len()
-        let bc_len = bc.len()
-        if rem > 3 && (bc_len <= 1e-6 || (ab.cross(bc).len() <= 1e-7 * ab_len * bc_len && ab.dot(bc) > 0.0)) {
-            rem -= 1
-            continue
-        }
-        clean.push(b)
-    }
-    if clean.len() < 3 { return p.clone() }
-    CsgPoly { verts: move clean, normal: p.normal, w: p.w, tag: p.tag, op_id: p.op_id, arc_id: p.arc_id }
-}
-
-priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64, strip_collinear: bool) -> Option<CsgPoly> {
+priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64) -> Option<CsgPoly> {
     if p.tag != q.tag || p.op_id != q.op_id || p.arc_id != q.arc_id { return .None }
     let pn = p.normal
     if pn.dot(q.normal) < 0.999999 { return .None }
@@ -2738,7 +2715,7 @@ priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64,
         let bc_len = bc.len()
         if bc_len <= 1e-6 { continue }
         let cr = ab.cross(bc)
-        if strip_collinear && cr.len() <= 1e-7 * ab_len * bc_len && ab.dot(bc) > 0.0 && rn > 3 { continue }
+        if cr.len() <= 1e-7 * ab_len * bc_len && ab.dot(bc) > 0.0 && rn > 3 { continue }
         clean.push(b)
     }
     let cn = clean.len()
@@ -2760,15 +2737,8 @@ priv fn try_merge_coplanar_convex_pair(p: CsgPoly, pe: u64, q: CsgPoly, qe: u64,
 
 /// Exact geometry- and provenance-preserving coplanar convex pair merge pass.
 /// Never alters volume, normals, `tag`, or `op_id`; skips strictly concave results.
-priv fn merge_coplanar_convex_polys(move polys_in: Vec<CsgPoly>, max_passes: u64, strip_collinear: bool) -> Vec<CsgPoly> {
+priv fn merge_coplanar_convex_polys(move polys_in: Vec<CsgPoly>, max_passes: u64) -> Vec<CsgPoly> {
     let cur = move polys_in
-    if strip_collinear {
-        let stripped: Vec<CsgPoly> = Vec.with_capacity(cur.len())
-        for p in cur {
-            stripped.push(strip_collinear_verts_poly(p))
-        }
-        cur = move stripped
-    }
     let ambig: u64 = 0xFFFFFFFFFFFFFFFFu64
     for _pass in 0..max_passes {
         let n = cur.len()
@@ -2809,7 +2779,7 @@ priv fn merge_coplanar_convex_polys(move polys_in: Vec<CsgPoly>, max_passes: u64
                     let qi = packed >> 8u64
                     let qe = packed & 0xFFu64
                     if qi <= pi || used[qi] { continue }
-                    if try_merge_coplanar_convex_pair(p, ei, cur[qi], qe, strip_collinear) is .Some(mp) {
+                    if try_merge_coplanar_convex_pair(p, ei, cur[qi], qe) is .Some(mp) {
                         used[pi] = true
                         used[qi] = true
                         next.push(move mp)
@@ -3173,9 +3143,9 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 }
 
-/// Returns live polygons with T-junction-safe coplanar merging (`strip_collinear = false`)
-/// so intermediate `--save-csg` / `Op 1 -> Op 2` checkpoints stay ~40% smaller and ~20% faster
-/// without swallowing collinear junction vertices (preventing `#307` parity flips).
+/// Returns live polygons without running `merge_coplanar_convex_polys` (required for intermediate
+/// `--save-csg` / `--resume-csg` checkpoints fed back into `CsgSubtractor.subtract` so merged
+/// T-junctions never cause coplanar ray-parity flips on subsequent cuts).
 pub fn CsgSubtractor.finish_raw(s: CsgSubtractor) -> CsgSolid {
     let live_n = s.polys.len() - s.dead_count
     let out: Vec<CsgPoly> = Vec.with_capacity(live_n)
@@ -3184,17 +3154,13 @@ pub fn CsgSubtractor.finish_raw(s: CsgSubtractor) -> CsgSolid {
             out.push(s.polys[k].clone())
         }
     }
-    if out.len() > 16000 {
-        out = merge_coplanar_convex_polys(move out, 3u64, false)
-    }
     CsgSolid { polys: move out, arcs: s.arcs.clone() }
 }
 
-/// Applies the final coplanar convex merge pass (stripping collinear verts first so already-merged
-/// intermediate polygons collapse tightly) once a solid will no longer be subtracted against.
+/// Applies the final coplanar convex merge pass once a solid will no longer be subtracted against.
 pub fn CsgSolid.merge_coplanar(s: CsgSolid) -> CsgSolid {
     if s.polys.len() <= 16000 { return s.clone() }
-    let out = merge_coplanar_convex_polys(s.polys.clone(), 3u64, true)
+    let out = merge_coplanar_convex_polys(s.polys.clone(), 3u64)
     CsgSolid { polys: move out, arcs: s.arcs.clone() }
 }
 
