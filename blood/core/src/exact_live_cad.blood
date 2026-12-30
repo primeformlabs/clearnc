@@ -2990,10 +2990,11 @@ priv fn apply_event_at_progress(
                 }
             }
             if fillet_rad >= 0.15 {
-                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
-                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
-                ) is .Some(fc) {
-                    return cur.subtract_fast(fc)
+                let lsub = clearnc_core.cad_csg3d.CsgSubtractor.new(cur.clone())
+                if clearnc_core.cad_csg3d.subtract_filleted_pocket_with_islands_sub(
+                    mut lsub, ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
+                ) {
+                    return lsub.finish()
                 }
             }
             let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
@@ -4875,10 +4876,9 @@ priv fn apply_event_to_sub_lc(
                 }
             }
             if fillet_rad >= 0.15 {
-                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
-                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
-                ) is .Some(fc) {
-                    sub.subtract(fc)
+                if clearnc_core.cad_csg3d.subtract_filleted_pocket_with_islands_sub(
+                    mut sub, ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
+                ) {
                     return true
                 }
             }
