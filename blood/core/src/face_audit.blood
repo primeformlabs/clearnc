@@ -118,6 +118,22 @@ pub fn prov_to_audit_entries(prov: [clearnc_core.exact_live_cad.ProvenanceEntry]
     out
 }
 
+pub fn audit_entries_to_prov(entries: [AuditProvEntry]) -> Vec<clearnc_core.exact_live_cad.ProvenanceEntry> {
+    let out: Vec<clearnc_core.exact_live_cad.ProvenanceEntry> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(clearnc_core.exact_live_cad.ProvenanceEntry {
+            id: e.id,
+            line: e.line,
+            end_line: e.end_line,
+            step: e.step.clone(),
+            kind: e.kind.clone(),
+            tool: e.tool.clone(),
+            label: e.step.clone(),
+        })
+    }
+    out
+}
+
 // ============================================================================
 // Hex Codec for Lossless CSG3 Text Caching (`caps: []`, zero external deps)
 // ============================================================================

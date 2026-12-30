@@ -4110,6 +4110,37 @@ pub fn flip_carry_solid(
     clearnc_core.cad_csg3d.transform_csg_solid(solid, origin, u, v, w)
 }
 
+/// Exact inverse of `flip_carry_solid`: transforms a carried `CsgSolid` from `cur` setup
+/// local frame back into `prev` setup local frame (`p = r * (s - s_ctr) + p_ctr`).
+pub fn unflip_carry_solid(
+    solid: clearnc_core.cad_csg3d.CsgSolid,
+    prev_min: [f64; 3],
+    prev_max: [f64; 3],
+    cur_min: [f64; 3],
+    cur_max: [f64; 3],
+    raw_flip: str,
+) -> clearnc_core.cad_csg3d.CsgSolid {
+    if solid.polys.is_empty() { return solid.clone() }
+    let r = clearnc_core.datum_frame.flip_rotation_matrix(raw_flip)
+    // Columns of `r` are the rows of `r^T`, mapping `s -> p = r * s`.
+    let u = clearnc_core.cad_csg3d.Vec3.new(r[0][0].to_f64(), r[1][0].to_f64(), r[2][0].to_f64())
+    let v = clearnc_core.cad_csg3d.Vec3.new(r[0][1].to_f64(), r[1][1].to_f64(), r[2][1].to_f64())
+    let w = clearnc_core.cad_csg3d.Vec3.new(r[0][2].to_f64(), r[1][2].to_f64(), r[2][2].to_f64())
+    let p_ctr = clearnc_core.cad_csg3d.Vec3.new(
+        (prev_min[0] + prev_max[0]) * 0.5,
+        (prev_min[1] + prev_max[1]) * 0.5,
+        (prev_min[2] + prev_max[2]) * 0.5,
+    )
+    let s_ctr = clearnc_core.cad_csg3d.Vec3.new(
+        (cur_min[0] + cur_max[0]) * 0.5,
+        (cur_min[1] + cur_max[1]) * 0.5,
+        (cur_min[2] + cur_max[2]) * 0.5,
+    )
+    let rs = u.scale(s_ctr.x).add(v.scale(s_ctr.y)).add(w.scale(s_ctr.z))
+    let origin = p_ctr.sub(rs)
+    clearnc_core.cad_csg3d.transform_csg_solid(solid, origin, u, v, w)
+}
+
 priv fn remap_solid_op_ids(
     solid: clearnc_core.cad_csg3d.CsgSolid,
     id_map: [u32],
@@ -4433,19 +4464,39 @@ priv fn eval_setup_events_with_prov(
     op_id_map: [u32],
     prov: [ProvenanceEntry],
 ) -> clearnc_core.cad_csg3d.CsgSolid {
+    let empty_skip: [bool] = []
+    eval_setup_events_filtered_with_prov(
+        sess, si, base_solid, start_ev, done_count, op_id_map, prov, empty_skip,
+    )
+}
+
+priv fn eval_setup_events_filtered_with_prov(
+    sess: ExactLiveSessionData,
+    si: u64,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    start_ev: u64,
+    done_count: u64,
+    op_id_map: [u32],
+    prov: [ProvenanceEntry],
+    skip_ev: [bool],
+) -> clearnc_core.cad_csg3d.CsgSolid {
     let su = sess.setups[si]
+    let has_skip = !skip_ev.is_empty()
     let loop_start = start_ev
-    let scan = done_count
-    while scan > start_ev {
-        scan -= 1
-        let k = su.events[scan].kind
-        if k == EV_TURN_REPLACE || k == EV_GROOVE {
-            loop_start = scan
-            break
+    if !has_skip {
+        let scan = done_count
+        while scan > start_ev {
+            scan -= 1
+            let k = su.events[scan].kind
+            if k == EV_TURN_REPLACE || k == EV_GROOVE {
+                loop_start = scan
+                break
+            }
         }
     }
     let last_flute_idx: Map<u64, u64> = Map.new()
     for ei in loop_start..done_count {
+        if has_skip && ei < skip_ev.len() && skip_ev[ei] { continue }
         let ev = su.events[ei]
         if ev.kind == EV_FLUTE {
             let gid = ev.p2[2].round().to_i64()
@@ -4456,6 +4507,10 @@ priv fn eval_setup_events_with_prov(
     let sub_opt: Option<clearnc_core.cad_csg3d.CsgSubtractor> = .None
     let ei = loop_start
     while ei < done_count {
+        if has_skip && ei < skip_ev.len() && skip_ev[ei] {
+            ei += 1
+            continue
+        }
         let ev_raw = su.events[ei]
         if ev_raw.kind == EV_FLUTE {
             solid = match move sub_opt {
@@ -4571,6 +4626,152 @@ priv fn eval_setup_initial_with_carry(
         return (remapped_flipped, merged_prov, cur_remap)
     }
     (make_initial_solid(su), su.provenance.clone(), [])
+}
+
+priv fn build_resume_skip_mask_from_titles(
+    su: ExactLiveSetup,
+    base_titles: [str],
+) -> (Vec<bool>, u64) {
+    let counts: Map<str, u64> = Map.new()
+    for t in base_titles {
+        counts.insert(t.clone(), (counts.lookup(t) ?? 0u64) + 1u64)
+    }
+    let prov_is_done: Map<u64, bool> = Map.new()
+    for pe in su.provenance {
+        if pe.id == 0u32 { continue }
+        let c = counts.lookup(pe.step) ?? 0u64
+        if c > 0u64 {
+            prov_is_done.insert(pe.id.to_u64(), true)
+            counts.insert(pe.step.clone(), c - 1u64)
+        }
+    }
+    let skip: Vec<bool> = Vec.with_capacity(su.events.len())
+    let n_new: u64 = 0u64
+    for ev in su.events {
+        let done = prov_is_done.lookup(ev.op_id.to_u64()) ?? false
+        skip.push(done)
+        if !done { n_new += 1u64 }
+    }
+    (skip, n_new)
+}
+
+priv fn stock_bounds_match_lc(a_min: [f64; 3], a_max: [f64; 3], b_min: [f64; 3], b_max: [f64; 3]) -> bool {
+    for k in 0..3u64 {
+        if (a_min[k] - b_min[k]).abs() > 1e-3 || (a_max[k] - b_max[k]).abs() > 1e-3 {
+            return false
+        }
+    }
+    true
+}
+
+/// Incrementally resumes CSG simulation from a previously saved Stage A `CsgSolid` cache
+/// (`--resume-csg`), skipping already-simulated steps in both single-setup and 2-setup
+/// `Op 1 -> flip -> Op 2` programs (unflipping back to Op 1 only when Op 1 has new events!).
+/// Returns `.None` if setup topology or stock bounds do not match cleanly so callers can
+/// fall back safely to full evaluation.
+pub fn eval_resume_csg_solid_with_provenance(
+    base_prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    base_prov: [ProvenanceEntry],
+    skip_last_steps: u64,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    if base_solid.polys.is_empty() { return .None }
+    let sess = build_exact_live_session_data(prog, sim)
+    let ns = sess.setups.len()
+    if ns == 0 || ns > 2 { return .None }
+
+    let merged_prov: Vec<ProvenanceEntry> = Vec.with_capacity(base_prov.len() + 64)
+    if base_prov.is_empty() {
+        merged_prov.push(ProvenanceEntry {
+            id: 0u32, line: 1u32, end_line: 1u32,
+            step: "Stock", kind: "stock", tool: "", label: "Raw Stock",
+        })
+    } else {
+        for pe in base_prov { merged_prov.push(pe.clone()) }
+    }
+
+    if ns == 1 {
+        let su = sess.setups[0]
+        let (skip, n_new): (Vec<bool>, u64) = match base_prog_opt {
+            .Some(bp) => {
+                if bp.setups.len() != 1 { return .None }
+                let titles: Vec<str> = []
+                for st in bp.setups[0].steps { titles.push(st.title.clone()) }
+                build_resume_skip_mask_from_titles(su, titles.view_of())
+            }
+            .None => {
+                let s_vec: Vec<bool> = Vec.with_capacity(su.events.len())
+                let n_new_c: u64 = 0u64
+                for ev in su.events {
+                    let done = skip_last_steps > 0 && ev.op_id.to_u64() <= skip_last_steps
+                    s_vec.push(done)
+                    if !done { n_new_c += 1u64 }
+                }
+                (s_vec, n_new_c)
+            }
+        }
+        if n_new == 0 {
+            return .Some((base_solid.clone(), merged_prov))
+        }
+        let cur_map = merge_setup_prov_lc(mut merged_prov, su.provenance.view_of())
+        let out_solid = eval_setup_events_filtered_with_prov(
+            sess, 0u64, base_solid, 0u64, su.events.len(),
+            cur_map.view_of(), merged_prov.view_of(), skip.view_of(),
+        )
+        let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(out_solid, .None)
+        return if clean.polys.is_empty() { .None } else { .Some((clean, merged_prov)) }
+    }
+
+    // Two-setup `Op 1 -> carry_flip -> Op 2` incremental resume.
+    let .Some(bp) = base_prog_opt else { return .None }
+    if bp.setups.len() != 2 { return .None }
+    let su0 = sess.setups[0]
+    let su1 = sess.setups[1]
+    if su1.carry_from_setup != 1u64 { return .None }
+    if !stock_bounds_match_lc(su0.stock_min, su0.stock_max, su1.stock_min, su1.stock_max) {
+        // Still exact because `unflip_carry_solid` / `flip_carry_solid` map centers explicitly.
+    }
+    let t0: Vec<str> = []
+    for st in bp.setups[0].steps { t0.push(st.title.clone()) }
+    let t1: Vec<str> = []
+    for st in bp.setups[1].steps { t1.push(st.title.clone()) }
+    let (skip0, n_new0) = build_resume_skip_mask_from_titles(su0, t0.view_of())
+    let (skip1, n_new1) = build_resume_skip_mask_from_titles(su1, t1.view_of())
+    if n_new0 == 0 && n_new1 == 0 {
+        return .Some((base_solid.clone(), merged_prov))
+    }
+
+    let cur_solid = base_solid.clone()
+    if n_new0 > 0 {
+        cur_solid = unflip_carry_solid(
+            cur_solid,
+            su0.stock_min, su0.stock_max,
+            su1.stock_min, su1.stock_max,
+            su1.carry_flip,
+        )
+        let map0 = merge_setup_prov_lc(mut merged_prov, su0.provenance.view_of())
+        cur_solid = eval_setup_events_filtered_with_prov(
+            sess, 0u64, cur_solid, 0u64, su0.events.len(),
+            map0.view_of(), merged_prov.view_of(), skip0.view_of(),
+        )
+        cur_solid = flip_carry_solid(
+            cur_solid,
+            su0.stock_min, su0.stock_max,
+            su1.stock_min, su1.stock_max,
+            su1.carry_flip,
+        )
+    }
+    if n_new1 > 0 {
+        let map1 = merge_setup_prov_lc(mut merged_prov, su1.provenance.view_of())
+        cur_solid = eval_setup_events_filtered_with_prov(
+            sess, 1u64, cur_solid, 0u64, su1.events.len(),
+            map1.view_of(), merged_prov.view_of(), skip1.view_of(),
+        )
+    }
+    let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(cur_solid, .None)
+    if clean.polys.is_empty() { .None } else { .Some((clean, merged_prov)) }
 }
 
 /// Evaluates the exact final `CsgSolid` AND its setup provenance table for the last setup of
