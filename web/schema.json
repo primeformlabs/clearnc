@@ -11151,7 +11151,7 @@
           "required": false,
           "default_value": null,
           "placeholder": "[clamp(name: \"c1\", edge: \"+y\", at: 0mm, width: 40mm, bite: 18mm, overhang: 40mm, z_top: 18mm, stud_z_top: 48mm, stud_offset: 25mm, stud_dia: 22mm, mirror: [y])]",
-          "description": "Active strap-clamp or toe-clamp keep-out zones (supports edge: \"+x\"|\"-x\"|\"+y\"|\"-y\"|front|rear|left|right with at/width/bite/overhang, or center/size, optional stud_z_top/stud_offset/stud_dia for protruding clamp studs/nuts, plus mirror: [x], [y], [x, y])",
+          "description": "Active strap-clamp or toe-clamp keep-out zones (supports edge: \"+x\"|\"-x\"|\"+y\"|\"-y\"|front|rear|left|right with at/width/bite/overhang, or center/size, optional stud_z_top/stud_offset/stud_dia for protruding clamp studs/nuts, optional force_kn clamp rating in kN, plus mirror: [x], [y], [x, y])",
           "choices": []
         },
         {
@@ -11164,6 +11164,15 @@
           "choices": [
             "inherit"
           ]
+        },
+        {
+          "name": "clamp_force_kn",
+          "unit_type": "count",
+          "required": false,
+          "default_value": null,
+          "placeholder": "17.8",
+          "description": "Clamping force of each clamp in kN: the vise's jaw force, or the tie-down force of each strap/toe clamp. Set `force_kn:` inside a `clamp(...)` to give one clamp its own rating. Read by holding checks; does not change the NC output",
+          "choices": []
         },
         {
           "name": "clamp_clearance",

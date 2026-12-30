@@ -4746,7 +4746,7 @@ fn dist_point_to_seg(px: f64, py: f64, from: (f64, f64), seg: &PathSeg2D) -> f64
     }
 }
 
-fn dist_point_to_contour_path(px: f64, py: f64, path: &ContourPath2D) -> f64 {
+pub(crate) fn dist_point_to_contour_path(px: f64, py: f64, path: &ContourPath2D) -> f64 {
     let mut cur = path.start;
     let mut best = (px - cur.0).hypot(py - cur.1);
     for seg in &path.segs {

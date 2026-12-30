@@ -112,7 +112,7 @@ const WORKHOLDING_ALLOWED_KEYS: &[&str] = &[
     "type", "chuck", "main_chuck", "jaw_face_z", "sub_jaw_face_z", "jaw_top_z",
     "jaw_clear_z", "jaw_height", "vise_top_z", "parallels_top_z", "parallels", "risers", "supports", "grip_z", "grip_len",
     "riser_height", "from_setup", "workpiece", "orient", "flip", "flipped", "pins", "keep_out", "clamps",
-    "stages", "clamp_clearance", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
+    "stages", "clamp_clearance", "clamp_force_kn", "blend_overlap", "allow_overlapping_stages", "only_stage", "resume_from_stage",
     "pocket_shape", "pocket_depth", "sub_spindle", "tailstock_active",
     "tailstock_center_z", "tailstock_pre_centered", "steady_rest", "chuck_dia", "trunnion_dia",
     "clamp_on_dia", "part_length", "size", "vise_stop_x", "soft_jaw_contour",
@@ -3431,6 +3431,7 @@ fn validate_blocks_and_tools(
             ("clamp_on_dia", &[Dimension::Length, Dimension::Diameter][..], SignRule::Positive),
             ("clamp_clearance", &[Dimension::Length][..], SignRule::NonNeg),
             ("blend_overlap", &[Dimension::Length][..], SignRule::NonNeg),
+            ("clamp_force_kn", &[Dimension::Count][..], SignRule::Positive),
         ] {
             if let Some(v) = setup.workholding.get(k) {
                 check_qty_unit_and_sign(v, allowed, sign, &format!("workholding.{k}"), Some(setup.span), Some(s_title), None, report);
@@ -14157,6 +14158,18 @@ fn validate_clamp_stud_kwargs(
             &[Dimension::Length],
             SignRule::NonNeg,
             &format!("{clamp_label}.stud_offset"),
+            span,
+            setup_title,
+            step_title,
+            report,
+        );
+    }
+    if let Some(fk) = kwargs.get("force_kn") {
+        check_qty_unit_and_sign(
+            fk,
+            &[Dimension::Count],
+            SignRule::Positive,
+            &format!("{clamp_label}.force_kn"),
             span,
             setup_title,
             step_title,

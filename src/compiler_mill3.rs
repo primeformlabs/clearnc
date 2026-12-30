@@ -6725,6 +6725,10 @@ fn compile_mill3_inner(
                         let mut split_blend_overlap_mm: f64 = 0.0;
                         let mut split_inside_pass_metas: Vec<Option<SplitInsidePassMeta>> = Vec::new();
                         let mut split_profile_clusters: Option<Vec<Vec<(ContourPath2D, bool)>>> = None;
+                        // Ends of split `profile_outside` finish spans whose neighbouring wall is still
+                        // uncut because a clamp hides it until a later stage. A tangential arc lead
+                        // swings `rad` past such an end into stock no roughing pass has reached.
+                        let mut split_uncut_ends: Vec<(f64, f64)> = Vec::new();
                         if op.fields.get("_ms_stage_mode").and_then(EvalVal::as_str) == Some("split") {
                             if let (Some(s_idx), Some(cfg)) = (
                                 op.fields.get("_ms_stage_index").and_then(EvalVal::as_qty).map(|q| q.value.round() as usize),
@@ -6840,6 +6844,30 @@ fn compile_mill3_inner(
                                         eb_off,
                                         &milled_refs,
                                     );
+                                    if let (true, Some(r)) = (is_fin && !inside, req_lead_arc_r) {
+                                        let earlier = &cplan.stage_paths[..s_idx.min(cplan.stage_paths.len())];
+                                        let cut_earlier = |x: f64, y: f64| {
+                                            earlier.iter().flatten().any(|(p, _)| {
+                                                crate::workholding_stages::dist_point_to_contour_path(x, y, p) <= tr * 0.5
+                                            })
+                                        };
+                                        for (sub_p, full) in cplan.stage_paths.get(s_idx).into_iter().flatten() {
+                                            if *full {
+                                                continue;
+                                            }
+                                            if let Some(t) = path_start_tangent(sub_p) {
+                                                let s = sub_p.start;
+                                                if !cut_earlier(s.0 - t.0 * r, s.1 - t.1 * r) {
+                                                    split_uncut_ends.push(s);
+                                                }
+                                            }
+                                            if let Some((e, t)) = path_end_pt_and_tangent(sub_p) {
+                                                if !cut_earlier(e.0 + t.0 * r, e.1 + t.1 * r) {
+                                                    split_uncut_ends.push(e);
+                                                }
+                                            }
+                                        }
+                                    }
                                     if let Some(spaths) = cplan.stage_paths.get(s_idx) {
                                         let wants_crc_or_arc = prof_comp_mode != MillCompMode::Cam
                                             || req_lead_arc_r.is_some();
@@ -7310,6 +7338,14 @@ fn compile_mill3_inner(
                                                     let arc_clear = lead_arc_r.and_then(|req_r| {
                                                         let t_s = path_start_tangent(path)?;
                                                         let (ep, t_e) = path_end_pt_and_tangent(path)?;
+                                                        let at_uncut_end = |p: (f64, f64)| {
+                                                            split_uncut_ends
+                                                                .iter()
+                                                                .any(|u| (u.0 - p.0).hypot(u.1 - p.1) <= 1e-3)
+                                                        };
+                                                        if at_uncut_end(path.start) || at_uncut_end(ep) {
+                                                            return None;
+                                                        }
                                                         let n_s = if crc_code == "G42" { (t_s.1, -t_s.0) } else { (-t_s.1, t_s.0) };
                                                         let n_e = if crc_code == "G42" { (t_e.1, -t_e.0) } else { (-t_e.1, t_e.0) };
                                                         let lin_d = if prof_comp_mode == MillCompMode::Controller {

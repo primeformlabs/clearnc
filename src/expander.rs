@@ -448,7 +448,7 @@ impl Expander {
                     Some(src_setup) => {
                         if let Some(src_stages @ EvalVal::List(_)) = src_setup.workholding.get("stages") {
                             wh.insert("stages".into(), src_stages.clone());
-                            for inherit_key in ["type", "clamp_clearance", "blend_overlap", "allow_overlapping_stages"] {
+                            for inherit_key in ["type", "clamp_clearance", "clamp_force_kn", "blend_overlap", "allow_overlapping_stages"] {
                                 if !wh.contains_key(inherit_key) {
                                     if let Some(v) = src_setup.workholding.get(inherit_key) {
                                         wh.insert(inherit_key.into(), v.clone());

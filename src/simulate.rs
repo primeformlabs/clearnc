@@ -645,6 +645,10 @@ pub struct SimClampBox {
     pub mount: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_stud: bool,
+    /// Clamp force at the part (kN): the clamp's `force_kn:`, else the workholding's
+    /// `clamp_force_kn:`. `None` when the program gives no clamp force.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force_kn: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -922,6 +926,10 @@ pub struct MillSimData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rear_parallel_y_mm: Option<f64>,
     pub workholding_type: Option<String>,
+    /// Workholding clamp force (kN) from `workholding { clamp_force_kn: ... }`: vise clamp force,
+    /// or the default force of every clamp that has no `force_kn:` of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clamp_force_kn: Option<f64>,
     pub clamps: Vec<SimClampBox>,
     pub step_snapshots: Vec<MillStepSnapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5053,6 +5061,7 @@ fn simulate_mill_setup(
                 workpiece_bounds: None,
                 mount: Some("under_support".into()),
                 is_stud: false,
+                force_kn: None,
             };
             if datum_frame.is_shifted() {
                 shift_sim_clamp_box(&mut sb, datum_shift[0], datum_shift[1]);
@@ -5096,6 +5105,9 @@ fn simulate_mill_setup(
                     Some(EvalVal::List(items)) => {
                         let mut tmp = HashMap::new();
                         tmp.insert("keep_out".into(), EvalVal::List(items.clone()));
+                        if let Some(f) = exp_setup.workholding.get("clamp_force_kn") {
+                            tmp.insert("clamp_force_kn".into(), f.clone());
+                        }
                         let mut v = extract_sim_clamps(&tmp, Some(&wp_bounds));
                         if datum_frame.is_shifted() {
                             for c in &mut v {
@@ -7647,6 +7659,8 @@ fn simulate_mill_setup(
             front_parallel_y_mm: front_parallel_y_mm.map(r2),
             rear_parallel_y_mm: rear_parallel_y_mm.map(r2),
             workholding_type,
+            clamp_force_kn: q_val(exp_setup.workholding.get("clamp_force_kn"), &[Dimension::Count])
+                .filter(|v| v.is_finite() && *v > 0.0),
             clamps: out_clamps,
             step_snapshots,
             cad: Some(cad_model),
@@ -11072,6 +11086,9 @@ fn extract_sim_clamps(
                 .get("mount")
                 .and_then(EvalVal::as_str)
                 .map(str::to_string);
+            let clamp_force_kn = q_val(kwargs.get("force_kn"), &[Dimension::Count])
+                .or_else(|| q_val(wh.get("clamp_force_kn"), &[Dimension::Count]))
+                .filter(|v| v.is_finite() && *v > 0.0);
             let parsed_sc = crate::workholding_stages::parse_clamp_eval(it, ci);
             let grip = wp_bounds.and_then(|b| {
                 parsed_sc
@@ -11099,6 +11116,7 @@ fn extract_sim_clamps(
                         workpiece_bounds: wb_arr,
                         mount: mount.clone(),
                         is_stud: false,
+                        force_kn: clamp_force_kn,
                     });
                     pushed_primary = true;
                 }
@@ -11136,6 +11154,7 @@ fn extract_sim_clamps(
                         workpiece_bounds: wb_arr,
                         mount: mount.clone(),
                         is_stud: false,
+                        force_kn: clamp_force_kn,
                     });
                     pushed_primary = true;
                 }
@@ -11157,6 +11176,7 @@ fn extract_sim_clamps(
                         workpiece_bounds: wb_arr,
                         mount,
                         is_stud: true,
+                        force_kn: None,
                     });
                 }
             }

@@ -1213,8 +1213,9 @@ Chuck, vise, soft jaws, dovetail vise, 5-axis vise, or strap-clamp keep-out geom
 | `orient` | `string` | `—` | Canonical part face pointing UP (+Z spindle) for side-face setups (inferred automatically from setup axis if omitted) |
 | `flip` | `string` | `—` | Plain-English 6-sided workpiece orientation move relative to from_setup (legacy angle aliases also accepted) |
 | `pins` | `pin_list` | `—` | Ground steel dowel pins for dowel_subplate workholding |
-| `keep_out` | `clamp_list` | `—` | Active strap-clamp or toe-clamp keep-out zones (supports edge: "+x"\|"-x"\|"+y"\|"-y"\|front\|rear\|left\|right with at/width/bite/overhang, or center/size, optional stud_z_top/stud_offset/stud_dia for protruding clamp studs/nuts, plus mirror: [x], [y], [x, y]) |
+| `keep_out` | `clamp_list` | `—` | Active strap-clamp or toe-clamp keep-out zones (supports edge: "+x"\|"-x"\|"+y"\|"-y"\|front\|rear\|left\|right with at/width/bite/overhang, or center/size, optional stud_z_top/stud_offset/stud_dia for protruding clamp studs/nuts, optional force_kn clamp rating in kN, plus mirror: [x], [y], [x, y]) |
 | `stages` | `stage_list \| ident` | `—` | Multi-stage in-place workholding stages (2, 3, or N), or `inherit` when `from_setup: N` is set to inherit Setup N's stages (re-evaluating `edge:` clamps against this setup's workpiece bounds; supports stud_z_top/stud_offset/stud_dia on every clamp plus optional per-stage risers/parallels/supports) |
+| `clamp_force_kn` | `count` | `—` | Clamping force of each clamp in kN: the vise's jaw force, or the tie-down force of each strap/toe clamp. Set `force_kn:` inside a `clamp(...)` to give one clamp its own rating. Read by holding checks; does not change the NC output |
 | `clamp_clearance` | `mm` | `2.0mm` | Extra XY radial safety clearance beyond cutter/holder radius around active clamps |
 | `blend_overlap` | `mm` | `3.0mm` | XY overlap where split face_mill passes or profile contours rejoin across stages |
 | `allow_overlapping_stages` | `bool` | `false` | Allow consecutive stage clamp footprints to overlap (only when locating pins hold datum) |
