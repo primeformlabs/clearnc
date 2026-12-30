@@ -412,4 +412,9 @@ void studio_clearnc_exact_session_destroy(uint32_t session_id) {
     }
 }
 
+__attribute__((export_name("clearnc_exact_session_free")))
+void studio_clearnc_exact_session_free(uint32_t session_id) {
+    studio_clearnc_exact_session_destroy(session_id);
+}
+
 #endif /* __wasm__ */
