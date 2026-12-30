@@ -4907,7 +4907,7 @@ priv fn build_filleted_prism_in_work_plane(
         let delta = if outward_flare { mag } else { -mag }
         let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
         if rk_raw.len() != n { return .None }
-        let .Some((rk, cap_k)) = snap_collapsed_runs_intersect_ccw(pts0.view_of(), rk_raw.view_of(), delta) else { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_ccw(pts0.view_of(), rk_raw.view_of(), 0.08) else { return .None }
         let cn = cap_k.len()
         let area2: f64 = 0.0
         for ai in 0..cn {
