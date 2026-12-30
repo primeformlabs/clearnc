@@ -2739,7 +2739,7 @@ priv fn apply_event_at_progress(
         if flag == 2u8 || flag == 3u8 {
             let side_str: str = if flag == 3u8 { "inside" } else { "outside" }
             return clearnc_core.cad_csg3d.subtract_fillet_edge_break(
-                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), 6u64, orig, u, v, w, ev.tag, ev.op_id,
+                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), 0u64, orig, u, v, w, ev.tag, ev.op_id,
             )
         }
         let side_str: str = if flag == 1u8 { "inside" } else { "outside" }
@@ -2870,6 +2870,13 @@ priv fn apply_event_at_progress(
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
+            if fillet_rad >= 0.15 {
+                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(fc) {
+                    return cur.subtract_fast(fc)
+                }
+            }
             let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
                 ev.pts2d.view_of(),
                 ev.arc_edges.view_of(),
@@ -4358,6 +4365,14 @@ priv fn apply_event_to_sub_lc(
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         if !ev.islands2d.is_empty() {
+            if fillet_rad >= 0.15 {
+                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(fc) {
+                    sub.subtract(fc)
+                    return true
+                }
+            }
             if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
                 ev.pts2d.view_of(), ev.arc_edges.view_of(),
                 ev.islands2d.view_of(), ev.islands_arcs.view_of(),

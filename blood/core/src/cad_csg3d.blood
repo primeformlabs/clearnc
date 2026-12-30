@@ -4762,6 +4762,127 @@ pub fn subtract_chamfer_edge_break(
     )
 }
 
+pub fn fillet_adaptive_steps(rad: f64) -> u64 {
+    let rr = rad.abs()
+    if rr <= 0.05 { return 6u64 }
+    let ratio = 1.0 - (0.005 / rr)
+    let clamped = if ratio < -1.0 { -1.0 } else if ratio > 0.999999 { 0.999999 } else { ratio }
+    let dphi = 2.0 * clamped.acos()
+    if dphi <= 1e-4 { return 24u64 }
+    let raw = (std.f64.HALF_PI / dphi).ceil().to_u64()
+    if raw < 6u64 { 6u64 } else if raw > 24u64 { 24u64 } else { raw }
+}
+
+/// Builds a single closed watertight zero-internal-cap lofted prism solid with a smooth
+/// quarter-circle floor fillet (`outward_flare == false` for outer pocket wall, `true` for
+/// island flare base) with adaptive chord sagitta <= 0.008mm.
+priv fn build_filleted_prism_in_work_plane(
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_hi: f64,
+    z_lo: f64,
+    r_fil: f64,
+    outward_flare: bool,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let pts0 = dedup_clean_ccw_2d(raw_pts)
+    let n = pts0.len()
+    if n < 3 || z_hi <= z_lo + 1e-4 || r_fil < 0.15 { return .None }
+    let top_tris = triangulate_ccw_2d(pts0.view_of())
+    if top_tris.len() + 2 != n { return .None }
+    let n_steps = fillet_adaptive_steps(r_fil)
+    let z_upper_bot = z_lo + r_fil
+    let rings: Vec<Vec<(f64, f64)>> = Vec.with_capacity(n_steps + 1)
+    let ring_zs: Vec<f64> = Vec.with_capacity(n_steps + 1)
+    rings.push(pts0.clone())
+    ring_zs.push(z_upper_bot)
+    for k in 1..=n_steps {
+        let phi = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let zk = if k == n_steps { z_lo } else { z_lo + r_fil * (1.0 - phi.sin()) }
+        let mag = r_fil * (1.0 - phi.cos())
+        let delta = if outward_flare { mag } else { -mag }
+        let .Some(rk) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
+        if rk.len() != n { return .None }
+        let area2: f64 = 0.0
+        for ai in 0..n {
+            let p1 = rk[ai]
+            let p2 = rk[(ai + 1) % n]
+            area2 += p1.0 * p2.1 - p2.0 * p1.1
+        }
+        if area2 <= 0.02 { return .None }
+        rings.push(move rk)
+        ring_zs.push(zk)
+    }
+    let bot_ring = rings[n_steps].view_of()
+    let bot_tris = triangulate_ccw_2d(bot_ring)
+    if bot_tris.len() + 2 != n { return .None }
+
+    let wn = w.normalize()
+    let wn_neg = wn.scale(-1.0)
+    let extra_wall: u64 = if outward_flare { n * 2 } else { 0u64 }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + (n_steps + 1) * n * 2 + extra_wall)
+    // Top cap (+w) at z_hi
+    for t in top_tris {
+        let a = origin.add(u.scale(pts0[t.0].0)).add(v.scale(pts0[t.0].1)).add(w.scale(z_hi))
+        let b = origin.add(u.scale(pts0[t.1].0)).add(v.scale(pts0[t.1].1)).add(w.scale(z_hi))
+        let c = origin.add(u.scale(pts0[t.2].0)).add(v.scale(pts0[t.2].1)).add(w.scale(z_hi))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn, wn.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    // Upper vertical walls z_hi -> z_upper_bot
+    if z_hi > z_upper_bot + 1e-4 {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_hi))
+            let tj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_hi))
+            let bi = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_upper_bot))
+            let bj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_upper_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Smooth quarter-circle fillet ribbons (z_upper_bot -> z_lo)
+    for k in 0..n_steps {
+        let r0 = rings[k].view_of()
+        let r1 = rings[k + 1].view_of()
+        let z0 = ring_zs[k]
+        let z1 = ring_zs[k + 1]
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(r0[i].0)).add(v.scale(r0[i].1)).add(w.scale(z0))
+            let tj = origin.add(u.scale(r0[j].0)).add(v.scale(r0[j].1)).add(w.scale(z0))
+            let bi = origin.add(u.scale(r1[i].0)).add(v.scale(r1[i].1)).add(w.scale(z1))
+            let bj = origin.add(u.scale(r1[j].0)).add(v.scale(r1[j].1)).add(w.scale(z1))
+            if CsgPoly.from_verts_op([bi, bj, tj], tag, op_id) is .Some(t1) { polys.push(move t1) }
+            if CsgPoly.from_verts_op([bi, tj, ti], tag, op_id) is .Some(t2) { polys.push(move t2) }
+        }
+    }
+    // For flared islands, extend bottom skirt 0.5mm past z_lo so it cleanly pierces pocket floor.
+    let z_cap_bot = if outward_flare { z_lo - 0.5 } else { z_lo }
+    if outward_flare {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(bot_ring[i].0)).add(v.scale(bot_ring[i].1)).add(w.scale(z_lo))
+            let tj = origin.add(u.scale(bot_ring[j].0)).add(v.scale(bot_ring[j].1)).add(w.scale(z_lo))
+            let bi = origin.add(u.scale(bot_ring[i].0)).add(v.scale(bot_ring[i].1)).add(w.scale(z_cap_bot))
+            let bj = origin.add(u.scale(bot_ring[j].0)).add(v.scale(bot_ring[j].1)).add(w.scale(z_cap_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Bottom cap (-w)
+    for t in bot_tris {
+        let a = origin.add(u.scale(bot_ring[t.0].0)).add(v.scale(bot_ring[t.0].1)).add(w.scale(z_cap_bot))
+        let b = origin.add(u.scale(bot_ring[t.2].0)).add(v.scale(bot_ring[t.2].1)).add(w.scale(z_cap_bot))
+        let c = origin.add(u.scale(bot_ring[t.1].0)).add(v.scale(bot_ring[t.1].1)).add(w.scale(z_cap_bot))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    .Some(CsgSolid { polys })
+}
+
 /// Subtracts a multi-facet analytical circular edge fillet (corner-rounding blend) of radius `rad`
 /// along `raw_pts` at elevation `z_face` (`side == "inside"` or `"outside"`).
 pub fn subtract_fillet_edge_break(
@@ -4782,7 +4903,9 @@ pub fn subtract_fillet_edge_break(
     if rr < 0.05 || cur.polys.is_empty() { return cur.clone() }
     let pts = dedup_clean_ccw_2d(raw_pts)
     if pts.len() < 3 { return cur.clone() }
-    let n_steps: u64 = if n_steps_in < 3 { 3 } else if n_steps_in > 12 { 12 } else { n_steps_in }
+    let auto_n = fillet_adaptive_steps(rr)
+    let raw_n = if n_steps_in == 0u64 { auto_n } else if n_steps_in > auto_n { n_steps_in } else { auto_n }
+    let n_steps: u64 = if raw_n < 6u64 { 6u64 } else if raw_n > 32u64 { 32u64 } else { raw_n }
     let eps: f64 = 0.05
     let next_s = cur.clone()
     if side == "inside" {
@@ -6164,7 +6287,9 @@ pub fn subtract_filleted_wrapped_pocket(
     cur.subtract_fast(cutter)
 }
 
-/// Persistent-subtractor variant of `subtract_filleted_planar_pocket` (1x index build for all 5 tiers).
+/// Persistent-subtractor variant of `subtract_filleted_planar_pocket` using a single closed
+/// smooth zero-internal-cap lofted fillet solid (adaptive chord sagitta <= 0.008mm) with
+/// automatic `offset_polygon` tier fallback if a sharp corner collapses under miter inset.
 pub fn subtract_filleted_planar_pocket_sub(
     mut sub: CsgSubtractor,
     raw_pts: [(f64, f64)],
@@ -6187,12 +6312,16 @@ pub fn subtract_filleted_planar_pocket_sub(
         sub.subtract(cutter)
         return
     }
+    if build_filleted_prism_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_lo, r_fil, false, tag, op_id) is .Some(loft) {
+        sub.subtract(loft)
+        return
+    }
     let z_upper_bot = z_lo + r_fil
     let top_cutter = extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_upper_bot, tag).with_op_id(op_id)
     sub.subtract(top_cutter)
 
     let v2_pts = pairs_to_vec2_csg(raw_pts)
-    let n_steps: u64 = 4
+    let n_steps = fillet_adaptive_steps(r_fil)
     let z_prev = z_upper_bot
     for k in 1..=n_steps {
         let phi = (k.to_f64() * 90.0 / n_steps.to_f64()) * std.f64.PI / 180.0
@@ -6220,6 +6349,40 @@ pub fn subtract_filleted_planar_pocket_sub(
         }
         z_prev = z_k
     }
+}
+
+/// Builds a filleted pocket cutter with outward-flared island bases (adaptive <= 0.008mm sagitta)
+/// so bull-nose pockets containing islands audit exact on both outer & island floor fillets.
+pub fn build_filleted_pocket_with_islands_cutter(
+    outer_pts: [(f64, f64)],
+    islands: [Vec<(f64, f64)>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    let depth = (z_hi - z_lo).max(0.05)
+    let r_fil = fillet_rad.min(depth * 0.95).max(0.0)
+    if r_fil < 0.15 { return .None }
+    let outer = build_filleted_prism_in_work_plane(outer_pts, origin, u, v, w, z_hi, z_lo, r_fil, false, tag, op_id)?
+    let csub = CsgSubtractor.new(outer)
+    for isl in islands {
+        if isl.len() < 3 { continue }
+        if build_filleted_prism_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo, r_fil, true, tag, op_id) is .Some(isl_solid) {
+            csub.subtract(isl_solid)
+        } else {
+            let isl_fb = extrude_contour_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo - 0.5, tag).with_op_id(op_id)
+            csub.subtract(isl_fb)
+        }
+    }
+    .Some(csub.finish())
 }
 
 /// Subtracts a planar work-plane pocket with a smooth 4-tier quarter-circle concave
