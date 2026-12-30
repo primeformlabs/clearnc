@@ -7862,10 +7862,13 @@ priv fn build_poly_components_csg(
     let tol = weld_tol.max(1e-6)
     let tol2 = tol * tol
     let inv_cell = 1.0 / tol
-    let cell_map: Map<u64, Vec<u64>> = Map.new()
-    let verts: Vec<Vec3> = []
-    let parent: Vec<u64> = []
-    let rank: Vec<u8> = []
+    // Intrusive singly-linked spatial hash: zero per-cell `Vec<u64>` heap allocations/clones,
+    // and check the vertex's own cell first (skips 26 neighbor lookups on ~90%+ of vertices).
+    let cell_head: Map<u64, u64> = Map.new()
+    let v_next: Vec<u64> = Vec.with_capacity(solid.polys.len() * 2)
+    let verts: Vec<Vec3> = Vec.with_capacity(solid.polys.len() * 2)
+    let parent: Vec<u64> = Vec.with_capacity(solid.polys.len() * 2)
+    let rank: Vec<u8> = Vec.with_capacity(solid.polys.len() * 2)
     let poly_rep: Vec<u64> = Vec.with_capacity(solid.polys.len())
 
     for p in solid.polys {
@@ -7878,24 +7881,49 @@ priv fn build_poly_components_csg(
             let cx = (vp.x * inv_cell).floor().to_i64()
             let cy = (vp.y * inv_cell).floor().to_i64()
             let cz = (vp.z * inv_cell).floor().to_i64()
+            let ck0 = pack_cell_key_csg(cx, cy, cz)
             let found = false
             let best_id: u64 = 0
             let best_d2: f64 = tol2
-            for dx in -1i64..=1i64 {
-                for dy in -1i64..=1i64 {
-                    for dz in -1i64..=1i64 {
-                        let ck = pack_cell_key_csg(cx + dx, cy + dy, cz + dz)
-                        if cell_map.lookup(ck) is .Some(bucket) {
-                            for vid in bucket {
-                                let pv = verts[vid]
-                                let ex = pv.x - vp.x
-                                let ey = pv.y - vp.y
-                                let ez = pv.z - vp.z
-                                let d2 = ex * ex + ey * ey + ez * ez
-                                if d2 <= best_d2 {
-                                    best_d2 = d2
-                                    best_id = vid
-                                    found = true
+            let head0: u64 = match cell_head.lookup(ck0) {
+                .Some(h) => h,
+                .None => u64.MAX,
+            }
+            let cur = head0
+            while cur != u64.MAX {
+                let pv = verts[cur]
+                let ex = pv.x - vp.x
+                let ey = pv.y - vp.y
+                let ez = pv.z - vp.z
+                let d2 = ex * ex + ey * ey + ez * ez
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_id = cur
+                    found = true
+                    break
+                }
+                cur = v_next[cur]
+            }
+            if !found {
+                for dx in -1i64..=1i64 {
+                    for dy in -1i64..=1i64 {
+                        for dz in -1i64..=1i64 {
+                            if dx == 0i64 && dy == 0i64 && dz == 0i64 { continue }
+                            let ck = pack_cell_key_csg(cx + dx, cy + dy, cz + dz)
+                            if cell_head.lookup(ck) is .Some(h) {
+                                let cur2 = h
+                                while cur2 != u64.MAX {
+                                    let pv = verts[cur2]
+                                    let ex = pv.x - vp.x
+                                    let ey = pv.y - vp.y
+                                    let ez = pv.z - vp.z
+                                    let d2 = ex * ex + ey * ey + ez * ez
+                                    if d2 <= best_d2 {
+                                        best_d2 = d2
+                                        best_id = cur2
+                                        found = true
+                                    }
+                                    cur2 = v_next[cur2]
                                 }
                             }
                         }
@@ -7909,13 +7937,8 @@ priv fn build_poly_components_csg(
                 verts.push(vp)
                 parent.push(id)
                 rank.push(0u8)
-                let ck = pack_cell_key_csg(cx, cy, cz)
-                let b: Vec<u64> = match cell_map.lookup(ck) {
-                    .Some(l) => l,
-                    .None => [],
-                }
-                b.push(id)
-                cell_map.insert(ck, move b)
+                v_next.push(head0)
+                cell_head.insert(ck0, id)
                 id
             }
             if first_vid == u64.MAX {
