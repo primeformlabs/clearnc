@@ -866,3 +866,247 @@ setup "Op1" (axis: +Z) {
     }
     assert saw_unk && saw_col
 }
+
+test "analytic surface_finish descriptors expand cylinder, cone, torus, and sphere cleanly" {
+    let src = """
+clearnc v1
+program "AnalyticSF" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 120mm, 40mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Analytic" {
+    surface_finish {
+      tool: b6
+      surface: cylinder(
+        origin: (0mm, 0mm, -20mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        rad: 10mm, convex: false, u: 0deg..90deg, v: 0mm..15mm,
+        nu: 5, nv: 4, clearance: 2mm
+      )
+    }
+    surface_finish {
+      tool: b6
+      surface: cone(
+        origin: (20mm, 0mm, -20mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        r0: 6mm, r1: 10mm, convex: true, u: 0deg..180deg, v: 0mm..12mm,
+        nu: 6, nv: 4, clearance: 1.5mm
+      )
+    }
+    surface_finish {
+      tool: b6
+      surface: torus(
+        origin: (-20mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        major_r: 15mm, minor_r: 5mm, convex: false, u: 0deg..90deg, v: -90deg..0deg,
+        nu: 6, nv: 5, clearance: 2mm
+      )
+    }
+    surface_finish {
+      tool: b6
+      surface: sphere(
+        origin: (0mm, 20mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        rad: 8mm, convex: true, u: 0deg..90deg, v: 0deg..90deg,
+        nu: 5, nv: 4, clearance: 0mm
+      )
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let ops = prog.setups[0].steps[0].ops
+    assert ops.len() == 4
+
+    // Cylinder (nu=5, nv=4) with clearance=2mm -> patch_rows + top_rows + auto z_top/z_bottom
+    let .Some(.List(cyl_p)) = ops[0].fields.get_view("patch_rows") else { assert false; return }
+    assert cyl_p.len() == 5
+    let .Some(.List(cyl_t)) = ops[0].fields.get_view("top_rows") else { assert false; return }
+    assert cyl_t.len() == 5
+    let .List(c_r0) = cyl_p[0] else { assert false; return }
+    assert c_r0.len() == 4
+    // u=0, v=0 on cylinder rad=10, origin=(0,0,-20) -> (10, 0, -20); convex=false top -> (8, 0, -20)
+    let .Tuple(pt0) = c_r0[0] else { assert false; return }
+    assert ((pt0[0].as_f64() ?? 0.0) - 10.0).abs() < 1e-6
+    assert (pt0[1].as_f64() ?? 0.0).abs() < 1e-6
+    assert ((pt0[2].as_f64() ?? 0.0) + 20.0).abs() < 1e-6
+    let .List(ct_r0) = cyl_t[0] else { assert false; return }
+    let .Tuple(tt0) = ct_r0[0] else { assert false; return }
+    assert ((tt0[0].as_f64() ?? 0.0) - 8.0).abs() < 1e-6
+
+    // Cone (nu=6, nv=4) convex=true
+    let .Some(.List(cone_p)) = ops[1].fields.get_view("patch_rows") else { assert false; return }
+    assert cone_p.len() == 6
+    assert ops[1].fields.contains("top_rows")
+
+    // Torus (nu=6, nv=5) concave inner fillet
+    let .Some(.List(tor_p)) = ops[2].fields.get_view("patch_rows") else { assert false; return }
+    assert tor_p.len() == 6
+    assert ops[2].fields.contains("top_rows")
+    // u=0, v=-90deg on torus major=15, minor=5, origin=(-20,0,-10) -> (-5, 0, -15)
+    let .List(tor_r0) = tor_p[0] else { assert false; return }
+    let .Tuple(tpt0) = tor_r0[0] else { assert false; return }
+    assert ((tpt0[0].as_f64() ?? 0.0) + 5.0).abs() < 1e-6
+    assert ((tpt0[2].as_f64() ?? 0.0) + 15.0).abs() < 1e-6
+
+    // Sphere (nu=5, nv=4) with clearance=0mm -> omits top_rows
+    let .Some(.List(sph_p)) = ops[3].fields.get_view("patch_rows") else { assert false; return }
+    assert sph_p.len() == 5
+    assert !ops[3].fields.contains("top_rows")
+
+    // Pretty round-trip preserves compact analytic surface call
+    let .Ok(ast) = (try { clearnc_core.parser.parse(src)? }) else { assert false; return }
+    let printed = clearnc_core.pretty.format_program(ast)
+    assert printed.contains("surface: torus(")
+    let (_, rep2) = parse_and_expand(printed)
+    assert rep2.ok()
+
+    // Validation diagnostics: bad grid count and mismatched angle unit
+    let bad = """
+clearnc v1
+program "BadSF" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (40mm, 40mm, 20mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    surface_finish {
+      tool: b6
+      surface: cylinder(rad: 5mm, u: 0mm..90mm, v: 0mm..10mm, nu: 1, nv: 4)
+    }
+  }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+}
+
+test "analytic surface_finish supports 1D (nv) and 2D (nu x nv) off_bot lists" {
+    let src = """
+clearnc v1
+program "VecOffBot" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (80mm, 80mm, 40mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Vec" {
+    surface_finish {
+      tool: b6
+      surface: torus(
+        origin: (0mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        major_r: 15mm, minor_r: 5mm, convex: false, u: 0deg..90deg, v: -90deg..0deg,
+        nu: 3, nv: 3, clearance: 1mm, off_bot: [0mm, 0.25mm, 0.5mm]
+      )
+    }
+    surface_finish {
+      tool: b6
+      surface: cylinder(
+        origin: (0mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+        rad: 10mm, convex: false, u: 0deg..90deg, v: 0mm..10mm,
+        nu: 2, nv: 2, clearance: 0mm, off_bot: [[0mm, 0.1mm], [0.2mm, 0.3mm]]
+      )
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let ops = prog.setups[0].steps[0].ops
+    // Torus at u=0, v=-90deg (ci=0, ob=0) -> (-15? no, +15, 0, -15)
+    // Torus at u=0, v=0deg (ci=2, ob=0.5, convex=false -> normal (-1,0,0)) -> x = 20 - 0.5 = 19.5
+    let .Some(.List(tp)) = ops[0].fields.get_view("patch_rows") else { assert false; return }
+    let .List(tr0) = tp[0] else { assert false; return }
+    let .Tuple(tc0) = tr0[0] else { assert false; return }
+    let .Tuple(tc2) = tr0[2] else { assert false; return }
+    assert ((tc0[0].as_f64() ?? 0.0) - 15.0).abs() < 1e-6
+    assert ((tc0[2].as_f64() ?? 0.0) + 15.0).abs() < 1e-6
+    assert ((tc2[0].as_f64() ?? 0.0) - 19.5).abs() < 1e-6
+    // Cylinder 2D off_bot at u=90deg (ri=1), v=10 (ci=1), ob=0.3, convex=false -> y = 10 - 0.3 = 9.7
+    let .Some(.List(cp)) = ops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(cr1) = cp[1] else { assert false; return }
+    let .Tuple(cc1) = cr1[1] else { assert false; return }
+    assert ((cc1[1].as_f64() ?? 0.0) - 9.7).abs() < 1e-6
+
+    // Bad length emits CNC-U03
+    let bad = """
+clearnc v1
+program "BadOffBot" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (80mm, 80mm, 40mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    surface_finish {
+      tool: b6
+      surface: cylinder(rad: 10mm, u: 0deg..90deg, v: 0mm..10mm, nu: 2, nv: 3, off_bot: [0mm, 0.1mm])
+    }
+  }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+}
+
+test "analytic surface_finish bakes apply mirror_x and grid transforms with reflection row flip" {
+    let src = """
+clearnc v1
+program "FoldSF" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (120mm, 80mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "MirrorSF" {
+    apply mirror_x {
+      surface_finish {
+        tool: b6
+        surface: cylinder(
+          origin: (20mm, 0mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+          rad: 5mm, convex: false, u: 0deg..90deg, v: 0mm..8mm,
+          nu: 3, nv: 2, clearance: 1mm
+        )
+      }
+    }
+  }
+  step "GridSF" {
+    apply grid(nx: 2, ny: 1, dx: 40mm, dy: 0mm) {
+      surface_finish {
+        tool: b6
+        surface: cylinder(
+          origin: (-20mm, 15mm, -10mm), axis: (0, 0, 1), ref_x: (1, 0, 0),
+          rad: 4mm, convex: false, u: 0deg..90deg, v: 0mm..6mm,
+          nu: 2, nv: 2, clearance: 1mm
+        )
+      }
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let mops = prog.setups[0].steps[0].ops
+    assert mops.len() == 2
+    let .Some(.List(p0)) = mops[0].fields.get_view("patch_rows") else { assert false; return }
+    let .List(r0_0) = p0[0] else { assert false; return }
+    let .Tuple(t0_0) = r0_0[0] else { assert false; return }
+    assert ((t0_0[0].as_f64() ?? 0.0) - 25.0).abs() < 1e-6
+
+    let .Some(.List(p1)) = mops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(r1_0) = p1[0] else { assert false; return }
+    let .Tuple(t1_0) = r1_0[0] else { assert false; return }
+    assert ((t1_0[0].as_f64() ?? 0.0) + 20.0).abs() < 1e-6
+    assert ((t1_0[1].as_f64() ?? 0.0) - 5.0).abs() < 1e-6
+    assert (mops[1].transform.a - 1.0).abs() < 1e-9
+
+    let gops = prog.setups[0].steps[1].ops
+    assert gops.len() == 2
+    let .Some(.List(gp1)) = gops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(gr1_0) = gp1[0] else { assert false; return }
+    let .Tuple(gt1_0) = gr1_0[0] else { assert false; return }
+    assert ((gt1_0[0].as_f64() ?? 0.0) - 24.0).abs() < 1e-6
+}

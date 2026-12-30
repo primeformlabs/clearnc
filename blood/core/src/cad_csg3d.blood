@@ -2325,10 +2325,11 @@ priv fn bvh_query_overlaps(
     alive: [bool],
     use_alive: bool,
     qbb: BBox3,
+    mut stk: Vec<u64>,
     mut out: Vec<u64>,
 ) {
     if bvh.nodes.is_empty() { return }
-    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
@@ -2364,8 +2365,6 @@ priv fn ray_hits_tri_safe(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> u8 
     let e2 = v2.sub(v0)
     let h = d.cross(e2)
     let det = e1.dot(h)
-    let l1_sq = e1.dot(e1)
-    let l2_sq = e2.dot(e2)
     let s = o.sub(v0)
     if det.abs() < 1e-12 {
         let n = e1.cross(e2)
@@ -2386,6 +2385,8 @@ priv fn ray_hits_tri_safe(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> u8 
     if v < -1e-5 || u + v > 1.0 + 1e-5 { return 0u8 }
     let t = inv_det * e2.dot(q)
     if t <= -1e-6 { return 0u8 }
+    let l1_sq = e1.dot(e1)
+    let l2_sq = e2.dot(e2)
     let w = 1.0 - u - v
     let grazing = (det * det < 1e-12 * l1_sq * l2_sq)
         || (u < 1e-5) || (v < 1e-5) || (w < 1e-5)
@@ -2407,11 +2408,12 @@ priv fn ray_hits_bvh_count_safe(
     o: Vec3,
     d: Vec3,
     inv_d: Vec3,
+    mut stk: Vec<u64>,
 ) -> (u64, bool) {
     if bvh.nodes.is_empty() { return (0u64, false) }
     let hits: u64 = 0
     let bad = false
-    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
@@ -2466,10 +2468,11 @@ priv fn cast_parity_ray_safe(
     p: Vec3,
     d: Vec3,
     inv_d: Vec3,
+    mut stk: Vec<u64>,
 ) -> (bool, bool) {
-    let (h, bad) = ray_hits_bvh_count_safe(bvh, polys, bbs, alive, use_alive, p, d, inv_d)
+    let (h, bad) = ray_hits_bvh_count_safe(bvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
     if !pbvh.nodes.is_empty() {
-        let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d)
+        let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
         h += hp
         if bp { bad = true }
     }
@@ -2506,10 +2509,11 @@ priv fn point_in_bvh_exact_dual(
     d0: Vec3, inv0: Vec3,
     d1: Vec3, inv1: Vec3,
     d2: Vec3, inv2: Vec3,
+    mut stk: Vec<u64>,
 ) -> bool {
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
-    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0)
-    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1)
+    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0, mut stk)
+    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1, mut stk)
     // Fast path (99%+): both primary rays are strictly clean-interior and agree!
     if !bad0 && !bad1 && r0 == r1 { return r0 }
 
@@ -2522,25 +2526,41 @@ priv fn point_in_bvh_exact_dual(
     if r0 { all_in += 1u64; if !bad0 { clean_in += 1u64 } } else { all_out += 1u64; if !bad0 { clean_out += 1u64 } }
     if r1 { all_in += 1u64; if !bad1 { clean_in += 1u64 } } else { all_out += 1u64; if !bad1 { clean_out += 1u64 } }
 
-    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2)
+    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2, mut stk)
     if r2 { all_in += 1u64; if !bad2 { clean_in += 1u64 } } else { all_out += 1u64; if !bad2 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
 
-    let fdirs: [Vec3; 4] = [
-        Vec3.new(-0.99917, -0.03613, -0.01871).normalize(),
-        Vec3.new(-0.03417, -0.99911, 0.02473).normalize(),
-        Vec3.new(0.02891, -0.02173, -0.99935).normalize(),
-        Vec3.new(0.57319, -0.58127, 0.57751).normalize(),
-    ]
-    for fi in 0..4 {
-        let df = fdirs[fi]
-        let invf = Vec3.new(1.0 / df.x, 1.0 / df.y, 1.0 / df.z)
-        let (rf, badf) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, df, invf)
-        if rf { all_in += 1u64; if !badf { clean_in += 1u64 } } else { all_out += 1u64; if !badf { clean_out += 1u64 } }
-        if clean_in >= 2u64 { return true }
-        if clean_out >= 2u64 { return false }
-    }
+    // Pre-normalized well-separated fallback rays (±X/±Y/±Z/diag) + exact reciprocals (zero sqrt/div).
+    let fd0 = Vec3.new(-0.9991704225468401, -0.036130015279325914, -0.01871000791246537)
+    let fi0 = Vec3.new(-1.0008302662987303, -27.67781834597926, -53.44733173930315)
+    let fd1 = Vec3.new(-0.034170001476444625, -0.9991100431702411, 0.024730001068553517)
+    let fi1 = Vec3.new(-29.265436252052042, -1.0008907519081617, 40.43671479678072)
+    let fd2 = Vec3.new(0.028910025314541536, -0.021730019027494957, -0.999350875063604)
+    let fi2 = Vec3.new(34.590077030349744, -46.01928783494772, -1.000649546572823)
+    let fd3 = Vec3.new(0.5731900208776115, -0.5812700211719209, 0.5775100210349669)
+    let fi3 = Vec3.new(1.7446221462605824, -1.7203708532775662, 1.7315716878863596)
+
+    let (rf0, bf0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd0, fi0, mut stk)
+    if rf0 { all_in += 1u64; if !bf0 { clean_in += 1u64 } } else { all_out += 1u64; if !bf0 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf1, bf1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd1, fi1, mut stk)
+    if rf1 { all_in += 1u64; if !bf1 { clean_in += 1u64 } } else { all_out += 1u64; if !bf1 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf2, bf2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd2, fi2, mut stk)
+    if rf2 { all_in += 1u64; if !bf2 { clean_in += 1u64 } } else { all_out += 1u64; if !bf2 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf3, bf3) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd3, fi3, mut stk)
+    if rf3 { all_in += 1u64; if !bf3 { clean_in += 1u64 } } else { all_out += 1u64; if !bf3 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
     if clean_in != clean_out { return clean_in > clean_out }
     all_in > all_out
 }
@@ -2557,11 +2577,12 @@ priv fn point_in_bvh_exact(
     d0: Vec3, inv0: Vec3,
     d1: Vec3, inv1: Vec3,
     d2: Vec3, inv2: Vec3,
+    mut stk: Vec<u64>,
 ) -> bool {
     let empty_pbvh = CsgBvh { nodes: [], order: [] }
     point_in_bvh_exact_dual(
         bvh, empty_pbvh, polys, bbs, alive, use_alive, pending,
-        solid_bb, p, d0, inv0, d1, inv1, d2, inv2,
+        solid_bb, p, d0, inv0, d1, inv1, d2, inv2, mut stk,
     )
 }
 
@@ -2887,10 +2908,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 
     // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` + `s.pending_bvh` + small `pend_tail`.
+    let bvh_stk: Vec<u64> = Vec.with_capacity(128)
+    let hit_buf: Vec<u64> = Vec.with_capacity(128)
+    let ids_buf: Vec<u64> = Vec.with_capacity(128)
     let a_near_ids: Vec<u64> = []
-    bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+    bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut bvh_stk, mut a_near_ids)
     if !s.pending_bvh.nodes.is_empty() {
-        bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+        bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut bvh_stk, mut a_near_ids)
     }
     for pk in pend_tail {
         if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
@@ -2904,27 +2928,27 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     // 1. Keep fragments of A whose inner side is NOT inside B; zero-clone indexed cutter lookup!
     for orig_k in a_near_ids {
         let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
-        let b_ids: Vec<u64> = []
+        ids_buf.clear()
         let use_full_b = false
         if b_all_near && use_b_bvh {
             use_full_b = true
-            let b_hits: Vec<u64> = []
-            bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut b_hits)
-            for j in b_hits {
-                if pa_bb.overlaps(bbox_pad(b_bbs[j], 1e-3)) { b_ids.push(j) }
+            hit_buf.clear()
+            bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut bvh_stk, mut hit_buf)
+            for j in hit_buf {
+                if pa_bb.overlaps(bbox_pad(b_bbs[j], 1e-3)) { ids_buf.push(j) }
             }
         } else if use_bn_bvh {
-            let b_hits: Vec<u64> = []
-            bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut b_hits)
-            for j in b_hits {
-                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
+            hit_buf.clear()
+            bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut bvh_stk, mut hit_buf)
+            for j in hit_buf {
+                if pa_bb.overlaps(b_near_bbs[j]) { ids_buf.push(j) }
             }
         } else {
             for j in 0..b_near.len() {
-                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
+                if pa_bb.overlaps(b_near_bbs[j]) { ids_buf.push(j) }
             }
         }
-        if b_ids.is_empty() {
+        if ids_buf.is_empty() {
             let pa = s.polys[orig_k]
             let c = poly_centroid(pa)
             let eps = frag_sample_eps(pa)
@@ -2932,7 +2956,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
                     b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
-                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             } else {
                 point_in_solid_exact(
@@ -2948,22 +2972,22 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
         let frags = if use_full_b {
-            split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+            split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
         } else {
-            split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+            split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
         }
         for fa in frags {
             let c = poly_centroid(fa)
             let eps = if use_full_b {
-                frag_sample_eps_cleared_indexed(fa, c, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+                frag_sample_eps_cleared_indexed(fa, c, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
             } else {
-                frag_sample_eps_cleared_indexed(fa, c, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+                frag_sample_eps_cleared_indexed(fa, c, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
             }
             let p_in = c.sub(fa.normal.scale(eps))
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
                     b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
-                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             } else {
                 point_in_solid_exact(
@@ -2991,17 +3015,17 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         let pb_bb = bbox_pad(b_near[bi].bbox(), 1e-3)
         let a_ids: Vec<u64> = []
         if !a_near_ids.is_empty() {
-            let a_hits: Vec<u64> = []
-            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+            hit_buf.clear()
+            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
             if !s.pending_bvh.nodes.is_empty() {
-                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
             }
             for pk in pend_tail {
                 if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                    a_hits.push(pk)
+                    hit_buf.push(pk)
                 }
             }
-            for k in a_hits {
+            for k in hit_buf {
                 if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
                     a_ids.push(k)
                 }
@@ -3066,7 +3090,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 let p_solid = c.add(pb.normal.scale(eps))
                 let res = point_in_bvh_exact_dual(
                     s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                    s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
                 comp_res[root] = if res { 2u8 } else { 1u8 }
                 res
@@ -3084,13 +3108,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let p_solid = c.add(fb.normal.scale(eps))
             let keep_fb = point_in_bvh_exact_dual(
                 s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
             )
             if keep_fb {
                 let p_void = c.sub(fb.normal.scale(eps))
                 keep_fb = point_in_bvh_exact_dual(
                     s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                    s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             }
             if keep_fb {
@@ -3119,7 +3143,10 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 }
 
-pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
+/// Returns live polygons without running `merge_coplanar_convex_polys` (required for intermediate
+/// `--save-csg` / `--resume-csg` checkpoints fed back into `CsgSubtractor.subtract` so merged
+/// T-junctions never cause coplanar ray-parity flips on subsequent cuts).
+pub fn CsgSubtractor.finish_raw(s: CsgSubtractor) -> CsgSolid {
     let live_n = s.polys.len() - s.dead_count
     let out: Vec<CsgPoly> = Vec.with_capacity(live_n)
     for k in 0..s.polys.len() {
@@ -3127,10 +3154,18 @@ pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
             out.push(s.polys[k].clone())
         }
     }
-    if out.len() > 16000 {
-        out = merge_coplanar_convex_polys(move out, 3u64)
-    }
     CsgSolid { polys: move out, arcs: s.arcs.clone() }
+}
+
+/// Applies the final coplanar convex merge pass once a solid will no longer be subtracted against.
+pub fn CsgSolid.merge_coplanar(s: CsgSolid) -> CsgSolid {
+    if s.polys.len() <= 16000 { return s.clone() }
+    let out = merge_coplanar_convex_polys(s.polys.clone(), 3u64)
+    CsgSolid { polys: move out, arcs: s.arcs.clone() }
+}
+
+pub fn CsgSubtractor.finish(s: CsgSubtractor) -> CsgSolid {
+    s.finish_raw().merge_coplanar()
 }
 
 /// Localized AABB-filtered CSG difference (`a \ b`), backed by `subtract_exact`.
@@ -4738,6 +4773,222 @@ pub fn subtract_chamfer_edge_break(
     )
 }
 
+pub fn fillet_adaptive_steps(rad: f64) -> u64 {
+    let rr = rad.abs()
+    if rr <= 0.05 { return 6u64 }
+    let ratio = 1.0 - (0.005 / rr)
+    let clamped = if ratio < -1.0 { -1.0 } else if ratio > 0.999999 { 0.999999 } else { ratio }
+    let dphi = 2.0 * clamped.acos()
+    if dphi <= 1e-4 { return 24u64 }
+    let raw = (std.f64.HALF_PI / dphi).ceil().to_u64()
+    if raw < 6u64 { 6u64 } else if raw > 24u64 { 24u64 } else { raw }
+}
+
+/// Snaps collapsed or slightly flipped contiguous edge runs (e.g. a corner arc whose radius
+/// equals `r_fil` pinching to its exact center at full fillet inset) to their exact centroid,
+/// returning `(snapped_same_len_ring, deduped_cap_ring)`. Returns `.None` if any collapsed run
+/// spreads wider than `max_run_rad` or the entire ring collapses.
+priv fn snap_collapsed_runs_ccw(
+    pts0: [(f64, f64)],
+    rk: [(f64, f64)],
+    max_run_rad: f64,
+) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+    let n = pts0.len()
+    if n < 3 || rk.len() != n { return .None }
+    let edge_col: Vec<bool> = Vec.with_capacity(n)
+    let any_col = false
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ox = pts0[j].0 - pts0[i].0
+        let oy = pts0[j].1 - pts0[i].1
+        let ol = (ox * ox + oy * oy).sqrt()
+        let rx = rk[j].0 - rk[i].0
+        let ry = rk[j].1 - rk[i].1
+        let rl = (rx * rx + ry * ry).sqrt()
+        let dot = ox * rx + oy * ry
+        let is_col = (dot <= 1e-12) || (rl < 0.01 && rl < ol * 0.25)
+        if is_col { any_col = true }
+        edge_col.push(is_col)
+    }
+    if !any_col {
+        let cap: Vec<(f64, f64)> = Vec.with_capacity(n)
+        let snap: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for i in 0..n {
+            snap.push(rk[i])
+            cap.push(rk[i])
+        }
+        return .Some((snap, cap))
+    }
+    let start: u64 = 0u64
+    let found_start = false
+    for i in 0..n {
+        if !edge_col[(i + n - 1) % n] {
+            start = i
+            found_start = true
+            break
+        }
+    }
+    if !found_start { return .None }
+
+    let snapped: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { snapped.push(rk[i]) }
+    let cap_pts: Vec<(f64, f64)> = Vec.with_capacity(n)
+
+    let t: u64 = 0u64
+    while t < n {
+        let run: Vec<u64> = []
+        while t < n {
+            let idx = (start + t) % n
+            run.push(idx)
+            t += 1u64
+            if !edge_col[idx] { break }
+        }
+        if run.len() == 1 {
+            let p = rk[run[0]]
+            cap_pts.push(p)
+        } else {
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            for idx in run {
+                sx += rk[idx].0
+                sy += rk[idx].1
+            }
+            let inv = 1.0 / run.len().to_f64()
+            let cx = sx * inv
+            let cy = sy * inv
+            let max_r2 = max_run_rad * max_run_rad
+            for idx in run {
+                let dx = rk[idx].0 - cx
+                let dy = rk[idx].1 - cy
+                if dx * dx + dy * dy > max_r2 { return .None }
+            }
+            for idx in run {
+                snapped[idx] = (cx, cy)
+            }
+            cap_pts.push((cx, cy))
+        }
+    }
+    if cap_pts.len() < 3 { return .None }
+    .Some((snapped, cap_pts))
+}
+
+/// Builds a single closed watertight zero-internal-cap lofted prism solid with a smooth
+/// quarter-circle floor fillet (`outward_flare == false` for outer pocket wall, `true` for
+/// island flare base) with adaptive chord sagitta <= 0.005mm.
+priv fn build_filleted_prism_in_work_plane(
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_hi: f64,
+    z_lo: f64,
+    r_fil: f64,
+    outward_flare: bool,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let pts0 = dedup_clean_ccw_2d(raw_pts)
+    let n = pts0.len()
+    if n < 3 || z_hi <= z_lo + 1e-4 || r_fil < 0.15 { return .None }
+    let top_tris = triangulate_ccw_2d(pts0.view_of())
+    if top_tris.len() + 2 != n { return .None }
+    let n_steps = fillet_adaptive_steps(r_fil)
+    let z_upper_bot = z_lo + r_fil
+    let rings: Vec<Vec<(f64, f64)>> = Vec.with_capacity(n_steps + 1)
+    let ring_zs: Vec<f64> = Vec.with_capacity(n_steps + 1)
+    let bot_cap_pts: Vec<(f64, f64)> = []
+    rings.push(pts0.clone())
+    ring_zs.push(z_upper_bot)
+    for k in 1..=n_steps {
+        let phi = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let zk = if k == n_steps { z_lo } else { z_lo + r_fil * (1.0 - phi.sin()) }
+        let mag = r_fil * (1.0 - phi.cos())
+        let delta = if outward_flare { mag } else { -mag }
+        let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
+        if rk_raw.len() != n { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_ccw(pts0.view_of(), rk_raw.view_of(), 0.08) else { return .None }
+        let cn = cap_k.len()
+        let area2: f64 = 0.0
+        for ai in 0..cn {
+            let p1 = cap_k[ai]
+            let p2 = cap_k[(ai + 1) % cn]
+            area2 += p1.0 * p2.1 - p2.0 * p1.1
+        }
+        if area2 <= 0.02 { return .None }
+        if k == n_steps {
+            bot_cap_pts = move cap_k
+        }
+        rings.push(move rk)
+        ring_zs.push(zk)
+    }
+    let bn = bot_cap_pts.len()
+    if bn < 3 { return .None }
+    let bot_tris = triangulate_ccw_2d(bot_cap_pts.view_of())
+    if bot_tris.len() + 2 != bn { return .None }
+
+    let wn = w.normalize()
+    let wn_neg = wn.scale(-1.0)
+    let extra_wall: u64 = if outward_flare { bn * 2 } else { 0u64 }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + (n_steps + 1) * n * 2 + extra_wall)
+    // Top cap (+w) at z_hi
+    for t in top_tris {
+        let a = origin.add(u.scale(pts0[t.0].0)).add(v.scale(pts0[t.0].1)).add(w.scale(z_hi))
+        let b = origin.add(u.scale(pts0[t.1].0)).add(v.scale(pts0[t.1].1)).add(w.scale(z_hi))
+        let c = origin.add(u.scale(pts0[t.2].0)).add(v.scale(pts0[t.2].1)).add(w.scale(z_hi))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn, wn.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    // Upper vertical walls z_hi -> z_upper_bot
+    if z_hi > z_upper_bot + 1e-4 {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_hi))
+            let tj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_hi))
+            let bi = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_upper_bot))
+            let bj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_upper_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Smooth quarter-circle fillet ribbons (z_upper_bot -> z_lo)
+    for k in 0..n_steps {
+        let r0 = rings[k].view_of()
+        let r1 = rings[k + 1].view_of()
+        let z0 = ring_zs[k]
+        let z1 = ring_zs[k + 1]
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(r0[i].0)).add(v.scale(r0[i].1)).add(w.scale(z0))
+            let tj = origin.add(u.scale(r0[j].0)).add(v.scale(r0[j].1)).add(w.scale(z0))
+            let bi = origin.add(u.scale(r1[i].0)).add(v.scale(r1[i].1)).add(w.scale(z1))
+            let bj = origin.add(u.scale(r1[j].0)).add(v.scale(r1[j].1)).add(w.scale(z1))
+            if CsgPoly.from_verts_op([bi, bj, tj], tag, op_id) is .Some(t1) { polys.push(move t1) }
+            if CsgPoly.from_verts_op([bi, tj, ti], tag, op_id) is .Some(t2) { polys.push(move t2) }
+        }
+    }
+    // For flared islands, extend bottom skirt 0.5mm past z_lo so it cleanly pierces pocket floor.
+    let z_cap_bot = if outward_flare { z_lo - 0.5 } else { z_lo }
+    if outward_flare {
+        for i in 0..bn {
+            let j = (i + 1) % bn
+            let ti = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_lo))
+            let tj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_lo))
+            let bi = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_cap_bot))
+            let bj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_cap_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Bottom cap (-w)
+    for t in bot_tris {
+        let a = origin.add(u.scale(bot_cap_pts[t.0].0)).add(v.scale(bot_cap_pts[t.0].1)).add(w.scale(z_cap_bot))
+        let b = origin.add(u.scale(bot_cap_pts[t.2].0)).add(v.scale(bot_cap_pts[t.2].1)).add(w.scale(z_cap_bot))
+        let c = origin.add(u.scale(bot_cap_pts[t.1].0)).add(v.scale(bot_cap_pts[t.1].1)).add(w.scale(z_cap_bot))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    .Some(CsgSolid { polys })
+}
+
 /// Subtracts a multi-facet analytical circular edge fillet (corner-rounding blend) of radius `rad`
 /// along `raw_pts` at elevation `z_face` (`side == "inside"` or `"outside"`).
 pub fn subtract_fillet_edge_break(
@@ -4758,7 +5009,9 @@ pub fn subtract_fillet_edge_break(
     if rr < 0.05 || cur.polys.is_empty() { return cur.clone() }
     let pts = dedup_clean_ccw_2d(raw_pts)
     if pts.len() < 3 { return cur.clone() }
-    let n_steps: u64 = if n_steps_in < 3 { 3 } else if n_steps_in > 12 { 12 } else { n_steps_in }
+    let auto_n = fillet_adaptive_steps(rr)
+    let raw_n = if n_steps_in == 0u64 { auto_n } else if n_steps_in > auto_n { n_steps_in } else { auto_n }
+    let n_steps: u64 = if raw_n < 6u64 { 6u64 } else if raw_n > 32u64 { 32u64 } else { raw_n }
     let eps: f64 = 0.05
     let next_s = cur.clone()
     if side == "inside" {
@@ -4804,6 +5057,212 @@ pub fn subtract_fillet_edge_break(
         next_s = next_s.subtract_fast(outer_slab.subtract(keep_band).with_op_id(op_id))
     }
     next_s
+}
+
+/// Builds a closed watertight swept prism solid along one open edge segment `p0 -> p1` in work
+/// plane `(origin, u, v, w)` with mitered air-normal frames `(m0, sc0)` at `p0` and `(m1, sc1)`
+/// at `p1`. `prof_sz` is a star-shaped polygon around vertex `0` in `(signed_air_offset, z)` coords.
+priv fn build_swept_edge_profile_seg_solid(
+    p0: (f64, f64),
+    m0: (f64, f64),
+    sc0: f64,
+    p1: (f64, f64),
+    m1: (f64, f64),
+    sc1: f64,
+    prof_sz: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let k = prof_sz.len()
+    if k < 3 { return .None }
+    let r0: Vec<Vec3> = Vec.with_capacity(k)
+    let r1: Vec<Vec3> = Vec.with_capacity(k)
+    for pt in prof_sz {
+        let s0 = pt.0 * sc0
+        let s1 = pt.0 * sc1
+        let a = origin.add(u.scale(p0.0 + m0.0 * s0)).add(v.scale(p0.1 + m0.1 * s0)).add(w.scale(pt.1))
+        let b = origin.add(u.scale(p1.0 + m1.0 * s1)).add(v.scale(p1.1 + m1.1 * s1)).add(w.scale(pt.1))
+        r0.push(a)
+        r1.push(b)
+    }
+    let tris: Vec<(Vec3, Vec3, Vec3)> = Vec.with_capacity(k * 2 + (k - 2) * 2)
+    // Side walls
+    for i in 0..k {
+        let j = (i + 1) % k
+        tris.push((r0[i], r1[i], r1[j]))
+        tris.push((r0[i], r1[j], r0[j]))
+    }
+    // Star-fan end caps from vertex 0 (opposite half-edge winding to side walls).
+    for i in 1..(k - 1) {
+        tris.push((r0[0], r0[i], r0[i + 1]))
+        tris.push((r1[0], r1[i + 1], r1[i]))
+    }
+    let vol6: f64 = 0.0
+    for tr in tris {
+        vol6 += tr.0.cross(tr.1).dot(tr.2)
+    }
+    if vol6.abs() < 1e-6 { return .None }
+    let flip = vol6 < 0.0
+    let polys: Vec<CsgPoly> = Vec.with_capacity(tris.len())
+    for tr in tris {
+        let vs: Vec<Vec3> = if flip { [tr.0, tr.2, tr.1] } else { [tr.0, tr.1, tr.2] }
+        if CsgPoly.from_verts_op(vs, tag, op_id) is .Some(p) {
+            polys.push(move p)
+        }
+    }
+    if polys.len() < 4 { .None } else { .Some(CsgSolid { polys }) }
+}
+
+priv fn subtract_open_edge_break_profile(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    prof_sz: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    if cur.polys.is_empty() || raw_pts.len() < 2 || prof_sz.len() < 3 { return cur.clone() }
+    let pts: Vec<(f64, f64)> = []
+    for p in raw_pts {
+        if pts.is_empty() {
+            pts.push(p)
+        } else {
+            let last = pts[pts.len() - 1]
+            let dx = p.0 - last.0; let dy = p.1 - last.1
+            if dx * dx + dy * dy > 1e-8 { pts.push(p) }
+        }
+    }
+    let m = pts.len()
+    if m < 2 { return cur.clone() }
+    let seg_n: Vec<(f64, f64)> = Vec.with_capacity(m - 1)
+    let left_air = side == "inside"
+    for i in 0..(m - 1) {
+        let dx = pts[i + 1].0 - pts[i].0
+        let dy = pts[i + 1].1 - pts[i].1
+        let l = (dx * dx + dy * dy).sqrt()
+        if l <= 1e-8 { return cur.clone() }
+        let nx = if left_air { -dy / l } else { dy / l }
+        let ny = if left_air { dx / l } else { -dx / l }
+        seg_n.push((nx, ny))
+    }
+    let miter: Vec<(f64, f64)> = Vec.with_capacity(m)
+    let mscale: Vec<f64> = Vec.with_capacity(m)
+    for k in 0..m {
+        if k == 0 {
+            miter.push(seg_n[0])
+            mscale.push(1.0)
+        } else if k + 1 == m {
+            miter.push(seg_n[m - 2])
+            mscale.push(1.0)
+        } else {
+            let n0 = seg_n[k - 1]
+            let n1 = seg_n[k]
+            let bx = n0.0 + n1.0
+            let by = n0.1 + n1.1
+            let bl = (bx * bx + by * by).sqrt()
+            if bl < 1e-4 {
+                miter.push(n1)
+                mscale.push(1.0)
+            } else {
+                let ux = bx / bl
+                let uy = by / bl
+                let denom = (ux * n1.0 + uy * n1.1).max(0.25)
+                miter.push((ux, uy))
+                mscale.push((1.0 / denom).clamp(1.0, 2.5))
+            }
+        }
+    }
+    let sub = CsgSubtractor.new(cur)
+    let any_cut = false
+    for i in 0..(m - 1) {
+        if build_swept_edge_profile_seg_solid(
+            pts[i], miter[i], mscale[i],
+            pts[i + 1], miter[i + 1], mscale[i + 1],
+            prof_sz, origin, u, v, w, tag, op_id,
+        ) is .Some(seg_s) {
+            sub.subtract(seg_s)
+            any_cut = true
+        }
+    }
+    if any_cut { sub.finish() } else { cur.clone() }
+}
+
+/// Subtracts an open-chain angled chamfer bevel along polyline `raw_pts` (`len >= 2`) at `z_face`.
+/// Air normal points right of travel for `side == "outside"`, left for `side == "inside"`.
+pub fn subtract_open_chamfer_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    size: f64,
+    half_angle_rad: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sz = size.abs()
+    if sz < 0.02 || cur.polys.is_empty() { return cur.clone() }
+    let ha = if half_angle_rad > 0.05 {
+        half_angle_rad.clamp(15.0 * std.f64.PI / 180.0, 75.0 * std.f64.PI / 180.0)
+    } else {
+        std.f64.PI * 0.25
+    }
+    let tan_a = ha.tan()
+    let dz = sz / tan_a
+    let eps = 0.05
+    let dr_eps = eps * tan_a
+    let prof: Vec<(f64, f64)> = [
+        (eps, z_face + eps),
+        (-sz - dr_eps, z_face + eps),
+        (eps, z_face - dz - eps),
+    ]
+    subtract_open_edge_break_profile(cur, raw_pts, side, prof.view_of(), origin, u, v, w, tag, op_id)
+}
+
+/// Subtracts an open-chain convex quarter-round edge fillet along polyline `raw_pts` (`len >= 2`) at `z_face`.
+/// Air normal points right of travel for `side == "outside"`, left for `side == "inside"`.
+pub fn subtract_open_fillet_edge_break(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    side: str,
+    z_face: f64,
+    rad: f64,
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let rr = rad.abs()
+    if rr < 0.05 || cur.polys.is_empty() { return cur.clone() }
+    let n_steps = fillet_adaptive_steps(rr)
+    let eps: f64 = 0.05
+    let prof: Vec<(f64, f64)> = Vec.with_capacity(n_steps + 3)
+    // Vertex 0 is top-air corner so fan triangulation covers the entire concave fillet spandrel.
+    let p0: (f64, f64) = (eps, z_face + eps)
+    prof.push(p0)
+    let p1: (f64, f64) = (-rr, z_face + eps)
+    prof.push(p1)
+    for k in 0..=n_steps {
+        let phi = (k.to_f64() * std.f64.HALF_PI) / n_steps.to_f64()
+        let sx = -rr + rr * phi.sin()
+        let sz = z_face - rr + rr * phi.cos()
+        prof.push((sx, sz))
+    }
+    prof.push((eps, z_face - rr))
+    subtract_open_edge_break_profile(cur, raw_pts, side, prof.view_of(), origin, u, v, w, tag, op_id)
 }
 
 /// Builds a closed watertight trapezoidal dovetail undercut ribbon solid in work plane
@@ -6140,7 +6599,9 @@ pub fn subtract_filleted_wrapped_pocket(
     cur.subtract_fast(cutter)
 }
 
-/// Persistent-subtractor variant of `subtract_filleted_planar_pocket` (1x index build for all 5 tiers).
+/// Persistent-subtractor variant of `subtract_filleted_planar_pocket` using a single closed
+/// smooth zero-internal-cap lofted fillet solid (adaptive chord sagitta <= 0.005mm) with
+/// automatic `offset_polygon` tier fallback if a sharp corner collapses under miter inset.
 pub fn subtract_filleted_planar_pocket_sub(
     mut sub: CsgSubtractor,
     raw_pts: [(f64, f64)],
@@ -6163,12 +6624,16 @@ pub fn subtract_filleted_planar_pocket_sub(
         sub.subtract(cutter)
         return
     }
+    if build_filleted_prism_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_lo, r_fil, false, tag, op_id) is .Some(loft) {
+        sub.subtract(loft)
+        return
+    }
     let z_upper_bot = z_lo + r_fil
     let top_cutter = extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_upper_bot, tag).with_op_id(op_id)
     sub.subtract(top_cutter)
 
     let v2_pts = pairs_to_vec2_csg(raw_pts)
-    let n_steps: u64 = 4
+    let n_steps = fillet_adaptive_steps(r_fil)
     let z_prev = z_upper_bot
     for k in 1..=n_steps {
         let phi = (k.to_f64() * 90.0 / n_steps.to_f64()) * std.f64.PI / 180.0
@@ -6196,6 +6661,398 @@ pub fn subtract_filleted_planar_pocket_sub(
         }
         z_prev = z_k
     }
+}
+
+/// Builds a filleted pocket cutter with outward-flared island bases (adaptive <= 0.005mm sagitta)
+/// so bull-nose pockets containing islands audit exact on both outer & island floor fillets.
+pub fn build_filleted_pocket_with_islands_cutter(
+    outer_pts: [(f64, f64)],
+    islands: [Vec<(f64, f64)>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    let depth = (z_hi - z_lo).max(0.05)
+    let r_fil = fillet_rad.min(depth * 0.95).max(0.0)
+    if r_fil < 0.15 { return .None }
+    let outer = build_filleted_prism_in_work_plane(outer_pts, origin, u, v, w, z_hi, z_lo, r_fil, false, tag, op_id)?
+    let csub = CsgSubtractor.new(outer)
+    for isl in islands {
+        if isl.len() < 3 { continue }
+        if build_filleted_prism_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo, r_fil, true, tag, op_id) is .Some(isl_solid) {
+            csub.subtract(isl_solid)
+        } else {
+            let isl_fb = extrude_contour_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo - 0.5, tag).with_op_id(op_id)
+            csub.subtract(isl_fb)
+        }
+    }
+    .Some(csub.finish())
+}
+
+/// Like `snap_collapsed_runs_ccw`, but when a concave corner arc's radius is smaller than the
+/// requested draft inset (`|delta| > R_corner`), intersects the two adjacent non-collapsed offset
+/// edges to place the exact sharp corner apex instead of clamping to `0.08mm`.
+priv fn snap_collapsed_runs_intersect_ccw(
+    pts0: [(f64, f64)],
+    rk: [(f64, f64)],
+    delta: f64,
+) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+    if snap_collapsed_runs_ccw(pts0, rk, 0.08) is .Some(ok) {
+        return .Some(ok)
+    }
+    let n = pts0.len()
+    if n < 3 || rk.len() != n { return .None }
+    let edge_col: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ox = pts0[j].0 - pts0[i].0
+        let oy = pts0[j].1 - pts0[i].1
+        let ol = (ox * ox + oy * oy).sqrt()
+        let rx = rk[j].0 - rk[i].0
+        let ry = rk[j].1 - rk[i].1
+        let rl = (rx * rx + ry * ry).sqrt()
+        let dot = ox * rx + oy * ry
+        edge_col.push((dot <= 1e-12) || (rl < 0.01 && rl < ol * 0.25))
+    }
+    let start: u64 = 0u64
+    let found_start = false
+    for i in 0..n {
+        if !edge_col[(i + n - 1) % n] {
+            start = i
+            found_start = true
+            break
+        }
+    }
+    if !found_start { return .None }
+
+    let snapped: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { snapped.push(rk[i]) }
+    let cap_pts: Vec<(f64, f64)> = Vec.with_capacity(n)
+
+    let max_m = delta.abs() * 3.0 + 1.0
+    let t: u64 = 0u64
+    while t < n {
+        let run: Vec<u64> = []
+        while t < n {
+            let idx = (start + t) % n
+            run.push(idx)
+            t += 1u64
+            if !edge_col[idx] { break }
+        }
+        if run.len() == 1 {
+            cap_pts.push(rk[run[0]])
+        } else {
+            let first_i = run[0]
+            let last_i = run[run.len() - 1]
+            let pe = (first_i + n - 1) % n
+            let ne = last_i
+            let p1 = pts0[pe]; let p2 = pts0[(pe + 1) % n]
+            let d1x = p2.0 - p1.0; let d1y = p2.1 - p1.1
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            let q1 = pts0[ne]; let q2 = pts0[(ne + 1) % n]
+            let d2x = q2.0 - q1.0; let d2y = q2.1 - q1.1
+            let l2 = (d2x * d2x + d2y * d2y).sqrt()
+            if l1 < 1e-6 || l2 < 1e-6 { return .None }
+            let a0x = p1.0 + (d1y / l1) * delta
+            let a0y = p1.1 - (d1x / l1) * delta
+            let b0x = q1.0 + (d2y / l2) * delta
+            let b0y = q1.1 - (d2x / l2) * delta
+            let denom = d1x * d2y - d1y * d2x
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            for idx in run { sx += rk[idx].0; sy += rk[idx].1 }
+            let inv = 1.0 / run.len().to_f64()
+            let (cx, cy): (f64, f64) = if denom.abs() > 1e-8 * l1 * l2 {
+                let s_t = ((b0x - a0x) * d2y - (b0y - a0y) * d2x) / denom
+                (a0x + s_t * d1x, a0y + s_t * d1y)
+            } else {
+                (sx * inv, sy * inv)
+            }
+            let dx_c = cx - sx * inv
+            let dy_c = cy - sy * inv
+            if dx_c * dx_c + dy_c * dy_c > max_m * max_m { return .None }
+            for idx in run { snapped[idx] = (cx, cy) }
+            cap_pts.push((cx, cy))
+        }
+    }
+    if cap_pts.len() < 3 { return .None }
+    .Some((snapped, cap_pts))
+}
+
+/// Builds a single closed watertight drafted prism solid in work plane `(origin, u, v, w)`.
+/// Walls stay vertical from `z_hi` to `z_draft_ref`, taper linearly by `draft_rad` (`0..60 deg`)
+/// down to the tangent blend point (`outward_flare == false` for inward pocket draft, `true` for
+/// outward island/boss flare), and optionally blend a `C1`-tangent `(90 deg - draft_rad)` floor
+/// fillet of radius `r_fil` into `z_lo`. Reuses `snap_collapsed_runs_ccw` for pinched corner arcs.
+pub fn build_drafted_prism_in_work_plane(
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_hi: f64,
+    z_draft_ref: f64,
+    z_lo: f64,
+    draft_rad: f64,
+    r_fil: f64,
+    outward_flare: bool,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let pts0 = dedup_clean_ccw_2d(raw_pts)
+    let n = pts0.len()
+    if n < 3 || z_hi <= z_lo + 1e-4 { return .None }
+    let alpha = draft_rad.clamp(0.0, 60.0 * std.f64.PI / 180.0)
+    if alpha < 1e-4 && r_fil < 0.15 {
+        let s = extrude_contour_in_work_plane(pts0.view_of(), origin, u, v, w, z_hi, z_lo, tag).with_op_id(op_id)
+        return if s.polys.is_empty() { .None } else { .Some(s) }
+    }
+    if alpha < 1e-4 {
+        return build_filleted_prism_in_work_plane(pts0.view_of(), origin, u, v, w, z_hi, z_lo, r_fil, outward_flare, tag, op_id)
+    }
+    let top_tris = triangulate_ccw_2d(pts0.view_of())
+    if top_tris.len() + 2 != n { return .None }
+
+    let z_d = if z_draft_ref < z_lo { z_lo } else if z_draft_ref > z_hi { z_hi } else { z_draft_ref }
+    let tan_a = alpha.tan()
+    let sin_a = alpha.sin()
+    let cos_a = alpha.cos()
+    let use_fil = r_fil >= 0.15 && z_d > z_lo + 1e-4
+    let r_eff = if use_fil {
+        let max_r = (z_d - z_lo) / (1.0 - sin_a).max(0.1)
+        r_fil.min(max_r)
+    } else {
+        0.0
+    }
+    let z_t = if use_fil { z_lo + r_eff * (1.0 - sin_a) } else { z_lo }
+    let d_t = (z_d - z_t).max(0.0) * tan_a
+
+    let rings: Vec<Vec<(f64, f64)>> = []
+    let ring_zs: Vec<f64> = []
+    let bot_cap_pts: Vec<(f64, f64)> = []
+    rings.push(pts0.clone())
+    ring_zs.push(z_d)
+
+    let specs: Vec<(f64, f64)> = []
+    if z_d > z_t + 1e-4 || !use_fil {
+        specs.push((z_t, d_t))
+    }
+    if use_fil {
+        let n_steps = fillet_adaptive_steps(r_eff)
+        let sweep = std.f64.HALF_PI - alpha
+        for k in 1..=n_steps {
+            let phi = alpha + (k.to_f64() * sweep) / n_steps.to_f64()
+            let zk = if k == n_steps { z_lo } else { z_lo + r_eff * (1.0 - phi.sin()) }
+            let mk = d_t + r_eff * (cos_a - phi.cos())
+            specs.push((zk, mk))
+        }
+    }
+    if specs.is_empty() { return .None }
+
+    let num_s = specs.len()
+    for si in 0..num_s {
+        let zk = specs[si].0
+        let mag = specs[si].1
+        let delta = if outward_flare { mag } else { -mag }
+        let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
+        if rk_raw.len() != n { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_intersect_ccw(pts0.view_of(), rk_raw.view_of(), delta) else { return .None }
+        let cn = cap_k.len()
+        let area2: f64 = 0.0
+        for ai in 0..cn {
+            let p1 = cap_k[ai]
+            let p2 = cap_k[(ai + 1) % cn]
+            area2 += p1.0 * p2.1 - p2.0 * p1.1
+        }
+        if area2 <= 0.02 { return .None }
+        if si + 1 == num_s {
+            bot_cap_pts = move cap_k
+        }
+        rings.push(move rk)
+        ring_zs.push(zk)
+    }
+
+    let bn = bot_cap_pts.len()
+    if bn < 3 { return .None }
+    let bot_tris = triangulate_ccw_2d(bot_cap_pts.view_of())
+    if bot_tris.len() + 2 != bn { return .None }
+
+    let wn = w.normalize()
+    let wn_neg = wn.scale(-1.0)
+    let extra_wall: u64 = if outward_flare { bn * 2 } else { 0u64 }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + (num_s + 1) * n * 2 + extra_wall)
+    // Top cap (+w) at z_hi
+    for t in top_tris {
+        let a = origin.add(u.scale(pts0[t.0].0)).add(v.scale(pts0[t.0].1)).add(w.scale(z_hi))
+        let b = origin.add(u.scale(pts0[t.1].0)).add(v.scale(pts0[t.1].1)).add(w.scale(z_hi))
+        let c = origin.add(u.scale(pts0[t.2].0)).add(v.scale(pts0[t.2].1)).add(w.scale(z_hi))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn, wn.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    // Optional upper vertical stub z_hi -> z_d (keeps opening exact at z_draft_ref)
+    if z_hi > z_d + 1e-4 {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_hi))
+            let tj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_hi))
+            let bi = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_d))
+            let bj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_d))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Drafted wall (+ optional C1-tangent floor fillet ribbons)
+    for k in 0..num_s {
+        let r0 = rings[k].view_of()
+        let r1 = rings[k + 1].view_of()
+        let z0 = ring_zs[k]
+        let z1 = ring_zs[k + 1]
+        if (z0 - z1).abs() <= 1e-6 { continue }
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(r0[i].0)).add(v.scale(r0[i].1)).add(w.scale(z0))
+            let tj = origin.add(u.scale(r0[j].0)).add(v.scale(r0[j].1)).add(w.scale(z0))
+            let bi = origin.add(u.scale(r1[i].0)).add(v.scale(r1[i].1)).add(w.scale(z1))
+            let bj = origin.add(u.scale(r1[j].0)).add(v.scale(r1[j].1)).add(w.scale(z1))
+            if CsgPoly.from_verts_op([bi, bj, tj], tag, op_id) is .Some(t1) { polys.push(move t1) }
+            if CsgPoly.from_verts_op([bi, tj, ti], tag, op_id) is .Some(t2) { polys.push(move t2) }
+        }
+    }
+    let z_cap_bot = if outward_flare { z_lo - 0.5 } else { z_lo }
+    if outward_flare {
+        for i in 0..bn {
+            let j = (i + 1) % bn
+            let ti = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_lo))
+            let tj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_lo))
+            let bi = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_cap_bot))
+            let bj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_cap_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Bottom cap (-w)
+    for t in bot_tris {
+        let a = origin.add(u.scale(bot_cap_pts[t.0].0)).add(v.scale(bot_cap_pts[t.0].1)).add(w.scale(z_cap_bot))
+        let b = origin.add(u.scale(bot_cap_pts[t.2].0)).add(v.scale(bot_cap_pts[t.2].1)).add(w.scale(z_cap_bot))
+        let c = origin.add(u.scale(bot_cap_pts[t.1].0)).add(v.scale(bot_cap_pts[t.1].1)).add(w.scale(z_cap_bot))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    .Some(CsgSolid { polys })
+}
+
+/// Builds a drafted pocket cutter with outward-flared island bases (and optional tangent fillet).
+pub fn build_drafted_pocket_with_islands_cutter(
+    outer_pts: [(f64, f64)],
+    islands: [Vec<(f64, f64)>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    let outer = build_drafted_prism_in_work_plane(
+        outer_pts, origin, u, v, w, z_hi, z_draft_ref, z_lo, draft_rad, fillet_rad, false, tag, op_id,
+    )?
+    let csub = CsgSubtractor.new(outer)
+    for isl in islands {
+        if isl.len() < 3 { continue }
+        if build_drafted_prism_in_work_plane(
+            isl.view_of(), origin, u, v, w, z_hi + 0.5, z_draft_ref, z_lo, draft_rad, fillet_rad, true, tag, op_id,
+        ) is .Some(isl_solid) {
+            csub.subtract(isl_solid)
+        } else {
+            let isl_fb = extrude_contour_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo - 0.5, tag).with_op_id(op_id)
+            csub.subtract(isl_fb)
+        }
+    }
+    .Some(csub.finish())
+}
+
+/// Persistent-subtractor drafted planar pocket (supports optional floor fillet + safe fallback).
+pub fn subtract_drafted_planar_pocket_sub(
+    mut sub: CsgSubtractor,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    if build_drafted_prism_in_work_plane(
+        raw_pts, origin, u, v, w, z_hi, z_draft_ref, z_lo, draft_rad, fillet_rad, false, tag, op_id,
+    ) is .Some(loft) {
+        sub.subtract(loft)
+        return
+    }
+    // Safe fallback if a steep taper pinches out a concave corner.
+    let z_d = if z_draft_ref < z_lo { z_lo } else if z_draft_ref > z_hi { z_hi } else { z_draft_ref }
+    if z_hi > z_d + 1e-4 {
+        let top_c = extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_d, tag).with_op_id(op_id)
+        sub.subtract(top_c)
+    }
+    let alpha = draft_rad.clamp(0.0, 60.0 * std.f64.PI / 180.0)
+    let v2_pts = pairs_to_vec2_csg(raw_pts)
+    let n_steps: u64 = 12u64
+    let z_prev = z_d
+    for k in 1..=n_steps {
+        let zk = z_d - ((z_d - z_lo) * k.to_f64()) / n_steps.to_f64()
+        let inset_k = (z_d - zk) * alpha.tan()
+        let off_v2 = clearnc_core.geom2d.offset_polygon(v2_pts.view_of(), -inset_k)
+        if off_v2.len() >= 3 {
+            let off_clean = clearnc_core.geom2d.dedup_ring(off_v2.view_of(), 0.02)
+            if off_clean.len() >= 3 {
+                let off_pts = vec2_to_pairs_csg(off_clean.view_of())
+                let tier = extrude_contour_in_work_plane(
+                    off_pts.view_of(), origin, u, v, w, (z_prev + 0.05).min(z_hi), zk, tag,
+                ).with_op_id(op_id)
+                if !tier.polys.is_empty() { sub.subtract(tier) }
+            }
+        }
+        z_prev = zk
+    }
+}
+
+pub fn subtract_drafted_planar_pocket(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sub = CsgSubtractor.new(cur)
+    subtract_drafted_planar_pocket_sub(mut sub, raw_pts, origin, u, v, w, z_top, z_draft_ref, z_bot, draft_rad, fillet_rad, tag, op_id)
+    sub.finish()
 }
 
 /// Subtracts a planar work-plane pocket with a smooth 4-tier quarter-circle concave

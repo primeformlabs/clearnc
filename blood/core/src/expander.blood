@@ -687,6 +687,405 @@ priv fn eval_for_in_items(
     }
 }
 
+priv fn sf_v3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0)
+}
+
+priv fn sf_v3_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+priv fn sf_v3_norm(v: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+    let l = (v.0 * v.0 + v.1 * v.1 + v.2 * v.2).sqrt()
+    if l <= 1e-12 { .None } else { .Some((v.0 / l, v.1 / l, v.2 / l)) }
+}
+
+priv fn sf_v3_add(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+    (a.0 + b.0, a.1 + b.1, a.2 + b.2)
+}
+
+priv fn sf_v3_scale(a: (f64, f64, f64), s: f64) -> (f64, f64, f64) {
+    (a.0 * s, a.1 * s, a.2 * s)
+}
+
+priv fn sf_pt_val(p: (f64, f64, f64)) -> clearnc_core.ir.EvalVal {
+    .Tuple([
+        .Qty(clearnc_core.units.Quantity.mm(p.0)),
+        .Qty(clearnc_core.units.Quantity.mm(p.1)),
+        .Qty(clearnc_core.units.Quantity.mm(p.2)),
+    ])
+}
+
+priv fn sf_get_f64(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    default_opt: Option<f64>,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> f64 fails { EvalErr } {
+    match kw.get_view(key) {
+        .Some(v) => match v.as_f64() {
+            .Some(x) => x,
+            .None => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' must be a numeric quantity", span },
+        },
+        .None => match default_opt {
+            .Some(d) => d,
+            .None => fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "analytic surface requires '${key}'", span },
+        },
+    }
+}
+
+priv fn sf_get_bool(kw: Map<str, clearnc_core.ir.EvalVal>, key: str, default_v: bool) -> bool {
+    match kw.get_view(key) {
+        .Some(.Bool(b)) => b,
+        _ => default_v,
+    }
+}
+
+priv fn sf_get_count(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    default_v: u64,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> u64 fails { EvalErr } {
+    match kw.get_view(key) {
+        .Some(v) => {
+            let .Some(q) = v.as_qty() else {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: "surface '${key}' must be an integer in 2..128", span }
+            }
+            let n = try { q.as_int()? } catch {
+                clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: message, span }
+            }
+            if n < 2 || n > 128 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: "surface '${key}' must be in 2..128, got ${n}", span }
+            }
+            n.to_u64()
+        }
+        .None => default_v,
+    }
+}
+
+priv fn sf_get_vec3(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    default_opt: Option<(f64, f64, f64)>,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> (f64, f64, f64) fails { EvalErr } {
+    match kw.get_view(key) {
+        .Some(.Tuple(items)) => {
+            if items.len() < 3 {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' must be a 3-tuple", span }
+            }
+            let .Some(x) = items[0].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' x must be numeric", span }
+            }
+            let .Some(y) = items[1].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' y must be numeric", span }
+            }
+            let .Some(z) = items[2].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' z must be numeric", span }
+            }
+            (x, y, z)
+        }
+        .Some(_) => fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' must be a 3-tuple", span },
+        .None => match default_opt {
+            .Some(d) => d,
+            .None => fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "analytic surface requires '${key}'", span },
+        },
+    }
+}
+
+priv fn sf_get_range(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    want_angle: bool,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> (f64, f64) fails { EvalErr } {
+    let .Some(.Range { start, end }) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U03", rule: "surface_missing_range", msg: "analytic surface requires range '${key}: lo..hi'", span }
+    }
+    let .Some(qs) = start.view().as_qty() else {
+        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range start must be a quantity", span }
+    }
+    let .Some(qe) = end.view().as_qty() else {
+        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range end must be a quantity", span }
+    }
+    if want_angle {
+        if qs.dimension != .Angle || qe.dimension != .Angle {
+            fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' angular range requires deg units", span }
+        }
+        let s2r = std.f64.PI / 180.0
+        (qs.value * s2r, qe.value * s2r)
+    } else {
+        if !(qs.dimension is .Length | .Diameter | .Radius) || !(qe.dimension is .Length | .Diameter | .Radius) {
+            fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' linear range requires mm units", span }
+        }
+        (qs.value, qe.value)
+    }
+}
+
+/// Expands an analytic `surface_finish` descriptor (`surface: cylinder|cone|torus|sphere(...)`)
+/// into exact `patch_rows` + optional `top_rows`, `z_top`, and `z_bottom` so all downstream CSG,
+/// simulation, RTCP 5-axis, and verification stages work bit-identically with zero duplication.
+priv fn expand_analytic_surface_op(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    let .Some(.Call { name, args: _, kwargs }) = op_ev.get_view("surface") else { return }
+    let s_kind = name.clone()
+    if s_kind != "cylinder" && s_kind != "cone" && s_kind != "torus" && s_kind != "sphere" {
+        return
+    }
+    try {
+        let origin = sf_get_vec3(kwargs, "origin", .Some((0.0, 0.0, 0.0)), span)?
+        let ax_raw = sf_get_vec3(kwargs, "axis", .Some((0.0, 0.0, 1.0)), span)?
+        let .Some(ax_v) = sf_v3_norm(ax_raw) else {
+            fail EvalErr { code: "CNC-U03", rule: "surface_degenerate_axis", msg: "surface 'axis' must be non-zero", span }
+        }
+        let ax: (f64, f64, f64) = ax_v
+        let ref_fb: (f64, f64, f64) = if ax.0.abs() < 0.9 { (1.0, 0.0, 0.0) } else { (0.0, 1.0, 0.0) }
+        let ref_raw = sf_get_vec3(kwargs, "ref_x", .Some(ref_fb), span)?
+        let proj = sf_v3_dot(ref_raw, ax)
+        let ex_raw: (f64, f64, f64) = (ref_raw.0 - ax.0 * proj, ref_raw.1 - ax.1 * proj, ref_raw.2 - ax.2 * proj)
+        let .Some(ex_v) = sf_v3_norm(ex_raw) else {
+            fail EvalErr { code: "CNC-U03", rule: "surface_degenerate_basis", msg: "surface 'ref_x' must not be parallel to 'axis'", span }
+        }
+        let ex: (f64, f64, f64) = ex_v
+        let ey = sf_v3_cross(ax, ex)
+        let convex = sf_get_bool(kwargs, "convex", false)
+        let nu = sf_get_count(kwargs, "nu", 16u64, span)?
+        let nv = sf_get_count(kwargs, "nv", 8u64, span)?
+        let clearance = sf_get_f64(kwargs, "clearance", .Some(0.0), span)?
+        if clearance < 0.0 {
+            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_clearance", msg: "surface 'clearance' must be >= 0mm", span }
+        }
+        let has_top = clearance > 1e-6
+
+        // `off_bot`: scalar mm, 1D list of length `nv` (varying across `v`), or 2D list `nu x nv`.
+        let off_bot_scalar: f64 = 0.0
+        let off_bot_1d: Vec<f64> = []
+        let off_bot_2d: Vec<Vec<f64>> = []
+        let off_bot_mode: u8 = 0u8
+        if kwargs.get_view("off_bot") is .Some(obv) {
+            match obv {
+                .Qty(q) => {
+                    off_bot_scalar = q.value
+                }
+                .List(items) => {
+                    if !items.is_empty() && items[0] is .List(_) {
+                        if items.len() != nu {
+                            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' must have ${nu} rows (nu), got ${items.len()}", span }
+                        }
+                        for row_v in items {
+                            let .List(rcols) = row_v else {
+                                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "2D 'off_bot' rows must be numeric lists", span }
+                            }
+                            if rcols.len() != nv {
+                                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' row must have ${nv} cols (nv), got ${rcols.len()}", span }
+                            }
+                            let rr: Vec<f64> = Vec.with_capacity(nv)
+                            for cv in rcols {
+                                let .Some(x) = cv.as_f64() else {
+                                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                                }
+                                rr.push(x)
+                            }
+                            off_bot_2d.push(move rr)
+                        }
+                        off_bot_mode = 2u8
+                    } else {
+                        if items.len() != nv {
+                            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "1D 'off_bot' must have length ${nv} (nv), got ${items.len()}", span }
+                        }
+                        for cv in items {
+                            let .Some(x) = cv.as_f64() else {
+                                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                            }
+                            off_bot_1d.push(x)
+                        }
+                        off_bot_mode = 1u8
+                    }
+                }
+                _ => {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface 'off_bot' must be a numeric quantity or list", span }
+                }
+            }
+        }
+
+        let (u0, u1) = sf_get_range(kwargs, "u", true, span)?
+        let v_is_angle = s_kind == "torus" || s_kind == "sphere"
+        let (v0, v1) = sf_get_range(kwargs, "v", v_is_angle, span)?
+
+        let rad: f64 = 0.0
+        let r0: f64 = 0.0
+        let r1: f64 = 0.0
+        let major_r: f64 = 0.0
+        let minor_r: f64 = 0.0
+        let dr_dv: f64 = 0.0
+        if s_kind == "cylinder" || s_kind == "sphere" {
+            rad = sf_get_f64(kwargs, "rad", .None, span)?
+            if rad <= 0.0 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_radius", msg: "surface 'rad' must be > 0mm", span }
+            }
+        } else if s_kind == "cone" {
+            r0 = sf_get_f64(kwargs, "r0", .None, span)?
+            r1 = sf_get_f64(kwargs, "r1", .None, span)?
+            if r0 < 0.0 || r1 < 0.0 || (r0 <= 0.0 && r1 <= 0.0) {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_radius", msg: "cone 'r0'/'r1' must be >= 0 with at least one > 0", span }
+            }
+            let dv = v1 - v0
+            if dv.abs() <= 1e-9 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_degenerate_range", msg: "cone 'v' range must be non-degenerate", span }
+            }
+            dr_dv = (r1 - r0) / dv
+        } else {
+            major_r = sf_get_f64(kwargs, "major_r", .None, span)?
+            minor_r = sf_get_f64(kwargs, "minor_r", .None, span)?
+            if major_r <= 0.0 || minor_r <= 0.0 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_radius", msg: "torus 'major_r' and 'minor_r' must be > 0mm", span }
+            }
+        }
+
+        let patch_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nu)
+        let top_rows: Vec<clearnc_core.ir.EvalVal> = if has_top { Vec.with_capacity(nu) } else { [] }
+        let min_z: f64 = 1e30
+        let max_z: f64 = -1e30
+        let n_sign: f64 = if convex { 1.0 } else { -1.0 }
+
+        for ri in 0..nu {
+            let tu = ri.to_f64() / (nu - 1u64).to_f64()
+            let u = u0 + (u1 - u0) * tu
+            let r_dir = sf_v3_add(sf_v3_scale(ex, u.cos()), sf_v3_scale(ey, u.sin()))
+            let prow: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nv)
+            let trow: Vec<clearnc_core.ir.EvalVal> = if has_top { Vec.with_capacity(nv) } else { [] }
+            for ci in 0..nv {
+                let tv = ci.to_f64() / (nv - 1u64).to_f64()
+                let v = v0 + (v1 - v0) * tv
+                let (pt, n_out): ((f64, f64, f64), (f64, f64, f64)) = if s_kind == "cylinder" {
+                    let p = sf_v3_add(origin, sf_v3_add(sf_v3_scale(ax, v), sf_v3_scale(r_dir, rad)))
+                    (p, r_dir)
+                } else if s_kind == "cone" {
+                    let rv = r0 + (r1 - r0) * tv
+                    let p = sf_v3_add(origin, sf_v3_add(sf_v3_scale(ax, v), sf_v3_scale(r_dir, rv)))
+                    let nr = sf_v3_add(r_dir, sf_v3_scale(ax, -dr_dv))
+                    let n1 = sf_v3_norm(nr) ?? r_dir
+                    (p, n1)
+                } else if s_kind == "torus" {
+                    let tn = sf_v3_add(sf_v3_scale(r_dir, v.cos()), sf_v3_scale(ax, v.sin()))
+                    let p = sf_v3_add(origin, sf_v3_add(sf_v3_scale(r_dir, major_r), sf_v3_scale(tn, minor_r)))
+                    (p, tn)
+                } else {
+                    let sd = sf_v3_add(sf_v3_scale(r_dir, v.cos()), sf_v3_scale(ax, v.sin()))
+                    let p = sf_v3_add(origin, sf_v3_scale(sd, rad))
+                    (p, sd)
+                }
+                let nrm = sf_v3_scale(n_out, n_sign)
+                let ob = if off_bot_mode == 2u8 {
+                    off_bot_2d[ri][ci]
+                } else if off_bot_mode == 1u8 {
+                    off_bot_1d[ci]
+                } else {
+                    off_bot_scalar
+                }
+                let p_eff = sf_v3_add(pt, sf_v3_scale(nrm, ob))
+                if p_eff.2 < min_z { min_z = p_eff.2 }
+                if p_eff.2 > max_z { max_z = p_eff.2 }
+                prow.push(sf_pt_val(p_eff))
+                if has_top {
+                    let t_eff = sf_v3_add(p_eff, sf_v3_scale(nrm, clearance))
+                    if t_eff.2 < min_z { min_z = t_eff.2 }
+                    if t_eff.2 > max_z { max_z = t_eff.2 }
+                    trow.push(sf_pt_val(t_eff))
+                }
+            }
+            patch_rows.push(.List(move prow))
+            if has_top {
+                top_rows.push(.List(move trow))
+            }
+        }
+        op_ev.insert("patch_rows", .List(move patch_rows))
+        if has_top {
+            op_ev.insert("top_rows", .List(move top_rows))
+        }
+        if !op_ev.contains("z_top") {
+            op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(max_z)))
+        }
+        if !op_ev.contains("z_bottom") {
+            op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(min_z)))
+        }
+    } catch {
+        err => add_eval_err(mut report, err, setup, step)
+    }
+}
+
+priv fn transform_sf_rows(
+    rows_v: [clearnc_core.ir.EvalVal],
+    tf: clearnc_core.ir.Transform2D,
+    flip_rows: bool,
+) -> clearnc_core.ir.EvalVal {
+    let out_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(rows_v.len())
+    let nr = rows_v.len()
+    for ri in 0..nr {
+        let src_ri = if flip_rows { nr - 1u64 - ri } else { ri }
+        if rows_v[src_ri] is .List(cols) {
+            let out_cols: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(cols.len())
+            for cv in cols {
+                if cv is .Tuple(pt) && pt.len() >= 3 {
+                    let px = pt[0].as_f64() ?? 0.0
+                    let py = pt[1].as_f64() ?? 0.0
+                    let pz = pt[2].as_f64() ?? 0.0
+                    let (nx, ny) = tf.apply_xy(px, py)
+                    out_cols.push(sf_pt_val((nx, ny, pz + tf.dz)))
+                } else {
+                    out_cols.push(cv.clone())
+                }
+            }
+            out_rows.push(.List(move out_cols))
+        } else {
+            out_rows.push(rows_v[src_ri].clone())
+        }
+    }
+    .List(move out_rows)
+}
+
+/// Bakes `Transform2D` (`apply mirror_x/y`, `grid`, `bolt_circle`, `translate`, `rotate`) directly
+/// into `surface_finish` `patch_rows`/`top_rows`/`z_top`/`z_bottom`, reversing row order when
+/// reflected so outward patch winding stays right-handed across CSG, 5X G-code, and WASM.
+priv fn bake_surface_transform(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    tf: clearnc_core.ir.Transform2D,
+) -> bool {
+    let is_id = (tf.a - 1.0).abs() < 1e-12 && tf.b.abs() < 1e-12 && tf.tx.abs() < 1e-12
+        && tf.c.abs() < 1e-12 && (tf.d - 1.0).abs() < 1e-12 && tf.ty.abs() < 1e-12
+        && tf.dz.abs() < 1e-12
+    if is_id { return false }
+    if !op_ev.contains("patch_rows") { return false }
+    let flip_rows = tf.is_reflected()
+    if op_ev.get_view("patch_rows") is .Some(.List(prows)) {
+        let np = transform_sf_rows(prows, tf, flip_rows)
+        op_ev.insert("patch_rows", move np)
+    }
+    if op_ev.get_view("top_rows") is .Some(.List(trows)) {
+        let nt = transform_sf_rows(trows, tf, flip_rows)
+        op_ev.insert("top_rows", move nt)
+    }
+    if tf.dz.abs() >= 1e-12 {
+        if op_ev.get_view("z_top") is .Some(ztv) {
+            if ztv.as_f64() is .Some(zt) {
+                op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(zt + tf.dz)))
+            }
+        }
+        if op_ev.get_view("z_bottom") is .Some(zbv) {
+            if zbv.as_f64() is .Some(zb) {
+                op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(zb + tf.dz)))
+            }
+        }
+    }
+    true
+}
+
 priv fn expand_multi_contour(
     kind: str,
     move ev: Map<str, clearnc_core.ir.EvalVal>,
@@ -766,7 +1165,11 @@ priv fn expand_stmts(
                     }
                 }
                 let variants = expand_multi_contour(kind, move ev)
-                for op_ev in variants {
+                for op_ev_raw in variants {
+                    let op_ev = op_ev_raw.clone()
+                    if kind == "surface_finish" && op_ev.contains("surface") {
+                        expand_analytic_surface_op(mut op_ev, .Some(setup_title.clone()), .Some(step_title.clone()), span, mut report)
+                    }
                     let cname: Option<str> = if op_ev.get_view("contour") is .Some(cv) {
                         cv.as_str()
                     } else if op_ev.get_view("boundary") is .Some(bv) {
@@ -797,15 +1200,22 @@ priv fn expand_stmts(
                             })
                         }
                     } else {
+                        let out_ev = op_ev.clone()
+                        let out_tf = transform.clone()
+                        if kind == "surface_finish" && out_ev.contains("patch_rows") {
+                            if bake_surface_transform(mut out_ev, out_tf.clone()) {
+                                out_tf = clearnc_core.ir.Transform2D.identity()
+                            }
+                        }
                         exp.op_counter += 1
                         out_ops.push(clearnc_core.ir.ExpandedOp {
                             kind: kind.clone(),
-                            fields: op_ev.clone(),
+                            fields: move out_ev,
                             setup_title: setup_title.clone(),
                             step_title: step_title.clone(),
                             step_index,
                             op_index: exp.op_counter,
-                            transform: transform.clone(),
+                            transform: move out_tf,
                             work_plane: work_plane.clone(),
                             macro_trace: vec_str_from_slice(macro_stack),
                             span,

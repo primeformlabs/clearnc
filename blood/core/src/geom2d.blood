@@ -1356,6 +1356,89 @@ pub fn contour_to_polygon(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<
     .None
 }
 
+/// Converts an open `EvaluatedContour` (`polygon`/`polyline` or `start`/`line`/`arc` chain)
+/// into an ordered 2D polyline in authored direction — preserves CW vs CCW orientation (no
+/// `ensure_ccw` flip), does NOT close the trailing segment back to vertex `0`, and accepts `len >= 2`.
+pub fn contour_to_open_polyline(cont: clearnc_core.ir.EvaluatedContour) -> Option<Vec<Vec2>> {
+    let raw: Vec<Vec2> = []
+    let handled = false
+    for it in cont.items {
+        if it.kind == "polygon" || it.kind == "polyline" {
+            let raw_pts: Option<clearnc_core.ir.EvalVal> = match it.fields.lookup("points") {
+                .Some(v) => .Some(v),
+                .None => it.fields.lookup("vertices"),
+            }
+            let verts = parse_eval_vertices(raw_pts, it.fields.lookup("bulges"))
+            if verts.len() >= 2 {
+                let n = verts.len()
+                for i in 0..(n - 1) {
+                    let v0 = verts[i]
+                    let v1 = verts[i + 1]
+                    if v0.bulge.abs() > 1e-6 {
+                        let arc = tessellate_arc_bulge(Vec2.new(v0.x, v0.y), Vec2.new(v1.x, v1.y), v0.bulge, DEFAULT_ARC_SEGS)
+                        raw.append_copy(arc)
+                    } else {
+                        raw.push(Vec2.new(v0.x, v0.y))
+                    }
+                }
+                raw.push(Vec2.new(verts[n - 1].x, verts[n - 1].y))
+                handled = true
+                break
+            }
+        }
+    }
+    if !handled {
+        let prev: Option<Vec2> = .None
+        for it in cont.items {
+            if !(it.kind == "start" || it.kind == "line" || it.kind == "arc") { continue }
+            let .Some(pt) = eval_xy(it.fields, "point") else { continue }
+            match it.kind {
+                "start" | "line" => {
+                    raw.push(pt)
+                }
+                "arc" => {
+                    if prev is .Some(p0) {
+                        if it.fields.get_view("bulge") is .Some(bv) {
+                            if bv.as_f64() is .Some(b) {
+                                let arc_pts = tessellate_arc_bulge(p0, pt, b, DEFAULT_ARC_SEGS)
+                                for k in 1..arc_pts.len() { raw.push(arc_pts[k]) }
+                                raw.push(pt)
+                            } else {
+                                raw.push(pt)
+                            }
+                        } else if it.fields.get_view("rad") is .Some(rv) {
+                            if rv.as_f64() is .Some(r) {
+                                let cw = match eval_str_opt(it.fields, "direction") {
+                                    .Some(d) => d == "cw",
+                                    .None => false,
+                                }
+                                let arc_pts = tessellate_arc_rad(p0, pt, r, cw, DEFAULT_ARC_SEGS)
+                                for k in 1..arc_pts.len() { raw.push(arc_pts[k]) }
+                                raw.push(pt)
+                            } else {
+                                raw.push(pt)
+                            }
+                        } else {
+                            raw.push(pt)
+                        }
+                    } else {
+                        raw.push(pt)
+                    }
+                }
+                _ => {}
+            }
+            prev = .Some(pt)
+        }
+    }
+    let out: Vec<Vec2> = []
+    for p in raw {
+        if out.is_empty() || p.dist(out[out.len() - 1]) > 1e-5 {
+            out.push(p)
+        }
+    }
+    if out.len() >= 2 { .Some(move out) } else { .None }
+}
+
 priv fn closest_pt_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
     let dx = b.x - a.x
     let dy = b.y - a.y

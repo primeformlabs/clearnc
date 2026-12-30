@@ -1413,8 +1413,65 @@ priv fn validate_mill3_setup(
                 let bpoly = transform_polygon(bpoly_raw.view_of(), op.transform)
                 let leave_wall = field_f64(op.fields, "leave_wall") ?? 0.0
 
+                let draft_deg_val: f64 = 0.0
+                if op.fields.get_view("draft_angle") is .Some(dv) {
+                    match dv.as_qty() {
+                        .Some(dq) => {
+                            if dq.dimension != .Angle {
+                                report.add_error(
+                                    "CNC-U01",
+                                    "unit_mismatch",
+                                    "Operation '${kind}' field 'draft_angle' requires deg units.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            } else if dq.value < 0.0 || dq.value > 60.0 {
+                                report.add_error(
+                                    "CNC-U03",
+                                    "draft_angle_out_of_range",
+                                    "Operation '${kind}' field 'draft_angle' must be in 0deg..60deg, got ${dq.value}deg.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .None,
+                                )
+                            } else {
+                                draft_deg_val = dq.value
+                            }
+                        }
+                        .None => {
+                            report.add_error(
+                                "CNC-U01",
+                                "unit_mismatch",
+                                "Operation '${kind}' field 'draft_angle' must be an angle quantity in deg.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .None,
+                            )
+                        }
+                    }
+                }
+
                 if clearnc_core.geom2d.polygon_bounds(bpoly.view_of()) is .Some(bbox) {
                     let min_span = bbox.min_span()
+                    if draft_deg_val > 1e-4 && (kind == "pocket" || kind == "rest_pocket" || kind == "profile_inside") {
+                        let draft_depth = (z_top - z_bottom).abs()
+                        let draft_inset = draft_depth * (draft_deg_val * std.f64.PI / 180.0).tan()
+                        if draft_inset * 2.0 >= min_span - 2.0 * leave_wall - 1e-4 {
+                            report.add_error(
+                                "CNC-U18",
+                                "draft_collapsed",
+                                "Draft angle ${draft_deg_val}deg over ${draft_depth}mm collapses pocket '${bname}' (min span ${min_span}mm).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Reduce `draft_angle` or pocket depth."),
+                            )
+                        }
+                    }
                     if tool_dia > 0.0 && tool_dia >= min_span - 2.0 * leave_wall - 1e-4 {
                         report.add_error(
                             "CNC-M10",

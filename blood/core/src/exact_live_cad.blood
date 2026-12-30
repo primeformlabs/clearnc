@@ -626,7 +626,18 @@ priv fn eval_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_
     out
 }
 
-priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp, side_str: str) -> Vec<Vec<(f64, f64)>> {
+priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram, op: clearnc_core.ir.ExpandedOp, side_str: str) -> Vec<(Vec<(f64, f64)>, bool)> {
+    let force_open = match map_bool_lc(op.fields, "closed") {
+        .Some(c) => !c,
+        .None => false,
+    }
+    let out: Vec<(Vec<(f64, f64)>, bool)> = []
+    if op.fields.get_view("path") is .Some(.LinePath { start_x, start_y, end_x, end_y }) {
+        let p0 = op.transform.apply_xy(start_x, start_y)
+        let p1 = op.transform.apply_xy(end_x, end_y)
+        out.push(([p0, p1], true))
+        return out
+    }
     let names: Vec<str> = []
     for key in ["boundary", "contour", "contours"] {
         if op.fields.get_view(key) is .Some(v) {
@@ -646,13 +657,11 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
         }
         if !names.is_empty() { break }
     }
-    let out: Vec<Vec<(f64, f64)>> = []
     for cname in names {
         if prog.contours.get_view(cname) is .Some(cont) {
-            // For circular edge_break/chamfer contours, match `adaptive_revolve_segs(rad)` (64..=128)
-            // so turned OD/ID chamfers align vertex-for-vertex with `turn_finish` revolves (zero seam wobble!).
+            let is_open = force_open
             let resampled = false
-            if cont.items.len() == 1 && cont.items[0].kind == "circle" {
+            if !is_open && cont.items.len() == 1 && cont.items[0].kind == "circle" {
                 let it = cont.items[0]
                 let (cx, cy): (f64, f64) = match it.fields.get_view("center") {
                     .Some(cv) => cv.as_xy() ?? (0.0, 0.0),
@@ -679,15 +688,24 @@ priv fn eval_edge_break_contour_list_lc(prog: clearnc_core.ir.ExpandedProgram, o
                     pts.push(op.transform.apply_xy(cx + rad * a.cos(), cy + rad * a.sin()))
                 }
                 if pts.len() >= 3 {
-                    out.push(move pts)
+                    out.push((move pts, false))
                     resampled = true
                 }
             }
             if !resampled {
-                if clearnc_core.geom2d.contour_to_polygon(cont) is .Some(poly) {
+                let poly_opt: Option<Vec<clearnc_core.geom2d.Vec2>> = if is_open {
+                    match clearnc_core.geom2d.contour_to_open_polyline(cont) {
+                        .Some(p) => .Some(move p),
+                        .None => clearnc_core.geom2d.contour_to_polygon(cont),
+                    }
+                } else {
+                    clearnc_core.geom2d.contour_to_polygon(cont)
+                }
+                if poly_opt is .Some(poly) {
                     let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
                     for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
-                    if pts.len() >= 3 { out.push(move pts) }
+                    let min_n: u64 = if is_open { 2u64 } else { 3u64 }
+                    if pts.len() >= min_n { out.push((move pts, is_open)) }
                 }
             }
         }
@@ -1651,6 +1669,13 @@ pub fn build_exact_live_session_data(
                             } else {
                                 1u8
                             }
+                            let draft_deg = (map_f64_lc(op.fields, "draft_angle") ?? 0.0).clamp(0.0, 60.0)
+                            let draft_rad = draft_deg * std.f64.PI / 180.0
+                            let prof_meta: Vec<(f64, f64, u8)> = if draft_rad > 1e-4 {
+                                [(z_top, z_bot, z_flag), (pad, draft_rad, 0u8), (z_top_raw, 0.0, 0u8)]
+                            } else {
+                                [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)]
+                            }
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_PROFILE_OUTSIDE,
                                 tag: 1u8,
@@ -1661,7 +1686,7 @@ pub fn build_exact_live_session_data(
                                 p3: v,
                                 pts2d,
                                 arc_edges,
-                                meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
+                                meridian_od: prof_meta,
                             })
                         }
                     }
@@ -1714,7 +1739,11 @@ pub fn build_exact_live_session_data(
                             } else {
                                 1u8
                             }
-                            let pocket_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
+                            let draft_deg = (map_f64_lc(op.fields, "draft_angle") ?? 0.0).clamp(0.0, 60.0)
+                            let draft_rad = draft_deg * std.f64.PI / 180.0
+                            let pocket_meta: Vec<(f64, f64, u8)> = if draft_rad > 1e-4 {
+                                [(z_top, z_bot, z_flag), (fillet_rad, draft_rad, 0u8), (z_top_raw, 0.0, 0u8)]
+                            } else if fillet_rad >= 0.15 {
                                 [(z_top, z_bot, z_flag), (fillet_rad, 0.0, 0u8)]
                             } else {
                                 [(z_top, z_bot, z_flag)]
@@ -1755,7 +1784,7 @@ pub fn build_exact_live_session_data(
                     }
                 } else if op.kind == "edge_break" || op.kind == "chamfer" {
                     let side_str_eb = map_str_lc(op.fields, "side") ?? "outside"
-                    let clist = eval_edge_break_contour_list_lc(prog, op, side_str_eb)
+                    let clist = eval_edge_break_contour_list_ex_lc(prog, op, side_str_eb)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
                         let (orig, u, v, w) = op_wp_basis_lc(op)
@@ -1781,16 +1810,25 @@ pub fn build_exact_live_session_data(
                             },
                         }
                         let half_angle_rad = (raw_inc_deg * 0.5).clamp(15.0, 75.0) * std.f64.PI / 180.0
-                        let ch_meta: Vec<(f64, f64, u8)> = if !is_fillet && (half_angle_rad - std.f64.PI * 0.25).abs() > 1e-4 {
-                            [(z_face, sz, side_flag), (half_angle_rad, 0.0, 0u8)]
-                        } else {
-                            [(z_face, sz, side_flag)]
-                        }
+                        let side_sign: f64 = if side_str == "inside" { 1.0 } else { -1.0 }
                         if sz >= 0.02 {
                             let arc_opt = eval_contour_pts_with_arcs_lc(prog, op)
                             for ci in 0..clist.len() {
-                                let pts2d = clist[ci]
-                                let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = if clist.len() == 1u64 {
+                                let pts2d = clist[ci].0
+                                let is_open = clist[ci].1
+                                let ev_flag: u8 = if is_open {
+                                    if is_fillet { 5u8 } else { 4u8 }
+                                } else {
+                                    side_flag
+                                }
+                                let ch_meta: Vec<(f64, f64, u8)> = if is_open {
+                                    [(z_face, sz, ev_flag), (half_angle_rad, side_sign, 0u8)]
+                                } else if !is_fillet && (half_angle_rad - std.f64.PI * 0.25).abs() > 1e-4 {
+                                    [(z_face, sz, ev_flag), (half_angle_rad, 0.0, 0u8)]
+                                } else {
+                                    [(z_face, sz, ev_flag)]
+                                }
+                                let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = if !is_open && clist.len() == 1u64 {
                                     match arc_opt {
                                         .Some((apts, aa)) => {
                                             if apts.len() == pts2d.len() && aa.len() == pts2d.len() {
@@ -1814,7 +1852,7 @@ pub fn build_exact_live_session_data(
                                     p3: v,
                                     pts2d: pts2d.clone(),
                                     arc_edges: earcs,
-                                    meridian_od: ch_meta.clone(),
+                                    meridian_od: ch_meta,
                                 })
                             }
                         }
@@ -2517,6 +2555,36 @@ pub fn prev_completed_od_with_ops_before(
     (cur, cur_ops)
 }
 
+priv fn transform_grid_to_wp_lc(
+    rows: [Vec<clearnc_core.cad_csg3d.Vec3>],
+    orig: clearnc_core.cad_csg3d.Vec3,
+    u: clearnc_core.cad_csg3d.Vec3,
+    v: clearnc_core.cad_csg3d.Vec3,
+    w: clearnc_core.cad_csg3d.Vec3,
+) -> Vec<Vec<clearnc_core.cad_csg3d.Vec3>> {
+    let out: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(rows.len())
+    for r in rows {
+        let nr: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(r.len())
+        for p in r {
+            nr.push(orig.add(u.scale(p.x)).add(v.scale(p.y)).add(w.scale(p.z)))
+        }
+        out.push(move nr)
+    }
+    out
+}
+
+priv fn wp_is_non_identity_lc(
+    orig: clearnc_core.cad_csg3d.Vec3,
+    u: clearnc_core.cad_csg3d.Vec3,
+    v: clearnc_core.cad_csg3d.Vec3,
+    w: clearnc_core.cad_csg3d.Vec3,
+) -> bool {
+    orig.x.abs() > 1e-12 || orig.y.abs() > 1e-12 || orig.z.abs() > 1e-12
+        || (u.x - 1.0).abs() > 1e-12 || u.y.abs() > 1e-12 || u.z.abs() > 1e-12
+        || v.x.abs() > 1e-12 || (v.y - 1.0).abs() > 1e-12 || v.z.abs() > 1e-12
+        || w.x.abs() > 1e-12 || w.y.abs() > 1e-12 || (w.z - 1.0).abs() > 1e-12
+}
+
 priv fn apply_event_at_progress(
     cur: clearnc_core.cad_csg3d.CsgSolid,
     ev: ExactLiveEvent,
@@ -2728,18 +2796,33 @@ priv fn apply_event_at_progress(
         return cur.subtract_fast(cutter)
     }
     if ev.kind == EV_CHAMFER {
-        if ev.pts2d.len() < 3 || ev.meridian_od.is_empty() { return cur.clone() }
+        if ev.meridian_od.is_empty() { return cur.clone() }
+        let flag = ev.meridian_od[0].2
+        let is_open = flag == 4u8 || flag == 5u8
+        let min_pts: u64 = if is_open { 2u64 } else { 3u64 }
+        if ev.pts2d.len() < min_pts { return cur.clone() }
         let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p0[0], ev.p0[1], ev.p0[2])
         let w = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
         let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2])
         let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2])
         let z_face = ev.meridian_od[0].0
         let sz = ev.meridian_od[0].1
-        let flag = ev.meridian_od[0].2
+        if is_open {
+            let side_str: str = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].1 > 0.0 { "inside" } else { "outside" }
+            if flag == 5u8 {
+                return clearnc_core.cad_csg3d.subtract_open_fillet_edge_break(
+                    cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), orig, u, v, w, ev.tag, ev.op_id,
+                )
+            }
+            let ha: f64 = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 0.05 { ev.meridian_od[1].0 } else { std.f64.PI * 0.25 }
+            return clearnc_core.cad_csg3d.subtract_open_chamfer_edge_break(
+                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), ha, orig, u, v, w, ev.tag, ev.op_id,
+            )
+        }
         if flag == 2u8 || flag == 3u8 {
             let side_str: str = if flag == 3u8 { "inside" } else { "outside" }
             return clearnc_core.cad_csg3d.subtract_fillet_edge_break(
-                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), 6u64, orig, u, v, w, ev.tag, ev.op_id,
+                cur, ev.pts2d.view_of(), side_str, z_face, sz * t.clamp(0.0, 1.0), 0u64, orig, u, v, w, ev.tag, ev.op_id,
             )
         }
         let side_str: str = if flag == 1u8 { "inside" } else { "outside" }
@@ -2808,6 +2891,9 @@ priv fn apply_event_at_progress(
             }
             rows.push(move row)
         }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let has_wp = u_len > 0.5 && v_len > 0.5
         let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
         let cutter = if has_top_loft {
             let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
@@ -2819,13 +2905,29 @@ priv fn apply_event_at_progress(
                 }
                 top_rows.push(move trow)
             }
-            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
-                rows.view_of(), top_rows.view_of(), ev.tag,
-            ).with_op_id(ev.op_id)
+            if has_wp {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                if wp_is_non_identity_lc(orig, u, v, w) {
+                    let w_bot = transform_grid_to_wp_lc(rows.view_of(), orig, u, v, w)
+                    let w_top = transform_grid_to_wp_lc(top_rows.view_of(), orig, u, v, w)
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        w_bot.view_of(), w_top.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                } else {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        rows.view_of(), top_rows.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                }
+            } else {
+                clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                    rows.view_of(), top_rows.view_of(), ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         } else {
-            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-            if u_len > 0.5 && v_len > 0.5 {
+            if has_wp {
                 let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
                 let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
                 let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
@@ -2868,8 +2970,24 @@ priv fn apply_event_at_progress(
         let z_bot = ev.meridian_od[0].1
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
+            if draft_rad > 1e-4 {
+                if clearnc_core.cad_csg3d.build_drafted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, live_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(dc) {
+                    return cur.subtract_fast(dc)
+                }
+            }
+            if fillet_rad >= 0.15 {
+                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(fc) {
+                    return cur.subtract_fast(fc)
+                }
+            }
             let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
                 ev.pts2d.view_of(),
                 ev.arc_edges.view_of(),
@@ -2902,6 +3020,11 @@ priv fn apply_event_at_progress(
                 }
             }
             return cur.subtract_fast(cutter)
+        }
+        if draft_rad > 1e-4 {
+            return clearnc_core.cad_csg3d.subtract_drafted_planar_pocket(
+                cur, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, live_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+            )
         }
         if fillet_rad >= 0.15 {
             return clearnc_core.cad_csg3d.subtract_filleted_planar_pocket(
@@ -2943,6 +3066,8 @@ priv fn apply_event_at_progress(
         let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let live_bot = z_top - (z_top - z_bot) * t
         let outer_pts: Vec<(f64, f64)> = [
             (-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad),
@@ -2950,9 +3075,17 @@ priv fn apply_event_at_progress(
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, live_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
-            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
-        ).with_op_id(ev.op_id)
+        let inner_kept = if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.build_drafted_prism_in_work_plane(
+                ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, draft_z_ref, live_bot - 0.5, draft_rad, 0.0, true, ev.tag, ev.op_id,
+            ) ?? clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
         let ring = outer_slab.subtract(inner_kept)
         return cur.subtract_fast(ring)
     }
@@ -4296,6 +4429,9 @@ priv fn apply_event_to_sub_lc(
             }
             rows.push(move row)
         }
+        let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
+        let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
+        let has_wp = u_len > 0.5 && v_len > 0.5
         let has_top_loft = ev.meridian_od[0].2 == 1u8 && ev.meridian_id.len() >= nr * nc
         let cutter = if has_top_loft {
             let top_rows: Vec<Vec<clearnc_core.cad_csg3d.Vec3>> = Vec.with_capacity(nr)
@@ -4307,13 +4443,29 @@ priv fn apply_event_to_sub_lc(
                 }
                 top_rows.push(move trow)
             }
-            clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
-                rows.view_of(), top_rows.view_of(), ev.tag,
-            ).with_op_id(ev.op_id)
+            if has_wp {
+                let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
+                let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
+                let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
+                let w = u.cross(v).normalize()
+                if wp_is_non_identity_lc(orig, u, v, w) {
+                    let w_bot = transform_grid_to_wp_lc(rows.view_of(), orig, u, v, w)
+                    let w_top = transform_grid_to_wp_lc(top_rows.view_of(), orig, u, v, w)
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        w_bot.view_of(), w_top.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                } else {
+                    clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                        rows.view_of(), top_rows.view_of(), ev.tag,
+                    ).with_op_id(ev.op_id)
+                }
+            } else {
+                clearnc_core.cad_csg3d.build_lofted_grid_cutter_solid(
+                    rows.view_of(), top_rows.view_of(), ev.tag,
+                ).with_op_id(ev.op_id)
+            }
         } else {
-            let u_len = (ev.p2[0] * ev.p2[0] + ev.p2[1] * ev.p2[1] + ev.p2[2] * ev.p2[2]).sqrt()
-            let v_len = (ev.p3[0] * ev.p3[0] + ev.p3[1] * ev.p3[1] + ev.p3[2] * ev.p3[2]).sqrt()
-            if u_len > 0.5 && v_len > 0.5 {
+            if has_wp {
                 let orig = clearnc_core.cad_csg3d.Vec3.new(ev.p1[0], ev.p1[1], ev.p1[2])
                 let u = clearnc_core.cad_csg3d.Vec3.new(ev.p2[0], ev.p2[1], ev.p2[2]).normalize()
                 let v = clearnc_core.cad_csg3d.Vec3.new(ev.p3[0], ev.p3[1], ev.p3[2]).normalize()
@@ -4357,7 +4509,25 @@ priv fn apply_event_to_sub_lc(
         let z_bot = ev.meridian_od[0].1
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         if !ev.islands2d.is_empty() {
+            if draft_rad > 1e-4 {
+                if clearnc_core.cad_csg3d.build_drafted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, z_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(dc) {
+                    sub.subtract(dc)
+                    return true
+                }
+            }
+            if fillet_rad >= 0.15 {
+                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(fc) {
+                    sub.subtract(fc)
+                    return true
+                }
+            }
             if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
                 ev.pts2d.view_of(), ev.arc_edges.view_of(),
                 ev.islands2d.view_of(), ev.islands_arcs.view_of(),
@@ -4381,6 +4551,12 @@ priv fn apply_event_to_sub_lc(
                 }
             }
             sub.subtract(csub.finish())
+            return true
+        }
+        if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.subtract_drafted_planar_pocket_sub(
+                mut sub, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, z_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+            )
             return true
         }
         if fillet_rad >= 0.15 {
@@ -4407,24 +4583,36 @@ priv fn apply_event_to_sub_lc(
         let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let empty_outer_a: [clearnc_core.geom2d.ArcEdge2D] = []
         let h_pts_list: Vec<Vec<(f64, f64)>> = [ev.pts2d.clone()]
         let h_arc_list: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = [ev.arc_edges.clone()]
-        if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
-            outer_pts.view_of(), empty_outer_a,
-            h_pts_list.view_of(), h_arc_list.view_of(),
-            orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
-        ) is .Some(fast_prof) {
-            sub.subtract(fast_prof)
-            return true
+        if draft_rad <= 1e-4 {
+            if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
+                outer_pts.view_of(), empty_outer_a,
+                h_pts_list.view_of(), h_arc_list.view_of(),
+                orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
+            ) is .Some(fast_prof) {
+                sub.subtract(fast_prof)
+                return true
+            }
         }
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
-            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
-        ).with_op_id(ev.op_id)
+        let inner_kept = if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.build_drafted_prism_in_work_plane(
+                ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, draft_z_ref, z_bot - 0.5, draft_rad, 0.0, true, ev.tag, ev.op_id,
+            ) ?? clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
         sub.subtract(outer_slab.subtract(inner_kept))
         return true
     }
@@ -4480,6 +4668,22 @@ priv fn eval_setup_events_filtered_with_prov(
     prov: [ProvenanceEntry],
     skip_ev: [bool],
 ) -> clearnc_core.cad_csg3d.CsgSolid {
+    eval_setup_events_filtered_with_prov_opt(
+        sess, si, base_solid, start_ev, done_count, op_id_map, prov, skip_ev, true,
+    )
+}
+
+priv fn eval_setup_events_filtered_with_prov_opt(
+    sess: ExactLiveSessionData,
+    si: u64,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    start_ev: u64,
+    done_count: u64,
+    op_id_map: [u32],
+    prov: [ProvenanceEntry],
+    skip_ev: [bool],
+    merge_final: bool,
+) -> clearnc_core.cad_csg3d.CsgSolid {
     let su = sess.setups[si]
     let has_skip = !skip_ev.is_empty()
     let loop_start = start_ev
@@ -4514,7 +4718,7 @@ priv fn eval_setup_events_filtered_with_prov(
         let ev_raw = su.events[ei]
         if ev_raw.kind == EV_FLUTE {
             solid = match move sub_opt {
-                .Some(sb) => sb.finish(),
+                .Some(sb) => sb.finish_raw(),
                 .None => move solid,
             }
             sub_opt = .None
@@ -4567,11 +4771,11 @@ priv fn eval_setup_events_filtered_with_prov(
                 ei += 1
                 continue
             }
-            solid = cur_sub.finish()
+            solid = cur_sub.finish_raw()
             sub_opt = .None
         } else {
             solid = match move sub_opt {
-                .Some(sb) => sb.finish(),
+                .Some(sb) => sb.finish_raw(),
                 .None => move solid,
             }
             sub_opt = .None
@@ -4585,7 +4789,7 @@ priv fn eval_setup_events_filtered_with_prov(
         ei += 1
     }
     match move sub_opt {
-        .Some(sb) => sb.finish(),
+        .Some(sb) => if merge_final { sb.finish() } else { sb.finish_raw() },
         .None => solid.clone(),
     }
 }
@@ -4600,7 +4804,8 @@ priv fn eval_setup_initial_with_carry(
         let prev_si = su.carry_from_setup - 1
         let prev_su = sess.setups[prev_si]
         let (prev_init, prev_prov, prev_cur_map) = eval_setup_initial_with_carry(sess, prev_si, depth + 1)
-        let prev_solid = eval_setup_events_with_prov(
+        let empty_skip: [bool] = []
+        let prev_solid = eval_setup_events_filtered_with_prov_opt(
             sess,
             prev_si,
             prev_init,
@@ -4608,6 +4813,8 @@ priv fn eval_setup_initial_with_carry(
             prev_su.events.len(),
             prev_cur_map.view_of(),
             prev_prov.view_of(),
+            empty_skip,
+            false,
         )
         let (prev_clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(prev_solid, .None)
         let carried_src = if prev_clean.polys.is_empty() { prev_solid } else { prev_clean }
@@ -4677,6 +4884,18 @@ pub fn eval_resume_csg_solid_with_provenance(
     base_prov: [ProvenanceEntry],
     skip_last_steps: u64,
 ) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    eval_resume_csg_solid_with_provenance_opt(base_prog_opt, prog, sim, base_solid, base_prov, skip_last_steps, true)
+}
+
+pub fn eval_resume_csg_solid_with_provenance_opt(
+    base_prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    base_solid: clearnc_core.cad_csg3d.CsgSolid,
+    base_prov: [ProvenanceEntry],
+    skip_last_steps: u64,
+    merge_final: bool,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
     if base_solid.polys.is_empty() { return .None }
     let sess = build_exact_live_session_data(prog, sim)
     let ns = sess.setups.len()
@@ -4716,9 +4935,9 @@ pub fn eval_resume_csg_solid_with_provenance(
             return .Some((base_solid.clone(), merged_prov))
         }
         let cur_map = merge_setup_prov_lc(mut merged_prov, su.provenance.view_of())
-        let out_solid = eval_setup_events_filtered_with_prov(
+        let out_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 0u64, base_solid, 0u64, su.events.len(),
-            cur_map.view_of(), merged_prov.view_of(), skip.view_of(),
+            cur_map.view_of(), merged_prov.view_of(), skip.view_of(), merge_final,
         )
         let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(out_solid, .None)
         return if clean.polys.is_empty() { .None } else { .Some((clean, merged_prov)) }
@@ -4752,9 +4971,10 @@ pub fn eval_resume_csg_solid_with_provenance(
             su1.carry_flip,
         )
         let map0 = merge_setup_prov_lc(mut merged_prov, su0.provenance.view_of())
-        cur_solid = eval_setup_events_filtered_with_prov(
+        cur_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 0u64, cur_solid, 0u64, su0.events.len(),
             map0.view_of(), merged_prov.view_of(), skip0.view_of(),
+            if n_new1 > 0 { false } else { merge_final },
         )
         cur_solid = flip_carry_solid(
             cur_solid,
@@ -4765,9 +4985,9 @@ pub fn eval_resume_csg_solid_with_provenance(
     }
     if n_new1 > 0 {
         let map1 = merge_setup_prov_lc(mut merged_prov, su1.provenance.view_of())
-        cur_solid = eval_setup_events_filtered_with_prov(
+        cur_solid = eval_setup_events_filtered_with_prov_opt(
             sess, 1u64, cur_solid, 0u64, su1.events.len(),
-            map1.view_of(), merged_prov.view_of(), skip1.view_of(),
+            map1.view_of(), merged_prov.view_of(), skip1.view_of(), merge_final,
         )
     }
     let (clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(cur_solid, .None)
@@ -4781,12 +5001,21 @@ pub fn eval_final_csg_solid_with_provenance(
     prog: clearnc_core.ir.ExpandedProgram,
     sim: clearnc_core.simulate.SimulationResult,
 ) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    eval_final_csg_solid_with_provenance_opt(prog, sim, true)
+}
+
+pub fn eval_final_csg_solid_with_provenance_opt(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    merge_final: bool,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
     let sess = build_exact_live_session_data(prog, sim)
     if sess.setups.is_empty() { return .None }
     let last_si = sess.setups.len() - 1
     let su = sess.setups[last_si]
     let (init_solid, merged_prov, cur_map) = eval_setup_initial_with_carry(sess, last_si, 0u64)
-    let solid = eval_setup_events_with_prov(
+    let empty_skip: [bool] = []
+    let solid = eval_setup_events_filtered_with_prov_opt(
         sess,
         last_si,
         init_solid,
@@ -4794,6 +5023,8 @@ pub fn eval_final_csg_solid_with_provenance(
         su.events.len(),
         cur_map.view_of(),
         merged_prov.view_of(),
+        empty_skip,
+        merge_final,
     )
     // Physical invariant: NO METAL IN AIR — prune any detached trepanned floating slugs.
     let (clean_solid, _) = clearnc_core.cad_csg3d.prune_detached_islands(solid, .None)

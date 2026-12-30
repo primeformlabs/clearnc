@@ -612,6 +612,7 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
             std.sys.Stdio.eprintln("error: audit-faces failed: empty setups")
             return 1
         }
+        let merge_final = flags.save_csg.is_empty()
         let resumed_opt: Option<(str, clearnc_core.cad_csg3d.CsgSolid, Vec<clearnc_core.face_audit.AuditProvEntry>)> = if !flags.resume_csg.is_empty() {
             match read_source_file(flags.resume_csg) {
                 .Ok(cache_text) => match clearnc_core.face_audit.decode_audit_cache_json(cache_text) {
@@ -628,8 +629,8 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                             .None
                         }
                         let base_prov = clearnc_core.face_audit.audit_entries_to_prov(base_aprov.view_of())
-                        match clearnc_core.exact_live_cad.eval_resume_csg_solid_with_provenance(
-                            base_prog_opt, prog.clone(), sim.clone(), base_solid, base_prov.view_of(), flags.skip_steps,
+                        match clearnc_core.exact_live_cad.eval_resume_csg_solid_with_provenance_opt(
+                            base_prog_opt, prog.clone(), sim.clone(), base_solid, base_prov.view_of(), flags.skip_steps, merge_final,
                         ) {
                             .Some((s, pv)) => .Some((sim.flavor.clone(), s, clearnc_core.face_audit.prov_to_audit_entries(pv.view_of()))),
                             .None => .None,
@@ -644,7 +645,7 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
         }
         let (fl_out, sol_out, pv_out): (str, clearnc_core.cad_csg3d.CsgSolid, Vec<clearnc_core.face_audit.AuditProvEntry>) = match resumed_opt {
             .Some(t) => t,
-            .None => match clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance(prog.clone(), sim.clone()) {
+            .None => match clearnc_core.exact_live_cad.eval_final_csg_solid_with_provenance_opt(prog.clone(), sim.clone(), merge_final) {
             .Some((s, pv)) => (sim.flavor.clone(), s, clearnc_core.face_audit.prov_to_audit_entries(pv.view_of())),
             .None => {
                 let su = sim.setups[sim.setups.len() - 1]
@@ -681,6 +682,7 @@ priv fn cmd_audit_faces(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.St
                 return 1
             }
         }
+        solid = solid.merge_coplanar()
     }
     let resp = clearnc_core.face_audit.audit_faces_against_solid(solid, prov.view_of(), flavor, req)
     if flags.json {

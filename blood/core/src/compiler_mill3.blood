@@ -1488,9 +1488,11 @@ priv fn compile_pocket(
     let plunge_feed = (feed * 3.5).round() / 10.0
     let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
     let keep = if clearnc_core.geom2d.contour_is_pre_offset(cont) { 0.0 } else { tr + leave_w }
+    let draft_deg = q_or(op.fields, "draft_angle", 0.0).clamp(0.0, 60.0)
+    let draft_tan = if draft_deg > 1e-4 { (draft_deg * std.f64.PI / 180.0).tan() } else { 0.0 }
 
     // Delegate to 2D constant-engagement HEM adaptive / open-pocket engine when applicable!
-    if op.kind == "open_pocket" || op.kind == "pocket" {
+    if draft_tan <= 1e-4 && (op.kind == "open_pocket" || op.kind == "pocket") {
         if clearnc_core.adaptive_mill.try_compile_adaptive_or_open_pocket(
             mut moves,
             base,
@@ -1536,24 +1538,34 @@ priv fn compile_pocket(
     }
 
     if island_zones.is_empty() {
-        let rings = build_concentric_pocket_paths(cont, keep, step_over_mm, op.transform, cut_dir)
-        if rings.is_empty() { return }
-        let outer_outline = clearnc_core.profile_opt.path_outline(rings[rings.len() - 1])
-        let inner_start_x = rings[0].start_x
-        let inner_start_y = rings[0].start_y
-        let inner_c = clearnc_core.profile_opt.path_centroid(rings[0])
-        let inner_sd = -clearnc_core.geom2d.point_to_polygon_signed_dist(
-            clearnc_core.geom2d.Vec2.new(inner_c.0, inner_c.1),
-            outer_outline.view_of(),
-        )
-        let inner_hr = if use_helix && req_helix_r > 0.25 {
-            req_helix_r.min((inner_sd * 0.85).max(0.0))
-        } else {
-            0.0
-        }
+        let base_rings = build_concentric_pocket_paths(cont, keep, step_over_mm, op.transform, cut_dir)
+        if base_rings.is_empty() { return }
         let z_cur = z_top
         for lvl_idx in 0..z_levels.len() {
             let z_next = z_levels[lvl_idx]
+            let draft_off = (z_top - z_next).max(0.0) * draft_tan
+            let rings = if draft_tan > 1e-4 {
+                build_concentric_pocket_paths(cont, keep + draft_off, step_over_mm, op.transform, cut_dir)
+            } else {
+                base_rings.clone()
+            }
+            if rings.is_empty() {
+                z_cur = z_next
+                continue
+            }
+            let outer_outline = clearnc_core.profile_opt.path_outline(rings[rings.len() - 1])
+            let inner_start_x = rings[0].start_x
+            let inner_start_y = rings[0].start_y
+            let inner_c = clearnc_core.profile_opt.path_centroid(rings[0])
+            let inner_sd = -clearnc_core.geom2d.point_to_polygon_signed_dist(
+                clearnc_core.geom2d.Vec2.new(inner_c.0, inner_c.1),
+                outer_outline.view_of(),
+            )
+            let inner_hr = if use_helix && req_helix_r > 0.25 {
+                req_helix_r.min((inner_sd * 0.85).max(0.0))
+            } else {
+                0.0
+            }
             // Op2 stock-clip air-cut check: skip Z-level if already cleared in Op 1!
             if op2_clip is .Some(clip) {
                 if clip.is_polyline_cleared(outer_outline.view_of(), tr, z_next, z_cur) {
@@ -2447,17 +2459,39 @@ priv fn compile_profile_slot_or_chamfer(
         }
     }
 
+    let draft_deg_p = if op.kind == "profile_inside" || op.kind == "profile_outside" {
+        q_or(op.fields, "draft_angle", 0.0).clamp(0.0, 60.0)
+    } else {
+        0.0
+    }
+    let draft_tan_p = if draft_deg_p > 1e-4 { (draft_deg_p * std.f64.PI / 180.0).tan() } else { 0.0 }
     let eff_link_z = if stage_split_active { retract_z } else { safe_link_z }
     let z_cur = z_top
     for lvl_idx in 0..z_levels.len() {
         let z_next = z_levels[lvl_idx]
-        for p_idx in 0..paths.len() {
+        let lvl_paths: Vec<clearnc_core.profile_opt.ContourPath2D> = if draft_tan_p > 1e-4 && !stage_split_active {
+            let d_off = (z_top - z_next).max(0.0) * draft_tan_p
+            let out_lp: Vec<clearnc_core.profile_opt.ContourPath2D> = []
+            if str_opt(op.fields, "contour") is .Some(cn) {
+                if prog.contours.get_view(cn) is .Some(dc) {
+                    let base_e = if clearnc_core.geom2d.contour_is_pre_offset(dc) { 0.0 } else { offset }
+                    let eff_ez = if inside { base_e - d_off } else { base_e + d_off }
+                    if contour_placed_path(dc, eff_ez, op.transform, inside, cut_dir) is .Some(lp) {
+                        out_lp.push(lp)
+                    }
+                }
+            }
+            if out_lp.is_empty() { paths.clone() } else { out_lp }
+        } else {
+            paths.clone()
+        }
+        for p_idx in 0..lvl_paths.len() {
             let hop_z = if lvl_idx == 0 && p_idx == 0 { retract_z } else { eff_link_z }
             push_rapid_z(mut moves, base, hop_z)
             emit_profile_pass_with_lead(
                 mut moves,
                 base,
-                paths[p_idx],
+                lvl_paths[p_idx],
                 z_cur,
                 z_top,
                 z_next,
