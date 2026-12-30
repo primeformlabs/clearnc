@@ -2325,10 +2325,11 @@ priv fn bvh_query_overlaps(
     alive: [bool],
     use_alive: bool,
     qbb: BBox3,
+    mut stk: Vec<u64>,
     mut out: Vec<u64>,
 ) {
     if bvh.nodes.is_empty() { return }
-    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
@@ -2364,8 +2365,6 @@ priv fn ray_hits_tri_safe(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> u8 
     let e2 = v2.sub(v0)
     let h = d.cross(e2)
     let det = e1.dot(h)
-    let l1_sq = e1.dot(e1)
-    let l2_sq = e2.dot(e2)
     let s = o.sub(v0)
     if det.abs() < 1e-12 {
         let n = e1.cross(e2)
@@ -2386,6 +2385,8 @@ priv fn ray_hits_tri_safe(o: Vec3, d: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> u8 
     if v < -1e-5 || u + v > 1.0 + 1e-5 { return 0u8 }
     let t = inv_det * e2.dot(q)
     if t <= -1e-6 { return 0u8 }
+    let l1_sq = e1.dot(e1)
+    let l2_sq = e2.dot(e2)
     let w = 1.0 - u - v
     let grazing = (det * det < 1e-12 * l1_sq * l2_sq)
         || (u < 1e-5) || (v < 1e-5) || (w < 1e-5)
@@ -2407,11 +2408,12 @@ priv fn ray_hits_bvh_count_safe(
     o: Vec3,
     d: Vec3,
     inv_d: Vec3,
+    mut stk: Vec<u64>,
 ) -> (u64, bool) {
     if bvh.nodes.is_empty() { return (0u64, false) }
     let hits: u64 = 0
     let bad = false
-    let stk: Vec<u64> = Vec.with_capacity(64)
+    stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
@@ -2466,10 +2468,11 @@ priv fn cast_parity_ray_safe(
     p: Vec3,
     d: Vec3,
     inv_d: Vec3,
+    mut stk: Vec<u64>,
 ) -> (bool, bool) {
-    let (h, bad) = ray_hits_bvh_count_safe(bvh, polys, bbs, alive, use_alive, p, d, inv_d)
+    let (h, bad) = ray_hits_bvh_count_safe(bvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
     if !pbvh.nodes.is_empty() {
-        let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d)
+        let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
         h += hp
         if bp { bad = true }
     }
@@ -2506,10 +2509,11 @@ priv fn point_in_bvh_exact_dual(
     d0: Vec3, inv0: Vec3,
     d1: Vec3, inv1: Vec3,
     d2: Vec3, inv2: Vec3,
+    mut stk: Vec<u64>,
 ) -> bool {
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
-    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0)
-    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1)
+    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0, mut stk)
+    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1, mut stk)
     // Fast path (99%+): both primary rays are strictly clean-interior and agree!
     if !bad0 && !bad1 && r0 == r1 { return r0 }
 
@@ -2522,25 +2526,41 @@ priv fn point_in_bvh_exact_dual(
     if r0 { all_in += 1u64; if !bad0 { clean_in += 1u64 } } else { all_out += 1u64; if !bad0 { clean_out += 1u64 } }
     if r1 { all_in += 1u64; if !bad1 { clean_in += 1u64 } } else { all_out += 1u64; if !bad1 { clean_out += 1u64 } }
 
-    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2)
+    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2, mut stk)
     if r2 { all_in += 1u64; if !bad2 { clean_in += 1u64 } } else { all_out += 1u64; if !bad2 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
 
-    let fdirs: [Vec3; 4] = [
-        Vec3.new(-0.99917, -0.03613, -0.01871).normalize(),
-        Vec3.new(-0.03417, -0.99911, 0.02473).normalize(),
-        Vec3.new(0.02891, -0.02173, -0.99935).normalize(),
-        Vec3.new(0.57319, -0.58127, 0.57751).normalize(),
-    ]
-    for fi in 0..4 {
-        let df = fdirs[fi]
-        let invf = Vec3.new(1.0 / df.x, 1.0 / df.y, 1.0 / df.z)
-        let (rf, badf) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, df, invf)
-        if rf { all_in += 1u64; if !badf { clean_in += 1u64 } } else { all_out += 1u64; if !badf { clean_out += 1u64 } }
-        if clean_in >= 2u64 { return true }
-        if clean_out >= 2u64 { return false }
-    }
+    // Pre-normalized well-separated fallback rays (±X/±Y/±Z/diag) + exact reciprocals (zero sqrt/div).
+    let fd0 = Vec3.new(-0.9991704225468401, -0.036130015279325914, -0.01871000791246537)
+    let fi0 = Vec3.new(-1.0008302662987303, -27.67781834597926, -53.44733173930315)
+    let fd1 = Vec3.new(-0.034170001476444625, -0.9991100431702411, 0.024730001068553517)
+    let fi1 = Vec3.new(-29.265436252052042, -1.0008907519081617, 40.43671479678072)
+    let fd2 = Vec3.new(0.028910025314541536, -0.021730019027494957, -0.999350875063604)
+    let fi2 = Vec3.new(34.590077030349744, -46.01928783494772, -1.000649546572823)
+    let fd3 = Vec3.new(0.5731900208776115, -0.5812700211719209, 0.5775100210349669)
+    let fi3 = Vec3.new(1.7446221462605824, -1.7203708532775662, 1.7315716878863596)
+
+    let (rf0, bf0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd0, fi0, mut stk)
+    if rf0 { all_in += 1u64; if !bf0 { clean_in += 1u64 } } else { all_out += 1u64; if !bf0 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf1, bf1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd1, fi1, mut stk)
+    if rf1 { all_in += 1u64; if !bf1 { clean_in += 1u64 } } else { all_out += 1u64; if !bf1 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf2, bf2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd2, fi2, mut stk)
+    if rf2 { all_in += 1u64; if !bf2 { clean_in += 1u64 } } else { all_out += 1u64; if !bf2 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
+    let (rf3, bf3) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd3, fi3, mut stk)
+    if rf3 { all_in += 1u64; if !bf3 { clean_in += 1u64 } } else { all_out += 1u64; if !bf3 { clean_out += 1u64 } }
+    if clean_in >= 2u64 { return true }
+    if clean_out >= 2u64 { return false }
+
     if clean_in != clean_out { return clean_in > clean_out }
     all_in > all_out
 }
@@ -2557,11 +2577,12 @@ priv fn point_in_bvh_exact(
     d0: Vec3, inv0: Vec3,
     d1: Vec3, inv1: Vec3,
     d2: Vec3, inv2: Vec3,
+    mut stk: Vec<u64>,
 ) -> bool {
     let empty_pbvh = CsgBvh { nodes: [], order: [] }
     point_in_bvh_exact_dual(
         bvh, empty_pbvh, polys, bbs, alive, use_alive, pending,
-        solid_bb, p, d0, inv0, d1, inv1, d2, inv2,
+        solid_bb, p, d0, inv0, d1, inv1, d2, inv2, mut stk,
     )
 }
 
@@ -2887,10 +2908,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     }
 
     // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` + `s.pending_bvh` + small `pend_tail`.
+    let bvh_stk: Vec<u64> = Vec.with_capacity(128)
+    let hit_buf: Vec<u64> = Vec.with_capacity(128)
+    let ids_buf: Vec<u64> = Vec.with_capacity(128)
     let a_near_ids: Vec<u64> = []
-    bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+    bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut bvh_stk, mut a_near_ids)
     if !s.pending_bvh.nodes.is_empty() {
-        bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+        bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut bvh_stk, mut a_near_ids)
     }
     for pk in pend_tail {
         if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
@@ -2904,27 +2928,27 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     // 1. Keep fragments of A whose inner side is NOT inside B; zero-clone indexed cutter lookup!
     for orig_k in a_near_ids {
         let pa_bb = bbox_pad(s.bbs[orig_k], 1e-3)
-        let b_ids: Vec<u64> = []
+        ids_buf.clear()
         let use_full_b = false
         if b_all_near && use_b_bvh {
             use_full_b = true
-            let b_hits: Vec<u64> = []
-            bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut b_hits)
-            for j in b_hits {
-                if pa_bb.overlaps(bbox_pad(b_bbs[j], 1e-3)) { b_ids.push(j) }
+            hit_buf.clear()
+            bvh_query_overlaps(b_bvh, b_bbs.view_of(), empty_alive, false, bbox_pad(pa_bb, 1e-3), mut bvh_stk, mut hit_buf)
+            for j in hit_buf {
+                if pa_bb.overlaps(bbox_pad(b_bbs[j], 1e-3)) { ids_buf.push(j) }
             }
         } else if use_bn_bvh {
-            let b_hits: Vec<u64> = []
-            bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut b_hits)
-            for j in b_hits {
-                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
+            hit_buf.clear()
+            bvh_query_overlaps(bn_bvh, b_near_bbs.view_of(), empty_alive, false, pa_bb, mut bvh_stk, mut hit_buf)
+            for j in hit_buf {
+                if pa_bb.overlaps(b_near_bbs[j]) { ids_buf.push(j) }
             }
         } else {
             for j in 0..b_near.len() {
-                if pa_bb.overlaps(b_near_bbs[j]) { b_ids.push(j) }
+                if pa_bb.overlaps(b_near_bbs[j]) { ids_buf.push(j) }
             }
         }
-        if b_ids.is_empty() {
+        if ids_buf.is_empty() {
             let pa = s.polys[orig_k]
             let c = poly_centroid(pa)
             let eps = frag_sample_eps(pa)
@@ -2932,7 +2956,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
                     b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
-                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             } else {
                 point_in_solid_exact(
@@ -2948,22 +2972,22 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
         let frags = if use_full_b {
-            split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+            split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
         } else {
-            split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+            split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
         }
         for fa in frags {
             let c = poly_centroid(fa)
             let eps = if use_full_b {
-                frag_sample_eps_cleared_indexed(fa, c, b.polys.view_of(), b_bbs.view_of(), b_ids.view_of())
+                frag_sample_eps_cleared_indexed(fa, c, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
             } else {
-                frag_sample_eps_cleared_indexed(fa, c, b_near.view_of(), b_near_bbs.view_of(), b_ids.view_of())
+                frag_sample_eps_cleared_indexed(fa, c, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
             }
             let p_in = c.sub(fa.normal.scale(eps))
             let inside_b = if use_b_bvh {
                 point_in_bvh_exact(
                     b_bvh, b.polys.view_of(), b_bbs.view_of(), empty_alive, false, empty_pend,
-                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    b_bb, p_in, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             } else {
                 point_in_solid_exact(
@@ -2991,17 +3015,17 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         let pb_bb = bbox_pad(b_near[bi].bbox(), 1e-3)
         let a_ids: Vec<u64> = []
         if !a_near_ids.is_empty() {
-            let a_hits: Vec<u64> = []
-            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+            hit_buf.clear()
+            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
             if !s.pending_bvh.nodes.is_empty() {
-                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
             }
             for pk in pend_tail {
                 if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                    a_hits.push(pk)
+                    hit_buf.push(pk)
                 }
             }
-            for k in a_hits {
+            for k in hit_buf {
                 if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
                     a_ids.push(k)
                 }
@@ -3066,7 +3090,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 let p_solid = c.add(pb.normal.scale(eps))
                 let res = point_in_bvh_exact_dual(
                     s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                    s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
                 comp_res[root] = if res { 2u8 } else { 1u8 }
                 res
@@ -3084,13 +3108,13 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let p_solid = c.add(fb.normal.scale(eps))
             let keep_fb = point_in_bvh_exact_dual(
                 s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
             )
             if keep_fb {
                 let p_void = c.sub(fb.normal.scale(eps))
                 keep_fb = point_in_bvh_exact_dual(
                     s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
-                    s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
+                    s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             }
             if keep_fb {
