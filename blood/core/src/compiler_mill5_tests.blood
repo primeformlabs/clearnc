@@ -658,7 +658,7 @@ test "compile_mill5 impeller_hub emits 3+2 radial work planes and simultaneous R
             rtcp_off_cnt += 1
         } else if rtcp_active && mv.kind == "linear" {
             if mv.meta.extra_num.get_view("frn") is .Some(frn) {
-                assert frn.to_owned() > 0.0
+                assert frn > 0.0
                 rtcp_frn_cnt += 1
             }
         }
@@ -687,7 +687,7 @@ test "compile_mill5 aerospace_rib_head_table compiles B-tilt planes and short-li
             }
         }
         if mv.meta.extra_bool.get_view("in_plane_short_link") is .Some(flag) {
-            if flag.to_owned() { saw_short_link = true }
+            if flag { saw_short_link = true }
         }
     }
     assert saw_b45

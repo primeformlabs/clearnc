@@ -2381,10 +2381,10 @@ pub fn export_ipw_stages(
             if st.stage == "stage_final" {
                 let ssum = export_machined_step(bundle)?
                 out.push(IpwStageExportResult {
-                    stage: st.stage,
-                    file: st.file,
+                    stage: st.stage.clone(),
+                    file: st.file.clone(),
                     seg: st.seg,
-                    step_title: st.step_title,
+                    step_title: st.step_title.clone(),
                     step_line: st.step_line,
                     step_text: ssum.step_text,
                 })
@@ -2393,10 +2393,10 @@ pub fn export_ipw_stages(
         }
         let ssum = write_manifold_mesh_to_step(mm, sim.flavor, "${name}_${st.stage}", st.file)?
         out.push(IpwStageExportResult {
-            stage: st.stage,
-            file: st.file,
+            stage: st.stage.clone(),
+            file: st.file.clone(),
             seg: st.seg,
-            step_title: st.step_title,
+            step_title: st.step_title.clone(),
             step_line: st.step_line,
             step_text: ssum.step_text,
         })

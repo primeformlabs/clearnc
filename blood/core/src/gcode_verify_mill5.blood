@@ -853,15 +853,15 @@ priv fn verify_single_mill5_setup(
         let ez: f64 = 30.0
         for mv in exp.moves {
             let lx = match mv.meta.extra_num.get_view("local_x") {
-                .Some(v) => v.to_owned(),
+                .Some(v) => v,
                 .None => mv.x ?? ex,
             }
             let ly = match mv.meta.extra_num.get_view("local_y") {
-                .Some(v) => v.to_owned(),
+                .Some(v) => v,
                 .None => mv.y ?? ey,
             }
             let lz = match mv.meta.extra_num.get_view("local_z") {
-                .Some(v) => v.to_owned(),
+                .Some(v) => v,
                 .None => mv.z ?? ez,
             }
             if mv.kind == "rapid" {

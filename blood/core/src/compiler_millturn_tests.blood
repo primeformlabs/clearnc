@@ -429,7 +429,7 @@ test "millturn referencing ops bar_stop locate_datum check_tool and auto c_phase
         if mv.kind == "probe_datum_z" { found_probe_z = true }
         if mv.kind == "check_tool" { found_check = true }
         if mv.kind == "part_transfer" {
-            if mv.meta.extra_bool.get_view("c_phase_sync") is .Some(on) && on.to_owned() {
+            if mv.meta.extra_bool.get_view("c_phase_sync") is .Some(on) && on {
                 found_transfer_sync = true
             }
             // rear_edge shifts at_z (-50) by -blade_width (-3) -> -53

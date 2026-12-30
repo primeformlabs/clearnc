@@ -207,7 +207,7 @@ pub fn is_tool_referenced(
     tool_setup: clearnc_core.ir.ToolSetupOptions,
 ) -> bool {
     if tool_setup.tool_referenced_overrides.get_view(tname) is .Some(ov) {
-        return ov.to_owned()
+        return ov
     }
     let tf = tool_fields_of(prog, tname)
     if map_bool_opt(tf, "referenced") is .Some(explicit_val) {

@@ -1101,7 +1101,7 @@ pub fn simulate_millturn_setup(
                 || next_pos[2] < stock_min[2] - 4.0
                 || next_pos[2] > stock_max[2] + 4.0
             let meta_clr_idx = match mv.meta.extra_bool.get_view("clearance_index") {
-                .Some(b) => b.to_owned(),
+                .Some(b) => b,
                 .None => false,
             }
             let is_clearance_index_arc = mv.kind == "rapid"

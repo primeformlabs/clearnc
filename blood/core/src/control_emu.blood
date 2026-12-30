@@ -215,11 +215,11 @@ priv fn tokenize_expr(src: view str) -> Vec<ExprTok> fails { MacroEvalError } {
 priv fn read_var(global_vars: Map<u64, f64>, local_vars: Map<u64, f64>, var_num: u64) -> f64 {
     if var_num >= 1 && var_num <= 33 {
         if local_vars.get_view(var_num) is .Some(v) {
-            return v.to_owned()
+            return v
         }
     }
     if global_vars.get_view(var_num) is .Some(v) {
-        return v.to_owned()
+        return v
     }
     0.0
 }
@@ -1211,7 +1211,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
                     let caller_top = stack.len() - 1
                     let caller_sec = stack[caller_top].section_idx
                     if sections[caller_sec].n_labels.get_view(n_target) is .Some(jump_pc) {
-                        stack[caller_top].pc = jump_pc.to_owned()
+                        stack[caller_top].pc = jump_pc
                     }
                 }
             }
@@ -1282,7 +1282,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
             let .Some(cond_val) = cond_val_opt else { break }
             if cond_val.abs() <= 1e-9 {
                 if sections[sec_idx].while_to_end.get_view(pc) is .Some(end_pc) {
-                    stack[top_idx].pc = end_pc.to_owned() + 1
+                    stack[top_idx].pc = end_pc + 1
                 }
             }
             continue
@@ -1291,7 +1291,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
         // 2. END k
         if parse_end_do(code).is_some() {
             if sections[sec_idx].end_to_while.get_view(pc) is .Some(w_pc) {
-                stack[top_idx].pc = w_pc.to_owned()
+                stack[top_idx].pc = w_pc
             }
             continue
         }
@@ -1299,7 +1299,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
         // 3. GOTO n
         if parse_goto_target(code) is .Some(n_target) {
             if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
-                stack[top_idx].pc = target_pc.to_owned()
+                stack[top_idx].pc = target_pc
             } else {
                 report.add_error(
                     "CNC-GC01",
@@ -1338,7 +1338,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
                 match action {
                     .Goto(n_target) => {
                         if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
-                            stack[top_idx].pc = target_pc.to_owned()
+                            stack[top_idx].pc = target_pc
                         } else {
                             report.add_error(
                                 "CNC-GC01",
@@ -1366,7 +1366,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
                             if !ok { break }
                         } else if parse_goto_target(stmt) is .Some(n_target) {
                             if sections[sec_idx].n_labels.get_view(n_target) is .Some(target_pc) {
-                                stack[top_idx].pc = target_pc.to_owned()
+                                stack[top_idx].pc = target_pc
                             }
                         } else {
                             let sub_opt: Option<str> = try {
@@ -1453,7 +1453,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
                     let caller_top = stack.len() - 1
                     let caller_sec = stack[caller_top].section_idx
                     if sections[caller_sec].n_labels.get_view(n_target) is .Some(jump_pc) {
-                        stack[caller_top].pc = jump_pc.to_owned()
+                        stack[caller_top].pc = jump_pc
                     }
                 }
             }
@@ -1493,7 +1493,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
             }
             if o_map.get_view(target_o) is .Some(sub_sec_idx) {
                 stack.push(CallFrame {
-                    section_idx: sub_sec_idx.to_owned(),
+                    section_idx: sub_sec_idx,
                     pc: 0,
                     remaining_reps: reps,
                     return_seq: .None,
@@ -1532,7 +1532,7 @@ pub fn emulate_program(nc_text: str, opts: ControlEmuOptions) -> ControlEmuResul
                         break
                     }
                     stack.push(CallFrame {
-                        section_idx: sub_sec_idx.to_owned(),
+                        section_idx: sub_sec_idx,
                         pc: 0,
                         remaining_reps: reps,
                         return_seq: .None,
