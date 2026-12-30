@@ -2338,7 +2338,7 @@ priv fn build_csg_bvh_subset(bbs: [BBox3], alive: [bool], ids: [u64]) -> CsgBvh 
 }
 
 priv fn build_csg_bvh_alive(bbs: [BBox3], alive: [bool], use_alive: bool) -> CsgBvh {
-    let order: Vec<u64> = []
+    let order: Vec<u64> = Vec.with_capacity(bbs.len())
     for k in 0..bbs.len() {
         if use_alive && !alive[k] { continue }
         order.push(k)
@@ -2365,14 +2365,14 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
         let lo = stk_lo.pop() ?? 0u64
         let hi = stk_hi.pop() ?? 0u64
         let count = hi - lo
-        // Compute tight AABB of `bbs[order[lo..hi]]` and centroid span.
+        // Compute tight AABB of `bbs[order[lo..hi]]` and doubled centroid span (avoids `0.5 *` per item).
         let i0 = order[lo]
         let b0 = bbs[i0]
         let mn_x = b0.min.x; let mn_y = b0.min.y; let mn_z = b0.min.z
         let mx_x = b0.max.x; let mx_y = b0.max.y; let mx_z = b0.max.z
-        let cmn_x = 0.5 * (mn_x + mx_x); let cmx_x = cmn_x
-        let cmn_y = 0.5 * (mn_y + mx_y); let cmx_y = cmn_y
-        let cmn_z = 0.5 * (mn_z + mx_z); let cmx_z = cmn_z
+        let cmn_x = mn_x + mx_x; let cmx_x = cmn_x
+        let cmn_y = mn_y + mx_y; let cmx_y = cmn_y
+        let cmn_z = mn_z + mx_z; let cmx_z = cmn_z
         for idx in (lo + 1)..hi {
             let bi = order[idx]
             let b = bbs[bi]
@@ -2382,9 +2382,9 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
             if b.max.x > mx_x { mx_x = b.max.x }
             if b.max.y > mx_y { mx_y = b.max.y }
             if b.max.z > mx_z { mx_z = b.max.z }
-            let cx = 0.5 * (b.min.x + b.max.x)
-            let cy = 0.5 * (b.min.y + b.max.y)
-            let cz = 0.5 * (b.min.z + b.max.z)
+            let cx = b.min.x + b.max.x
+            let cy = b.min.y + b.max.y
+            let cz = b.min.z + b.max.z
             if cx < cmn_x { cmn_x = cx }
             if cx > cmx_x { cmx_x = cx }
             if cy < cmn_y { cmn_y = cy }
@@ -2409,7 +2409,7 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
         let right = hi
         while left < right {
             let b = bbs[order[left]]
-            let cval = if axis == 0u8 { 0.5 * (b.min.x + b.max.x) } else if axis == 1u8 { 0.5 * (b.min.y + b.max.y) } else { 0.5 * (b.min.z + b.max.z) }
+            let cval = if axis == 0u8 { b.min.x + b.max.x } else if axis == 1u8 { b.min.y + b.max.y } else { b.min.z + b.max.z }
             if cval < split_val {
                 left += 1
             } else {
@@ -2527,35 +2527,55 @@ priv fn ray_hits_bvh_count_safe(
     if bvh.nodes.is_empty() { return (0u64, false) }
     let hits: u64 = 0
     let bad = false
+    let ix = inv_d.x; let iy = inv_d.y; let iz = inv_d.z
+    let nx_o = -o.x * ix; let ny_o = -o.y * iy; let nz_o = -o.z * iz
+    let pos_x = ix >= 0.0
+    let pos_y = iy >= 0.0
+    let pos_z = iz >= 0.0
     stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
         let n = bvh.nodes[ni]
-        let tx1 = (n.min.x - o.x) * inv_d.x
-        let tx2 = (n.max.x - o.x) * inv_d.x
-        let tmin = tx1.min(tx2)
-        let tmax = tx1.max(tx2)
-        let ty1 = (n.min.y - o.y) * inv_d.y
-        let ty2 = (n.max.y - o.y) * inv_d.y
-        tmin = tmin.max(ty1.min(ty2))
-        tmax = tmax.min(ty1.max(ty2))
-        if tmax < 0.0 || tmax < tmin { continue }
-        let tz1 = (n.min.z - o.z) * inv_d.z
-        let tz2 = (n.max.z - o.z) * inv_d.z
-        tmin = tmin.max(tz1.min(tz2))
-        tmax = tmax.min(tz1.max(tz2))
-        if tmax < 0.0 || tmax < tmin { continue }
+        let tmin = if pos_x { n.min.x * ix + nx_o } else { n.max.x * ix + nx_o }
+        let tmax = if pos_x { n.max.x * ix + nx_o } else { n.min.x * ix + nx_o }
+        let tymin = if pos_y { n.min.y * iy + ny_o } else { n.max.y * iy + ny_o }
+        let tymax = if pos_y { n.max.y * iy + ny_o } else { n.min.y * iy + ny_o }
+        if tymax < 0.0 || tymax < tmin || tymin > tmax { continue }
+        if tymin > tmin { tmin = tymin }
+        if tymax < tmax { tmax = tymax }
+        let tzmin = if pos_z { n.min.z * iz + nz_o } else { n.max.z * iz + nz_o }
+        let tzmax = if pos_z { n.max.z * iz + nz_o } else { n.min.z * iz + nz_o }
+        if tzmax < 0.0 || tzmax < tmin || tzmin > tmax { continue }
         if n.is_leaf {
             let start = n.left_or_start
             let end = start + n.right_or_count
             for idx in start..end {
                 let k = bvh.order[idx]
                 if use_alive && !alive[k] { continue }
-                if !ray_hits_aabb_inv(bbs[k], o, inv_d) { continue }
-                let vs = polys[k].verts
+                let bk = bbs[k]
+                let btmin = if pos_x { bk.min.x * ix + nx_o } else { bk.max.x * ix + nx_o }
+                let btmax = if pos_x { bk.max.x * ix + nx_o } else { bk.min.x * ix + nx_o }
+                let bymin = if pos_y { bk.min.y * iy + ny_o } else { bk.max.y * iy + ny_o }
+                let bymax = if pos_y { bk.max.y * iy + ny_o } else { bk.min.y * iy + ny_o }
+                if bymax < 0.0 || bymax < btmin || bymin > btmax { continue }
+                if bymin > btmin { btmin = bymin }
+                if bymax < btmax { btmax = bymax }
+                let bzmin = if pos_z { bk.min.z * iz + nz_o } else { bk.max.z * iz + nz_o }
+                let bzmax = if pos_z { bk.max.z * iz + nz_o } else { bk.min.z * iz + nz_o }
+                if bzmax < 0.0 || bzmax < btmin || bzmin > btmax { continue }
+                let pk = polys[k]
+                let vs = pk.verts
                 let nv = vs.len()
                 if nv < 3 { continue }
+                if nv >= 4 {
+                    let pn = pk.normal
+                    let denom = d.dot(pn)
+                    let num = pk.w - pn.dot(o)
+                    if (denom > 1e-6 && num < -1e-4 * denom) || (denom < -1e-6 && num > -1e-4 * denom) {
+                        continue
+                    }
+                }
                 let v0 = vs[0]
                 for i in 1..(nv - 1) {
                     let rc = ray_hits_tri_safe(o, d, v0, vs[i], vs[i + 1])
