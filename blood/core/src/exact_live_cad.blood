@@ -5189,21 +5189,36 @@ priv fn eval_setup_initial_with_carry(
     (make_initial_solid(su), su.provenance.clone(), [])
 }
 
-priv fn build_resume_skip_mask_from_titles(
+priv fn build_resume_skip_mask_from_base_setup(
     su: ExactLiveSetup,
-    base_titles: [str],
+    base_setup: clearnc_core.ir.ExpandedSetup,
 ) -> (Vec<bool>, u64) {
+    // Match EVERY expanded (step_title, op_kind, tool_name) occurrence in `base_setup`
+    // (mirroring `alloc_prov_entry`'s `(st.index, op.kind, line, tool_name)` dedup) so
+    // multi-op steps like `3+2 Indexed pockets (59x)` skip ALL 59/59 ops instead of 1/59!
     let counts: Map<str, u64> = Map.new()
-    for t in base_titles {
-        counts.insert(t.clone(), (counts.lookup(t) ?? 0u64) + 1u64)
+    let base_dedup: Map<str, bool> = Map.new()
+    for st in base_setup.steps {
+        for op in st.ops {
+            let tn = map_str_lc(op.fields, "tool") ?? ""
+            let line = op.span.line.to_u32()
+            if line > 0u32 {
+                let dk = "${st.index}|${op.kind}|${line}|${tn}"
+                if base_dedup.lookup_str(dk) is .Some(_) { continue }
+                base_dedup.insert(dk, true)
+            }
+            let k = "${st.title}|${op.kind}|${tn}"
+            counts.insert(k.clone(), (counts.lookup(k) ?? 0u64) + 1u64)
+        }
     }
     let prov_is_done: Map<u64, bool> = Map.new()
     for pe in su.provenance {
         if pe.id == 0u32 { continue }
-        let c = counts.lookup(pe.step) ?? 0u64
+        let k = "${pe.step}|${pe.kind}|${pe.tool}"
+        let c = counts.lookup(k) ?? 0u64
         if c > 0u64 {
             prov_is_done.insert(pe.id.to_u64(), true)
-            counts.insert(pe.step.clone(), c - 1u64)
+            counts.insert(k, c - 1u64)
         }
     }
     let skip: Vec<bool> = Vec.with_capacity(su.events.len())
@@ -5270,9 +5285,7 @@ pub fn eval_resume_csg_solid_with_provenance_opt(
         let (skip, n_new): (Vec<bool>, u64) = match base_prog_opt {
             .Some(bp) => {
                 if bp.setups.len() != 1 { return .None }
-                let titles: Vec<str> = []
-                for st in bp.setups[0].steps { titles.push(st.title.clone()) }
-                build_resume_skip_mask_from_titles(su, titles.view_of())
+                build_resume_skip_mask_from_base_setup(su, bp.setups[0])
             }
             .None => {
                 let s_vec: Vec<bool> = Vec.with_capacity(su.events.len())
@@ -5306,12 +5319,8 @@ pub fn eval_resume_csg_solid_with_provenance_opt(
     if !stock_bounds_match_lc(su0.stock_min, su0.stock_max, su1.stock_min, su1.stock_max) {
         // Still exact because `unflip_carry_solid` / `flip_carry_solid` map centers explicitly.
     }
-    let t0: Vec<str> = []
-    for st in bp.setups[0].steps { t0.push(st.title.clone()) }
-    let t1: Vec<str> = []
-    for st in bp.setups[1].steps { t1.push(st.title.clone()) }
-    let (skip0, n_new0) = build_resume_skip_mask_from_titles(su0, t0.view_of())
-    let (skip1, n_new1) = build_resume_skip_mask_from_titles(su1, t1.view_of())
+    let (skip0, n_new0) = build_resume_skip_mask_from_base_setup(su0, bp.setups[0])
+    let (skip1, n_new1) = build_resume_skip_mask_from_base_setup(su1, bp.setups[1])
     if n_new0 == 0 && n_new1 == 0 {
         return .Some((base_solid.clone(), merged_prov))
     }
