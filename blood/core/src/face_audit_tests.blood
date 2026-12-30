@@ -137,3 +137,77 @@ test "face_audit reverse target_tris check catches phantom drill between sparse 
     assert res.phantom_cuts[0].offending_tool == "d5_3"
     assert res.phantom_cuts[0].max_gouge_mm > 1.5
 }
+
+test "face_audit reverse target_tris detects corner_fillet_leftover vs machinable_leftover" {
+    // Target: 20x20x10mm block with a sharp-cornered 10x10x5mm pocket on top (z=0..-5).
+    let block = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-10.0, -10.0, -10.0),
+        clearnc_core.cad_csg3d.Vec3.new(10.0, 10.0, 0.0),
+        0u8,
+    )
+    let sharp_pkt = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(-5.0, -5.0, -5.0),
+        clearnc_core.cad_csg3d.Vec3.new(5.0, 5.0, 1.0),
+        1u8,
+    )
+    let target = block.clone().subtract_fast(sharp_pkt)
+    let target_tris: Vec<Vec<f64>> = []
+    for p in target.polys {
+        let v0 = p.verts[0]
+        for k in 1..(p.verts.len() - 1) {
+            let v1 = p.verts[k]
+            let v2 = p.verts[k + 1]
+            target_tris.push([v0.x, v0.y, v0.z, v1.x, v1.y, v1.z, v2.x, v2.y, v2.z])
+        }
+    }
+
+    // 1. Machined solid leaves a small vertical corner wedge (0.20mm diagonal, matching R=0.5mm endmill).
+    let wedge = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(4.80, 4.80, -5.0),
+        clearnc_core.cad_csg3d.Vec3.new(5.0, 5.0, 0.0),
+        1u8,
+    ).with_op_id(3u32)
+    let machined_corner = target.clone().with_op_id(0u32)
+    for wp in wedge.polys {
+        machined_corner.polys.push(wp.clone())
+    }
+    let prov_corner: Vec<clearnc_core.face_audit.AuditProvEntry> = [
+        clearnc_core.face_audit.AuditProvEntry { id: 0u32, line: 1u32, end_line: 1u32, step: "Stock", kind: "stock", tool: "" },
+        clearnc_core.face_audit.AuditProvEntry { id: 3u32, line: 103u32, end_line: 103u32, step: "Pocket 1", kind: "pocket", tool: "em_1", tool_radius_mm: 0.5 },
+    ]
+    let req_c = clearnc_core.face_audit.FaceAuditRequest {
+        target_tris: target_tris.clone(),
+        faces: [clearnc_core.face_audit.FaceAuditFaceInput { face_id: 1u32, pts: [[0.0, 0.0, -5.0]] }],
+    }
+    let res_c = clearnc_core.face_audit.audit_faces_against_solid(machined_corner, prov_corner.view_of(), "mill_5axis", req_c)
+    assert res_c.exact_count == 1
+    assert res_c.strict_prod_pass
+    assert res_c.output_leftover_count == 1
+    assert res_c.corner_fillet_leftover_count == 1
+    assert res_c.output_leftovers[0].classification == "corner_fillet_leftover"
+    assert res_c.output_leftovers[0].tool == "em_1"
+    assert res_c.max_output_leftover_mm > 0.05 && res_c.max_output_leftover_mm <= 0.27
+    assert res_c.two_sided_exact_pass
+
+    // 2. Machined solid leaves a big untouched stock lump (2.0mm) -> machinable_leftover blocks two_sided_exact_pass!
+    let big_lump = clearnc_core.cad_csg3d.box_solid(
+        clearnc_core.cad_csg3d.Vec3.new(3.0, 3.0, -5.0),
+        clearnc_core.cad_csg3d.Vec3.new(5.0, 5.0, 0.0),
+        1u8,
+    ).with_op_id(0u32)
+    let machined_missed = target.clone().with_op_id(0u32)
+    for bp in big_lump.polys {
+        machined_missed.polys.push(bp.clone())
+    }
+    let req_m = clearnc_core.face_audit.FaceAuditRequest {
+        target_tris,
+        faces: [clearnc_core.face_audit.FaceAuditFaceInput { face_id: 1u32, pts: [[0.0, 0.0, -5.0]] }],
+    }
+    let res_m = clearnc_core.face_audit.audit_faces_against_solid(machined_missed, prov_corner.view_of(), "mill_5axis", req_m)
+    assert res_m.strict_prod_pass
+    assert res_m.output_leftover_count == 1
+    assert res_m.corner_fillet_leftover_count == 0
+    assert res_m.output_leftovers[0].classification == "machinable_leftover"
+    assert res_m.max_output_leftover_mm > 0.5
+    assert !res_m.two_sided_exact_pass
+}

@@ -49,6 +49,22 @@ pub struct PhantomCutFinding {
 }
 
 @derive(Default, Eq, Show, std.Json)
+pub struct OutputLeftoverFinding {
+    /// `"corner_fillet_leftover"` | `"machinable_leftover"`
+    pub classification: str = "machinable_leftover",
+    pub op_idx: i64 = -1i64,
+    pub line: u32 = 0u32,
+    pub end_line: u32 = 0u32,
+    pub step: str = "",
+    pub tool: str = "",
+    pub kind: str = "",
+    pub max_leftover_mm: f64 = 0.0,
+    pub area_mm2: f64 = 0.0,
+    pub tri_count: u64 = 0,
+    pub worst_pt_xyz: Vec<f64> = [],
+}
+
+@derive(Default, Eq, Show, std.Json)
 pub struct FaceAuditFaceResult {
     pub face_id: u32 = 0u32,
     /// `"EXACT"` | `"GOUGED"` | `"MISSED_LEFTOVER"`
@@ -79,10 +95,15 @@ pub struct FaceAuditResponse {
     pub gouged_count: u64 = 0,
     pub missed_count: u64 = 0,
     pub phantom_cuts_count: u64 = 0,
+    pub output_leftover_count: u64 = 0,
+    pub corner_fillet_leftover_count: u64 = 0,
     pub max_gouge_mm: f64 = 0.0,
     pub max_leftover_mm: f64 = 0.0,
+    pub max_output_leftover_mm: f64 = 0.0,
+    pub two_sided_exact_pass: bool = false,
     pub faces: Vec<FaceAuditFaceResult> = [],
     pub phantom_cuts: Vec<PhantomCutFinding> = [],
+    pub output_leftovers: Vec<OutputLeftoverFinding> = [],
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -93,6 +114,7 @@ pub struct AuditProvEntry {
     pub step: str = "",
     pub kind: str = "",
     pub tool: str = "",
+    pub tool_radius_mm: f64 = 0.0,
 }
 
 @derive(Default, Eq, Show, std.Json)
@@ -132,6 +154,25 @@ pub fn audit_entries_to_prov(entries: [AuditProvEntry]) -> Vec<clearnc_core.exac
         })
     }
     out
+}
+
+/// Fills `tool_radius_mm` on provenance entries from `prog.tools` (defaulting to `0.0` if absent).
+pub fn populate_prov_tool_radii(
+    mut entries: Vec<AuditProvEntry>,
+    tools: Map<str, clearnc_core.ir.ToolDef>,
+) {
+    for i in 0..entries.len() {
+        if entries[i].tool_radius_mm > 0.0 || entries[i].tool.is_empty() { continue }
+        if tools.get_view(entries[i].tool) is .Some(td) {
+            if td.fields.get_view("dia") is .Some(dv) {
+                if dv.as_qty() is .Some(dq) {
+                    if dq.value > 0.0 {
+                        entries[i].tool_radius_mm = dq.value * 0.5
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -647,20 +688,26 @@ priv fn build_target_tri_index(raw_tris: [Vec<f64>], xform: [f64]) -> AuditSolid
     finalize_bvh_index(move tris, nt, 0.0)
 }
 
-/// Reverse-side check: detects any machined triangle centroid lying strictly inside the target
-/// solid beyond `strict_gouge_tol_mm` (phantom drills, 180-deg antipode bugs, stray wall bites).
-priv fn detect_phantom_cuts(
+/// Reverse-side check: single pass over all machined output triangles against the target solid
+/// BVH (`tidx`). Flags:
+/// - `inside && d > strict_gouge_tol_mm` (`op_id > 0`) -> `phantom_cuts`
+/// - `!inside && d > strict_leftover_tol_mm` (incl. `op_id == 0` untouched stock) -> `output_leftovers`,
+///   distinguishing physically unmachinable sharp-corner DFM fillets (`"corner_fillet_leftover"`)
+///   from genuine `"machinable_leftover"`.
+priv fn detect_reverse_deviations(
     mach_idx: AuditSolidIndex,
     prov: [AuditProvEntry],
     raw_target_tris: [Vec<f64>],
     xform: [f64],
     strict_g: f64,
+    strict_l: f64,
     _search_r: f64,
-) -> Vec<PhantomCutFinding> {
-    if raw_target_tris.is_empty() { return [] }
+) -> (Vec<PhantomCutFinding>, Vec<OutputLeftoverFinding>) {
+    if raw_target_tris.is_empty() { return ([], []) }
     let tidx = build_target_tri_index(raw_target_tris, xform)
-    if tidx.tris.is_empty() { return [] }
-    let cutoff_d2 = strict_g * strict_g
+    if tidx.tris.is_empty() { return ([], []) }
+    let cutoff = strict_g.min(strict_l)
+    let cutoff_d2 = cutoff * cutoff
 
     let d0 = clearnc_core.cad_csg3d.Vec3.new(0.95314, 0.30218, 0.01371).normalize()
     let d1 = clearnc_core.cad_csg3d.Vec3.new(-0.54182, 0.84031, -0.01739).normalize()
@@ -673,37 +720,81 @@ priv fn detect_phantom_cuts(
     let op_cnt: Map<u64, u64> = Map.new()
     let op_pt: Map<u64, Vec<f64>> = Map.new()
 
+    let lo_max: Map<u64, f64> = Map.new()
+    let lo_cnt: Map<u64, u64> = Map.new()
+    let lo_area: Map<u64, f64> = Map.new()
+    let lo_vert_area: Map<u64, f64> = Map.new()
+    let lo_pt: Map<u64, Vec<f64>> = Map.new()
+    let lo_tri_op: Vec<u64> = []
+    let lo_tri_x: Vec<f64> = []
+    let lo_tri_y: Vec<f64> = []
+    let lo_tri_z: Vec<f64> = []
+    let lo_tri_zlo: Vec<f64> = []
+    let lo_tri_zhi: Vec<f64> = []
+    let lo_tri_d: Vec<f64> = []
+    let lo_tri_vert: Vec<bool> = []
+
     for t in mach_idx.tris {
-        if t.op_id == 0u32 { continue }
         let px = (t.ax + t.bx + t.cx) / 3.0
         let py = (t.ay + t.by + t.cy) / 3.0
         let pz = (t.az + t.bz + t.cz) / 3.0
-        if px < tidx.bb_mn_x || px > tidx.bb_mx_x
-            || py < tidx.bb_mn_y || py > tidx.bb_mx_y
-            || pz < tidx.bb_mn_z || pz > tidx.bb_mx_z
-        {
-            continue
-        }
+        let in_bb = px >= tidx.bb_mn_x && px <= tidx.bb_mx_x
+            && py >= tidx.bb_mn_y && py <= tidx.bb_mx_y
+            && pz >= tidx.bb_mn_z && pz <= tidx.bb_mx_z
         let (d, _) = closest_tri_to_point(tidx, px, py, pz, cutoff_d2)
-        if d <= strict_g { continue }
-        let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
-        let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
-        let inside = if r0 == r1 {
-            r0
+        if d <= cutoff { continue }
+        let inside = if !in_bb {
+            false
         } else {
-            ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
+            let r0 = ray_inside_idx(tidx, px, py, pz, d0.x, d0.y, d0.z, inv0x, inv0y, inv0z)
+            let r1 = ray_inside_idx(tidx, px, py, pz, d1.x, d1.y, d1.z, inv1x, inv1y, inv1z)
+            if r0 == r1 {
+                r0
+            } else {
+                ray_inside_idx(tidx, px, py, pz, d2.x, d2.y, d2.z, inv2x, inv2y, inv2z)
+            }
         }
-        if !inside { continue }
         let key = t.op_id.to_u64()
-        let prev_g = op_max_g.lookup(key) ?? 0.0
-        if d > prev_g {
-            op_max_g.insert(key, d)
-            op_pt.insert(key, [px, py, pz])
+        if inside {
+            if t.op_id == 0u32 || d <= strict_g { continue }
+            let prev_g = op_max_g.lookup(key) ?? 0.0
+            if d > prev_g {
+                op_max_g.insert(key, d)
+                op_pt.insert(key, [px, py, pz])
+            }
+            op_cnt.insert(key, (op_cnt.lookup(key) ?? 0u64) + 1)
+        } else {
+            if d <= strict_l { continue }
+            let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az
+            let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az
+            let nx = e1y * e2z - e1z * e2y
+            let ny = e1z * e2x - e1x * e2z
+            let nz = e1x * e2y - e1y * e2x
+            let nlen = (nx * nx + ny * ny + nz * nz).sqrt()
+            let area = 0.5 * nlen
+            let is_vert = nlen > 1e-12 && (nz.abs() / nlen) <= 0.35
+            let prev_l = lo_max.lookup(key) ?? 0.0
+            if d > prev_l {
+                lo_max.insert(key, d)
+                lo_pt.insert(key, [px, py, pz])
+            }
+            lo_cnt.insert(key, (lo_cnt.lookup(key) ?? 0u64) + 1)
+            lo_area.insert(key, (lo_area.lookup(key) ?? 0.0) + area)
+            if is_vert {
+                lo_vert_area.insert(key, (lo_vert_area.lookup(key) ?? 0.0) + area)
+            }
+            lo_tri_op.push(key)
+            lo_tri_x.push(px)
+            lo_tri_y.push(py)
+            lo_tri_z.push(pz)
+            lo_tri_zlo.push(t.mn_z)
+            lo_tri_zhi.push(t.mx_z)
+            lo_tri_d.push(d)
+            lo_tri_vert.push(is_vert)
         }
-        op_cnt.insert(key, (op_cnt.lookup(key) ?? 0u64) + 1)
     }
 
-    let out: Vec<PhantomCutFinding> = []
+    let out_ph: Vec<PhantomCutFinding> = []
     let ks = op_max_g.keys_view()
     for i in 0..ks.len() {
         let key = ks[i]
@@ -720,7 +811,7 @@ priv fn detect_phantom_cuts(
             off_tool = pe.tool
             off_kind = pe.kind
         }
-        out.push(PhantomCutFinding {
+        out_ph.push(PhantomCutFinding {
             offending_op_idx: key.to_i64(),
             offending_line: off_line,
             offending_end_line: off_end_line,
@@ -732,7 +823,126 @@ priv fn detect_phantom_cuts(
             poly_count: op_cnt.lookup(key) ?? 0u64,
         })
     }
-    out
+
+    let sqrt2_m1: f64 = 0.41421356237309505
+    // Pass 1: identify primary `corner_fillet_leftover` ops and record their leftover wall bounds
+    // so tiny horizontal top/bottom cap slivers (which inherit `op_id` of the facing/stock plane)
+    // sitting right on top of those exact vertical corner fillets are classified honestly as part
+    // of the corner fillet rather than false `machinable_leftover` alarms.
+    let corner_op_rbound: Map<u64, f64> = Map.new()
+    let corner_cx: Vec<f64> = []
+    let corner_cy: Vec<f64> = []
+    let corner_zlo: Vec<f64> = []
+    let corner_zhi: Vec<f64> = []
+    let corner_rb: Vec<f64> = []
+
+    let lks = lo_max.keys_view()
+    for i in 0..lks.len() {
+        let key = lks[i]
+        let oid = key.to_u32()
+        let kind: str = ""
+        let tool_r: f64 = 0.0
+        if lookup_prov_by_id(prov, oid) is .Some(pe) {
+            kind = pe.kind
+            tool_r = pe.tool_radius_mm
+        }
+        let max_l = lo_max.lookup(key) ?? 0.0
+        let tot_area = lo_area.lookup(key) ?? 0.0
+        let vert_area = lo_vert_area.lookup(key) ?? 0.0
+        let mostly_vert = tot_area > 1e-12 && (vert_area / tot_area) >= 0.80
+        let is_internal_mill = kind == "pocket" || kind == "rest_pocket" || kind == "profile_inside" || kind == "slot"
+        let r_bound = sqrt2_m1 * tool_r + strict_l
+        if oid > 0u32 && is_internal_mill && tool_r > 0.0 && mostly_vert && max_l <= r_bound {
+            corner_op_rbound.insert(key, r_bound)
+        }
+    }
+    if !corner_op_rbound.is_empty() {
+        for j in 0..lo_tri_op.len() {
+            let tk = lo_tri_op[j]
+            if lo_tri_vert[j] {
+                if corner_op_rbound.lookup(tk) is .Some(rb) {
+                    corner_cx.push(lo_tri_x[j])
+                    corner_cy.push(lo_tri_y[j])
+                    corner_zlo.push(lo_tri_zlo[j])
+                    corner_zhi.push(lo_tri_zhi[j])
+                    corner_rb.push(rb)
+                }
+            }
+        }
+    }
+
+    let out_lo: Vec<OutputLeftoverFinding> = []
+    for i in 0..lks.len() {
+        let key = lks[i]
+        let oid = key.to_u32()
+        let line: u32 = 0u32
+        let end_line: u32 = 0u32
+        let step: str = ""
+        let tool: str = ""
+        let kind: str = ""
+        if lookup_prov_by_id(prov, oid) is .Some(pe) {
+            line = pe.line
+            end_line = pe.end_line
+            step = pe.step
+            tool = pe.tool
+            kind = pe.kind
+        }
+        let max_l = lo_max.lookup(key) ?? 0.0
+        let tot_area = lo_area.lookup(key) ?? 0.0
+        let is_corner_cap_sliver = false
+        if !(corner_op_rbound.lookup(key) is .Some(_)) && !corner_cx.is_empty() {
+            let all_covered = true
+            let seen_any = false
+            for j in 0..lo_tri_op.len() {
+                if lo_tri_op[j] != key { continue }
+                seen_any = true
+                if lo_tri_vert[j] {
+                    all_covered = false
+                    break
+                }
+                let px = lo_tri_x[j]; let py = lo_tri_y[j]; let pz = lo_tri_z[j]
+                let td = lo_tri_d[j]
+                let covered = false
+                for c in 0..corner_cx.len() {
+                    let rb = corner_rb[c]
+                    if td > rb { continue }
+                    let dx = px - corner_cx[c]
+                    let dy = py - corner_cy[c]
+                    if (dx * dx + dy * dy) <= (rb + 0.15) * (rb + 0.15)
+                        && pz >= corner_zlo[c] - 0.10
+                        && pz <= corner_zhi[c] + 0.10
+                    {
+                        covered = true
+                        break
+                    }
+                }
+                if !covered {
+                    all_covered = false
+                    break
+                }
+            }
+            is_corner_cap_sliver = seen_any && all_covered
+        }
+        let cls: str = if (corner_op_rbound.lookup(key) is .Some(_)) || is_corner_cap_sliver {
+            "corner_fillet_leftover"
+        } else {
+            "machinable_leftover"
+        }
+        out_lo.push(OutputLeftoverFinding {
+            classification: cls,
+            op_idx: key.to_i64(),
+            line,
+            end_line,
+            step,
+            tool,
+            kind,
+            max_leftover_mm: max_l,
+            area_mm2: tot_area,
+            tri_count: lo_cnt.lookup(key) ?? 0u64,
+            worst_pt_xyz: lo_pt.lookup(key) ?? [],
+        })
+    }
+    (out_ph, out_lo)
 }
 
 /// Evaluates all requested target CAD faces against a pre-indexed `AuditSolidIndex`.
@@ -872,12 +1082,13 @@ pub fn audit_faces_with_index(
         })
     }
 
-    let phantom_cuts = detect_phantom_cuts(
+    let (phantom_cuts, output_leftovers) = detect_reverse_deviations(
         idx,
         prov,
         req.target_tris.view_of(),
         req.stock_frame_to_cnc.view_of(),
         strict_g,
+        strict_l,
         search_r,
     )
     let phantom_cnt = phantom_cuts.len()
@@ -885,25 +1096,39 @@ pub fn audit_faces_with_index(
         if pc.max_gouge_mm > global_max_g { global_max_g = pc.max_gouge_mm }
         if pc.max_gouge_mm > fine_g { all_fine_ok = false }
     }
-
+    let output_lo_cnt = output_leftovers.len()
+    let corner_lo_cnt: u64 = 0
+    let max_output_lo: f64 = 0.0
+    for ol in output_leftovers {
+        if ol.classification == "corner_fillet_leftover" { corner_lo_cnt += 1 }
+        if ol.max_leftover_mm > max_output_lo { max_output_lo = ol.max_leftover_mm }
+    }
     let total = out_faces.len()
+    let machinable_lo_cnt = output_lo_cnt - corner_lo_cnt
+    let strict_pass = total > 0 && gouged_cnt == 0 && missed_cnt == 0 && phantom_cnt == 0
+
     FaceAuditResponse {
         ok: true,
         flavor: flavor.clone(),
         solid_polys: idx.solid_polys,
         solid_tris: idx.tris.len(),
         volume_mm3: idx.volume_mm3,
-        strict_prod_pass: total > 0 && gouged_cnt == 0 && missed_cnt == 0 && phantom_cnt == 0,
+        strict_prod_pass: strict_pass,
         fine_prod_pass: total > 0 && all_fine_ok && phantom_cnt == 0,
         total_count: total,
         exact_count: exact_cnt,
         gouged_count: gouged_cnt,
         missed_count: missed_cnt,
         phantom_cuts_count: phantom_cnt,
+        output_leftover_count: output_lo_cnt,
+        corner_fillet_leftover_count: corner_lo_cnt,
         max_gouge_mm: global_max_g,
         max_leftover_mm: global_max_l,
+        max_output_leftover_mm: max_output_lo,
+        two_sided_exact_pass: strict_pass && machinable_lo_cnt == 0,
         faces: out_faces,
         phantom_cuts,
+        output_leftovers,
     }
 }
 
