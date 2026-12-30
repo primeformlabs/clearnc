@@ -4773,9 +4773,97 @@ pub fn fillet_adaptive_steps(rad: f64) -> u64 {
     if raw < 6u64 { 6u64 } else if raw > 24u64 { 24u64 } else { raw }
 }
 
+/// Snaps collapsed or slightly flipped contiguous edge runs (e.g. a corner arc whose radius
+/// equals `r_fil` pinching to its exact center at full fillet inset) to their exact centroid,
+/// returning `(snapped_same_len_ring, deduped_cap_ring)`. Returns `.None` if any collapsed run
+/// spreads wider than `max_run_rad` or the entire ring collapses.
+priv fn snap_collapsed_runs_ccw(
+    pts0: [(f64, f64)],
+    rk: [(f64, f64)],
+    max_run_rad: f64,
+) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+    let n = pts0.len()
+    if n < 3 || rk.len() != n { return .None }
+    let edge_col: Vec<bool> = Vec.with_capacity(n)
+    let any_col = false
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ox = pts0[j].0 - pts0[i].0
+        let oy = pts0[j].1 - pts0[i].1
+        let ol = (ox * ox + oy * oy).sqrt()
+        let rx = rk[j].0 - rk[i].0
+        let ry = rk[j].1 - rk[i].1
+        let rl = (rx * rx + ry * ry).sqrt()
+        let dot = ox * rx + oy * ry
+        let is_col = (dot <= 1e-12) || (rl < 0.01 && rl < ol * 0.25)
+        if is_col { any_col = true }
+        edge_col.push(is_col)
+    }
+    if !any_col {
+        let cap: Vec<(f64, f64)> = Vec.with_capacity(n)
+        let snap: Vec<(f64, f64)> = Vec.with_capacity(n)
+        for i in 0..n {
+            snap.push(rk[i])
+            cap.push(rk[i])
+        }
+        return .Some((snap, cap))
+    }
+    let start: u64 = 0u64
+    let found_start = false
+    for i in 0..n {
+        if !edge_col[(i + n - 1) % n] {
+            start = i
+            found_start = true
+            break
+        }
+    }
+    if !found_start { return .None }
+
+    let snapped: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { snapped.push(rk[i]) }
+    let cap_pts: Vec<(f64, f64)> = Vec.with_capacity(n)
+
+    let t: u64 = 0u64
+    while t < n {
+        let run: Vec<u64> = []
+        while t < n {
+            let idx = (start + t) % n
+            run.push(idx)
+            t += 1u64
+            if !edge_col[idx] { break }
+        }
+        if run.len() == 1 {
+            let p = rk[run[0]]
+            cap_pts.push(p)
+        } else {
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            for idx in run {
+                sx += rk[idx].0
+                sy += rk[idx].1
+            }
+            let inv = 1.0 / run.len().to_f64()
+            let cx = sx * inv
+            let cy = sy * inv
+            let max_r2 = max_run_rad * max_run_rad
+            for idx in run {
+                let dx = rk[idx].0 - cx
+                let dy = rk[idx].1 - cy
+                if dx * dx + dy * dy > max_r2 { return .None }
+            }
+            for idx in run {
+                snapped[idx] = (cx, cy)
+            }
+            cap_pts.push((cx, cy))
+        }
+    }
+    if cap_pts.len() < 3 { return .None }
+    .Some((snapped, cap_pts))
+}
+
 /// Builds a single closed watertight zero-internal-cap lofted prism solid with a smooth
 /// quarter-circle floor fillet (`outward_flare == false` for outer pocket wall, `true` for
-/// island flare base) with adaptive chord sagitta <= 0.008mm.
+/// island flare base) with adaptive chord sagitta <= 0.005mm.
 priv fn build_filleted_prism_in_work_plane(
     raw_pts: [(f64, f64)],
     origin: Vec3,
@@ -4798,6 +4886,7 @@ priv fn build_filleted_prism_in_work_plane(
     let z_upper_bot = z_lo + r_fil
     let rings: Vec<Vec<(f64, f64)>> = Vec.with_capacity(n_steps + 1)
     let ring_zs: Vec<f64> = Vec.with_capacity(n_steps + 1)
+    let bot_cap_pts: Vec<(f64, f64)> = []
     rings.push(pts0.clone())
     ring_zs.push(z_upper_bot)
     for k in 1..=n_steps {
@@ -4805,25 +4894,31 @@ priv fn build_filleted_prism_in_work_plane(
         let zk = if k == n_steps { z_lo } else { z_lo + r_fil * (1.0 - phi.sin()) }
         let mag = r_fil * (1.0 - phi.cos())
         let delta = if outward_flare { mag } else { -mag }
-        let .Some(rk) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
-        if rk.len() != n { return .None }
+        let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
+        if rk_raw.len() != n { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_ccw(pts0.view_of(), rk_raw.view_of(), 0.08) else { return .None }
+        let cn = cap_k.len()
         let area2: f64 = 0.0
-        for ai in 0..n {
-            let p1 = rk[ai]
-            let p2 = rk[(ai + 1) % n]
+        for ai in 0..cn {
+            let p1 = cap_k[ai]
+            let p2 = cap_k[(ai + 1) % cn]
             area2 += p1.0 * p2.1 - p2.0 * p1.1
         }
         if area2 <= 0.02 { return .None }
+        if k == n_steps {
+            bot_cap_pts = move cap_k
+        }
         rings.push(move rk)
         ring_zs.push(zk)
     }
-    let bot_ring = rings[n_steps].view_of()
-    let bot_tris = triangulate_ccw_2d(bot_ring)
-    if bot_tris.len() + 2 != n { return .None }
+    let bn = bot_cap_pts.len()
+    if bn < 3 { return .None }
+    let bot_tris = triangulate_ccw_2d(bot_cap_pts.view_of())
+    if bot_tris.len() + 2 != bn { return .None }
 
     let wn = w.normalize()
     let wn_neg = wn.scale(-1.0)
-    let extra_wall: u64 = if outward_flare { n * 2 } else { 0u64 }
+    let extra_wall: u64 = if outward_flare { bn * 2 } else { 0u64 }
     let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + (n_steps + 1) * n * 2 + extra_wall)
     // Top cap (+w) at z_hi
     for t in top_tris {
@@ -4863,20 +4958,20 @@ priv fn build_filleted_prism_in_work_plane(
     // For flared islands, extend bottom skirt 0.5mm past z_lo so it cleanly pierces pocket floor.
     let z_cap_bot = if outward_flare { z_lo - 0.5 } else { z_lo }
     if outward_flare {
-        for i in 0..n {
-            let j = (i + 1) % n
-            let ti = origin.add(u.scale(bot_ring[i].0)).add(v.scale(bot_ring[i].1)).add(w.scale(z_lo))
-            let tj = origin.add(u.scale(bot_ring[j].0)).add(v.scale(bot_ring[j].1)).add(w.scale(z_lo))
-            let bi = origin.add(u.scale(bot_ring[i].0)).add(v.scale(bot_ring[i].1)).add(w.scale(z_cap_bot))
-            let bj = origin.add(u.scale(bot_ring[j].0)).add(v.scale(bot_ring[j].1)).add(w.scale(z_cap_bot))
+        for i in 0..bn {
+            let j = (i + 1) % bn
+            let ti = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_lo))
+            let tj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_lo))
+            let bi = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_cap_bot))
+            let bj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_cap_bot))
             if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
         }
     }
     // Bottom cap (-w)
     for t in bot_tris {
-        let a = origin.add(u.scale(bot_ring[t.0].0)).add(v.scale(bot_ring[t.0].1)).add(w.scale(z_cap_bot))
-        let b = origin.add(u.scale(bot_ring[t.2].0)).add(v.scale(bot_ring[t.2].1)).add(w.scale(z_cap_bot))
-        let c = origin.add(u.scale(bot_ring[t.1].0)).add(v.scale(bot_ring[t.1].1)).add(w.scale(z_cap_bot))
+        let a = origin.add(u.scale(bot_cap_pts[t.0].0)).add(v.scale(bot_cap_pts[t.0].1)).add(w.scale(z_cap_bot))
+        let b = origin.add(u.scale(bot_cap_pts[t.2].0)).add(v.scale(bot_cap_pts[t.2].1)).add(w.scale(z_cap_bot))
+        let c = origin.add(u.scale(bot_cap_pts[t.1].0)).add(v.scale(bot_cap_pts[t.1].1)).add(w.scale(z_cap_bot))
         let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, op_id) else { return .None }
         polys.push(move p)
     }
@@ -6288,7 +6383,7 @@ pub fn subtract_filleted_wrapped_pocket(
 }
 
 /// Persistent-subtractor variant of `subtract_filleted_planar_pocket` using a single closed
-/// smooth zero-internal-cap lofted fillet solid (adaptive chord sagitta <= 0.008mm) with
+/// smooth zero-internal-cap lofted fillet solid (adaptive chord sagitta <= 0.005mm) with
 /// automatic `offset_polygon` tier fallback if a sharp corner collapses under miter inset.
 pub fn subtract_filleted_planar_pocket_sub(
     mut sub: CsgSubtractor,
@@ -6351,7 +6446,7 @@ pub fn subtract_filleted_planar_pocket_sub(
     }
 }
 
-/// Builds a filleted pocket cutter with outward-flared island bases (adaptive <= 0.008mm sagitta)
+/// Builds a filleted pocket cutter with outward-flared island bases (adaptive <= 0.005mm sagitta)
 /// so bull-nose pockets containing islands audit exact on both outer & island floor fillets.
 pub fn build_filleted_pocket_with_islands_cutter(
     outer_pts: [(f64, f64)],
