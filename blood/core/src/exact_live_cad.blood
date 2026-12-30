@@ -1651,6 +1651,13 @@ pub fn build_exact_live_session_data(
                             } else {
                                 1u8
                             }
+                            let draft_deg = (map_f64_lc(op.fields, "draft_angle") ?? 0.0).clamp(0.0, 60.0)
+                            let draft_rad = draft_deg * std.f64.PI / 180.0
+                            let prof_meta: Vec<(f64, f64, u8)> = if draft_rad > 1e-4 {
+                                [(z_top, z_bot, z_flag), (pad, draft_rad, 0u8), (z_top_raw, 0.0, 0u8)]
+                            } else {
+                                [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)]
+                            }
                             step_evs.push(ExactLiveEvent {
                                 kind: EV_PROFILE_OUTSIDE,
                                 tag: 1u8,
@@ -1661,7 +1668,7 @@ pub fn build_exact_live_session_data(
                                 p3: v,
                                 pts2d,
                                 arc_edges,
-                                meridian_od: [(z_top, z_bot, z_flag), (pad, 0.0, 0u8)],
+                                meridian_od: prof_meta,
                             })
                         }
                     }
@@ -1714,7 +1721,11 @@ pub fn build_exact_live_session_data(
                             } else {
                                 1u8
                             }
-                            let pocket_meta: Vec<(f64, f64, u8)> = if fillet_rad >= 0.15 {
+                            let draft_deg = (map_f64_lc(op.fields, "draft_angle") ?? 0.0).clamp(0.0, 60.0)
+                            let draft_rad = draft_deg * std.f64.PI / 180.0
+                            let pocket_meta: Vec<(f64, f64, u8)> = if draft_rad > 1e-4 {
+                                [(z_top, z_bot, z_flag), (fillet_rad, draft_rad, 0u8), (z_top_raw, 0.0, 0u8)]
+                            } else if fillet_rad >= 0.15 {
                                 [(z_top, z_bot, z_flag), (fillet_rad, 0.0, 0u8)]
                             } else {
                                 [(z_top, z_bot, z_flag)]
@@ -2868,8 +2879,17 @@ priv fn apply_event_at_progress(
         let z_bot = ev.meridian_od[0].1
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let live_bot = z_top + (z_bot - z_top) * t
         if !ev.islands2d.is_empty() {
+            if draft_rad > 1e-4 {
+                if clearnc_core.cad_csg3d.build_drafted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, live_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(dc) {
+                    return cur.subtract_fast(dc)
+                }
+            }
             if fillet_rad >= 0.15 {
                 if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
                     ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
@@ -2909,6 +2929,11 @@ priv fn apply_event_at_progress(
                 }
             }
             return cur.subtract_fast(cutter)
+        }
+        if draft_rad > 1e-4 {
+            return clearnc_core.cad_csg3d.subtract_drafted_planar_pocket(
+                cur, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, live_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+            )
         }
         if fillet_rad >= 0.15 {
             return clearnc_core.cad_csg3d.subtract_filleted_planar_pocket(
@@ -2950,6 +2975,8 @@ priv fn apply_event_at_progress(
         let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let live_bot = z_top - (z_top - z_bot) * t
         let outer_pts: Vec<(f64, f64)> = [
             (-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad),
@@ -2957,9 +2984,17 @@ priv fn apply_event_at_progress(
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, live_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
-            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
-        ).with_op_id(ev.op_id)
+        let inner_kept = if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.build_drafted_prism_in_work_plane(
+                ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, draft_z_ref, live_bot - 0.5, draft_rad, 0.0, true, ev.tag, ev.op_id,
+            ) ?? clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, live_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
         let ring = outer_slab.subtract(inner_kept)
         return cur.subtract_fast(ring)
     }
@@ -4364,7 +4399,17 @@ priv fn apply_event_to_sub_lc(
         let z_bot = ev.meridian_od[0].1
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         if !ev.islands2d.is_empty() {
+            if draft_rad > 1e-4 {
+                if clearnc_core.cad_csg3d.build_drafted_pocket_with_islands_cutter(
+                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, z_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+                ) is .Some(dc) {
+                    sub.subtract(dc)
+                    return true
+                }
+            }
             if fillet_rad >= 0.15 {
                 if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
                     ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
@@ -4398,6 +4443,12 @@ priv fn apply_event_to_sub_lc(
             sub.subtract(csub.finish())
             return true
         }
+        if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.subtract_drafted_planar_pocket_sub(
+                mut sub, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, draft_z_ref, z_bot, draft_rad, fillet_rad, ev.tag, ev.op_id,
+            )
+            return true
+        }
         if fillet_rad >= 0.15 {
             clearnc_core.cad_csg3d.subtract_filleted_planar_pocket_sub(
                 mut sub, ev.pts2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
@@ -4422,24 +4473,36 @@ priv fn apply_event_to_sub_lc(
         let z_pad: f64 = if exact_z_top { 0.005 } else if ev.meridian_od[0].2 == 1u8 { 0.0 } else { 1.5 }
         let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
+        let draft_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].1 } else { 0.0 }
+        let draft_z_ref = if ev.meridian_od.len() >= 3 { ev.meridian_od[2].0 } else { z_top }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
         let empty_outer_a: [clearnc_core.geom2d.ArcEdge2D] = []
         let h_pts_list: Vec<Vec<(f64, f64)>> = [ev.pts2d.clone()]
         let h_arc_list: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = [ev.arc_edges.clone()]
-        if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
-            outer_pts.view_of(), empty_outer_a,
-            h_pts_list.view_of(), h_arc_list.view_of(),
-            orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
-        ) is .Some(fast_prof) {
-            sub.subtract(fast_prof)
-            return true
+        if draft_rad <= 1e-4 {
+            if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
+                outer_pts.view_of(), empty_outer_a,
+                h_pts_list.view_of(), h_arc_list.view_of(),
+                orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
+            ) is .Some(fast_prof) {
+                sub.subtract(fast_prof)
+                return true
+            }
         }
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
-        let inner_kept = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
-            ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
-        ).with_op_id(ev.op_id)
+        let inner_kept = if draft_rad > 1e-4 {
+            clearnc_core.cad_csg3d.build_drafted_prism_in_work_plane(
+                ev.pts2d.view_of(), orig, u, v, w, z_top + inner_pad, draft_z_ref, z_bot - 0.5, draft_rad, 0.0, true, ev.tag, ev.op_id,
+            ) ?? clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        } else {
+            clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + inner_pad, z_bot - 0.5, ev.tag,
+            ).with_op_id(ev.op_id)
+        }
         sub.subtract(outer_slab.subtract(inner_kept))
         return true
     }

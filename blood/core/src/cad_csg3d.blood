@@ -4907,7 +4907,7 @@ priv fn build_filleted_prism_in_work_plane(
         let delta = if outward_flare { mag } else { -mag }
         let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
         if rk_raw.len() != n { return .None }
-        let .Some((rk, cap_k)) = snap_collapsed_runs_ccw(pts0.view_of(), rk_raw.view_of(), 0.08) else { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_intersect_ccw(pts0.view_of(), rk_raw.view_of(), delta) else { return .None }
         let cn = cap_k.len()
         let area2: f64 = 0.0
         for ai in 0..cn {
@@ -6489,6 +6489,364 @@ pub fn build_filleted_pocket_with_islands_cutter(
         }
     }
     .Some(csub.finish())
+}
+
+/// Like `snap_collapsed_runs_ccw`, but when a concave corner arc's radius is smaller than the
+/// requested draft inset (`|delta| > R_corner`), intersects the two adjacent non-collapsed offset
+/// edges to place the exact sharp corner apex instead of clamping to `0.08mm`.
+priv fn snap_collapsed_runs_intersect_ccw(
+    pts0: [(f64, f64)],
+    rk: [(f64, f64)],
+    delta: f64,
+) -> Option<(Vec<(f64, f64)>, Vec<(f64, f64)>)> {
+    if snap_collapsed_runs_ccw(pts0, rk, 0.08) is .Some(ok) {
+        return .Some(ok)
+    }
+    let n = pts0.len()
+    if n < 3 || rk.len() != n { return .None }
+    let edge_col: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let j = (i + 1) % n
+        let ox = pts0[j].0 - pts0[i].0
+        let oy = pts0[j].1 - pts0[i].1
+        let ol = (ox * ox + oy * oy).sqrt()
+        let rx = rk[j].0 - rk[i].0
+        let ry = rk[j].1 - rk[i].1
+        let rl = (rx * rx + ry * ry).sqrt()
+        let dot = ox * rx + oy * ry
+        edge_col.push((dot <= 1e-12) || (rl < 0.01 && rl < ol * 0.25))
+    }
+    let start: u64 = 0u64
+    let found_start = false
+    for i in 0..n {
+        if !edge_col[(i + n - 1) % n] {
+            start = i
+            found_start = true
+            break
+        }
+    }
+    if !found_start { return .None }
+
+    let snapped: Vec<(f64, f64)> = Vec.with_capacity(n)
+    for i in 0..n { snapped.push(rk[i]) }
+    let cap_pts: Vec<(f64, f64)> = Vec.with_capacity(n)
+
+    let max_m = delta.abs() * 3.0 + 1.0
+    let t: u64 = 0u64
+    while t < n {
+        let run: Vec<u64> = []
+        while t < n {
+            let idx = (start + t) % n
+            run.push(idx)
+            t += 1u64
+            if !edge_col[idx] { break }
+        }
+        if run.len() == 1 {
+            cap_pts.push(rk[run[0]])
+        } else {
+            let first_i = run[0]
+            let last_i = run[run.len() - 1]
+            let pe = (first_i + n - 1) % n
+            let ne = last_i
+            let p1 = pts0[pe]; let p2 = pts0[(pe + 1) % n]
+            let d1x = p2.0 - p1.0; let d1y = p2.1 - p1.1
+            let l1 = (d1x * d1x + d1y * d1y).sqrt()
+            let q1 = pts0[ne]; let q2 = pts0[(ne + 1) % n]
+            let d2x = q2.0 - q1.0; let d2y = q2.1 - q1.1
+            let l2 = (d2x * d2x + d2y * d2y).sqrt()
+            if l1 < 1e-6 || l2 < 1e-6 { return .None }
+            let a0x = p1.0 + (d1y / l1) * delta
+            let a0y = p1.1 - (d1x / l1) * delta
+            let b0x = q1.0 + (d2y / l2) * delta
+            let b0y = q1.1 - (d2x / l2) * delta
+            let denom = d1x * d2y - d1y * d2x
+            let sx: f64 = 0.0
+            let sy: f64 = 0.0
+            for idx in run { sx += rk[idx].0; sy += rk[idx].1 }
+            let inv = 1.0 / run.len().to_f64()
+            let (cx, cy): (f64, f64) = if denom.abs() > 1e-8 * l1 * l2 {
+                let s_t = ((b0x - a0x) * d2y - (b0y - a0y) * d2x) / denom
+                (a0x + s_t * d1x, a0y + s_t * d1y)
+            } else {
+                (sx * inv, sy * inv)
+            }
+            let dx_c = cx - sx * inv
+            let dy_c = cy - sy * inv
+            if dx_c * dx_c + dy_c * dy_c > max_m * max_m { return .None }
+            for idx in run { snapped[idx] = (cx, cy) }
+            cap_pts.push((cx, cy))
+        }
+    }
+    if cap_pts.len() < 3 { return .None }
+    .Some((snapped, cap_pts))
+}
+
+/// Builds a single closed watertight drafted prism solid in work plane `(origin, u, v, w)`.
+/// Walls stay vertical from `z_hi` to `z_draft_ref`, taper linearly by `draft_rad` (`0..60 deg`)
+/// down to the tangent blend point (`outward_flare == false` for inward pocket draft, `true` for
+/// outward island/boss flare), and optionally blend a `C1`-tangent `(90 deg - draft_rad)` floor
+/// fillet of radius `r_fil` into `z_lo`. Reuses `snap_collapsed_runs_ccw` for pinched corner arcs.
+pub fn build_drafted_prism_in_work_plane(
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_hi: f64,
+    z_draft_ref: f64,
+    z_lo: f64,
+    draft_rad: f64,
+    r_fil: f64,
+    outward_flare: bool,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let pts0 = dedup_clean_ccw_2d(raw_pts)
+    let n = pts0.len()
+    if n < 3 || z_hi <= z_lo + 1e-4 { return .None }
+    let alpha = draft_rad.clamp(0.0, 60.0 * std.f64.PI / 180.0)
+    if alpha < 1e-4 && r_fil < 0.15 {
+        let s = extrude_contour_in_work_plane(pts0.view_of(), origin, u, v, w, z_hi, z_lo, tag).with_op_id(op_id)
+        return if s.polys.is_empty() { .None } else { .Some(s) }
+    }
+    if alpha < 1e-4 {
+        return build_filleted_prism_in_work_plane(pts0.view_of(), origin, u, v, w, z_hi, z_lo, r_fil, outward_flare, tag, op_id)
+    }
+    let top_tris = triangulate_ccw_2d(pts0.view_of())
+    if top_tris.len() + 2 != n { return .None }
+
+    let z_d = if z_draft_ref < z_lo { z_lo } else if z_draft_ref > z_hi { z_hi } else { z_draft_ref }
+    let tan_a = alpha.tan()
+    let sin_a = alpha.sin()
+    let cos_a = alpha.cos()
+    let use_fil = r_fil >= 0.15 && z_d > z_lo + 1e-4
+    let r_eff = if use_fil {
+        let max_r = (z_d - z_lo) / (1.0 - sin_a).max(0.1)
+        r_fil.min(max_r)
+    } else {
+        0.0
+    }
+    let z_t = if use_fil { z_lo + r_eff * (1.0 - sin_a) } else { z_lo }
+    let d_t = (z_d - z_t).max(0.0) * tan_a
+
+    let rings: Vec<Vec<(f64, f64)>> = []
+    let ring_zs: Vec<f64> = []
+    let bot_cap_pts: Vec<(f64, f64)> = []
+    rings.push(pts0.clone())
+    ring_zs.push(z_d)
+
+    let specs: Vec<(f64, f64)> = []
+    if z_d > z_t + 1e-4 || !use_fil {
+        specs.push((z_t, d_t))
+    }
+    if use_fil {
+        let n_steps = fillet_adaptive_steps(r_eff)
+        let sweep = std.f64.HALF_PI - alpha
+        for k in 1..=n_steps {
+            let phi = alpha + (k.to_f64() * sweep) / n_steps.to_f64()
+            let zk = if k == n_steps { z_lo } else { z_lo + r_eff * (1.0 - phi.sin()) }
+            let mk = d_t + r_eff * (cos_a - phi.cos())
+            specs.push((zk, mk))
+        }
+    }
+    if specs.is_empty() { return .None }
+
+    let num_s = specs.len()
+    for si in 0..num_s {
+        let zk = specs[si].0
+        let mag = specs[si].1
+        let delta = if outward_flare { mag } else { -mag }
+        let .Some(rk_raw) = miter_offset_same_len_ccw(pts0.view_of(), delta) else { return .None }
+        if rk_raw.len() != n { return .None }
+        let .Some((rk, cap_k)) = snap_collapsed_runs_intersect_ccw(pts0.view_of(), rk_raw.view_of(), delta) else { return .None }
+        let cn = cap_k.len()
+        let area2: f64 = 0.0
+        for ai in 0..cn {
+            let p1 = cap_k[ai]
+            let p2 = cap_k[(ai + 1) % cn]
+            area2 += p1.0 * p2.1 - p2.0 * p1.1
+        }
+        if area2 <= 0.02 { return .None }
+        if si + 1 == num_s {
+            bot_cap_pts = move cap_k
+        }
+        rings.push(move rk)
+        ring_zs.push(zk)
+    }
+
+    let bn = bot_cap_pts.len()
+    if bn < 3 { return .None }
+    let bot_tris = triangulate_ccw_2d(bot_cap_pts.view_of())
+    if bot_tris.len() + 2 != bn { return .None }
+
+    let wn = w.normalize()
+    let wn_neg = wn.scale(-1.0)
+    let extra_wall: u64 = if outward_flare { bn * 2 } else { 0u64 }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(top_tris.len() + bot_tris.len() + (num_s + 1) * n * 2 + extra_wall)
+    // Top cap (+w) at z_hi
+    for t in top_tris {
+        let a = origin.add(u.scale(pts0[t.0].0)).add(v.scale(pts0[t.0].1)).add(w.scale(z_hi))
+        let b = origin.add(u.scale(pts0[t.1].0)).add(v.scale(pts0[t.1].1)).add(w.scale(z_hi))
+        let c = origin.add(u.scale(pts0[t.2].0)).add(v.scale(pts0[t.2].1)).add(w.scale(z_hi))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn, wn.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    // Optional upper vertical stub z_hi -> z_d (keeps opening exact at z_draft_ref)
+    if z_hi > z_d + 1e-4 {
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_hi))
+            let tj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_hi))
+            let bi = origin.add(u.scale(pts0[i].0)).add(v.scale(pts0[i].1)).add(w.scale(z_d))
+            let bj = origin.add(u.scale(pts0[j].0)).add(v.scale(pts0[j].1)).add(w.scale(z_d))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Drafted wall (+ optional C1-tangent floor fillet ribbons)
+    for k in 0..num_s {
+        let r0 = rings[k].view_of()
+        let r1 = rings[k + 1].view_of()
+        let z0 = ring_zs[k]
+        let z1 = ring_zs[k + 1]
+        if (z0 - z1).abs() <= 1e-6 { continue }
+        for i in 0..n {
+            let j = (i + 1) % n
+            let ti = origin.add(u.scale(r0[i].0)).add(v.scale(r0[i].1)).add(w.scale(z0))
+            let tj = origin.add(u.scale(r0[j].0)).add(v.scale(r0[j].1)).add(w.scale(z0))
+            let bi = origin.add(u.scale(r1[i].0)).add(v.scale(r1[i].1)).add(w.scale(z1))
+            let bj = origin.add(u.scale(r1[j].0)).add(v.scale(r1[j].1)).add(w.scale(z1))
+            if CsgPoly.from_verts_op([bi, bj, tj], tag, op_id) is .Some(t1) { polys.push(move t1) }
+            if CsgPoly.from_verts_op([bi, tj, ti], tag, op_id) is .Some(t2) { polys.push(move t2) }
+        }
+    }
+    let z_cap_bot = if outward_flare { z_lo - 0.5 } else { z_lo }
+    if outward_flare {
+        for i in 0..bn {
+            let j = (i + 1) % bn
+            let ti = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_lo))
+            let tj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_lo))
+            let bi = origin.add(u.scale(bot_cap_pts[i].0)).add(v.scale(bot_cap_pts[i].1)).add(w.scale(z_cap_bot))
+            let bj = origin.add(u.scale(bot_cap_pts[j].0)).add(v.scale(bot_cap_pts[j].1)).add(w.scale(z_cap_bot))
+            if CsgPoly.from_verts_op([bi, bj, tj, ti], tag, op_id) is .Some(q) { polys.push(move q) }
+        }
+    }
+    // Bottom cap (-w)
+    for t in bot_tris {
+        let a = origin.add(u.scale(bot_cap_pts[t.0].0)).add(v.scale(bot_cap_pts[t.0].1)).add(w.scale(z_cap_bot))
+        let b = origin.add(u.scale(bot_cap_pts[t.2].0)).add(v.scale(bot_cap_pts[t.2].1)).add(w.scale(z_cap_bot))
+        let c = origin.add(u.scale(bot_cap_pts[t.1].0)).add(v.scale(bot_cap_pts[t.1].1)).add(w.scale(z_cap_bot))
+        let .Some(p) = CsgPoly.from_verts_with_plane_op([a, b, c], wn_neg, wn_neg.dot(a), tag, op_id) else { return .None }
+        polys.push(move p)
+    }
+    .Some(CsgSolid { polys })
+}
+
+/// Builds a drafted pocket cutter with outward-flared island bases (and optional tangent fillet).
+pub fn build_drafted_pocket_with_islands_cutter(
+    outer_pts: [(f64, f64)],
+    islands: [Vec<(f64, f64)>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    let outer = build_drafted_prism_in_work_plane(
+        outer_pts, origin, u, v, w, z_hi, z_draft_ref, z_lo, draft_rad, fillet_rad, false, tag, op_id,
+    )?
+    let csub = CsgSubtractor.new(outer)
+    for isl in islands {
+        if isl.len() < 3 { continue }
+        if build_drafted_prism_in_work_plane(
+            isl.view_of(), origin, u, v, w, z_hi + 0.5, z_draft_ref, z_lo, draft_rad, fillet_rad, true, tag, op_id,
+        ) is .Some(isl_solid) {
+            csub.subtract(isl_solid)
+        } else {
+            let isl_fb = extrude_contour_in_work_plane(isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo - 0.5, tag).with_op_id(op_id)
+            csub.subtract(isl_fb)
+        }
+    }
+    .Some(csub.finish())
+}
+
+/// Persistent-subtractor drafted planar pocket (supports optional floor fillet + safe fallback).
+pub fn subtract_drafted_planar_pocket_sub(
+    mut sub: CsgSubtractor,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    if build_drafted_prism_in_work_plane(
+        raw_pts, origin, u, v, w, z_hi, z_draft_ref, z_lo, draft_rad, fillet_rad, false, tag, op_id,
+    ) is .Some(loft) {
+        sub.subtract(loft)
+        return
+    }
+    // Safe fallback if a steep taper pinches out a concave corner.
+    let z_d = if z_draft_ref < z_lo { z_lo } else if z_draft_ref > z_hi { z_hi } else { z_draft_ref }
+    if z_hi > z_d + 1e-4 {
+        let top_c = extrude_contour_in_work_plane(raw_pts, origin, u, v, w, z_hi, z_d, tag).with_op_id(op_id)
+        sub.subtract(top_c)
+    }
+    let alpha = draft_rad.clamp(0.0, 60.0 * std.f64.PI / 180.0)
+    let v2_pts = pairs_to_vec2_csg(raw_pts)
+    let n_steps: u64 = 12u64
+    let z_prev = z_d
+    for k in 1..=n_steps {
+        let zk = z_d - ((z_d - z_lo) * k.to_f64()) / n_steps.to_f64()
+        let inset_k = (z_d - zk) * alpha.tan()
+        let off_v2 = clearnc_core.geom2d.offset_polygon(v2_pts.view_of(), -inset_k)
+        if off_v2.len() >= 3 {
+            let off_clean = clearnc_core.geom2d.dedup_ring(off_v2.view_of(), 0.02)
+            if off_clean.len() >= 3 {
+                let off_pts = vec2_to_pairs_csg(off_clean.view_of())
+                let tier = extrude_contour_in_work_plane(
+                    off_pts.view_of(), origin, u, v, w, (z_prev + 0.05).min(z_hi), zk, tag,
+                ).with_op_id(op_id)
+                if !tier.polys.is_empty() { sub.subtract(tier) }
+            }
+        }
+        z_prev = zk
+    }
+}
+
+pub fn subtract_drafted_planar_pocket(
+    cur: CsgSolid,
+    raw_pts: [(f64, f64)],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_draft_ref: f64,
+    z_bot: f64,
+    draft_rad: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> CsgSolid {
+    let sub = CsgSubtractor.new(cur)
+    subtract_drafted_planar_pocket_sub(mut sub, raw_pts, origin, u, v, w, z_top, z_draft_ref, z_bot, draft_rad, fillet_rad, tag, op_id)
+    sub.finish()
 }
 
 /// Subtracts a planar work-plane pocket with a smooth 4-tier quarter-circle concave
