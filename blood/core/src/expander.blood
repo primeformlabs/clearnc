@@ -823,7 +823,145 @@ priv fn sf_get_range(
     }
 }
 
-/// Expands an analytic `surface_finish` descriptor (`surface: cylinder|cone|torus|sphere(...)`)
+priv fn sf_get_span2(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> (f64, f64) fails { EvalErr } {
+    match kw.get_view(key) {
+        .Some(.Range { start, end }) => {
+            let .Some(s) = start.view().as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range start must be numeric", span }
+            }
+            let .Some(e) = end.view().as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range end must be numeric", span }
+            }
+            (s, e)
+        }
+        .Some(.List(items)) => {
+            if items.len() != 2 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_range", msg: "surface '${key}' requires [lo, hi] (2 values)", span }
+            }
+            let .Some(s) = items[0].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' start must be numeric", span }
+            }
+            let .Some(e) = items[1].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' end must be numeric", span }
+            }
+            (s, e)
+        }
+        _ => fail EvalErr { code: "CNC-U03", rule: "surface_missing_range", msg: "surface '${key}' requires [lo, hi] or lo..hi", span },
+    }
+}
+
+priv fn sf_get_count_max(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    max_n: i64,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> u64 fails { EvalErr } {
+    let .Some(v) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "surface requires '${key}'", span }
+    }
+    let .Some(q) = v.as_qty() else {
+        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' must be an integer", span }
+    }
+    let n = try { q.as_int()? } catch {
+        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: message, span }
+    }
+    if n < 2 || n > max_n {
+        fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: "surface '${key}' must be in 2..${max_n}, got ${n}", span }
+    }
+    n.to_u64()
+}
+
+priv fn expand_heightfield_surface_op(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    kwargs: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    try {
+        let (x0, x1) = sf_get_span2(kwargs, "x", span)?
+        let (y0, y1) = sf_get_span2(kwargs, "y", span)?
+        let nu = sf_get_count_max(kwargs, "nu", 256, span)?
+        let nv = sf_get_count_max(kwargs, "nv", 256, span)?
+        let transpose = sf_get_bool(kwargs, "transpose", false)
+        let .Some(.List(z_items)) = kwargs.get_view("z") else {
+            fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "heightfield requires list 'z'", span }
+        }
+        let z_rows: Vec<Vec<f64>> = Vec.with_capacity(nu)
+        if !z_items.is_empty() && z_items[0] is .List(_) {
+            if z_items.len() != nu {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "nested heightfield 'z' must have ${nu} rows (nu), got ${z_items.len()}", span }
+            }
+            for rv in z_items {
+                let .List(cols) = rv else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "nested heightfield 'z' rows must be numeric lists", span }
+                }
+                if cols.len() != nv {
+                    fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "nested heightfield 'z' row must have ${nv} cols (nv), got ${cols.len()}", span }
+                }
+                let zr: Vec<f64> = Vec.with_capacity(nv)
+                for cv in cols {
+                    let .Some(zv) = cv.as_f64() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "heightfield 'z' values must be numeric", span }
+                    }
+                    zr.push(zv)
+                }
+                z_rows.push(move zr)
+            }
+        } else {
+            let need = nu * nv
+            if z_items.len() != need {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "flat heightfield 'z' must have ${need} entries (nu*nv), got ${z_items.len()}", span }
+            }
+            for ri in 0..nu {
+                let zr: Vec<f64> = Vec.with_capacity(nv)
+                for ci in 0..nv {
+                    let .Some(zv) = z_items[ri * nv + ci].as_f64() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "heightfield 'z' values must be numeric", span }
+                    }
+                    zr.push(zv)
+                }
+                z_rows.push(move zr)
+            }
+        }
+        let patch_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nu)
+        let min_z: f64 = 1e30
+        let max_z: f64 = -1e30
+        for ri in 0..nu {
+            let tu = ri.to_f64() / (nu - 1u64).to_f64()
+            let prow: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nv)
+            for ci in 0..nv {
+                let tv = ci.to_f64() / (nv - 1u64).to_f64()
+                let (px, py) = if !transpose {
+                    (x0 + (x1 - x0) * tu, y0 + (y1 - y0) * tv)
+                } else {
+                    (x0 + (x1 - x0) * tv, y0 + (y1 - y0) * tu)
+                }
+                let pz = z_rows[ri][ci]
+                if pz < min_z { min_z = pz }
+                if pz > max_z { max_z = pz }
+                prow.push(sf_pt_val((px, py, pz)))
+            }
+            patch_rows.push(.List(move prow))
+        }
+        op_ev.insert("patch_rows", .List(move patch_rows))
+        if !op_ev.contains("z_top") {
+            op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(max_z)))
+        }
+        if !op_ev.contains("z_bottom") {
+            op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(min_z)))
+        }
+    } catch {
+        err => add_eval_err(mut report, err, setup, step)
+    }
+}
+
+/// Expands an analytic `surface_finish` descriptor (`surface: cylinder|cone|torus|sphere|heightfield(...)`)
 /// into exact `patch_rows` + optional `top_rows`, `z_top`, and `z_bottom` so all downstream CSG,
 /// simulation, RTCP 5-axis, and verification stages work bit-identically with zero duplication.
 priv fn expand_analytic_surface_op(
@@ -835,6 +973,11 @@ priv fn expand_analytic_surface_op(
 ) {
     let .Some(.Call { name, args: _, kwargs }) = op_ev.get_view("surface") else { return }
     let s_kind = name.clone()
+    if s_kind == "heightfield" {
+        let kw_hf = kwargs.clone()
+        expand_heightfield_surface_op(mut op_ev, kw_hf, setup, step, span, mut report)
+        return
+    }
     if s_kind != "cylinder" && s_kind != "cone" && s_kind != "torus" && s_kind != "sphere" {
         return
     }
