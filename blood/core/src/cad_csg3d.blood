@@ -1767,23 +1767,19 @@ priv fn split_poly_against_overlapping(
 ) -> Vec<CsgPoly> {
     let frags: Vec<CsgPoly> = [poly.clone()]
     let frag_bbs: Vec<BBox3> = [bbox_pad(poly.bbox(), 1e-4)]
+    let alive_f: Vec<bool> = [true]
+    let live_cnt: u64 = 1u64
+    let dead_cnt: u64 = 0u64
     for j in 0..cutters.len() {
+        if live_cnt == 0u64 { break }
         let cb = cutter_bbs[j]
-        let any_ov = false
-        for fi in 0..frag_bbs.len() {
-            if frag_bbs[fi].overlaps(cb) {
-                any_ov = true
-                break
-            }
-        }
-        if !any_ov { continue }
         let cn = cutters[j].normal
         let cw = cutters[j].w
-        // Zero-clone fast path: skip allocation & deep cloning unless `cutters[j]`'s plane
-        // strictly straddles at least one overlapping fragment (`d > 1e-6` AND `d < -1e-6`).
-        let any_straddle = false
-        for fi in 0..frags.len() {
-            if !frag_bbs[fi].overlaps(cb) { continue }
+        // Single pass finds ONLY fragments whose AABB overlaps `cb` AND strictly straddles the plane.
+        let n_cur = frags.len()
+        let split_ids: Vec<u64> = []
+        for fi in 0..n_cur {
+            if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
             let has_pos = false
             let has_neg = false
             for v in frags[fi].verts {
@@ -1793,75 +1789,81 @@ priv fn split_poly_against_overlapping(
                 if has_pos && has_neg { break }
             }
             if has_pos && has_neg {
-                any_straddle = true
-                break
+                split_ids.push(fi)
             }
         }
-        if !any_straddle { continue }
-        let next_frags: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
-        let next_bbs: Vec<BBox3> = Vec.with_capacity(frags.len() + 2)
-        let did_split_any = false
-        for fi in 0..frags.len() {
-            if !frag_bbs[fi].overlaps(cb) {
-                next_frags.push(frags[fi].clone())
-                next_bbs.push(frag_bbs[fi])
-                continue
-            }
-            let f_cur = frags[fi]
-            let has_pos = false
-            let has_neg = false
-            for v in f_cur.verts {
-                let d = cn.dot(v) - cw
-                if d > BSP_EPS { has_pos = true }
-                else if d < -BSP_EPS { has_neg = true }
-                if has_pos && has_neg { break }
-            }
-            if !(has_pos && has_neg) {
-                next_frags.push(f_cur.clone())
-                next_bbs.push(frag_bbs[fi])
-                continue
-            }
-            did_split_any = true
+        if split_ids.is_empty() { continue }
+        // In-place retire + append: ZERO cloning of untouched fragments (`O(splits)` instead of `O(|frags|)`!).
+        for si in 0..split_ids.len() {
+            let fi = split_ids[si]
+            alive_f[fi] = false
+            live_cnt -= 1u64
+            dead_cnt += 1u64
             let cop_f: Vec<CsgPoly> = []
             let cop_b: Vec<CsgPoly> = []
             let front: Vec<CsgPoly> = []
             let back: Vec<CsgPoly> = []
-            split_poly_by_plane(cn, cw, f_cur, mut cop_f, mut cop_b, mut front, mut back)
+            split_poly_by_plane(cn, cw, frags[fi], mut cop_f, mut cop_b, mut front, mut back)
             for pf in cop_f {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
-                    next_frags.push(pf.clone())
-                    next_bbs.push(bb)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
                 }
             }
             for pf in cop_b {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
-                    next_frags.push(pf.clone())
-                    next_bbs.push(bb)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
                 }
             }
             for pf in front {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
-                    next_frags.push(pf.clone())
-                    next_bbs.push(bb)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
                 }
             }
             for pf in back {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
-                    next_frags.push(pf.clone())
-                    next_bbs.push(bb)
+                    frags.push(pf.clone())
+                    frag_bbs.push(bb)
+                    alive_f.push(true)
+                    live_cnt += 1u64
                 }
             }
         }
-        if !did_split_any { continue }
-        frags = move next_frags
-        frag_bbs = move next_bbs
-        if frags.is_empty() { break }
+        if dead_cnt > 128u64 && dead_cnt > live_cnt {
+            let cf: Vec<CsgPoly> = Vec.with_capacity(live_cnt)
+            let cb2: Vec<BBox3> = Vec.with_capacity(live_cnt)
+            let ca: Vec<bool> = Vec.with_capacity(live_cnt)
+            for fi in 0..frags.len() {
+                if alive_f[fi] {
+                    cf.push(frags[fi].clone())
+                    cb2.push(frag_bbs[fi])
+                    ca.push(true)
+                }
+            }
+            frags = move cf
+            frag_bbs = move cb2
+            alive_f = move ca
+            dead_cnt = 0u64
+        }
     }
-    frags
+    if dead_cnt == 0u64 { return frags }
+    let out: Vec<CsgPoly> = Vec.with_capacity(live_cnt)
+    for fi in 0..frags.len() {
+        if alive_f[fi] { out.push(frags[fi].clone()) }
+    }
+    out
 }
 
 priv fn frag_sample_eps(p: CsgPoly) -> f64 {
@@ -2640,23 +2642,19 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // Dual-BVH: keep main `s.bvh` frozen until `pending_ids` reaches `max(4096, polys/8)`;
-    // index smaller `pending_ids` batches in a lightweight secondary `pending_bvh` (~400x smaller rebuild).
-    let main_flush_thresh = max_u64_csg(4096u64, s.polys.len() / 8u64)
+    // 2-tier LSM-BVH: keep main `s.bvh` frozen until `pending_ids` hits `clamp(polys/32, 4096, 12288)`;
+    // rebuild tiny `pending_bvh` only when the unindexed tail exceeds 256 polys (zero 40K-poly churn!).
+    let main_flush_thresh = max_u64_csg(4096u64, if s.polys.len() / 32u64 < 12288u64 { s.polys.len() / 32u64 } else { 12288u64 })
     if s.pending_ids.len() > main_flush_thresh {
         s.bvh = build_csg_bvh_alive(s.bbs_ray.view_of(), s.alive.view_of(), true)
         s.pending_ids = []
         s.pending_bvh = CsgBvh { nodes: [], order: [] }
         s.pending_bvh_len = 0u64
-    } else if s.pending_ids.len() > 64u64 && s.pending_bvh_len != s.pending_ids.len() {
+    } else if s.pending_ids.len() > s.pending_bvh_len + 256u64 {
         s.pending_bvh = build_csg_bvh_subset(s.bbs_ray.view_of(), s.alive.view_of(), s.pending_ids.view_of())
         s.pending_bvh_len = s.pending_ids.len()
     }
-    let pend_tail: [u64] = if s.pending_bvh.nodes.is_empty() {
-        s.pending_ids.view_of()
-    } else {
-        []
-    }
+    let pend_tail = s.pending_ids.view_of()[s.pending_bvh_len..s.pending_ids.len()]
 
     let empty_alive: [bool] = []
     let empty_pend: [u64] = []
@@ -2676,16 +2674,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         CsgBvh { nodes: [], order: [] }
     }
 
-    // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` + `s.pending_bvh` (zero cloning!).
+    // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` + `s.pending_bvh` + small `pend_tail`.
     let a_near_ids: Vec<u64> = []
     bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
     if !s.pending_bvh.nodes.is_empty() {
         bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
-    } else {
-        for pk in s.pending_ids {
-            if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
-                a_near_ids.push(pk)
-            }
+    }
+    for pk in pend_tail {
+        if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
+            a_near_ids.push(pk)
         }
     }
 
@@ -2771,11 +2768,10 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
         if !s.pending_bvh.nodes.is_empty() {
             bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
-        } else {
-            for pk in s.pending_ids {
-                if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                    a_hits.push(pk)
-                }
+        }
+        for pk in pend_tail {
+            if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
+                a_hits.push(pk)
             }
         }
         let sub_a: Vec<CsgPoly> = Vec.with_capacity(a_hits.len())
