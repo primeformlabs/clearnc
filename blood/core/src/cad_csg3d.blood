@@ -3276,10 +3276,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
         retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
-        let frags = if use_full_b {
+        let frags_raw = if use_full_b {
             split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
         } else {
             split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
+        }
+        let frags = if use_full_b {
+            refine_frags_by_coplanar_seams(move frags_raw, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
+        } else {
+            refine_frags_by_coplanar_seams(move frags_raw, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
         }
         for fa in frags {
             let c = poly_centroid(fa)
