@@ -2710,7 +2710,7 @@ priv fn refine_frags_by_coplanar_seams(
     for fv in frags { fv_bbs.push(fv.bbox()) }
 
     for k in cop_ids {
-        if frags.len() >= 256 { break }
+        if frags.len() >= 4096 { break }
         let pa = all_a[k]
         let pbb = bbox_pad(all_a_bbs[k], 2e-4)
         // Compute per-fragment eligibility ONCE per `k` (zero cloning when nothing needs splitting!).
@@ -2727,7 +2727,7 @@ priv fn refine_frags_by_coplanar_seams(
         let pv = pa.verts
         let pm = pv.len()
         for ei in 0..pm {
-            if frags.len() >= 256 { break }
+            if frags.len() >= 4096 { break }
             let ea = pv[ei]
             let eb = pv[(ei + 1) % pm]
             let ed = eb.sub(ea)
@@ -2738,11 +2738,15 @@ priv fn refine_frags_by_coplanar_seams(
             if enl < 1e-12 { continue }
             let enu = en.scale(1.0 / enl)
             let ew = enu.dot(ea)
+            let ebb = BBox3 {
+                min: Vec3.new(ea.x.min(eb.x) - 2e-4, ea.y.min(eb.y) - 2e-4, ea.z.min(eb.z) - 2e-4),
+                max: Vec3.new(ea.x.max(eb.x) + 2e-4, ea.y.max(eb.y) + 2e-4, ea.z.max(eb.z) + 2e-4),
+            }
 
-            // Zero-alloc pre-scan: skip edge plane immediately if no eligible fragment straddles it!
+            // Zero-alloc pre-scan: skip edge plane immediately if no eligible overlapping fragment straddles it!
             let split_any = false
             for fi in 0..frags.len() {
-                if !eligible[fi] { continue }
+                if !eligible[fi] || !fv_bbs[fi].overlaps(ebb) { continue }
                 let has_pos = false
                 let has_neg = false
                 for v in frags[fi].verts {
@@ -2767,6 +2771,12 @@ priv fn refine_frags_by_coplanar_seams(
                     next.push(fv.clone())
                     next_bbs.push(fv_bbs[fi])
                     next_elig.push(false)
+                    continue
+                }
+                if !fv_bbs[fi].overlaps(ebb) {
+                    next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
                     continue
                 }
                 let has_pos = false
