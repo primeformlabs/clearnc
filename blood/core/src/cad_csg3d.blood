@@ -1788,8 +1788,8 @@ priv fn split_poly_against_overlapping(
             let has_neg = false
             for v in frags[fi].verts {
                 let d = cn.dot(v) - cw
-                if d > 1e-6 { has_pos = true }
-                else if d < -1e-6 { has_neg = true }
+                if d > BSP_EPS { has_pos = true }
+                else if d < -BSP_EPS { has_neg = true }
                 if has_pos && has_neg { break }
             }
             if has_pos && has_neg {
@@ -1812,8 +1812,8 @@ priv fn split_poly_against_overlapping(
             let has_neg = false
             for v in f_cur.verts {
                 let d = cn.dot(v) - cw
-                if d > 1e-6 { has_pos = true }
-                else if d < -1e-6 { has_neg = true }
+                if d > BSP_EPS { has_pos = true }
+                else if d < -BSP_EPS { has_neg = true }
                 if has_pos && has_neg { break }
             }
             if !(has_pos && has_neg) {
@@ -2074,12 +2074,24 @@ priv struct CsgBvh {
     order: Vec<u64>,
 }
 
+priv fn build_csg_bvh_subset(bbs: [BBox3], alive: [bool], ids: [u64]) -> CsgBvh {
+    let order: Vec<u64> = Vec.with_capacity(ids.len())
+    for k in ids {
+        if alive[k] { order.push(k) }
+    }
+    build_csg_bvh_from_order(bbs, move order)
+}
+
 priv fn build_csg_bvh_alive(bbs: [BBox3], alive: [bool], use_alive: bool) -> CsgBvh {
     let order: Vec<u64> = []
     for k in 0..bbs.len() {
         if use_alive && !alive[k] { continue }
         order.push(k)
     }
+    build_csg_bvh_from_order(bbs, move order)
+}
+
+priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
     let nt = order.len()
     if nt == 0 {
         return CsgBvh { nodes: [], order: [] }
@@ -2259,8 +2271,9 @@ priv fn ray_hits_bvh_count(
     hits
 }
 
-priv fn point_in_bvh_exact(
+priv fn point_in_bvh_exact_dual(
     bvh: CsgBvh,
+    pbvh: CsgBvh,
     polys: [CsgPoly],
     bbs: [BBox3],
     alive: [bool],
@@ -2275,6 +2288,10 @@ priv fn point_in_bvh_exact(
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
     let h0 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d0, inv0)
     let h1 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d1, inv1)
+    if !pbvh.nodes.is_empty() {
+        h0 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d0, inv0)
+        h1 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d1, inv1)
+    }
     if !pending.is_empty() {
         for k in pending {
             if use_alive && !alive[k] { continue }
@@ -2304,6 +2321,9 @@ priv fn point_in_bvh_exact(
     let r1 = (h1 & 1u64) == 1u64
     if r0 == r1 { return r0 }
     let h2 = ray_hits_bvh_count(bvh, polys, bbs, alive, use_alive, p, d2, inv2)
+    if !pbvh.nodes.is_empty() {
+        h2 += ray_hits_bvh_count(pbvh, polys, bbs, alive, use_alive, p, d2, inv2)
+    }
     if !pending.is_empty() {
         for k in pending {
             if use_alive && !alive[k] { continue }
@@ -2322,6 +2342,26 @@ priv fn point_in_bvh_exact(
     (h2 & 1u64) == 1u64
 }
 
+priv fn point_in_bvh_exact(
+    bvh: CsgBvh,
+    polys: [CsgPoly],
+    bbs: [BBox3],
+    alive: [bool],
+    use_alive: bool,
+    pending: [u64],
+    solid_bb: BBox3,
+    p: Vec3,
+    d0: Vec3, inv0: Vec3,
+    d1: Vec3, inv1: Vec3,
+    d2: Vec3, inv2: Vec3,
+) -> bool {
+    let empty_pbvh = CsgBvh { nodes: [], order: [] }
+    point_in_bvh_exact_dual(
+        bvh, empty_pbvh, polys, bbs, alive, use_alive, pending,
+        solid_bb, p, d0, inv0, d1, inv1, d2, inv2,
+    )
+}
+
 /// Persistent incremental exact CSG difference engine (`a := a \ b_1 \ b_2 \ ...`).
 /// Backed by a 3D midpoint-split BVH (`CsgBvh`) with zero grid-cell overflow on flat plates
 /// and zero `seen[]` stamp buffers — O(log N) overlap & ray-parity queries.
@@ -2332,6 +2372,8 @@ pub struct CsgSubtractor {
     bbs_ray: Vec<BBox3>,
     alive: Vec<bool>,
     pending_ids: Vec<u64>,
+    pending_bvh: CsgBvh,
+    pending_bvh_len: u64,
     dead_count: u64,
     solid_bb: BBox3,
     solid_bb_pad: BBox3,
@@ -2371,6 +2413,8 @@ pub fn CsgSubtractor.new(base: CsgSolid) -> CsgSubtractor {
         arcs: base.arcs.clone(),
         bbs, bbs_ray, alive,
         pending_ids: [],
+        pending_bvh: CsgBvh { nodes: [], order: [] },
+        pending_bvh_len: 0u64,
         dead_count: 0u64,
         solid_bb, solid_bb_pad,
         bvh,
@@ -2547,6 +2591,8 @@ priv fn compact_subtractor(mut s: CsgSubtractor) {
     s.bbs_ray = move nbr
     s.alive = move na
     s.pending_ids = []
+    s.pending_bvh = CsgBvh { nodes: [], order: [] }
+    s.pending_bvh_len = 0u64
     s.dead_count = 0u64
     if !s.polys.is_empty() {
         let lo = s.bbs[0].min
@@ -2594,10 +2640,22 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // Flush pending list into `s.bvh` before query if it grew large (keeps rays strictly O(log N)).
-    if s.pending_ids.len() > 256 {
+    // Dual-BVH: keep main `s.bvh` frozen until `pending_ids` reaches `max(4096, polys/8)`;
+    // index smaller `pending_ids` batches in a lightweight secondary `pending_bvh` (~400x smaller rebuild).
+    let main_flush_thresh = max_u64_csg(4096u64, s.polys.len() / 8u64)
+    if s.pending_ids.len() > main_flush_thresh {
         s.bvh = build_csg_bvh_alive(s.bbs_ray.view_of(), s.alive.view_of(), true)
         s.pending_ids = []
+        s.pending_bvh = CsgBvh { nodes: [], order: [] }
+        s.pending_bvh_len = 0u64
+    } else if s.pending_ids.len() > 64u64 && s.pending_bvh_len != s.pending_ids.len() {
+        s.pending_bvh = build_csg_bvh_subset(s.bbs_ray.view_of(), s.alive.view_of(), s.pending_ids.view_of())
+        s.pending_bvh_len = s.pending_ids.len()
+    }
+    let pend_tail: [u64] = if s.pending_bvh.nodes.is_empty() {
+        s.pending_ids.view_of()
+    } else {
+        []
     }
 
     let empty_alive: [bool] = []
@@ -2618,12 +2676,16 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         CsgBvh { nodes: [], order: [] }
     }
 
-    // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` (zero cloning!).
+    // Gather overlapping live `a_near_ids` in O(log |s|) via `s.bvh` + `s.pending_bvh` (zero cloning!).
     let a_near_ids: Vec<u64> = []
     bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
-    for pk in s.pending_ids {
-        if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
-            a_near_ids.push(pk)
+    if !s.pending_bvh.nodes.is_empty() {
+        bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, b_bb_pad, mut a_near_ids)
+    } else {
+        for pk in s.pending_ids {
+            if s.alive[pk] && s.bbs_ray[pk].overlaps(b_bb_pad) {
+                a_near_ids.push(pk)
+            }
         }
     }
 
@@ -2702,14 +2764,18 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2. Keep flipped fragments of B strictly inside A (O(log |s|) BVH overlap + ray parity!).
+    // 2. Keep flipped fragments of B strictly inside A (O(log |s|) Dual-BVH overlap + ray parity!).
     for pb in b_near {
         let pb_bb = bbox_pad(pb.bbox(), 1e-3)
         let a_hits: Vec<u64> = []
         bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
-        for pk in s.pending_ids {
-            if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                a_hits.push(pk)
+        if !s.pending_bvh.nodes.is_empty() {
+            bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut a_hits)
+        } else {
+            for pk in s.pending_ids {
+                if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
+                    a_hits.push(pk)
+                }
             }
         }
         let sub_a: Vec<CsgPoly> = Vec.with_capacity(a_hits.len())
@@ -2721,7 +2787,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 sub_a_bbs.push(sbb)
             }
         }
-        let frags: Vec<CsgPoly> = if sub_a.is_empty() {
+        let no_ov = sub_a.is_empty()
+        let frags: Vec<CsgPoly> = if no_ov {
             [pb.clone()]
         } else {
             split_poly_against_overlapping(pb, sub_a.view_of(), sub_a_bbs.view_of())
@@ -2730,16 +2797,19 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             let c = poly_centroid(fb)
             let eps = frag_sample_eps_cleared(fb, c, sub_a.view_of(), sub_a_bbs.view_of())
             let p_solid = c.add(fb.normal.scale(eps))
-            let p_void = c.sub(fb.normal.scale(eps))
-            if point_in_bvh_exact(
-                s.bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, s.pending_ids.view_of(),
+            let keep_fb = point_in_bvh_exact_dual(
+                s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
                 s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
             )
-                && point_in_bvh_exact(
-                    s.bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, s.pending_ids.view_of(),
+            // When `sub_a` is empty, `p_solid` and `p_void` lie in the same region (1 ray query instead of 2!).
+            if keep_fb && !no_ov {
+                let p_void = c.sub(fb.normal.scale(eps))
+                keep_fb = point_in_bvh_exact_dual(
+                    s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
                     s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2,
                 )
-            {
+            }
+            if keep_fb {
                 new_polys.push(fb.flipped())
             }
         }
@@ -3122,10 +3192,15 @@ priv fn triangulate_ccw_2d_best_ear(pts: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
             let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
             let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
             if cross <= 3e-7 { continue }
+            let tx0 = a.0.min(b.0).min(c.0) - 1e-9
+            let tx1 = a.0.max(b.0).max(c.0) + 1e-9
+            let ty0 = a.1.min(b.1).min(c.1) - 1e-9
+            let ty1 = a.1.max(b.1).max(c.1) + 1e-9
             let inside_any = false
             for j in 0..m {
                 if j == ip || j == i || j == inext { continue }
                 let rp = pts[rem[j]]
+                if rp.0 < tx0 || rp.0 > tx1 || rp.1 < ty0 || rp.1 > ty1 { continue }
                 if ((rp.0 - a.0) * (rp.0 - a.0) + (rp.1 - a.1) * (rp.1 - a.1)) < 1e-10 { continue }
                 if ((rp.0 - b.0) * (rp.0 - b.0) + (rp.1 - b.1) * (rp.1 - b.1)) < 1e-10 { continue }
                 if ((rp.0 - c.0) * (rp.0 - c.0) + (rp.1 - c.1) * (rp.1 - c.1)) < 1e-10 { continue }
@@ -3178,10 +3253,15 @@ priv fn triangulate_ccw_2d(pts: [(f64, f64)]) -> Vec<(u64, u64, u64)> {
             let a = pts[ia]; let b = pts[ib]; let c = pts[ic]
             let cross = (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
             if cross <= 3e-7 { continue }
+            let tx0 = a.0.min(b.0).min(c.0) - 1e-9
+            let tx1 = a.0.max(b.0).max(c.0) + 1e-9
+            let ty0 = a.1.min(b.1).min(c.1) - 1e-9
+            let ty1 = a.1.max(b.1).max(c.1) + 1e-9
             let inside_any = false
             for j in 0..m {
                 if j == ip || j == i || j == inext { continue }
                 let rp = pts[rem[j]]
+                if rp.0 < tx0 || rp.0 > tx1 || rp.1 < ty0 || rp.1 > ty1 { continue }
                 // Skip duplicated bridge endpoints (M / V) that coincide with triangle corners.
                 if ((rp.0 - a.0) * (rp.0 - a.0) + (rp.1 - a.1) * (rp.1 - a.1)) < 1e-10 { continue }
                 if ((rp.0 - b.0) * (rp.0 - b.0) + (rp.1 - b.1) * (rp.1 - b.1)) < 1e-10 { continue }
@@ -3737,6 +3817,348 @@ pub fn subtract_island_in_work_plane_sub(
         }
         csub.subtract(isl_lobe)
     }
+}
+
+priv fn pt_in_ring_2d(p: (f64, f64), ring: [(f64, f64)]) -> bool {
+    let n = ring.len()
+    let inside = false
+    for i in 0..n {
+        let a = ring[i]
+        let b = ring[(i + 1) % n]
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x_int = a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1)
+            if p.0 < x_int { inside = !inside }
+        }
+    }
+    inside
+}
+
+priv fn orient2d_pair(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+priv fn segs_cross_or_touch_2d(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64)) -> bool {
+    let pad = 1e-6
+    if a.0.max(b.0) < c.0.min(d.0) - pad || c.0.max(d.0) < a.0.min(b.0) - pad { return false }
+    if a.1.max(b.1) < c.1.min(d.1) - pad || c.1.max(d.1) < a.1.min(b.1) - pad { return false }
+    let o1 = orient2d_pair(a, b, c)
+    let o2 = orient2d_pair(a, b, d)
+    let o3 = orient2d_pair(c, d, a)
+    let o4 = orient2d_pair(c, d, b)
+    if (o1 > 1e-8 && o2 < -1e-8 || o1 < -1e-8 && o2 > 1e-8)
+        && (o3 > 1e-8 && o4 < -1e-8 || o3 < -1e-8 && o4 > 1e-8)
+    {
+        return true
+    }
+    let tol = 1e-6
+    if o1.abs() <= 1e-7 && c.0 >= a.0.min(b.0) - tol && c.0 <= a.0.max(b.0) + tol && c.1 >= a.1.min(b.1) - tol && c.1 <= a.1.max(b.1) + tol { return true }
+    if o2.abs() <= 1e-7 && d.0 >= a.0.min(b.0) - tol && d.0 <= a.0.max(b.0) + tol && d.1 >= a.1.min(b.1) - tol && d.1 <= a.1.max(b.1) + tol { return true }
+    if o3.abs() <= 1e-7 && a.0 >= c.0.min(d.0) - tol && a.0 <= c.0.max(d.0) + tol && a.1 >= c.1.min(d.1) - tol && a.1 <= c.1.max(d.1) + tol { return true }
+    if o4.abs() <= 1e-7 && b.0 >= c.0.min(d.0) - tol && b.0 <= c.0.max(d.0) + tol && b.1 >= c.1.min(d.1) - tol && b.1 <= c.1.max(d.1) + tol { return true }
+    false
+}
+
+priv fn ring_crosses_ring_2d(r1: [(f64, f64)], r2: [(f64, f64)]) -> bool {
+    let n1 = r1.len()
+    let n2 = r2.len()
+    if n1 < 3 || n2 < 3 { return false }
+    let x10 = r1[0].0; let x11 = x10; let y10 = r1[0].1; let y11 = y10
+    for i in 1..n1 {
+        let p = r1[i]
+        if p.0 < x10 { x10 = p.0 }; if p.0 > x11 { x11 = p.0 }
+        if p.1 < y10 { y10 = p.1 }; if p.1 > y11 { y11 = p.1 }
+    }
+    let x20 = r2[0].0; let x21 = x20; let y20 = r2[0].1; let y21 = y20
+    for i in 1..n2 {
+        let p = r2[i]
+        if p.0 < x20 { x20 = p.0 }; if p.0 > x21 { x21 = p.0 }
+        if p.1 < y20 { y20 = p.1 }; if p.1 > y21 { y21 = p.1 }
+    }
+    if x11 < x20 - 1e-5 || x21 < x10 - 1e-5 || y11 < y20 - 1e-5 || y21 < y10 - 1e-5 { return false }
+    for i in 0..n1 {
+        let a = r1[i]; let b = r1[(i + 1) % n1]
+        for j in 0..n2 {
+            if segs_cross_or_touch_2d(a, b, r2[j], r2[(j + 1) % n2]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ring_is_simple_2d(ring: [(f64, f64)]) -> bool {
+    let n = ring.len()
+    if n < 3 { return false }
+    for i in 0..n {
+        let a = ring[i]; let b = ring[(i + 1) % n]
+        let dx = b.0 - a.0; let dy = b.1 - a.1
+        if dx * dx + dy * dy <= 1e-8 { return false }
+        for j in (i + 2)..n {
+            if i == 0 && j == n - 1 { continue }
+            if segs_cross_or_touch_2d(a, b, ring[j], ring[(j + 1) % n]) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn clean_ring_with_arcs_2d(
+    raw_pts: [(f64, f64)],
+    raw_arcs: [clearnc_core.geom2d.ArcEdge2D],
+    want_ccw: bool,
+) -> Option<(Vec<(f64, f64)>, Vec<clearnc_core.geom2d.ArcEdge2D>)> {
+    if raw_pts.len() < 3 { return .None }
+    let has_arcs = raw_arcs.len() == raw_pts.len()
+    let pts: Vec<(f64, f64)> = Vec.with_capacity(raw_pts.len())
+    let earcs: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(raw_pts.len())
+    for i in 0..raw_pts.len() {
+        let p = raw_pts[i]
+        let ea = if has_arcs { raw_arcs[i] } else { clearnc_core.geom2d.ArcEdge2D {} }
+        if !pts.is_empty() {
+            let last = pts[pts.len() - 1]
+            if (p.0 - last.0).abs() < 1e-4 && (p.1 - last.1).abs() < 1e-4 {
+                earcs[earcs.len() - 1] = ea
+                continue
+            }
+        }
+        pts.push(p)
+        earcs.push(ea)
+    }
+    while pts.len() > 1 {
+        let first = pts[0]
+        let last = pts[pts.len() - 1]
+        if (first.0 - last.0).abs() < 1e-4 && (first.1 - last.1).abs() < 1e-4 {
+            let _ = pts.pop() ?? (0.0, 0.0)
+            let _ = earcs.pop() ?? clearnc_core.geom2d.ArcEdge2D {}
+        } else {
+            break
+        }
+    }
+    let n = pts.len()
+    if n < 3 { return .None }
+    let area = poly2d_signed_area(pts.view_of())
+    if area.abs() < 1e-3 { return .None }
+    if (want_ccw && area < 0.0) || (!want_ccw && area > 0.0) {
+        pts.reverse()
+        let rev_ea: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(n)
+        for i in 0..n {
+            rev_ea.push(earcs[(n - 2 + n - i) % n])
+        }
+        earcs = move rev_ea
+    }
+    // Strip strictly forward-collinear vertices within the same arc group (or straight)
+    // and keep vertex-to-arc alignment exact.
+    let cur_pts = move pts
+    let cur_ea = move earcs
+    for _pass in 0..16u64 {
+        let m = cur_pts.len()
+        if m < 3 { return .None }
+        let next_pts: Vec<(f64, f64)> = Vec.with_capacity(m)
+        let next_ea: Vec<clearnc_core.geom2d.ArcEdge2D> = Vec.with_capacity(m)
+        let removed = false
+        for i in 0..m {
+            let ip = (i + m - 1) % m
+            let prev = cur_pts[ip]
+            let cur = cur_pts[i]
+            let next = cur_pts[(i + 1) % m]
+            let ax = cur.0 - prev.0; let ay = cur.1 - prev.1
+            let bx = next.0 - cur.0; let by = next.1 - cur.1
+            let la = (ax * ax + ay * ay).sqrt()
+            let lb = (bx * bx + by * by).sqrt()
+            if la <= 1e-7 || lb <= 1e-7 {
+                removed = true
+                continue
+            }
+            let sin_ang = ((ax * by - ay * bx) / (la * lb)).abs()
+            let dot = ax * bx + ay * by
+            if cur_ea[ip].group == cur_ea[i].group && sin_ang < 1e-5 && dot > 0.0 {
+                removed = true
+                continue
+            }
+            next_pts.push(cur)
+            next_ea.push(cur_ea[i])
+        }
+        cur_pts = move next_pts
+        cur_ea = move next_ea
+        if !removed { break }
+    }
+    if cur_pts.len() < 3 || poly2d_signed_area(cur_pts.view_of()).abs() < 1e-3 {
+        return .None
+    }
+    .Some((move cur_pts, move cur_ea))
+}
+
+/// Fast exact 2.5D prism-with-holes builder using Eberly rightmost-vertex horizontal bridge
+/// cutting + ear clipping — replaces expensive 3D CSG `outer_slab \ islands` booleans!
+/// Returns `.None` whenever any hole crosses/touches the outer ring or another hole, or if
+/// triangulation/area balance fails, allowing seamless fallback to `CsgSubtractor`.
+pub fn try_build_prism_with_holes_in_work_plane(
+    raw_outer: [(f64, f64)],
+    raw_outer_arcs: [clearnc_core.geom2d.ArcEdge2D],
+    raw_holes: [Vec<(f64, f64)>],
+    raw_hole_arcs: [Vec<clearnc_core.geom2d.ArcEdge2D>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bottom: f64,
+    tag: u8,
+    op_id: u32,
+) -> Option<CsgSolid> {
+    let z_hi = z_top.max(z_bottom)
+    let z_lo = z_top.min(z_bottom)
+    if z_hi - z_lo < 1e-4 { return .None }
+    let .Some((outer, outer_arcs)) = clean_ring_with_arcs_2d(raw_outer, raw_outer_arcs, true) else { return .None }
+    if !ring_is_simple_2d(outer.view_of()) { return .None }
+    let outer_area = poly2d_signed_area(outer.view_of())
+    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+
+    let nh = raw_holes.len()
+    let holes: Vec<Vec<(f64, f64)>> = Vec.with_capacity(nh)
+    let h_arcs: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = Vec.with_capacity(nh)
+    let h_max_x: Vec<f64> = Vec.with_capacity(nh)
+    let sum_h_area = 0.0
+    for hi in 0..nh {
+        let ha = if hi < raw_hole_arcs.len() { raw_hole_arcs[hi].view_of() } else { empty_a }
+        let .Some((hcw, hca)) = clean_ring_with_arcs_2d(raw_holes[hi].view_of(), ha, false) else { return .None }
+        if !ring_is_simple_2d(hcw.view_of()) { return .None }
+        let ha_abs = poly2d_signed_area(hcw.view_of()).abs()
+        if ha_abs < 1e-3 { return .None }
+        sum_h_area += ha_abs
+        if ring_crosses_ring_2d(outer.view_of(), hcw.view_of()) { return .None }
+        if !pt_in_ring_2d(hcw[0], outer.view_of()) { return .None }
+        let mx = hcw[0].0
+        for p in hcw {
+            if p.0 > mx { mx = p.0 }
+        }
+        holes.push(move hcw)
+        h_arcs.push(move hca)
+        h_max_x.push(mx)
+    }
+    let target_area = outer_area - sum_h_area
+    if target_area < 1e-3 { return .None }
+    // Ensure holes are mutually disjoint and non-nested.
+    for i in 0..nh {
+        for j in (i + 1)..nh {
+            if ring_crosses_ring_2d(holes[i].view_of(), holes[j].view_of()) { return .None }
+            if pt_in_ring_2d(holes[j][0], holes[i].view_of()) || pt_in_ring_2d(holes[i][0], holes[j].view_of()) {
+                return .None
+            }
+        }
+    }
+
+    // Sort hole indices by rightmost X descending (Eberly bridge visibility invariant).
+    let order: Vec<u64> = Vec.with_capacity(nh)
+    for i in 0..nh { order.push(i) }
+    for i in 1..nh {
+        let key = order[i]
+        let kx = h_max_x[key]
+        let j = i
+        while j > 0 && h_max_x[order[j - 1]] < kx {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = key
+    }
+
+    let spliced = outer.clone()
+    for oi in 0..nh {
+        spliced = splice_hole_into_outer_2d(spliced.view_of(), holes[order[oi]].view_of())
+    }
+    let ns = spliced.len()
+    let tris = triangulate_ccw_2d(spliced.view_of())
+    if tris.len() + 2 != ns { return .None }
+
+    let cap_top_v: Vec<Vec3> = Vec.with_capacity(ns)
+    let cap_bot_v: Vec<Vec3> = Vec.with_capacity(ns)
+    for p in spliced {
+        let xy = origin.add(u.scale(p.0)).add(v.scale(p.1))
+        cap_top_v.push(xy.add(w.scale(z_hi)))
+        cap_bot_v.push(xy.add(w.scale(z_lo)))
+    }
+    let total_side_n = outer.len()
+    for hi in 0..nh { total_side_n += holes[hi].len() }
+    let polys: Vec<CsgPoly> = Vec.with_capacity(tris.len() * 2 + total_side_n)
+    let cap_area = 0.0
+    for t in tris {
+        let a = spliced[t.0]; let b = spliced[t.1]; let c = spliced[t.2]
+        let ta = 0.5 * ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0))
+        if ta <= 1e-7 { return .None }
+        cap_area += ta
+        let .Some(tp) = CsgPoly.from_verts_op_arc([cap_top_v[t.0], cap_top_v[t.1], cap_top_v[t.2]], tag, op_id, 0u32) else { return .None }
+        polys.push(move tp)
+        let .Some(bp) = CsgPoly.from_verts_op_arc([cap_bot_v[t.0], cap_bot_v[t.2], cap_bot_v[t.1]], tag, op_id, 0u32) else { return .None }
+        polys.push(move bp)
+    }
+    if (cap_area - target_area).abs() > 0.05 + 1e-5 * outer_area { return .None }
+
+    let arcs: Vec<ArcSurf> = []
+    let grp_to_arc_id: Map<u64, u32> = Map.new()
+    let ax_w = w.normalize()
+    // Outer CCW walls (normals point outward from pocket cut).
+    let on = outer.len()
+    let o_top: Vec<Vec3> = Vec.with_capacity(on)
+    let o_bot: Vec<Vec3> = Vec.with_capacity(on)
+    for p in outer {
+        let xy = origin.add(u.scale(p.0)).add(v.scale(p.1))
+        o_top.push(xy.add(w.scale(z_hi)))
+        o_bot.push(xy.add(w.scale(z_lo)))
+    }
+    for i in 0..on {
+        let j = (i + 1) % on
+        let ea = outer_arcs[i]
+        let aid: u32 = if ea.radius > 1e-4 && ea.group > 0u32 {
+            let gk = ea.group.to_u64()
+            match grp_to_arc_id.lookup(gk) {
+                .Some(id) => id,
+                .None => {
+                    let c3 = origin.add(u.scale(ea.cx)).add(v.scale(ea.cy))
+                    arcs.push(ArcSurf { center: c3, axis: ax_w, radius: ea.radius, op_id })
+                    let nid = arcs.len().to_u32()
+                    grp_to_arc_id.insert(gk, nid)
+                    nid
+                }
+            }
+        } else { 0u32 }
+        let .Some(sp) = CsgPoly.from_verts_op_arc([o_bot[i], o_bot[j], o_top[j], o_top[i]], tag, op_id, aid) else { return .None }
+        polys.push(move sp)
+    }
+    // Hole CW walls (normals point inward into islands, outward from pocket cut solid).
+    for hi in 0..nh {
+        let h_pts = holes[hi].view_of()
+        let h_ea = h_arcs[hi].view_of()
+        let hn = h_pts.len()
+        let h_top: Vec<Vec3> = Vec.with_capacity(hn)
+        let h_bot: Vec<Vec3> = Vec.with_capacity(hn)
+        for p in h_pts {
+            let xy = origin.add(u.scale(p.0)).add(v.scale(p.1))
+            h_top.push(xy.add(w.scale(z_hi)))
+            h_bot.push(xy.add(w.scale(z_lo)))
+        }
+        let grp_off = (hi + 1u64) << 32u64
+        for i in 0..hn {
+            let j = (i + 1) % hn
+            let ea = h_ea[i]
+            let aid: u32 = if ea.radius > 1e-4 && ea.group > 0u32 {
+                let gk = grp_off | ea.group.to_u64()
+                match grp_to_arc_id.lookup(gk) {
+                    .Some(id) => id,
+                    .None => {
+                        let c3 = origin.add(u.scale(ea.cx)).add(v.scale(ea.cy))
+                        arcs.push(ArcSurf { center: c3, axis: ax_w, radius: ea.radius, op_id })
+                        let nid = arcs.len().to_u32()
+                        grp_to_arc_id.insert(gk, nid)
+                        nid
+                    }
+                }
+            } else { 0u32 }
+            let .Some(sp) = CsgPoly.from_verts_op_arc([h_bot[i], h_bot[j], h_top[j], h_top[i]], tag, op_id, aid) else { return .None }
+            polys.push(move sp)
+        }
+    }
+    .Some(CsgSolid { polys, arcs })
 }
 
 /// Arc-provenance-preserving variant of `subtract_island_in_work_plane_sub`.

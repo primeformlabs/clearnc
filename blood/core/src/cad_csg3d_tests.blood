@@ -748,3 +748,28 @@ test "wrapped cylindrical pocket keeps floor chord sagitta <= 0.0045mm on large 
     let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
     assert ok && nm == 0 && fe == 0
 }
+
+test "try_build_prism_with_holes_multi_island_watertight_and_exact_volume" {
+    let outer: Vec<(f64, f64)> = [(-30.0, -20.0), (30.0, -20.0), (30.0, 20.0), (-30.0, 20.0)]
+    let empty_a: [clearnc_core.geom2d.ArcEdge2D] = []
+    let h1: Vec<(f64, f64)> = [(-20.0, -8.0), (-6.0, -8.0), (-6.0, 8.0), (-20.0, 8.0)]
+    let h2: Vec<(f64, f64)> = [(5.0, -6.0), (22.0, -6.0), (22.0, 10.0), (5.0, 10.0)]
+    let holes: Vec<Vec<(f64, f64)>> = [move h1, move h2]
+    let h_arcs: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = []
+    let orig = Vec3.new(1.0, 2.0, 3.0)
+    let u = Vec3.new(1.0, 0.0, 0.0)
+    let v = Vec3.new(0.0, 1.0, 0.0)
+    let w = Vec3.new(0.0, 0.0, 1.0)
+    let .Some(solid) = try_build_prism_with_holes_in_work_plane(
+        outer.view_of(), empty_a, holes.view_of(), h_arcs.view_of(),
+        orig, u, v, w, 12.0, 2.0, 1u8, 7u32,
+    ) else {
+        assert false
+        return
+    }
+    let expected = (60.0 * 40.0 - 14.0 * 16.0 - 17.0 * 16.0) * 10.0
+    assert (solid.volume_mm3() - expected).abs() < 1e-2
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(solid)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}

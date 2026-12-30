@@ -4327,6 +4327,14 @@ priv fn apply_event_to_sub_lc(
         let z_pad: f64 = if ev.meridian_od[0].2 == 1u8 { 0.0 } else if ev.meridian_od[0].2 == 2u8 { 0.005 } else { 1.5 }
         let fillet_rad = if ev.meridian_od.len() >= 2 { ev.meridian_od[1].0 } else { 0.0 }
         if !ev.islands2d.is_empty() {
+            if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
+                ev.pts2d.view_of(), ev.arc_edges.view_of(),
+                ev.islands2d.view_of(), ev.islands_arcs.view_of(),
+                orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
+            ) is .Some(fast_prism) {
+                sub.subtract(fast_prism)
+                return true
+            }
             let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
                 ev.pts2d.view_of(), ev.arc_edges.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
             ).with_op_id(ev.op_id)
@@ -4369,6 +4377,17 @@ priv fn apply_event_to_sub_lc(
         let inner_pad: f64 = if exact_z_top { 0.5 } else if ev.meridian_od[0].2 == 1u8 { 0.5 } else { 2.0 }
         let pad = if ev.meridian_od.len() >= 2 && ev.meridian_od[1].0 > 5.0 { ev.meridian_od[1].0 } else { 200.0 }
         let outer_pts: Vec<(f64, f64)> = [(-pad, -pad), (pad, -pad), (pad, pad), (-pad, pad)]
+        let empty_outer_a: [clearnc_core.geom2d.ArcEdge2D] = []
+        let h_pts_list: Vec<Vec<(f64, f64)>> = [ev.pts2d.clone()]
+        let h_arc_list: Vec<Vec<clearnc_core.geom2d.ArcEdge2D>> = [ev.arc_edges.clone()]
+        if clearnc_core.cad_csg3d.try_build_prism_with_holes_in_work_plane(
+            outer_pts.view_of(), empty_outer_a,
+            h_pts_list.view_of(), h_arc_list.view_of(),
+            orig, u, v, w, z_top + z_pad, z_bot, ev.tag, ev.op_id,
+        ) is .Some(fast_prof) {
+            sub.subtract(fast_prof)
+            return true
+        }
         let outer_slab = clearnc_core.cad_csg3d.extrude_contour_in_work_plane(
             outer_pts.view_of(), orig, u, v, w, z_top + z_pad, z_bot, ev.tag,
         ).with_op_id(ev.op_id)
