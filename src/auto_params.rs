@@ -254,6 +254,10 @@ pub fn apply_milling_auto_params(
         let mut live_top_z: HashMap<Option<String>, f64> = HashMap::new();
         // Prior roughing pocket state per `(work_plane, contour_name)`.
         let mut prior_pockets: HashMap<(Option<String>, String), PriorPocketState> = HashMap::new();
+        // Prior drilled/spotted hole coordinates per `(work_plane, x_100, y_100)`.
+        let mut prior_drills: HashMap<(Option<String>, i64, i64), f64> = HashMap::new();
+        let mut prior_spots: std::collections::HashSet<(Option<String>, i64, i64)> =
+            std::collections::HashSet::new();
 
         for (step_idx, step) in setup.steps.iter_mut().enumerate() {
             for (op_idx, op) in step.ops.iter_mut().enumerate() {
@@ -932,6 +936,51 @@ pub fn apply_milling_auto_params(
                 // -----------------------------------------------------------------
                 // 4. Spindle Speed (`speed` in rpm)
                 // -----------------------------------------------------------------
+                let is_gummy_mild = crate::turning_geom::is_low_carbon_gummy_steel(&material);
+                let is_twist_drill_op = matches!(kind.as_str(), "drill" | "cross_drill" | "axial_drill")
+                    && !is_udrill
+                    && matches!(tool_type, "twist_drill" | "");
+                let hole_pts_for_op: Vec<(f64, f64)> = if matches!(
+                    kind.as_str(),
+                    "drill" | "cross_drill" | "axial_drill" | "spot_drill" | "center_drill"
+                ) {
+                    crate::validator::resolve_op_points(op, &prog_snapshot)
+                } else {
+                    Vec::new()
+                };
+                let oversized_pilot_dia: Option<f64> = if is_twist_drill_op {
+                    hole_pts_for_op
+                        .iter()
+                        .filter_map(|&(px, py)| {
+                            let key = (
+                                wp_key.clone(),
+                                (px * 100.0).round() as i64,
+                                (py * 100.0).round() as i64,
+                            );
+                            prior_drills.get(&key).copied()
+                        })
+                        .filter(|&pd| pd < tdia - 0.05 && pd > 0.35 * tdia)
+                        .fold(None, |acc, pd| Some(acc.map_or(pd, |a: f64| a.max(pd))))
+                } else {
+                    None
+                };
+                let is_unspotted_mill_scale_hss = is_twist_drill_op
+                    && is_hss
+                    && is_gummy_mild
+                    && oversized_pilot_dia.is_none()
+                    && cur_top_z >= -0.05
+                    && q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(cur_top_z) >= -0.05
+                    && q_val(tool_map.get("angle"), &[Dimension::Angle]).unwrap_or(118.0) <= 125.0
+                    && !hole_pts_for_op.is_empty()
+                    && hole_pts_for_op.iter().all(|&(px, py)| {
+                        let key = (
+                            wp_key.clone(),
+                            (px * 100.0).round() as i64,
+                            (py * 100.0).round() as i64,
+                        );
+                        !prior_spots.contains(&key) && !prior_drills.contains_key(&key)
+                    });
+
                 let mut actual_rpm: f64 = if let Some(sp) = op.fields.get("speed").and_then(EvalVal::as_qty)
                 {
                     match sp.dimension {
@@ -972,19 +1021,28 @@ pub fn apply_milling_auto_params(
                     let opt_min = round_rpm(rmin);
                     let opt_max = round_rpm(rmax).max(opt_min);
                     let frac = if kind == "thread_mill" { 0.40 } else { 0.50 };
-                    let chosen_rpm = round_rpm(lerp(opt_min, opt_max, frac))
+                    let mut chosen_rpm = round_rpm(lerp(opt_min, opt_max, frac))
                         .clamp(opt_min, opt_max)
                         .min(setup_max_rpm);
+                    let mut rpm_note = String::new();
+                    if let Some(pd) = oversized_pilot_dia {
+                        chosen_rpm = round_rpm(chosen_rpm * 0.75).max(150.0);
+                        rpm_note = format!(" (-25% derate for counter-drilling Ø{pd:.1}mm pilot)");
+                    } else if is_unspotted_mill_scale_hss {
+                        chosen_rpm = round_rpm(chosen_rpm * 0.85).max(150.0);
+                        rpm_note = " (-15% derate for unspotted hot-rolled mill-scale entry)".to_string();
+                    }
                     let chosen_vc = (PI * eff_dia * chosen_rpm) / 1000.0;
                     op.fields.insert(
                         "speed".into(),
                         EvalVal::Qty(Quantity::new(chosen_rpm, Dimension::SpindleSpeed)),
                     );
+                    op.fields.insert("_auto_speed".into(), EvalVal::Bool(true));
                     fields_log.push(AutoDerivedField {
                         field: "speed".into(),
                         value: format!("{chosen_rpm:.0} rpm"),
                         reason: format!(
-                            "balanced Vc={chosen_vc:.0} m/min (window {vc_min:.0}-{vc_max:.0} m/min) for {substrate} in {}",
+                            "balanced Vc={chosen_vc:.0} m/min (window {vc_min:.0}-{vc_max:.0} m/min) for {substrate} in {}{rpm_note}",
                             mech.name
                         ),
                     });
@@ -1222,6 +1280,8 @@ pub fn apply_milling_auto_params(
                                 (tdia * 0.24).clamp(peck_min, peck_max.min((tdia * 0.28).max(peck_min)))
                             } else if env.work_hardening && is_hss {
                                 (tdia * 0.38).clamp(peck_min, peck_max)
+                            } else if is_gummy_mild && is_hss && !is_tsc {
+                                (tdia * 0.30).clamp(peck_min, peck_max)
                             } else {
                                 lerp(peck_min, peck_max, 0.45)
                             };
@@ -2273,6 +2333,30 @@ pub fn apply_milling_auto_params(
                             );
                         }
                     }
+                } else if matches!(kind.as_str(), "spot_drill" | "center_drill") {
+                    for &(px, py) in &hole_pts_for_op {
+                        prior_spots.insert((
+                            wp_key.clone(),
+                            (px * 100.0).round() as i64,
+                            (py * 100.0).round() as i64,
+                        ));
+                    }
+                } else if matches!(kind.as_str(), "drill" | "cross_drill" | "axial_drill") {
+                    for &(px, py) in &hole_pts_for_op {
+                        let key = (
+                            wp_key.clone(),
+                            (px * 100.0).round() as i64,
+                            (py * 100.0).round() as i64,
+                        );
+                        prior_drills
+                            .entry(key)
+                            .and_modify(|prev| {
+                                if tdia > *prev {
+                                    *prev = tdia;
+                                }
+                            })
+                            .or_insert(tdia);
+                    }
                 }
 
                 // -----------------------------------------------------------------
@@ -2741,6 +2825,7 @@ pub fn apply_turning_auto_params(
                         "speed".into(),
                         EvalVal::Qty(Quantity::new(chosen_rpm, Dimension::SpindleSpeed)),
                     );
+                    op.fields.insert("_auto_speed".into(), EvalVal::Bool(true));
                     let reason = if kind == "thread" {
                         let pitch = op
                             .fields

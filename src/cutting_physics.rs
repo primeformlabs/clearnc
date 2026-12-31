@@ -525,7 +525,17 @@ impl MaterialPhysics {
             )
         } else if upper.contains("1018")
             || upper.contains("1020")
+            || upper.contains("1010")
+            || upper.contains("1015")
+            || upper.contains("1022")
             || upper.contains("A36")
+            || upper.contains("E250")
+            || upper.contains("IS2062")
+            || upper.contains("IS 2062")
+            || upper.contains("S235")
+            || upper.contains("S275")
+            || upper.contains("SS400")
+            || upper.contains("ST37")
             || upper.contains("MILD")
         {
             (

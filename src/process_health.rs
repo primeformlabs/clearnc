@@ -748,7 +748,13 @@ impl MaterialFamily {
         }
     }
 
-    fn mill_hole_fpr_window(self, op_kind: &str, tdia_mm: f64, substrate: &str) -> (f64, f64) {
+    fn mill_hole_fpr_window(
+        self,
+        op_kind: &str,
+        tdia_mm: f64,
+        substrate: &str,
+        is_gummy_mild: bool,
+    ) -> (f64, f64) {
         let d = tdia_mm.max(1.0);
         if matches!(self, Self::Stainless)
             && matches!(op_kind, "drill" | "cross_drill" | "axial_drill")
@@ -756,6 +762,19 @@ impl MaterialFamily {
         {
             let (opt_min, opt_max, _, _, _) = plain_hss_stainless_drill_fpr_limits(d);
             return (opt_min, opt_max);
+        }
+        if matches!(self, Self::MildSteel)
+            && is_gummy_mild
+            && matches!(op_kind, "drill" | "cross_drill" | "axial_drill")
+            && matches!(substrate, "hss" | "hss_oxide" | "hss_co")
+        {
+            // Ductile low-carbon steel (E250 / IS2062 / 1018 / A36) with HSS twist drills:
+            // thin feed forms long bird's-nest ribbons; firmer mm/rev curls & snaps chips cleanly
+            // (~0.12-0.19 mm/rev for Ø8mm, midpoint ~0.155 mm/rev).
+            return (
+                (0.015 * d).clamp(0.06, 0.22),
+                (0.024 * d).clamp(0.11, 0.36),
+            );
         }
         if op_kind == "spot_drill"
             && matches!(self, Self::Stainless | Self::Titanium)
@@ -767,7 +786,13 @@ impl MaterialFamily {
         self.lathe_feed_window(if op_kind == "ream" { "ream" } else { "drill" }, d)
     }
 
-    fn mill_peck_window(self, tdia_mm: f64, substrate: &str, is_tsc: bool) -> (f64, f64) {
+    fn mill_peck_window(
+        self,
+        tdia_mm: f64,
+        substrate: &str,
+        is_tsc: bool,
+        is_gummy_mild: bool,
+    ) -> (f64, f64) {
         let d = tdia_mm.max(1.0);
         if matches!(self, Self::Stainless | Self::Titanium) {
             if matches!(substrate, "hss" | "hss_oxide") && !is_tsc {
@@ -789,6 +814,14 @@ impl MaterialFamily {
             } else {
                 ((d * 0.30).max(0.8), (d * 1.0).max(2.0))
             }
+        } else if matches!(self, Self::MildSteel)
+            && is_gummy_mild
+            && matches!(substrate, "hss" | "hss_oxide" | "hss_co")
+            && !is_tsc
+        {
+            // Ductile low-carbon steel (E250 / IS2062 / 1018 / A36) with external-flood HSS:
+            // short chip-break pecks (0.20-0.45xD) prevent long stringy ribbons wrapping around flutes.
+            ((d * 0.20).max(0.8), (d * 0.45).max(1.5))
         } else {
             ((d * 0.4).max(1.0), (d * 2.5).max(4.0))
         }
@@ -2119,7 +2152,8 @@ fn evaluate_milling_op(
             let (fpr_min, fpr_max) = if is_udrill && matches!(kind, "drill" | "cross_drill" | "axial_drill") {
                 fam.udrill_fpr_window(tdia, udrill_hole_ld)
             } else {
-                fam.mill_hole_fpr_window(kind, tdia, substrate)
+                let is_gummy_mild = turning_geom::is_low_carbon_gummy_steel(&prog.material);
+                fam.mill_hole_fpr_window(kind, tdia, substrate, is_gummy_mild)
             };
             let round_hole_feed = |v: f64| -> f64 {
                 if v < 60.0 {
@@ -2521,7 +2555,8 @@ fn evaluate_milling_op(
                 raw_val
             };
             let (mut ap_min, mut ap_max) = if dk == "peck" {
-                let (pmin, mut pmax) = fam.mill_peck_window(tdia, substrate, is_tsc);
+                let is_gummy_mild = turning_geom::is_low_carbon_gummy_steel(&prog.material);
+                let (pmin, mut pmax) = fam.mill_peck_window(tdia, substrate, is_tsc, is_gummy_mild);
                 // Issue #42: Deep blind stainless holes (>= 2.5×D) with external-flood HSS/HSS-Co
                 // pack flutes above 0.30×D; tighten ceiling so Q2.6 on Ø6.5 (0.40×D) is flagged.
                 let hole_depth_pk = q_val(op.fields.get("depth"), &[Dimension::Length]).unwrap_or(0.0);
@@ -3056,6 +3091,7 @@ fn evaluate_milling_op(
         doc_gauge.as_ref(),
         doc_key == Some("step_down"),
         is_pitch_locked,
+        turning_geom::is_low_carbon_gummy_steel(&prog.material),
         is_hole_op,
         fam,
         substrate,
@@ -3760,6 +3796,7 @@ fn build_milling_presets(
     doc_g: Option<&ParamGauge>,
     step_down_editable: bool,
     is_pitch_locked: bool,
+    is_gummy_mild: bool,
     is_hole_op: bool,
     fam: MaterialFamily,
     substrate: &str,
@@ -3801,7 +3838,7 @@ fn build_milling_presets(
         let feed_val = if is_pitch_locked {
             feed_g.prog_value
         } else if is_hole_op {
-            let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(kind, tdia, substrate);
+            let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(kind, tdia, substrate, is_gummy_mild);
             let fpr = lerp(fpr_min, fpr_max, frac);
             if feed_g.prog_unit == "mm/rev" {
                 round_fpr(fpr).clamp(fpr_min, fpr_max)
@@ -4825,7 +4862,8 @@ pub(crate) fn mill_peck_window_for(
     let mech = turning_geom::material_mechanics(material);
     let fam = MaterialFamily::from_mechanics_name(mech.name);
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
-    fam.mill_peck_window(tdia_mm, sub, is_tsc)
+    let is_gummy_mild = turning_geom::is_low_carbon_gummy_steel(material);
+    fam.mill_peck_window(tdia_mm, sub, is_tsc, is_gummy_mild)
 }
 
 /// Plain uncoated (`hss`) / steam-oxide (`hss_oxide`) M2 HSS twist-drill feed-per-rev limits
@@ -4864,7 +4902,8 @@ pub(crate) fn mill_hole_fpr_window_for(
         return fam.udrill_fpr_window(tdia_mm, 2.0);
     }
     let sub = tool.map(tool_substrate_class).unwrap_or("carbide");
-    fam.mill_hole_fpr_window(op_kind, tdia_mm, sub)
+    let is_gummy_mild = turning_geom::is_low_carbon_gummy_steel(material);
+    fam.mill_hole_fpr_window(op_kind, tdia_mm, sub, is_gummy_mild)
 }
 
 pub(crate) fn mill_ap_window_for(
