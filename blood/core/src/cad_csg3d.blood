@@ -247,15 +247,28 @@ priv fn split_poly_by_plane(
     mut front: Vec<CsgPoly>,
     mut back: Vec<CsgPoly>,
 ) {
+    split_poly_by_plane_eps(p_norm, p_w, poly, BSP_EPS, mut coplanar_front, mut coplanar_back, mut front, mut back)
+}
+
+priv fn split_poly_by_plane_eps(
+    p_norm: Vec3,
+    p_w: f64,
+    poly: CsgPoly,
+    eps: f64,
+    mut coplanar_front: Vec<CsgPoly>,
+    mut coplanar_back: Vec<CsgPoly>,
+    mut front: Vec<CsgPoly>,
+    mut back: Vec<CsgPoly>,
+) {
     let has_f = false
     let has_b = false
     let types: Vec<u8> = Vec.with_capacity(poly.verts.len())
     for v in poly.verts {
         let t = p_norm.dot(v) - p_w
-        if t < -BSP_EPS {
+        if t < -eps {
             has_b = true
             types.push(2u8)
-        } else if t > BSP_EPS {
+        } else if t > eps {
             has_f = true
             types.push(1u8)
         } else {
@@ -1908,7 +1921,7 @@ priv fn frag_sample_eps_cleared(
         let t_hit = dist / denom
         if t_hit < best_t { best_t = t_hit }
     }
-    (best_t * 0.25).clamp(5e-7, eps)
+    (best_t * 0.25).clamp(1e-9, eps)
 }
 
 /// Zero-clone indexed variant: reads cutter planes `(normal, w)` and AABBs directly from
@@ -1919,36 +1932,127 @@ priv fn split_poly_against_indexed(
     all_bbs: [BBox3],
     cutter_ids: [u64],
 ) -> Vec<CsgPoly> {
+    // Zero-alloc straddle pre-scan: avoid allocating fragment/BVH buffers when no cutter
+    // strictly straddles `poly` (saves 6+ heap allocations on untouched faces).
+    let poly_vs = poly.verts
+    let poly_n = poly.normal
+    let nc = cutter_ids.len()
+    let first_ci: u64 = nc
+    let first_use_eps: f64 = BSP_EPS
+    for ci in 0..nc {
+        let j = cutter_ids[ci]
+        let cn = all_cutters[j].normal
+        let cw = all_cutters[j].w
+        let near_par = poly_n.dot(cn).abs() > 0.999999
+        let p_min: f64 = 1e30
+        let p_max: f64 = -1e30
+        for pv in poly_vs {
+            let pd = cn.dot(pv) - cw
+            if pd < p_min { p_min = pd }
+            if pd > p_max { p_max = pd }
+        }
+        let use_eps = if near_par && p_min < -1e-7 && p_max > 1e-7 && (p_max - p_min) > 1e-6 {
+            1e-7
+        } else {
+            BSP_EPS
+        }
+        if p_max > use_eps && p_min < -use_eps {
+            first_ci = ci
+            first_use_eps = use_eps
+            break
+        }
+    }
+    if first_ci == nc {
+        return [poly.clone()]
+    }
     let frags: Vec<CsgPoly> = [poly.clone()]
     let frag_bbs: Vec<BBox3> = [bbox_pad(poly.bbox(), 1e-4)]
     let alive_f: Vec<bool> = [true]
     let live_cnt: u64 = 1u64
     let dead_cnt: u64 = 0u64
-    for ci in 0..cutter_ids.len() {
+    let split_ids: Vec<u64> = Vec.with_capacity(16)
+    let frag_bvh = CsgBvh { nodes: [], order: [] }
+    let frag_pend: Vec<u64> = []
+    let frag_stk: Vec<u64> = []
+    let frag_hits: Vec<u64> = []
+    for ci in first_ci..nc {
         if live_cnt == 0u64 { break }
         let j = cutter_ids[ci]
-        let cb = bbox_pad(all_bbs[j], 1e-3)
         let cn = all_cutters[j].normal
         let cw = all_cutters[j].w
-        let n_cur = frags.len()
-        let split_ids: Vec<u64> = []
-        for fi in 0..n_cur {
-            if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
-            let has_pos = false
-            let has_neg = false
-            for v in frags[fi].verts {
-                let d = cn.dot(v) - cw
-                if d > BSP_EPS { has_pos = true }
-                else if d < -BSP_EPS { has_neg = true }
-                if has_pos && has_neg { break }
+        // Convex hull pre-check: any cutter plane that does not strictly straddle the original
+        // convex `poly` can never split `poly` or any sub-fragment of `poly`.
+        // On strictly near-parallel planes (`|dot| > 0.999999`, <=0.08 deg), a ±10nm crossing maps
+        // to a huge lateral wedge (`0.2..0.5mm` open hole), so tighten the split threshold to `1e-7`.
+        let use_eps = if ci == first_ci {
+            first_use_eps
+        } else {
+            let near_par = poly_n.dot(cn).abs() > 0.999999
+            let p_min: f64 = 1e30
+            let p_max: f64 = -1e30
+            for pv in poly_vs {
+                let pd = cn.dot(pv) - cw
+                if pd < p_min { p_min = pd }
+                if pd > p_max { p_max = pd }
             }
-            if has_pos && has_neg {
-                split_ids.push(fi)
+            let ue = if near_par && p_min < -1e-7 && p_max > 1e-7 && (p_max - p_min) > 1e-6 {
+                1e-7
+            } else {
+                BSP_EPS
+            }
+            if !(p_max > ue && p_min < -ue) { continue }
+            ue
+        }
+        let cb = bbox_pad(all_bbs[j], 1e-3)
+        split_ids.clear()
+        if live_cnt > 48u64 && nc > 48u64 {
+            let flush_lim = max_u64_csg(64u64, live_cnt / 4u64)
+            if frag_bvh.nodes.is_empty() || frag_pend.len() > flush_lim {
+                frag_bvh = build_csg_bvh_alive(frag_bbs.view_of(), alive_f.view_of(), true)
+                frag_pend.clear()
+            }
+            frag_hits.clear()
+            bvh_query_overlaps(frag_bvh, frag_bbs.view_of(), alive_f.view_of(), true, cb, mut frag_stk, mut frag_hits)
+            for pk in frag_pend {
+                if alive_f[pk] && frag_bbs[pk].overlaps(cb) {
+                    frag_hits.push(pk)
+                }
+            }
+            for fi in frag_hits {
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = cn.dot(v) - cw
+                    if d > use_eps { has_pos = true }
+                    else if d < -use_eps { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_ids.push(fi)
+                }
+            }
+        } else {
+            let n_cur = frags.len()
+            for fi in 0..n_cur {
+                if !alive_f[fi] || !frag_bbs[fi].overlaps(cb) { continue }
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = cn.dot(v) - cw
+                    if d > use_eps { has_pos = true }
+                    else if d < -use_eps { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_ids.push(fi)
+                }
             }
         }
         if split_ids.is_empty() { continue }
+        let use_fbvh = !frag_bvh.nodes.is_empty()
         for si in 0..split_ids.len() {
             let fi = split_ids[si]
+            if !alive_f[fi] { continue }
             alive_f[fi] = false
             live_cnt -= 1u64
             dead_cnt += 1u64
@@ -1956,40 +2060,48 @@ priv fn split_poly_against_indexed(
             let cop_b: Vec<CsgPoly> = []
             let front: Vec<CsgPoly> = []
             let back: Vec<CsgPoly> = []
-            split_poly_by_plane(cn, cw, frags[fi], mut cop_f, mut cop_b, mut front, mut back)
+            split_poly_by_plane_eps(cn, cw, frags[fi], use_eps, mut cop_f, mut cop_b, mut front, mut back)
             for pf in cop_f {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in cop_b {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in front {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
             for pf in back {
                 if poly_area_csg(pf) >= 1e-7 {
                     let bb = bbox_pad(pf.bbox(), 1e-4)
+                    let ni = frags.len()
                     frags.push(pf.clone())
                     frag_bbs.push(bb)
                     alive_f.push(true)
+                    if use_fbvh { frag_pend.push(ni) }
                     live_cnt += 1u64
                 }
             }
@@ -2008,6 +2120,8 @@ priv fn split_poly_against_indexed(
             frags = move cf
             frag_bbs = move cb2
             alive_f = move ca
+            frag_bvh = CsgBvh { nodes: [], order: [] }
+            frag_pend.clear()
             dead_cnt = 0u64
         }
     }
@@ -2047,7 +2161,7 @@ priv fn frag_sample_eps_cleared_indexed(
         let t_hit = dist / denom
         if t_hit < best_t { best_t = t_hit }
     }
-    (best_t * 0.25).clamp(5e-7, eps)
+    (best_t * 0.25).clamp(1e-9, eps)
 }
 
 /// Exact BVH-accelerated polyhedral boolean difference (`a \ b`), backed by `CsgSubtractor` (`CsgBvh`).
@@ -2224,7 +2338,7 @@ priv fn build_csg_bvh_subset(bbs: [BBox3], alive: [bool], ids: [u64]) -> CsgBvh 
 }
 
 priv fn build_csg_bvh_alive(bbs: [BBox3], alive: [bool], use_alive: bool) -> CsgBvh {
-    let order: Vec<u64> = []
+    let order: Vec<u64> = Vec.with_capacity(bbs.len())
     for k in 0..bbs.len() {
         if use_alive && !alive[k] { continue }
         order.push(k)
@@ -2251,14 +2365,14 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
         let lo = stk_lo.pop() ?? 0u64
         let hi = stk_hi.pop() ?? 0u64
         let count = hi - lo
-        // Compute tight AABB of `bbs[order[lo..hi]]` and centroid span.
+        // Compute tight AABB of `bbs[order[lo..hi]]` and doubled centroid span (avoids `0.5 *` per item).
         let i0 = order[lo]
         let b0 = bbs[i0]
         let mn_x = b0.min.x; let mn_y = b0.min.y; let mn_z = b0.min.z
         let mx_x = b0.max.x; let mx_y = b0.max.y; let mx_z = b0.max.z
-        let cmn_x = 0.5 * (mn_x + mx_x); let cmx_x = cmn_x
-        let cmn_y = 0.5 * (mn_y + mx_y); let cmx_y = cmn_y
-        let cmn_z = 0.5 * (mn_z + mx_z); let cmx_z = cmn_z
+        let cmn_x = mn_x + mx_x; let cmx_x = cmn_x
+        let cmn_y = mn_y + mx_y; let cmx_y = cmn_y
+        let cmn_z = mn_z + mx_z; let cmx_z = cmn_z
         for idx in (lo + 1)..hi {
             let bi = order[idx]
             let b = bbs[bi]
@@ -2268,9 +2382,9 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
             if b.max.x > mx_x { mx_x = b.max.x }
             if b.max.y > mx_y { mx_y = b.max.y }
             if b.max.z > mx_z { mx_z = b.max.z }
-            let cx = 0.5 * (b.min.x + b.max.x)
-            let cy = 0.5 * (b.min.y + b.max.y)
-            let cz = 0.5 * (b.min.z + b.max.z)
+            let cx = b.min.x + b.max.x
+            let cy = b.min.y + b.max.y
+            let cz = b.min.z + b.max.z
             if cx < cmn_x { cmn_x = cx }
             if cx > cmx_x { cmx_x = cx }
             if cy < cmn_y { cmn_y = cy }
@@ -2295,7 +2409,7 @@ priv fn build_csg_bvh_from_order(bbs: [BBox3], move order: Vec<u64>) -> CsgBvh {
         let right = hi
         while left < right {
             let b = bbs[order[left]]
-            let cval = if axis == 0u8 { 0.5 * (b.min.x + b.max.x) } else if axis == 1u8 { 0.5 * (b.min.y + b.max.y) } else { 0.5 * (b.min.z + b.max.z) }
+            let cval = if axis == 0u8 { b.min.x + b.max.x } else if axis == 1u8 { b.min.y + b.max.y } else { b.min.z + b.max.z }
             if cval < split_val {
                 left += 1
             } else {
@@ -2413,35 +2527,55 @@ priv fn ray_hits_bvh_count_safe(
     if bvh.nodes.is_empty() { return (0u64, false) }
     let hits: u64 = 0
     let bad = false
+    let ix = inv_d.x; let iy = inv_d.y; let iz = inv_d.z
+    let nx_o = -o.x * ix; let ny_o = -o.y * iy; let nz_o = -o.z * iz
+    let pos_x = ix >= 0.0
+    let pos_y = iy >= 0.0
+    let pos_z = iz >= 0.0
     stk.clear()
     stk.push(0u64)
     while !stk.is_empty() {
         let ni = stk.pop() ?? 0u64
         let n = bvh.nodes[ni]
-        let tx1 = (n.min.x - o.x) * inv_d.x
-        let tx2 = (n.max.x - o.x) * inv_d.x
-        let tmin = tx1.min(tx2)
-        let tmax = tx1.max(tx2)
-        let ty1 = (n.min.y - o.y) * inv_d.y
-        let ty2 = (n.max.y - o.y) * inv_d.y
-        tmin = tmin.max(ty1.min(ty2))
-        tmax = tmax.min(ty1.max(ty2))
-        if tmax < 0.0 || tmax < tmin { continue }
-        let tz1 = (n.min.z - o.z) * inv_d.z
-        let tz2 = (n.max.z - o.z) * inv_d.z
-        tmin = tmin.max(tz1.min(tz2))
-        tmax = tmax.min(tz1.max(tz2))
-        if tmax < 0.0 || tmax < tmin { continue }
+        let tmin = if pos_x { n.min.x * ix + nx_o } else { n.max.x * ix + nx_o }
+        let tmax = if pos_x { n.max.x * ix + nx_o } else { n.min.x * ix + nx_o }
+        let tymin = if pos_y { n.min.y * iy + ny_o } else { n.max.y * iy + ny_o }
+        let tymax = if pos_y { n.max.y * iy + ny_o } else { n.min.y * iy + ny_o }
+        if tymax < 0.0 || tymax < tmin || tymin > tmax { continue }
+        if tymin > tmin { tmin = tymin }
+        if tymax < tmax { tmax = tymax }
+        let tzmin = if pos_z { n.min.z * iz + nz_o } else { n.max.z * iz + nz_o }
+        let tzmax = if pos_z { n.max.z * iz + nz_o } else { n.min.z * iz + nz_o }
+        if tzmax < 0.0 || tzmax < tmin || tzmin > tmax { continue }
         if n.is_leaf {
             let start = n.left_or_start
             let end = start + n.right_or_count
             for idx in start..end {
                 let k = bvh.order[idx]
                 if use_alive && !alive[k] { continue }
-                if !ray_hits_aabb_inv(bbs[k], o, inv_d) { continue }
-                let vs = polys[k].verts
+                let bk = bbs[k]
+                let btmin = if pos_x { bk.min.x * ix + nx_o } else { bk.max.x * ix + nx_o }
+                let btmax = if pos_x { bk.max.x * ix + nx_o } else { bk.min.x * ix + nx_o }
+                let bymin = if pos_y { bk.min.y * iy + ny_o } else { bk.max.y * iy + ny_o }
+                let bymax = if pos_y { bk.max.y * iy + ny_o } else { bk.min.y * iy + ny_o }
+                if bymax < 0.0 || bymax < btmin || bymin > btmax { continue }
+                if bymin > btmin { btmin = bymin }
+                if bymax < btmax { btmax = bymax }
+                let bzmin = if pos_z { bk.min.z * iz + nz_o } else { bk.max.z * iz + nz_o }
+                let bzmax = if pos_z { bk.max.z * iz + nz_o } else { bk.min.z * iz + nz_o }
+                if bzmax < 0.0 || bzmax < btmin || bzmin > btmax { continue }
+                let pk = polys[k]
+                let vs = pk.verts
                 let nv = vs.len()
                 if nv < 3 { continue }
+                if nv >= 4 {
+                    let pn = pk.normal
+                    let denom = d.dot(pn)
+                    let num = pk.w - pn.dot(o)
+                    if (denom > 1e-6 && num < -1e-4 * denom) || (denom < -1e-6 && num > -1e-4 * denom) {
+                        continue
+                    }
+                }
                 let v0 = vs[0]
                 for i in 1..(nv - 1) {
                     let rc = ray_hits_tri_safe(o, d, v0, vs[i], vs[i + 1])
@@ -2460,6 +2594,7 @@ priv fn ray_hits_bvh_count_safe(
 priv fn cast_parity_ray_safe(
     bvh: CsgBvh,
     pbvh: CsgBvh,
+    tbvh: CsgBvh,
     polys: [CsgPoly],
     bbs: [BBox3],
     alive: [bool],
@@ -2475,6 +2610,11 @@ priv fn cast_parity_ray_safe(
         let (hp, bp) = ray_hits_bvh_count_safe(pbvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
         h += hp
         if bp { bad = true }
+    }
+    if !tbvh.nodes.is_empty() {
+        let (ht, bt) = ray_hits_bvh_count_safe(tbvh, polys, bbs, alive, use_alive, p, d, inv_d, mut stk)
+        h += ht
+        if bt { bad = true }
     }
     if !pending.is_empty() {
         for k in pending {
@@ -2499,6 +2639,7 @@ priv fn cast_parity_ray_safe(
 priv fn point_in_bvh_exact_dual(
     bvh: CsgBvh,
     pbvh: CsgBvh,
+    tbvh: CsgBvh,
     polys: [CsgPoly],
     bbs: [BBox3],
     alive: [bool],
@@ -2512,8 +2653,32 @@ priv fn point_in_bvh_exact_dual(
     mut stk: Vec<u64>,
 ) -> bool {
     if !point_in_bbox_pad(p, solid_bb, 1e-4) { return false }
-    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d0, inv0, mut stk)
-    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d1, inv1, mut stk)
+    // Cast the 2 shortest-escape signed axes toward the nearest faces of `solid_bb` first so rays
+    // exit into empty air immediately instead of traversing across the entire solid (100% exact parity).
+    let dx_lo = p.x - solid_bb.min.x
+    let dx_hi = solid_bb.max.x - p.x
+    let dy_lo = p.y - solid_bb.min.y
+    let dy_hi = solid_bb.max.y - p.y
+    let dz_lo = p.z - solid_bb.min.z
+    let dz_hi = solid_bb.max.z - p.z
+    let ex = if dx_lo < dx_hi { dx_lo } else { dx_hi }
+    let ey = if dy_lo < dy_hi { dy_lo } else { dy_hi }
+    let ez = if dz_lo < dz_hi { dz_lo } else { dz_hi }
+    let sx = if dx_lo < dx_hi { -1.0 } else { 1.0 }
+    let sy = if dy_lo < dy_hi { -1.0 } else { 1.0 }
+    let sz = if dz_lo < dz_hi { -1.0 } else { 1.0 }
+    let ax_d = d0.scale(sx); let ax_i = inv0.scale(sx)
+    let ay_d = d1.scale(sy); let ay_i = inv1.scale(sy)
+    let az_d = d2.scale(sz); let az_i = inv2.scale(sz)
+    let (rd0, ri0, rd1, ri1, rd2, ri2) = if ex >= ey && ex >= ez {
+        (ay_d, ay_i, az_d, az_i, ax_d, ax_i)
+    } else if ey >= ex && ey >= ez {
+        (ax_d, ax_i, az_d, az_i, ay_d, ay_i)
+    } else {
+        (ax_d, ax_i, ay_d, ay_i, az_d, az_i)
+    }
+    let (r0, bad0) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd0, ri0, mut stk)
+    let (r1, bad1) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd1, ri1, mut stk)
     // Fast path (99%+): both primary rays are strictly clean-interior and agree!
     if !bad0 && !bad1 && r0 == r1 { return r0 }
 
@@ -2526,7 +2691,7 @@ priv fn point_in_bvh_exact_dual(
     if r0 { all_in += 1u64; if !bad0 { clean_in += 1u64 } } else { all_out += 1u64; if !bad0 { clean_out += 1u64 } }
     if r1 { all_in += 1u64; if !bad1 { clean_in += 1u64 } } else { all_out += 1u64; if !bad1 { clean_out += 1u64 } }
 
-    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, d2, inv2, mut stk)
+    let (r2, bad2) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, rd2, ri2, mut stk)
     if r2 { all_in += 1u64; if !bad2 { clean_in += 1u64 } } else { all_out += 1u64; if !bad2 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
@@ -2541,22 +2706,22 @@ priv fn point_in_bvh_exact_dual(
     let fd3 = Vec3.new(0.5731900208776115, -0.5812700211719209, 0.5775100210349669)
     let fi3 = Vec3.new(1.7446221462605824, -1.7203708532775662, 1.7315716878863596)
 
-    let (rf0, bf0) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd0, fi0, mut stk)
+    let (rf0, bf0) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, fd0, fi0, mut stk)
     if rf0 { all_in += 1u64; if !bf0 { clean_in += 1u64 } } else { all_out += 1u64; if !bf0 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
 
-    let (rf1, bf1) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd1, fi1, mut stk)
+    let (rf1, bf1) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, fd1, fi1, mut stk)
     if rf1 { all_in += 1u64; if !bf1 { clean_in += 1u64 } } else { all_out += 1u64; if !bf1 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
 
-    let (rf2, bf2) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd2, fi2, mut stk)
+    let (rf2, bf2) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, fd2, fi2, mut stk)
     if rf2 { all_in += 1u64; if !bf2 { clean_in += 1u64 } } else { all_out += 1u64; if !bf2 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
 
-    let (rf3, bf3) = cast_parity_ray_safe(bvh, pbvh, polys, bbs, alive, use_alive, pending, p, fd3, fi3, mut stk)
+    let (rf3, bf3) = cast_parity_ray_safe(bvh, pbvh, tbvh, polys, bbs, alive, use_alive, pending, p, fd3, fi3, mut stk)
     if rf3 { all_in += 1u64; if !bf3 { clean_in += 1u64 } } else { all_out += 1u64; if !bf3 { clean_out += 1u64 } }
     if clean_in >= 2u64 { return true }
     if clean_out >= 2u64 { return false }
@@ -2580,10 +2745,269 @@ priv fn point_in_bvh_exact(
     mut stk: Vec<u64>,
 ) -> bool {
     let empty_pbvh = CsgBvh { nodes: [], order: [] }
+    let empty_tbvh = CsgBvh { nodes: [], order: [] }
     point_in_bvh_exact_dual(
-        bvh, empty_pbvh, polys, bbs, alive, use_alive, pending,
+        bvh, empty_pbvh, empty_tbvh, polys, bbs, alive, use_alive, pending,
         solid_bb, p, d0, inv0, d1, inv1, d2, inv2, mut stk,
     )
+}
+
+priv fn poly_covers_coplanar_csg(q: CsgPoly, fb: CsgPoly, tol: f64) -> bool {
+    let qn = q.normal
+    let qv = q.verts
+    let m = qv.len()
+    if m < 3 { return false }
+    for p in fb.verts {
+        if (qn.dot(p) - q.w).abs() > tol { return false }
+        for i in 0..m {
+            let a = qv[i]
+            let b = qv[(i + 1) % m]
+            let e = b.sub(a)
+            let el = e.len()
+            if el < 1e-12 { continue }
+            if e.cross(p.sub(a)).dot(qn) < -tol * el {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn refine_frags_by_coplanar_seams(
+    move frags_in: Vec<CsgPoly>,
+    all_a: [CsgPoly],
+    all_a_bbs: [BBox3],
+    a_ids: [u64],
+) -> Vec<CsgPoly> {
+    if a_ids.is_empty() || frags_in.is_empty() { return frags_in }
+    let frags = move frags_in
+    // Collect near-coplanar A faces (rare: handles stacked coplanar T-junction seams where
+    // an upper A face survived and a lower A face was retired without an intervening cap).
+    let cop_ids: Vec<u64> = []
+    let f0 = frags[0]
+    let f0n = f0.normal
+    let f0c = poly_centroid(f0)
+    let lo_x = f0.verts[0].x; let lo_y = f0.verts[0].y; let lo_z = f0.verts[0].z
+    let hi_x = lo_x; let hi_y = lo_y; let hi_z = lo_z
+    for fv in frags {
+        let fb = fv.bbox()
+        if fb.min.x < lo_x { lo_x = fb.min.x }
+        if fb.min.y < lo_y { lo_y = fb.min.y }
+        if fb.min.z < lo_z { lo_z = fb.min.z }
+        if fb.max.x > hi_x { hi_x = fb.max.x }
+        if fb.max.y > hi_y { hi_y = fb.max.y }
+        if fb.max.z > hi_z { hi_z = fb.max.z }
+    }
+    let frags_bb = BBox3 {
+        min: Vec3.new(lo_x - 2e-4, lo_y - 2e-4, lo_z - 2e-4),
+        max: Vec3.new(hi_x + 2e-4, hi_y + 2e-4, hi_z + 2e-4),
+    }
+    let has_shifted = false
+    for k in a_ids {
+        if !all_a_bbs[k].overlaps(frags_bb) { continue }
+        let pa = all_a[k]
+        if pa.verts.len() < 3 || pa.verts.len() > 24 { continue }
+        if f0n.dot(pa.normal).abs() < 0.999999 { continue }
+        let d_cop = (pa.normal.dot(f0c) - pa.w).abs()
+        if d_cop > 2e-4 { continue }
+        if d_cop > 1e-8 { has_shifted = true }
+        cop_ids.push(k)
+    }
+    if cop_ids.is_empty() || !has_shifted { return frags }
+
+    let fv_bbs: Vec<BBox3> = Vec.with_capacity(frags.len())
+    for fv in frags { fv_bbs.push(fv.bbox()) }
+
+    for k in cop_ids {
+        if frags.len() >= 4096 { break }
+        let pa = all_a[k]
+        let pbb = bbox_pad(all_a_bbs[k], 2e-4)
+        // Compute per-fragment eligibility ONCE per `k` (zero cloning when nothing needs splitting!).
+        let need_any = false
+        let eligible: Vec<bool> = Vec.with_capacity(frags.len())
+        for fi in 0..frags.len() {
+            let ok = fv_bbs[fi].overlaps(pbb) && !poly_covers_coplanar_csg(pa, frags[fi], 2e-4)
+            eligible.push(ok)
+            if ok { need_any = true }
+        }
+        if !need_any { continue }
+
+        let pn = pa.normal
+        let pv = pa.verts
+        let pm = pv.len()
+        for ei in 0..pm {
+            if frags.len() >= 4096 { break }
+            let ea = pv[ei]
+            let eb = pv[(ei + 1) % pm]
+            let ed = eb.sub(ea)
+            let el = ed.len()
+            if el < 1e-6 { continue }
+            let en = ed.cross(pn)
+            let enl = en.len()
+            if enl < 1e-12 { continue }
+            let enu = en.scale(1.0 / enl)
+            let ew = enu.dot(ea)
+            let ebb = BBox3 {
+                min: Vec3.new(ea.x.min(eb.x) - 2e-4, ea.y.min(eb.y) - 2e-4, ea.z.min(eb.z) - 2e-4),
+                max: Vec3.new(ea.x.max(eb.x) + 2e-4, ea.y.max(eb.y) + 2e-4, ea.z.max(eb.z) + 2e-4),
+            }
+
+            // Zero-alloc pre-scan: skip edge plane immediately if no eligible overlapping fragment straddles it!
+            let split_any = false
+            for fi in 0..frags.len() {
+                if !eligible[fi] || !fv_bbs[fi].overlaps(ebb) { continue }
+                let has_pos = false
+                let has_neg = false
+                for v in frags[fi].verts {
+                    let d = enu.dot(v) - ew
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if has_pos && has_neg {
+                    split_any = true
+                    break
+                }
+            }
+            if !split_any { continue }
+
+            let next: Vec<CsgPoly> = Vec.with_capacity(frags.len() + 2)
+            let next_bbs: Vec<BBox3> = Vec.with_capacity(frags.len() + 2)
+            let next_elig: Vec<bool> = Vec.with_capacity(frags.len() + 2)
+            for fi in 0..frags.len() {
+                let fv = frags[fi]
+                if !eligible[fi] {
+                    next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(false)
+                    continue
+                }
+                if !fv_bbs[fi].overlaps(ebb) {
+                    next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
+                    continue
+                }
+                let has_pos = false
+                let has_neg = false
+                for v in fv.verts {
+                    let d = enu.dot(v) - ew
+                    if d > BSP_EPS { has_pos = true }
+                    else if d < -BSP_EPS { has_neg = true }
+                    if has_pos && has_neg { break }
+                }
+                if !(has_pos && has_neg) {
+                    next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
+                    continue
+                }
+                let cop_f: Vec<CsgPoly> = []
+                let cop_b: Vec<CsgPoly> = []
+                let front: Vec<CsgPoly> = []
+                let back: Vec<CsgPoly> = []
+                split_poly_by_plane(enu, ew, fv, mut cop_f, mut cop_b, mut front, mut back)
+                let kept_any = false
+                for pf in cop_f {
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
+                }
+                for pf in cop_b {
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
+                }
+                for pf in front {
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
+                }
+                for pf in back {
+                    if poly_area_csg(pf) >= 1e-7 {
+                        let bb = pf.bbox()
+                        next_elig.push(bb.overlaps(pbb) && !poly_covers_coplanar_csg(pa, pf, 2e-4))
+                        next_bbs.push(bb)
+                        next.push(pf.clone())
+                        kept_any = true
+                    }
+                }
+                if !kept_any {
+                    next.push(fv.clone())
+                    next_bbs.push(fv_bbs[fi])
+                    next_elig.push(true)
+                }
+            }
+            frags = move next
+            fv_bbs = move next_bbs
+            eligible = move next_elig
+        }
+    }
+    frags
+}
+
+priv fn is_dup_of_surviving_a_csg(
+    fb: CsgPoly,
+    c: Vec3,
+    s_polys: [CsgPoly],
+    s_bbs: [BBox3],
+    a_ids: [u64],
+    retire_ids: [u64],
+    ret_map: Map<u64, bool>,
+    use_ret_map: bool,
+    new_polys: [CsgPoly],
+    step1_len: u64,
+) -> bool {
+    let fbn = fb.normal
+    let has_cop = false
+    for k in a_ids {
+        if !point_in_bbox_pad(c, s_bbs[k], 1e-4) { continue }
+        let pa = s_polys[k]
+        if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
+            has_cop = true
+            break
+        }
+    }
+    if !has_cop { return false }
+    for k in a_ids {
+        if !point_in_bbox_pad(c, s_bbs[k], 1e-4) { continue }
+        let pa = s_polys[k]
+        if fbn.dot(pa.normal) < -0.999999 && (pa.normal.dot(c) - pa.w).abs() < 1e-5 {
+            let is_ret = if use_ret_map {
+                ret_map.lookup(k) is .Some(_)
+            } else {
+                let r = false
+                for rk in retire_ids {
+                    if rk == k { r = true; break }
+                }
+                r
+            }
+            if !is_ret && poly_covers_coplanar_csg(pa, fb, 1e-5) {
+                return true
+            }
+        }
+    }
+    for ni in 0..step1_len {
+        let qa = new_polys[ni]
+        if fbn.dot(qa.normal) < -0.999999 && (qa.normal.dot(c) - qa.w).abs() < 1e-5 {
+            if poly_covers_coplanar_csg(qa, fb, 1e-5) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Persistent incremental exact CSG difference engine (`a := a \ b_1 \ b_2 \ ...`).
@@ -2874,8 +3298,9 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
     }
 
-    // 2-tier LSM-BVH: keep main `s.bvh` frozen until `pending_ids` hits `clamp(polys/32, 4096, 12288)`;
-    // rebuild tiny `pending_bvh` only when unindexed tail exceeds max(256, pending_bvh_len/8) to curb churn.
+    // 3-tier LSM-BVH: keep main `s.bvh` frozen until `pending_ids` hits `clamp(polys/32, 4096, 12288)`;
+    // rebuild `pending_bvh` when unindexed tail exceeds max(256, pending_bvh_len/8); L0 `tail_bvh`
+    // indexes the small tail in O(log |tail|) whenever `pend_tail.len() > 32`.
     let main_flush_thresh = max_u64_csg(4096u64, if s.polys.len() / 32u64 < 12288u64 { s.polys.len() / 32u64 } else { 12288u64 })
     let pend_step = max_u64_csg(256u64, s.pending_bvh_len / 8u64)
     if s.pending_ids.len() > main_flush_thresh {
@@ -2888,9 +3313,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         s.pending_bvh_len = s.pending_ids.len()
     }
     let pend_tail = s.pending_ids.view_of()[s.pending_bvh_len..s.pending_ids.len()]
-
+    let use_tail_bvh = pend_tail.len() > 32u64
+    let tail_bvh = if use_tail_bvh {
+        build_csg_bvh_subset(s.bbs_ray.view_of(), s.alive.view_of(), pend_tail)
+    } else {
+        CsgBvh { nodes: [], order: [] }
+    }
     let empty_alive: [bool] = []
     let empty_pend: [u64] = []
+    let ray_tail = if use_tail_bvh { empty_pend } else { pend_tail }
 
     // Build fast 3D BVH over `b`; reuse directly for Step 1 when all `b` polys overlap `s`.
     let b_all_near = b_near.len() == b.polys.len()
@@ -2971,10 +3402,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         }
         retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
-        let frags = if use_full_b {
+        let frags_raw = if use_full_b {
             split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
         } else {
             split_poly_against_indexed(pa, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
+        }
+        let frags = if use_full_b {
+            refine_frags_by_coplanar_seams(move frags_raw, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
+        } else {
+            refine_frags_by_coplanar_seams(move frags_raw, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
         }
         for fa in frags {
             let c = poly_centroid(fa)
@@ -3003,7 +3439,28 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
 
     // 2. Keep flipped fragments of B strictly inside A (zero-clone indexed lookup preserving
     //    `s.bvh` order + lossless connected-component parity flood-fill across `no_ov` polys!).
+    let step1_len = new_polys.len()
+    let use_ret_map = retire_ids.len() > 16u64
+    let ret_map: Map<u64, bool> = Map.new()
+    if use_ret_map {
+        for rk in retire_ids {
+            ret_map.insert(rk, true)
+        }
+    }
     let bn = b_near.len()
+    let an = a_near_ids.len()
+    let a_near_bbs: Vec<BBox3> = Vec.with_capacity(an)
+    if bn > 0u64 && an > 0u64 {
+        for k in a_near_ids {
+            a_near_bbs.push(bbox_pad(s.bbs[k], 1e-3))
+        }
+    }
+    let use_a_local_bvh = an > 48u64 && bn > 8u64
+    let a_local_bvh = if use_a_local_bvh {
+        build_csg_bvh_alive(a_near_bbs.view_of(), empty_alive, false)
+    } else {
+        CsgBvh { nodes: [], order: [] }
+    }
     let a_ids_per_b: Vec<Vec<u64>> = Vec.with_capacity(bn)
     let is_no_ov: Vec<bool> = Vec.with_capacity(bn)
     let uf_parent: Vec<u64> = Vec.with_capacity(bn)
@@ -3012,22 +3469,18 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
     for bi in 0..bn {
         uf_parent.push(bi)
         uf_rank.push(0u8)
-        let pb_bb = bbox_pad(b_near[bi].bbox(), 1e-3)
+        let pb_bb = b_near_bbs[bi]
         let a_ids: Vec<u64> = []
-        if !a_near_ids.is_empty() {
+        if use_a_local_bvh {
             hit_buf.clear()
-            bvh_query_overlaps(s.bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
-            if !s.pending_bvh.nodes.is_empty() {
-                bvh_query_overlaps(s.pending_bvh, s.bbs_ray.view_of(), s.alive.view_of(), true, pb_bb, mut bvh_stk, mut hit_buf)
+            bvh_query_overlaps(a_local_bvh, a_near_bbs.view_of(), empty_alive, false, pb_bb, mut bvh_stk, mut hit_buf)
+            for li in hit_buf {
+                a_ids.push(a_near_ids[li])
             }
-            for pk in pend_tail {
-                if s.alive[pk] && s.bbs_ray[pk].overlaps(pb_bb) {
-                    hit_buf.push(pk)
-                }
-            }
-            for k in hit_buf {
-                if pb_bb.overlaps(bbox_pad(s.bbs[k], 1e-3)) {
-                    a_ids.push(k)
+        } else {
+            for li in 0..an {
+                if pb_bb.overlaps(a_near_bbs[li]) {
+                    a_ids.push(a_near_ids[li])
                 }
             }
         }
@@ -3089,7 +3542,7 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
                 let eps = frag_sample_eps(pb)
                 let p_solid = c.add(pb.normal.scale(eps))
                 let res = point_in_bvh_exact_dual(
-                    s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
+                    s.bvh, s.pending_bvh, tail_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, ray_tail,
                     s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
                 comp_res[root] = if res { 2u8 } else { 1u8 }
@@ -3101,24 +3554,30 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             continue
         }
         let a_ids = a_ids_per_b[bi].view_of()
-        let frags = split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
+        let frags_raw = split_poly_against_indexed(pb, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
+        let frags = refine_frags_by_coplanar_seams(move frags_raw, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
         for fb in frags {
             let c = poly_centroid(fb)
             let eps = frag_sample_eps_cleared_indexed(fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids)
             let p_solid = c.add(fb.normal.scale(eps))
             let keep_fb = point_in_bvh_exact_dual(
-                s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
+                s.bvh, s.pending_bvh, tail_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, ray_tail,
                 s.solid_bb, p_solid, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
             )
             if keep_fb {
                 let p_void = c.sub(fb.normal.scale(eps))
                 keep_fb = point_in_bvh_exact_dual(
-                    s.bvh, s.pending_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, pend_tail,
+                    s.bvh, s.pending_bvh, tail_bvh, s.polys.view_of(), s.bbs_ray.view_of(), s.alive.view_of(), true, ray_tail,
                     s.solid_bb, p_void, s.d0, s.inv0, s.d1, s.inv1, s.d2, s.inv2, mut bvh_stk,
                 )
             }
             if keep_fb {
-                new_polys.push(fb.flipped())
+                if !is_dup_of_surviving_a_csg(
+                    fb, c, s.polys.view_of(), s.bbs_ray.view_of(), a_ids, retire_ids.view_of(),
+                    ret_map, use_ret_map, new_polys.view_of(), step1_len,
+                ) {
+                    new_polys.push(fb.flipped())
+                }
             }
         }
     }
@@ -6697,6 +7156,99 @@ pub fn build_filleted_pocket_with_islands_cutter(
     .Some(csub.finish())
 }
 
+/// Persistent-subtractor variant for filleted pockets with islands: uses the single-pass
+/// `build_filleted_pocket_with_islands_cutter` loft when available, and otherwise falls back
+/// to the exact `offset_polygon` tiered fillet stack (matching `subtract_filleted_planar_pocket_sub`)
+/// with flared islands subtracted from each overlapping tier so `tool.corner_rad` is never dropped.
+pub fn subtract_filleted_pocket_with_islands_sub(
+    mut sub: CsgSubtractor,
+    outer_pts: [(f64, f64)],
+    islands: [Vec<(f64, f64)>],
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    w: Vec3,
+    z_top: f64,
+    z_bot: f64,
+    fillet_rad: f64,
+    tag: u8,
+    op_id: u32,
+) -> bool {
+    let z_hi = z_top.max(z_bot)
+    let z_lo = z_top.min(z_bot)
+    let depth = (z_hi - z_lo).max(0.05)
+    let r_fil = fillet_rad.min(depth * 0.95).max(0.0)
+    if r_fil < 0.15 { return false }
+    if build_filleted_pocket_with_islands_cutter(
+        outer_pts, islands, origin, u, v, w, z_hi, z_lo, r_fil, tag, op_id,
+    ) is .Some(fc) {
+        sub.subtract(fc)
+        return true
+    }
+
+    let isl_solids: Vec<CsgSolid> = []
+    let isl_bbs: Vec<BBox3> = []
+    for isl in islands {
+        if isl.len() < 3 { continue }
+        let isl_s = match build_filleted_prism_in_work_plane(
+            isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo, r_fil, true, tag, op_id,
+        ) {
+            .Some(s) => s,
+            .None => extrude_contour_in_work_plane(
+                isl.view_of(), origin, u, v, w, z_hi + 0.5, z_lo - 0.5, tag,
+            ).with_op_id(op_id),
+        }
+        if !isl_s.polys.is_empty() {
+            isl_bbs.push(isl_s.bbox())
+            isl_solids.push(move isl_s)
+        }
+    }
+
+    let z_upper_bot = z_lo + r_fil
+    let top_cutter = extrude_contour_in_work_plane(outer_pts, origin, u, v, w, z_hi, z_upper_bot, tag).with_op_id(op_id)
+    if !top_cutter.polys.is_empty() {
+        let tbb = top_cutter.bbox()
+        let tsub = CsgSubtractor.new(top_cutter)
+        for ii in 0..isl_solids.len() {
+            if tbb.overlaps(isl_bbs[ii]) {
+                tsub.subtract(isl_solids[ii].clone())
+            }
+        }
+        sub.subtract(tsub.finish())
+    }
+
+    let v2_pts = pairs_to_vec2_csg(outer_pts)
+    let n_steps = fillet_adaptive_steps(r_fil)
+    let z_prev = z_upper_bot
+    for k in 1..=n_steps {
+        let phi = (k.to_f64() * 90.0 / n_steps.to_f64()) * std.f64.PI / 180.0
+        let z_k = if k == n_steps { z_lo } else { z_lo + r_fil * (1.0 - phi.sin()) }
+        let inset_k = r_fil * (1.0 - phi.cos())
+        let off_v2 = clearnc_core.geom2d.offset_polygon(v2_pts.view_of(), -inset_k)
+        if off_v2.len() >= 3 {
+            let off_clean = clearnc_core.geom2d.dedup_ring(off_v2.view_of(), 0.02)
+            if off_clean.len() >= 3 {
+                let off_pts = vec2_to_pairs_csg(off_clean.view_of())
+                let tier = extrude_contour_in_work_plane(
+                    off_pts.view_of(), origin, u, v, w, (z_prev + 0.05).min(z_hi), z_k, tag,
+                ).with_op_id(op_id)
+                if !tier.polys.is_empty() {
+                    let tbb = tier.bbox()
+                    let tsub = CsgSubtractor.new(tier)
+                    for ii in 0..isl_solids.len() {
+                        if tbb.overlaps(isl_bbs[ii]) {
+                            tsub.subtract(isl_solids[ii].clone())
+                        }
+                    }
+                    sub.subtract(tsub.finish())
+                }
+            }
+        }
+        z_prev = z_k
+    }
+    true
+}
+
 /// Like `snap_collapsed_runs_ccw`, but when a concave corner arc's radius is smaller than the
 /// requested draft inset (`|delta| > R_corner`), intersects the two adjacent non-collapsed offset
 /// edges to place the exact sharp corner apex instead of clamping to `0.08mm`.
@@ -7445,10 +7997,13 @@ priv fn build_poly_components_csg(
     let tol = weld_tol.max(1e-6)
     let tol2 = tol * tol
     let inv_cell = 1.0 / tol
-    let cell_map: Map<u64, Vec<u64>> = Map.new()
-    let verts: Vec<Vec3> = []
-    let parent: Vec<u64> = []
-    let rank: Vec<u8> = []
+    // Intrusive singly-linked spatial hash: zero per-cell `Vec<u64>` heap allocations/clones,
+    // and check the vertex's own cell first (skips 26 neighbor lookups on ~90%+ of vertices).
+    let cell_head: Map<u64, u64> = Map.new()
+    let v_next: Vec<u64> = Vec.with_capacity(solid.polys.len() * 2)
+    let verts: Vec<Vec3> = Vec.with_capacity(solid.polys.len() * 2)
+    let parent: Vec<u64> = Vec.with_capacity(solid.polys.len() * 2)
+    let rank: Vec<u8> = Vec.with_capacity(solid.polys.len() * 2)
     let poly_rep: Vec<u64> = Vec.with_capacity(solid.polys.len())
 
     for p in solid.polys {
@@ -7461,24 +8016,49 @@ priv fn build_poly_components_csg(
             let cx = (vp.x * inv_cell).floor().to_i64()
             let cy = (vp.y * inv_cell).floor().to_i64()
             let cz = (vp.z * inv_cell).floor().to_i64()
+            let ck0 = pack_cell_key_csg(cx, cy, cz)
             let found = false
             let best_id: u64 = 0
             let best_d2: f64 = tol2
-            for dx in -1i64..=1i64 {
-                for dy in -1i64..=1i64 {
-                    for dz in -1i64..=1i64 {
-                        let ck = pack_cell_key_csg(cx + dx, cy + dy, cz + dz)
-                        if cell_map.lookup(ck) is .Some(bucket) {
-                            for vid in bucket {
-                                let pv = verts[vid]
-                                let ex = pv.x - vp.x
-                                let ey = pv.y - vp.y
-                                let ez = pv.z - vp.z
-                                let d2 = ex * ex + ey * ey + ez * ez
-                                if d2 <= best_d2 {
-                                    best_d2 = d2
-                                    best_id = vid
-                                    found = true
+            let head0: u64 = match cell_head.lookup(ck0) {
+                .Some(h) => h,
+                .None => u64.MAX,
+            }
+            let cur = head0
+            while cur != u64.MAX {
+                let pv = verts[cur]
+                let ex = pv.x - vp.x
+                let ey = pv.y - vp.y
+                let ez = pv.z - vp.z
+                let d2 = ex * ex + ey * ey + ez * ez
+                if d2 <= best_d2 {
+                    best_d2 = d2
+                    best_id = cur
+                    found = true
+                    break
+                }
+                cur = v_next[cur]
+            }
+            if !found {
+                for dx in -1i64..=1i64 {
+                    for dy in -1i64..=1i64 {
+                        for dz in -1i64..=1i64 {
+                            if dx == 0i64 && dy == 0i64 && dz == 0i64 { continue }
+                            let ck = pack_cell_key_csg(cx + dx, cy + dy, cz + dz)
+                            if cell_head.lookup(ck) is .Some(h) {
+                                let cur2 = h
+                                while cur2 != u64.MAX {
+                                    let pv = verts[cur2]
+                                    let ex = pv.x - vp.x
+                                    let ey = pv.y - vp.y
+                                    let ez = pv.z - vp.z
+                                    let d2 = ex * ex + ey * ey + ez * ez
+                                    if d2 <= best_d2 {
+                                        best_d2 = d2
+                                        best_id = cur2
+                                        found = true
+                                    }
+                                    cur2 = v_next[cur2]
                                 }
                             }
                         }
@@ -7492,13 +8072,8 @@ priv fn build_poly_components_csg(
                 verts.push(vp)
                 parent.push(id)
                 rank.push(0u8)
-                let ck = pack_cell_key_csg(cx, cy, cz)
-                let b: Vec<u64> = match cell_map.lookup(ck) {
-                    .Some(l) => l,
-                    .None => [],
-                }
-                b.push(id)
-                cell_map.insert(ck, move b)
+                v_next.push(head0)
+                cell_head.insert(ck0, id)
                 id
             }
             if first_vid == u64.MAX {

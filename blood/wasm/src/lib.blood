@@ -651,3 +651,43 @@ pub fn clearnc_raw_exact_eval_frame(
 
     write_bytes_out(frame_bytes.view_of(), mut frame_out)
 }
+
+@export("clearnc_raw_exact_step_deviation")
+pub fn clearnc_raw_exact_step_deviation(
+    state: [u8],
+    setup_idx: u32,
+    seg_idx: u32,
+    ckpt_in: [u8],
+    step_tris_bytes: [u8],
+    tol_mm: f64,
+    mut frame_out: [u8],
+) -> i32 {
+    let .Some(sess) = clearnc_core.exact_live_cad.decode_live_session_bytes(state) else {
+        return 0
+    }
+    let (c_setup, c_done, c_solid): (u64, u64, Vec<u8>) = if ckpt_in.len() >= 12 {
+        let slen = read_u32_le_w(ckpt_in, 0).to_u64()
+        let cs = read_u32_le_w(ckpt_in, 4).to_u64()
+        let cd = read_u32_le_w(ckpt_in, 8).to_u64()
+        if 12 + slen <= ckpt_in.len() && slen > 0 {
+            let sv: Vec<u8> = Vec.with_capacity(slen)
+            for i in 0..slen { sv.push(ckpt_in[12 + i]) }
+            (cs, cd, sv)
+        } else {
+            (0u64, 0u64, [])
+        }
+    } else {
+        (0u64, 0u64, [])
+    }
+    let dev_bytes = clearnc_core.exact_live_cad.eval_live_step_deviation_cnce(
+        sess,
+        setup_idx.to_u64(),
+        seg_idx.to_u64(),
+        c_setup,
+        c_done,
+        c_solid.view_of(),
+        step_tris_bytes,
+        tol_mm,
+    )
+    write_bytes_out(dev_bytes.view_of(), mut frame_out)
+}

@@ -15,6 +15,7 @@ pub const EXACT_FRAME_VERSION: u32 = 1u32
 pub const EXACT_FRAME_VERSION_V2: u32 = 2u32
 pub const EXACT_FRAME_FLAG_WATERTIGHT: u32 = 1u32
 pub const EXACT_FRAME_FLAG_LATHE: u32 = 2u32
+pub const EXACT_FRAME_FLAG_STEP_DEVIATION: u32 = 4u32
 pub const EXACT_FRAME_FLAG_PROVENANCE: u32 = 8u32
 
 // Event kind codes (u8)
@@ -635,7 +636,11 @@ priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram
     if op.fields.get_view("path") is .Some(.LinePath { start_x, start_y, end_x, end_y }) {
         let p0 = op.transform.apply_xy(start_x, start_y)
         let p1 = op.transform.apply_xy(end_x, end_y)
-        out.push(([p0, p1], true))
+        if op.transform.is_reflected() {
+            out.push(([p1, p0], true))
+        } else {
+            out.push(([p0, p1], true))
+        }
         return out
     }
     let names: Vec<str> = []
@@ -705,6 +710,9 @@ priv fn eval_edge_break_contour_list_ex_lc(prog: clearnc_core.ir.ExpandedProgram
                     let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
                     for p in poly { pts.push(op.transform.apply_xy(p.x, p.y)) }
                     let min_n: u64 = if is_open { 2u64 } else { 3u64 }
+                    if is_open && op.transform.is_reflected() {
+                        pts.reverse()
+                    }
                     if pts.len() >= min_n { out.push((move pts, is_open)) }
                 }
             }
@@ -2982,10 +2990,11 @@ priv fn apply_event_at_progress(
                 }
             }
             if fillet_rad >= 0.15 {
-                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
-                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
-                ) is .Some(fc) {
-                    return cur.subtract_fast(fc)
+                let lsub = clearnc_core.cad_csg3d.CsgSubtractor.new(cur.clone())
+                if clearnc_core.cad_csg3d.subtract_filleted_pocket_with_islands_sub(
+                    mut lsub, ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, live_bot, fillet_rad, ev.tag, ev.op_id,
+                ) {
+                    return lsub.finish()
                 }
             }
             let cutter = clearnc_core.cad_csg3d.extrude_contour_with_arcs_in_work_plane(
@@ -4162,6 +4171,352 @@ pub fn eval_live_frame_cnce(
     (frame, si, done_count, next_ckpt_bytes)
 }
 
+priv struct DevTriLc {
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+    cx: f64, cy: f64, cz: f64,
+    mn_x: f64, mn_y: f64, mn_z: f64,
+    mx_x: f64, mx_y: f64, mx_z: f64,
+}
+
+priv struct DevBvhNodeLc {
+    mn_x: f64, mn_y: f64, mn_z: f64,
+    mx_x: f64, mx_y: f64, mx_z: f64,
+    left_or_start: u64,
+    right_or_count: u64,
+    is_leaf: bool,
+}
+
+priv struct DevTriBvhLc {
+    tris: Vec<DevTriLc>,
+    order: Vec<u64>,
+    nodes: Vec<DevBvhNodeLc>,
+}
+
+priv fn read_f32_le_lc(buf: [u8], off: u64) -> f64 {
+    let b0 = buf[off].to_u32()
+    let b1 = buf[off + 1].to_u32() << 8u32
+    let b2 = buf[off + 2].to_u32() << 16u32
+    let b3 = buf[off + 3].to_u32() << 24u32
+    std.f32.from_bits(b0 | b1 | b2 | b3).to_f64()
+}
+
+priv fn dev_build_bvh_node_lc(
+    tris: [DevTriLc],
+    mut order: Vec<u64>,
+    mut nodes: Vec<DevBvhNodeLc>,
+    start: u64,
+    end: u64,
+    depth: u64,
+) -> u64 {
+    let mn_x: f64 = 1e30; let mn_y: f64 = 1e30; let mn_z: f64 = 1e30
+    let mx_x: f64 = -1e30; let mx_y: f64 = -1e30; let mx_z: f64 = -1e30
+    for i in start..end {
+        let t = tris[order[i]]
+        if t.mn_x < mn_x { mn_x = t.mn_x }; if t.mx_x > mx_x { mx_x = t.mx_x }
+        if t.mn_y < mn_y { mn_y = t.mn_y }; if t.mx_y > mx_y { mx_y = t.mx_y }
+        if t.mn_z < mn_z { mn_z = t.mn_z }; if t.mx_z > mx_z { mx_z = t.mx_z }
+    }
+    let idx = nodes.len()
+    let count = end - start
+    if count <= 8u64 || depth >= 28u64 {
+        nodes.push(DevBvhNodeLc { mn_x, mn_y, mn_z, mx_x, mx_y, mx_z, left_or_start: start, right_or_count: count, is_leaf: true })
+        return idx
+    }
+    let ex = mx_x - mn_x
+    let ey = mx_y - mn_y
+    let ez = mx_z - mn_z
+    let axis: u8 = if ex >= ey && ex >= ez { 0u8 } else if ey >= ez { 1u8 } else { 2u8 }
+    let mid_v = if axis == 0u8 { 0.5 * (mn_x + mx_x) } else if axis == 1u8 { 0.5 * (mn_y + mx_y) } else { 0.5 * (mn_z + mx_z) }
+    let i = start
+    let j = end
+    while i < j {
+        let t = tris[order[i]]
+        let c = if axis == 0u8 { 0.5 * (t.mn_x + t.mx_x) } else if axis == 1u8 { 0.5 * (t.mn_y + t.mx_y) } else { 0.5 * (t.mn_z + t.mx_z) }
+        if c < mid_v {
+            i += 1u64
+        } else {
+            j -= 1u64
+            let tmp = order[i]; order[i] = order[j]; order[j] = tmp
+        }
+    }
+    let split = if i == start || i == end { start + count / 2u64 } else { i }
+    nodes.push(DevBvhNodeLc { mn_x, mn_y, mn_z, mx_x, mx_y, mx_z, left_or_start: 0u64, right_or_count: 0u64, is_leaf: false })
+    let left = dev_build_bvh_node_lc(tris, mut order, mut nodes, start, split, depth + 1u64)
+    let right = dev_build_bvh_node_lc(tris, mut order, mut nodes, split, end, depth + 1u64)
+    nodes[idx].left_or_start = left
+    nodes[idx].right_or_count = right
+    idx
+}
+
+priv fn dev_bvh_from_f32_bytes_lc(step_tris_bytes: [u8]) -> DevTriBvhLc {
+    let n_tri = step_tris_bytes.len() / 36u64
+    let tris: Vec<DevTriLc> = Vec.with_capacity(n_tri)
+    let order: Vec<u64> = Vec.with_capacity(n_tri)
+    for ti in 0..n_tri {
+        let off = ti * 36u64
+        let ax = read_f32_le_lc(step_tris_bytes, off)
+        let ay = read_f32_le_lc(step_tris_bytes, off + 4u64)
+        let az = read_f32_le_lc(step_tris_bytes, off + 8u64)
+        let bx = read_f32_le_lc(step_tris_bytes, off + 12u64)
+        let by = read_f32_le_lc(step_tris_bytes, off + 16u64)
+        let bz = read_f32_le_lc(step_tris_bytes, off + 20u64)
+        let cx = read_f32_le_lc(step_tris_bytes, off + 24u64)
+        let cy = read_f32_le_lc(step_tris_bytes, off + 28u64)
+        let cz = read_f32_le_lc(step_tris_bytes, off + 32u64)
+        tris.push(DevTriLc {
+            ax, ay, az, bx, by, bz, cx, cy, cz,
+            mn_x: ax.min(bx.min(cx)), mn_y: ay.min(by.min(cy)), mn_z: az.min(bz.min(cz)),
+            mx_x: ax.max(bx.max(cx)), mx_y: ay.max(by.max(cy)), mx_z: az.max(bz.max(cz)),
+        })
+        order.push(ti)
+    }
+    let nodes: Vec<DevBvhNodeLc> = []
+    if n_tri > 0u64 {
+        let _ = dev_build_bvh_node_lc(tris.view_of(), mut order, mut nodes, 0u64, n_tri, 0u64)
+    }
+    DevTriBvhLc { tris, order, nodes }
+}
+
+priv fn dev_aabb_dist2_lc(px: f64, py: f64, pz: f64, mn_x: f64, mn_y: f64, mn_z: f64, mx_x: f64, mx_y: f64, mx_z: f64) -> f64 {
+    let dx = if px < mn_x { mn_x - px } else if px > mx_x { px - mx_x } else { 0.0 }
+    let dy = if py < mn_y { mn_y - py } else if py > mx_y { py - mx_y } else { 0.0 }
+    let dz = if pz < mn_z { mn_z - pz } else if pz > mx_z { pz - mx_z } else { 0.0 }
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn dev_pt_tri_dist2_lc(px: f64, py: f64, pz: f64, t: DevTriLc) -> f64 {
+    let abx = t.bx - t.ax; let aby = t.by - t.ay; let abz = t.bz - t.az
+    let acx = t.cx - t.ax; let acy = t.cy - t.ay; let acz = t.cz - t.az
+    let apx = px - t.ax; let apy = py - t.ay; let apz = pz - t.az
+    let d1 = abx * apx + aby * apy + abz * apz
+    let d2 = acx * apx + acy * apy + acz * apz
+    if d1 <= 0.0 && d2 <= 0.0 { return apx * apx + apy * apy + apz * apz }
+    let bpx = px - t.bx; let bpy = py - t.by; let bpz = pz - t.bz
+    let d3 = abx * bpx + aby * bpy + abz * bpz
+    let d4 = acx * bpx + acy * bpy + acz * bpz
+    if d3 >= 0.0 && d4 <= d3 { return bpx * bpx + bpy * bpy + bpz * bpz }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        let qx = t.ax + v * abx - px; let qy = t.ay + v * aby - py; let qz = t.az + v * abz - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let cpx = px - t.cx; let cpy = py - t.cy; let cpz = pz - t.cz
+    let d5 = abx * cpx + aby * cpy + abz * cpz
+    let d6 = acx * cpx + acy * cpy + acz * cpz
+    if d6 >= 0.0 && d5 <= d6 { return cpx * cpx + cpy * cpy + cpz * cpz }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        let qx = t.ax + w * acx - px; let qy = t.ay + w * acy - py; let qz = t.az + w * acz - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6))
+        let qx = t.bx + w * (t.cx - t.bx) - px; let qy = t.by + w * (t.cy - t.by) - py; let qz = t.bz + w * (t.cz - t.bz) - pz
+        return qx * qx + qy * qy + qz * qz
+    }
+    let denom = 1.0 / (va + vb + vc)
+    let v = vb * denom
+    let w = vc * denom
+    let qx = t.ax + abx * v + acx * w - px
+    let qy = t.ay + aby * v + acy * w - py
+    let qz = t.az + abz * v + acz * w - pz
+    qx * qx + qy * qy + qz * qz
+}
+
+priv fn dev_ray_inside_lc(bvh: DevTriBvhLc, ox: f64, oy: f64, oz: f64, dx: f64, dy: f64, dz: f64, mut stk: Vec<u64>) -> bool {
+    if bvh.nodes.is_empty() { return false }
+    let inv_x = 1.0 / dx; let inv_y = 1.0 / dy; let inv_z = 1.0 / dz
+    let pad: f64 = 1e-4
+    let hits: u64 = 0u64
+    stk.clear()
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = bvh.nodes[ni]
+        let tx1 = (n.mn_x - pad - ox) * inv_x; let tx2 = (n.mx_x + pad - ox) * inv_x
+        let tmin = tx1.min(tx2); let tmax = tx1.max(tx2)
+        let ty1 = (n.mn_y - pad - oy) * inv_y; let ty2 = (n.mx_y + pad - oy) * inv_y
+        tmin = tmin.max(ty1.min(ty2)); tmax = tmax.min(ty1.max(ty2))
+        if tmax < 0.0 || tmax < tmin { continue }
+        let tz1 = (n.mn_z - pad - oz) * inv_z; let tz2 = (n.mx_z + pad - oz) * inv_z
+        tmin = tmin.max(tz1.min(tz2)); tmax = tmax.min(tz1.max(tz2))
+        if tmax < 0.0 || tmax < tmin { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = bvh.tris[bvh.order[k]]
+                let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az
+                let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az
+                let hx = dy * e2z - dz * e2y; let hy = dz * e2x - dx * e2z; let hz = dx * e2y - dy * e2x
+                let det = e1x * hx + e1y * hy + e1z * hz
+                if det.abs() < 1e-12 { continue }
+                let inv_det = 1.0 / det
+                let sx = ox - t.ax; let sy = oy - t.ay; let sz = oz - t.az
+                let u = inv_det * (sx * hx + sy * hy + sz * hz)
+                if u < -1e-9 || u > 1.0 + 1e-9 { continue }
+                let qx = sy * e1z - sz * e1y; let qy = sz * e1x - sx * e1z; let qz = sx * e1y - sy * e1x
+                let v = inv_det * (dx * qx + dy * qy + dz * qz)
+                if v < -1e-9 || u + v > 1.0 + 1e-9 { continue }
+                let dist = inv_det * (e2x * qx + e2y * qy + e2z * qz)
+                if dist > 1e-9 { hits += 1u64 }
+            }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
+        }
+    }
+    (hits & 1u64) == 1u64
+}
+
+priv fn dev_signed_distance_lc(bvh: DevTriBvhLc, px: f64, py: f64, pz: f64, mut stk: Vec<u64>) -> f64 {
+    if bvh.nodes.is_empty() { return 0.0 }
+    let best_d2: f64 = 1e30
+    stk.clear()
+    stk.push(0u64)
+    while !stk.is_empty() {
+        let ni = stk.pop() ?? 0u64
+        let n = bvh.nodes[ni]
+        if dev_aabb_dist2_lc(px, py, pz, n.mn_x, n.mn_y, n.mn_z, n.mx_x, n.mx_y, n.mx_z) >= best_d2 { continue }
+        if n.is_leaf {
+            let start = n.left_or_start
+            let end = start + n.right_or_count
+            for k in start..end {
+                let t = bvh.tris[bvh.order[k]]
+                if dev_aabb_dist2_lc(px, py, pz, t.mn_x, t.mn_y, t.mn_z, t.mx_x, t.mx_y, t.mx_z) >= best_d2 { continue }
+                let d2 = dev_pt_tri_dist2_lc(px, py, pz, t)
+                if d2 < best_d2 { best_d2 = d2 }
+            }
+        } else {
+            stk.push(n.left_or_start)
+            stk.push(n.right_or_count)
+        }
+    }
+    let dist = best_d2.sqrt()
+    if dist <= 1e-6 { return 0.0 }
+    let r0 = dev_ray_inside_lc(bvh, px, py, pz, 0.95314, 0.30218, 0.01371, mut stk)
+    let r1 = dev_ray_inside_lc(bvh, px, py, pz, -0.54182, 0.84031, -0.01739, mut stk)
+    let inside = if r0 == r1 { r0 } else { dev_ray_inside_lc(bvh, px, py, pz, -0.37146, -0.92829, 0.01193, mut stk) }
+    if inside { -dist } else { dist }
+}
+
+priv fn deviation_heatmap_rgb_lc(sd_mm: f64, tol_mm: f64, sat_mm: f64) -> (f64, f64, f64) {
+    if sd_mm.abs() <= tol_mm {
+        return (0.18, 0.78, 0.44)
+    }
+    let excess = (sd_mm.abs() - tol_mm) / (sat_mm - tol_mm).max(0.05)
+    let t = excess.clamp(0.0, 1.0)
+    if sd_mm > 0.0 {
+        (0.24 + (0.08 - 0.24) * t, 0.66 + (0.28 - 0.66) * t, 0.96 + (0.88 - 0.96) * t)
+    } else {
+        (0.96 + (0.90 - 0.96) * t, 0.46 + (0.12 - 0.46) * t, 0.20 + (0.14 - 0.20) * t)
+    }
+}
+
+/// Evaluates a `CNCE` v1 binary frame with `EXACT_FRAME_FLAG_STEP_DEVIATION` heatmap colors
+/// and summary statistics (`max_gouge_mm`, `max_excess_mm`, `mean_abs_mm`, `within_tol_pct`)
+/// matching `src/exact_session.rs::compute_step_deviation_3d` for full Blood WASM Studio parity.
+pub fn eval_live_step_deviation_cnce(
+    sess: ExactLiveSessionData,
+    setup_idx: u64,
+    seg_idx: u64,
+    ckpt_setup: u64,
+    ckpt_done: u64,
+    ckpt_solid_bytes: [u8],
+    step_tris_bytes: [u8],
+    tol_mm_raw: f64,
+) -> Vec<u8> {
+    let (frame, _, _, _) = eval_live_frame_cnce(sess, setup_idx, seg_idx, 0.0, ckpt_setup, ckpt_done, ckpt_solid_bytes)
+    if frame.len() < 32u64 { return frame }
+    let n_tri = (read_u32_le_bytes_lc(frame.view_of(), 8u64)).to_u64()
+    let n_edge = (read_u32_le_bytes_lc(frame.view_of(), 12u64)).to_u64()
+    let orig_flags = read_u32_le_bytes_lc(frame.view_of(), 20u64)
+    let vol_bits = read_u32_le_bytes_lc(frame.view_of(), 24u64)
+    let clamped_seg = read_u32_le_bytes_lc(frame.view_of(), 28u64)
+    let tri_bytes = n_tri * 108u64
+    let edge_bytes = n_edge * 48u64
+    if 32u64 + tri_bytes + edge_bytes > frame.len() { return frame }
+
+    let bvh = dev_bvh_from_f32_bytes_lc(step_tris_bytes)
+    let tol = tol_mm_raw.abs().max(0.005)
+    let sat = (tol * 5.0).max(0.5)
+    let stk: Vec<u64> = Vec.with_capacity(64)
+    let max_gouge: f64 = 0.0
+    let max_excess: f64 = 0.0
+    let sum_abs: f64 = 0.0
+    let within_cnt: u64 = 0u64
+    let stat_cnt: u64 = 0u64
+
+    let out_tri: Vec<u8> = Vec.with_capacity(tri_bytes)
+    for i in 0..tri_bytes { out_tri.push(frame[32u64 + i]) }
+    if !bvh.nodes.is_empty() {
+        for ti in 0..n_tri {
+            for vi in 0..3u64 {
+                let voff = (ti * 3u64 + vi) * 36u64
+                let px = read_f32_le_lc(out_tri.view_of(), voff)
+                let py = read_f32_le_lc(out_tri.view_of(), voff + 4u64)
+                let pz = read_f32_le_lc(out_tri.view_of(), voff + 8u64)
+                let sd = dev_signed_distance_lc(bvh, px, py, pz, mut stk)
+                let (cr, cg, cb) = deviation_heatmap_rgb_lc(sd, tol, sat)
+                let rb = std.f32.to_bits(cr.to_f32())
+                let gb = std.f32.to_bits(cg.to_f32())
+                let bb = std.f32.to_bits(cb.to_f32())
+                let coff = voff + 24u64
+                out_tri[coff] = (rb & 0xFFu32).to_u8()
+                out_tri[coff + 1u64] = ((rb >> 8u32) & 0xFFu32).to_u8()
+                out_tri[coff + 2u64] = ((rb >> 16u32) & 0xFFu32).to_u8()
+                out_tri[coff + 3u64] = ((rb >> 24u32) & 0xFFu32).to_u8()
+                out_tri[coff + 4u64] = (gb & 0xFFu32).to_u8()
+                out_tri[coff + 5u64] = ((gb >> 8u32) & 0xFFu32).to_u8()
+                out_tri[coff + 6u64] = ((gb >> 16u32) & 0xFFu32).to_u8()
+                out_tri[coff + 7u64] = ((gb >> 24u32) & 0xFFu32).to_u8()
+                out_tri[coff + 8u64] = (bb & 0xFFu32).to_u8()
+                out_tri[coff + 9u64] = ((bb >> 8u32) & 0xFFu32).to_u8()
+                out_tri[coff + 10u64] = ((bb >> 16u32) & 0xFFu32).to_u8()
+                out_tri[coff + 11u64] = ((bb >> 24u32) & 0xFFu32).to_u8()
+                stat_cnt += 1u64
+                let asd = sd.abs()
+                sum_abs += asd
+                if asd <= tol { within_cnt += 1u64 }
+                if sd < 0.0 && (-sd) > max_gouge { max_gouge = -sd }
+                if sd > 0.0 && sd > max_excess { max_excess = sd }
+            }
+        }
+    }
+    let mean_abs = if stat_cnt > 0u64 { sum_abs / stat_cnt.to_f64() } else { 0.0 }
+    let within_pct = if stat_cnt > 0u64 { 100.0 * within_cnt.to_f64() / stat_cnt.to_f64() } else { 100.0 }
+    let r_mg = (max_gouge * 10000.0).round() / 10000.0
+    let r_me = (max_excess * 10000.0).round() / 10000.0
+    let r_ma = (mean_abs * 10000.0).round() / 10000.0
+    let r_wp = (within_pct * 100.0).round() / 100.0
+    let meta = "{\"planes\":[],\"cylinders\":[],\"chamfers\":[],\"edges\":[],\"max_gouge_mm\":${r_mg},\"max_excess_mm\":${r_me},\"mean_abs_mm\":${r_ma},\"within_tol_pct\":${r_wp}}"
+    let flags = (orig_flags & (0xFFFFFFFFu32 - EXACT_FRAME_FLAG_PROVENANCE)) | EXACT_FRAME_FLAG_STEP_DEVIATION
+    let out = std.bytes.Bytes.with_capacity(32u64 + tri_bytes + edge_bytes + meta.len())
+    out.push_u32_le(EXACT_FRAME_MAGIC)
+    out.push_u32_le(EXACT_FRAME_VERSION)
+    out.push_u32_le(n_tri.to_u32())
+    out.push_u32_le(n_edge.to_u32())
+    out.push_u32_le(meta.len().to_u32())
+    out.push_u32_le(flags)
+    out.push_u32_le(vol_bits)
+    out.push_u32_le(clamped_seg)
+    for b in out_tri { out.push_byte(b) }
+    for i in 0..edge_bytes { out.push_byte(frame[32u64 + tri_bytes + i]) }
+    out.push_str(meta)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_u32_le_bytes_lc(buf: [u8], off: u64) -> u32 {
+    buf[off].to_u32()
+        | (buf[off + 1u64].to_u32() << 8u32)
+        | (buf[off + 2u64].to_u32() << 16u32)
+        | (buf[off + 3u64].to_u32() << 24u32)
+}
+
 /// Resolves whether setup index `si` (0-based) inherits carried stock from a prior setup
 /// via `workholding { from_setup: N, flip: "..." }` (supports all 10 canonical ClearNC flip
 /// modes plus legacy aliases). Returns `(0, "")` when setup `si` starts from fresh raw stock.
@@ -4521,10 +4876,9 @@ priv fn apply_event_to_sub_lc(
                 }
             }
             if fillet_rad >= 0.15 {
-                if clearnc_core.cad_csg3d.build_filleted_pocket_with_islands_cutter(
-                    ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
-                ) is .Some(fc) {
-                    sub.subtract(fc)
+                if clearnc_core.cad_csg3d.subtract_filleted_pocket_with_islands_sub(
+                    mut sub, ev.pts2d.view_of(), ev.islands2d.view_of(), orig, u, v, w, z_top + z_pad, z_bot, fillet_rad, ev.tag, ev.op_id,
+                ) {
                     return true
                 }
             }
@@ -4835,21 +5189,36 @@ priv fn eval_setup_initial_with_carry(
     (make_initial_solid(su), su.provenance.clone(), [])
 }
 
-priv fn build_resume_skip_mask_from_titles(
+priv fn build_resume_skip_mask_from_base_setup(
     su: ExactLiveSetup,
-    base_titles: [str],
+    base_setup: clearnc_core.ir.ExpandedSetup,
 ) -> (Vec<bool>, u64) {
+    // Match EVERY expanded (step_title, op_kind, tool_name) occurrence in `base_setup`
+    // (mirroring `alloc_prov_entry`'s `(st.index, op.kind, line, tool_name)` dedup) so
+    // multi-op steps like `3+2 Indexed pockets (59x)` skip ALL 59/59 ops instead of 1/59!
     let counts: Map<str, u64> = Map.new()
-    for t in base_titles {
-        counts.insert(t.clone(), (counts.lookup(t) ?? 0u64) + 1u64)
+    let base_dedup: Map<str, bool> = Map.new()
+    for st in base_setup.steps {
+        for op in st.ops {
+            let tn = map_str_lc(op.fields, "tool") ?? ""
+            let line = op.span.line.to_u32()
+            if line > 0u32 {
+                let dk = "${st.index}|${op.kind}|${line}|${tn}"
+                if base_dedup.lookup_str(dk) is .Some(_) { continue }
+                base_dedup.insert(dk, true)
+            }
+            let k = "${st.title}|${op.kind}|${tn}"
+            counts.insert(k.clone(), (counts.lookup(k) ?? 0u64) + 1u64)
+        }
     }
     let prov_is_done: Map<u64, bool> = Map.new()
     for pe in su.provenance {
         if pe.id == 0u32 { continue }
-        let c = counts.lookup(pe.step) ?? 0u64
+        let k = "${pe.step}|${pe.kind}|${pe.tool}"
+        let c = counts.lookup(k) ?? 0u64
         if c > 0u64 {
             prov_is_done.insert(pe.id.to_u64(), true)
-            counts.insert(pe.step.clone(), c - 1u64)
+            counts.insert(k, c - 1u64)
         }
     }
     let skip: Vec<bool> = Vec.with_capacity(su.events.len())
@@ -4916,9 +5285,7 @@ pub fn eval_resume_csg_solid_with_provenance_opt(
         let (skip, n_new): (Vec<bool>, u64) = match base_prog_opt {
             .Some(bp) => {
                 if bp.setups.len() != 1 { return .None }
-                let titles: Vec<str> = []
-                for st in bp.setups[0].steps { titles.push(st.title.clone()) }
-                build_resume_skip_mask_from_titles(su, titles.view_of())
+                build_resume_skip_mask_from_base_setup(su, bp.setups[0])
             }
             .None => {
                 let s_vec: Vec<bool> = Vec.with_capacity(su.events.len())
@@ -4952,12 +5319,8 @@ pub fn eval_resume_csg_solid_with_provenance_opt(
     if !stock_bounds_match_lc(su0.stock_min, su0.stock_max, su1.stock_min, su1.stock_max) {
         // Still exact because `unflip_carry_solid` / `flip_carry_solid` map centers explicitly.
     }
-    let t0: Vec<str> = []
-    for st in bp.setups[0].steps { t0.push(st.title.clone()) }
-    let t1: Vec<str> = []
-    for st in bp.setups[1].steps { t1.push(st.title.clone()) }
-    let (skip0, n_new0) = build_resume_skip_mask_from_titles(su0, t0.view_of())
-    let (skip1, n_new1) = build_resume_skip_mask_from_titles(su1, t1.view_of())
+    let (skip0, n_new0) = build_resume_skip_mask_from_base_setup(su0, bp.setups[0])
+    let (skip1, n_new1) = build_resume_skip_mask_from_base_setup(su1, bp.setups[1])
     if n_new0 == 0 && n_new1 == 0 {
         return .Some((base_solid.clone(), merged_prov))
     }

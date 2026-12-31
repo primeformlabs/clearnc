@@ -1635,7 +1635,7 @@ priv fn build_mt_tc_meta(
                 m.comp_mode = .Some("controller")
                 m.extra_str.insert("tnrc", tnrc.to_owned())
                 if tool_tnrc_tip.get_view(tn) is .Some(td) {
-                    let td_v = td.to_owned()
+                    let td_v = td
                     let et = if is_sub_flip { mirror_tip_direction_for_sub(td_v) } else { td_v }
                     m.extra_num.insert("eff_tip_direction", et.to_f64())
                 }
@@ -2494,7 +2494,7 @@ pub fn compile_millturn_with_options(
                     let sub_wo = map_str_nonempty(op.fields, "sub_work_offset", "G55")
                     let pos_key = "${step_pos}:${op_pos}"
                     let c_phase_on = match transfer_sync_on.get_view(pos_key) {
-                        .Some(b) => b.to_owned(),
+                        .Some(b) => b,
                         .None => false,
                     }
                     let c_phase_policy = match transfer_sync_lbl.get_view(pos_key) {

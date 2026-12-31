@@ -823,7 +823,469 @@ priv fn sf_get_range(
     }
 }
 
-/// Expands an analytic `surface_finish` descriptor (`surface: cylinder|cone|torus|sphere(...)`)
+priv fn sf_get_span2(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> (f64, f64) fails { EvalErr } {
+    match kw.get_view(key) {
+        .Some(.Range { start, end }) => {
+            let .Some(s) = start.view().as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range start must be numeric", span }
+            }
+            let .Some(e) = end.view().as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' range end must be numeric", span }
+            }
+            (s, e)
+        }
+        .Some(.List(items)) => {
+            if items.len() != 2 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_range", msg: "surface '${key}' requires [lo, hi] (2 values)", span }
+            }
+            let .Some(s) = items[0].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' start must be numeric", span }
+            }
+            let .Some(e) = items[1].as_f64() else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' end must be numeric", span }
+            }
+            (s, e)
+        }
+        _ => fail EvalErr { code: "CNC-U03", rule: "surface_missing_range", msg: "surface '${key}' requires [lo, hi] or lo..hi", span },
+    }
+}
+
+priv fn sf_get_count_range(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    min_n: i64,
+    max_n: i64,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> u64 fails { EvalErr } {
+    let .Some(v) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "surface requires '${key}'", span }
+    }
+    let .Some(q) = v.as_qty() else {
+        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface '${key}' must be an integer", span }
+    }
+    let n = try { q.as_int()? } catch {
+        clearnc_core.units.UnitError { message } => fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: message, span }
+    }
+    if n < min_n || n > max_n {
+        fail EvalErr { code: "CNC-U03", rule: "surface_invalid_grid", msg: "surface '${key}' must be in ${min_n}..${max_n}, got ${n}", span }
+    }
+    n.to_u64()
+}
+
+priv fn expand_heightfield_surface_op(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    kwargs: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    try {
+        let (x0, x1) = sf_get_span2(kwargs, "x", span)?
+        let (y0, y1) = sf_get_span2(kwargs, "y", span)?
+        let nu = sf_get_count_range(kwargs, "nu", 2, 256, span)?
+        let nv = sf_get_count_range(kwargs, "nv", 2, 256, span)?
+        let transpose = sf_get_bool(kwargs, "transpose", false)
+        let .Some(.List(z_items)) = kwargs.get_view("z") else {
+            fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "heightfield requires list 'z'", span }
+        }
+        let z_rows: Vec<Vec<f64>> = Vec.with_capacity(nu)
+        if !z_items.is_empty() && z_items[0] is .List(_) {
+            if z_items.len() != nu {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "nested heightfield 'z' must have ${nu} rows (nu), got ${z_items.len()}", span }
+            }
+            for rv in z_items {
+                let .List(cols) = rv else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "nested heightfield 'z' rows must be numeric lists", span }
+                }
+                if cols.len() != nv {
+                    fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "nested heightfield 'z' row must have ${nv} cols (nv), got ${cols.len()}", span }
+                }
+                let zr: Vec<f64> = Vec.with_capacity(nv)
+                for cv in cols {
+                    let .Some(zv) = cv.as_f64() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "heightfield 'z' values must be numeric", span }
+                    }
+                    zr.push(zv)
+                }
+                z_rows.push(move zr)
+            }
+        } else {
+            let need = nu * nv
+            if z_items.len() != need {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_z", msg: "flat heightfield 'z' must have ${need} entries (nu*nv), got ${z_items.len()}", span }
+            }
+            for ri in 0..nu {
+                let zr: Vec<f64> = Vec.with_capacity(nv)
+                for ci in 0..nv {
+                    let .Some(zv) = z_items[ri * nv + ci].as_f64() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "heightfield 'z' values must be numeric", span }
+                    }
+                    zr.push(zv)
+                }
+                z_rows.push(move zr)
+            }
+        }
+        let patch_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nu)
+        let min_z: f64 = 1e30
+        let max_z: f64 = -1e30
+        for ri in 0..nu {
+            let tu = ri.to_f64() / (nu - 1u64).to_f64()
+            let prow: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nv)
+            for ci in 0..nv {
+                let tv = ci.to_f64() / (nv - 1u64).to_f64()
+                let (px, py) = if !transpose {
+                    (x0 + (x1 - x0) * tu, y0 + (y1 - y0) * tv)
+                } else {
+                    (x0 + (x1 - x0) * tv, y0 + (y1 - y0) * tu)
+                }
+                let pz = z_rows[ri][ci]
+                if pz < min_z { min_z = pz }
+                if pz > max_z { max_z = pz }
+                prow.push(sf_pt_val((px, py, pz)))
+            }
+            patch_rows.push(.List(move prow))
+        }
+        op_ev.insert("patch_rows", .List(move patch_rows))
+        if !op_ev.contains("z_top") {
+            op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(max_z)))
+        }
+        if !op_ev.contains("z_bottom") {
+            op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(min_z)))
+        }
+    } catch {
+        err => add_eval_err(mut report, err, setup, step)
+    }
+}
+
+priv fn bspline_find_span(n_ctrl: u64, deg: u64, knots: [f64], t_in: f64) -> u64 {
+    let t_lo = knots[deg]
+    let t_hi = knots[n_ctrl]
+    let t = t_in.clamp(t_lo, t_hi)
+    if t >= t_hi { return n_ctrl - 1u64 }
+    if t <= t_lo { return deg }
+    let low = deg
+    let high = n_ctrl
+    while low + 1u64 < high {
+        let mid = (low + high) / 2u64
+        if t < knots[mid] {
+            high = mid
+        } else {
+            low = mid
+        }
+    }
+    low
+}
+
+/// Evaluates Cox-de Boor basis `N[0..=deg]` and first derivatives `dN[0..=deg]` at `t`
+/// (Piegl & Tiller Algorithm A2.3, exact for clamped/unclamped non-uniform knot vectors).
+priv fn bspline_basis_d1(n_ctrl: u64, deg: u64, knots: [f64], t: f64) -> (u64, Vec<f64>, Vec<f64>) {
+    let span = bspline_find_span(n_ctrl, deg, knots, t)
+    let p = deg
+    let n_prev: Vec<f64> = Vec.with_capacity(p + 1u64)
+    let n_cur: Vec<f64> = Vec.with_capacity(p + 1u64)
+    for _ in 0..=p { n_prev.push(0.0); n_cur.push(0.0) }
+    n_cur[0] = 1.0
+    for k in 1..=p {
+        if k == p {
+            for r in 0..=p { n_prev[r] = n_cur[r] }
+        }
+        let saved: f64 = 0.0
+        for r in 0..k {
+            let right_k = knots[span + r + 1u64]
+            let left_k = knots[span + 1u64 + r - k]
+            let den = right_k - left_k
+            let temp = if den.abs() > 1e-15 { n_cur[r] / den } else { 0.0 }
+            n_cur[r] = saved + (right_k - t) * temp
+            saved = (t - left_k) * temp
+        }
+        n_cur[k] = saved
+    }
+    let dn: Vec<f64> = Vec.with_capacity(p + 1u64)
+    for _ in 0..=p { dn.push(0.0) }
+    let pf = p.to_f64()
+    for r in 0..=p {
+        let d_left = if r > 0u64 {
+            let den = knots[span + r] - knots[span + r - p]
+            if den.abs() > 1e-15 { n_prev[r - 1u64] / den } else { 0.0 }
+        } else {
+            0.0
+        }
+        let d_right = if r < p {
+            let den = knots[span + r + 1u64] - knots[span + r + 1u64 - p]
+            if den.abs() > 1e-15 { n_prev[r] / den } else { 0.0 }
+        } else {
+            0.0
+        }
+        dn[r] = pf * (d_left - d_right)
+    }
+    (span, move n_cur, move dn)
+}
+
+priv fn sf_parse_f64_list(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    key: str,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> Vec<f64> fails { EvalErr } {
+    let .Some(.List(items)) = kw.get_view(key) else {
+        fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "bspline requires list '${key}'", span }
+    }
+    let out: Vec<f64> = Vec.with_capacity(items.len())
+    for it in items {
+        let .Some(x) = it.as_f64() else {
+            fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline '${key}' entries must be numeric", span }
+        }
+        out.push(x)
+    }
+    out
+}
+
+priv fn sf_parse_off_bot(
+    kw: Map<str, clearnc_core.ir.EvalVal>,
+    nu: u64,
+    nv: u64,
+    span: clearnc_core.diagnostics.SourceSpan,
+) -> (u8, f64, Vec<f64>, Vec<Vec<f64>>) fails { EvalErr } {
+    let ob_s: f64 = 0.0
+    let ob_1d: Vec<f64> = []
+    let ob_2d: Vec<Vec<f64>> = []
+    let mode: u8 = 0u8
+    if kw.get_view("off_bot") is .Some(obv) {
+        match obv {
+            .Qty(q) => { ob_s = q.value }
+            .List(items) => {
+                if !items.is_empty() && items[0] is .List(_) {
+                    if items.len() != nu {
+                        fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' must have ${nu} rows (nu), got ${items.len()}", span }
+                    }
+                    for row_v in items {
+                        let .List(rcols) = row_v else {
+                            fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "2D 'off_bot' rows must be numeric lists", span }
+                        }
+                        if rcols.len() != nv {
+                            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "2D 'off_bot' row must have ${nv} cols (nv), got ${rcols.len()}", span }
+                        }
+                        let rr: Vec<f64> = Vec.with_capacity(nv)
+                        for cv in rcols {
+                            let .Some(x) = cv.as_f64() else {
+                                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                            }
+                            rr.push(x)
+                        }
+                        ob_2d.push(move rr)
+                    }
+                    mode = 2u8
+                } else {
+                    if items.len() != nv {
+                        fail EvalErr { code: "CNC-U03", rule: "surface_invalid_off_bot", msg: "1D 'off_bot' must have length ${nv} (nv), got ${items.len()}", span }
+                    }
+                    for cv in items {
+                        let .Some(x) = cv.as_f64() else {
+                            fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "'off_bot' entries must be numeric quantities", span }
+                        }
+                        ob_1d.push(x)
+                    }
+                    mode = 1u8
+                }
+            }
+            _ => {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "surface 'off_bot' must be a numeric quantity or list", span }
+            }
+        }
+    }
+    (mode, ob_s, move ob_1d, move ob_2d)
+}
+
+priv fn expand_bspline_surface_op(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    kwargs: Map<str, clearnc_core.ir.EvalVal>,
+    setup: Option<str>,
+    step: Option<str>,
+    span: clearnc_core.diagnostics.SourceSpan,
+    mut report: clearnc_core.diagnostics.ValidationReport,
+) {
+    try {
+        let u_deg = sf_get_count_range(kwargs, "u_deg", 1, 12, span)?
+        let v_deg = sf_get_count_range(kwargs, "v_deg", 1, 12, span)?
+        let u_knots = sf_parse_f64_list(kwargs, "u_knots", span)?
+        let v_knots = sf_parse_f64_list(kwargs, "v_knots", span)?
+        let .Some(.List(prows_v)) = kwargs.get_view("poles") else {
+            fail EvalErr { code: "CNC-U03", rule: "surface_missing_arg", msg: "bspline requires 2D 'poles' list", span }
+        }
+        let n_pu = prows_v.len()
+        if n_pu <= u_deg {
+            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_bspline", msg: "bspline 'poles' rows (${n_pu}) must exceed u_deg (${u_deg})", span }
+        }
+        let poles: Vec<Vec<(f64, f64, f64)>> = Vec.with_capacity(n_pu)
+        let n_pv: u64 = 0u64
+        for ri in 0..n_pu {
+            let .List(cols_v) = prows_v[ri] else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline 'poles' rows must be lists of 3-tuples", span }
+            }
+            if ri == 0u64 {
+                n_pv = cols_v.len()
+                if n_pv <= v_deg {
+                    fail EvalErr { code: "CNC-U03", rule: "surface_invalid_bspline", msg: "bspline 'poles' cols (${n_pv}) must exceed v_deg (${v_deg})", span }
+                }
+            } else if cols_v.len() != n_pv {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_bspline", msg: "bspline 'poles' rows must be rectangular", span }
+            }
+            let pr: Vec<(f64, f64, f64)> = Vec.with_capacity(n_pv)
+            for cv in cols_v {
+                let .Tuple(tp) = cv else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline pole must be (x, y, z) 3-tuple", span }
+                }
+                if tp.len() < 3 {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline pole must have 3 coords", span }
+                }
+                let .Some(px) = tp[0].as_f64() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline pole x must be numeric", span }
+                }
+                let .Some(py) = tp[1].as_f64() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline pole y must be numeric", span }
+                }
+                let .Some(pz) = tp[2].as_f64() else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline pole z must be numeric", span }
+                }
+                pr.push((px, py, pz))
+            }
+            poles.push(move pr)
+        }
+        if u_knots.len() != n_pu + u_deg + 1u64 {
+            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_knots", msg: "bspline 'u_knots' length must be n_pu + u_deg + 1", span }
+        }
+        if v_knots.len() != n_pv + v_deg + 1u64 {
+            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_knots", msg: "bspline 'v_knots' length must be n_pv + v_deg + 1", span }
+        }
+        for i in 1..u_knots.len() {
+            if u_knots[i] < u_knots[i - 1u64] - 1e-12 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_knots", msg: "bspline 'u_knots' must be non-decreasing", span }
+            }
+        }
+        for i in 1..v_knots.len() {
+            if v_knots[i] < v_knots[i - 1u64] - 1e-12 {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_knots", msg: "bspline 'v_knots' must be non-decreasing", span }
+            }
+        }
+        let has_weights = kwargs.contains("weights")
+        let weights: Vec<Vec<f64>> = []
+        if has_weights {
+            let .Some(.List(wrows_v)) = kwargs.get_view("weights") else {
+                fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline 'weights' must be a 2D list", span }
+            }
+            if wrows_v.len() != n_pu {
+                fail EvalErr { code: "CNC-U03", rule: "surface_invalid_weights", msg: "bspline 'weights' must match poles row count", span }
+            }
+            for ri in 0..n_pu {
+                let .List(wc_v) = wrows_v[ri] else {
+                    fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline 'weights' row must be a list", span }
+                }
+                if wc_v.len() != n_pv {
+                    fail EvalErr { code: "CNC-U03", rule: "surface_invalid_weights", msg: "bspline 'weights' row must match poles col count", span }
+                }
+                let wr: Vec<f64> = Vec.with_capacity(n_pv)
+                for cv in wc_v {
+                    let .Some(wv) = cv.as_f64() else {
+                        fail EvalErr { code: "CNC-U01", rule: "unit_mismatch", msg: "bspline weight must be numeric", span }
+                    }
+                    if wv <= 0.0 {
+                        fail EvalErr { code: "CNC-U03", rule: "surface_invalid_weights", msg: "bspline weights must be > 0", span }
+                    }
+                    wr.push(wv)
+                }
+                weights.push(move wr)
+            }
+        }
+        let (u0, u1) = if kwargs.contains("u") { sf_get_span2(kwargs, "u", span)? } else { (u_knots[u_deg], u_knots[n_pu]) }
+        let (v0, v1) = if kwargs.contains("v") { sf_get_span2(kwargs, "v", span)? } else { (v_knots[v_deg], v_knots[n_pv]) }
+        let nu = sf_get_count(kwargs, "nu", 16u64, span)?
+        let nv = sf_get_count(kwargs, "nv", 16u64, span)?
+        let convex = sf_get_bool(kwargs, "convex", true)
+        let clearance = sf_get_f64(kwargs, "clearance", .Some(0.0), span)?
+        if clearance < 0.0 {
+            fail EvalErr { code: "CNC-U03", rule: "surface_invalid_clearance", msg: "surface 'clearance' must be >= 0mm", span }
+        }
+        let has_top = clearance > 1e-6
+        let (off_bot_mode, off_bot_scalar, off_bot_1d, off_bot_2d) = sf_parse_off_bot(kwargs, nu, nv, span)?
+        let n_sign: f64 = if convex { 1.0 } else { -1.0 }
+
+        let patch_rows: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nu)
+        let top_rows: Vec<clearnc_core.ir.EvalVal> = if has_top { Vec.with_capacity(nu) } else { [] }
+        let min_z: f64 = 1e30
+        let max_z: f64 = -1e30
+        for ri in 0..nu {
+            let tu = ri.to_f64() / (nu - 1u64).to_f64()
+            let u = u0 + (u1 - u0) * tu
+            let (uspan, nu_b, dnu_b) = bspline_basis_d1(n_pu, u_deg, u_knots.view_of(), u)
+            let prow: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(nv)
+            let trow: Vec<clearnc_core.ir.EvalVal> = if has_top { Vec.with_capacity(nv) } else { [] }
+            for ci in 0..nv {
+                let tv = ci.to_f64() / (nv - 1u64).to_f64()
+                let v = v0 + (v1 - v0) * tv
+                let (vspan, nv_b, dnv_b) = bspline_basis_d1(n_pv, v_deg, v_knots.view_of(), v)
+                let ax_s: f64 = 0.0; let ay_s: f64 = 0.0; let az_s: f64 = 0.0; let w_s: f64 = 0.0
+                let ax_u: f64 = 0.0; let ay_u: f64 = 0.0; let az_u: f64 = 0.0; let w_u: f64 = 0.0
+                let ax_v: f64 = 0.0; let ay_v: f64 = 0.0; let az_v: f64 = 0.0; let w_v: f64 = 0.0
+                for a in 0..=u_deg {
+                    let pi = uspan - u_deg + a
+                    let bu = nu_b[a]
+                    let dbu = dnu_b[a]
+                    for b in 0..=v_deg {
+                        let pj = vspan - v_deg + b
+                        let bv = nv_b[b]
+                        let dbv = dnv_b[b]
+                        let wt = if has_weights { weights[pi][pj] } else { 1.0 }
+                        let pt = poles[pi][pj]
+                        let c0 = bu * bv * wt
+                        let cu = dbu * bv * wt
+                        let cv = bu * dbv * wt
+                        ax_s += c0 * pt.0; ay_s += c0 * pt.1; az_s += c0 * pt.2; w_s += c0
+                        ax_u += cu * pt.0; ay_u += cu * pt.1; az_u += cu * pt.2; w_u += cu
+                        ax_v += cv * pt.0; ay_v += cv * pt.1; az_v += cv * pt.2; w_v += cv
+                    }
+                }
+                let inv_w = if w_s.abs() > 1e-15 { 1.0 / w_s } else { 1.0 }
+                let s_pt: (f64, f64, f64) = (ax_s * inv_w, ay_s * inv_w, az_s * inv_w)
+                let su: (f64, f64, f64) = ((ax_u - w_u * s_pt.0) * inv_w, (ay_u - w_u * s_pt.1) * inv_w, (az_u - w_u * s_pt.2) * inv_w)
+                let sv: (f64, f64, f64) = ((ax_v - w_v * s_pt.0) * inv_w, (ay_v - w_v * s_pt.1) * inv_w, (az_v - w_v * s_pt.2) * inv_w)
+                let n_raw = sf_v3_cross(su, sv)
+                let n_out = sf_v3_norm(n_raw) ?? (0.0, 0.0, 1.0)
+                let nrm = sf_v3_scale(n_out, n_sign)
+                let ob = if off_bot_mode == 2u8 {
+                    off_bot_2d[ri][ci]
+                } else if off_bot_mode == 1u8 {
+                    off_bot_1d[ci]
+                } else {
+                    off_bot_scalar
+                }
+                let p_eff = sf_v3_add(s_pt, sf_v3_scale(nrm, ob))
+                if p_eff.2 < min_z { min_z = p_eff.2 }
+                if p_eff.2 > max_z { max_z = p_eff.2 }
+                prow.push(sf_pt_val(p_eff))
+                if has_top {
+                    let t_eff = sf_v3_add(p_eff, sf_v3_scale(nrm, clearance))
+                    if t_eff.2 < min_z { min_z = t_eff.2 }
+                    if t_eff.2 > max_z { max_z = t_eff.2 }
+                    trow.push(sf_pt_val(t_eff))
+                }
+            }
+            patch_rows.push(.List(move prow))
+            if has_top { top_rows.push(.List(move trow)) }
+        }
+        op_ev.insert("patch_rows", .List(move patch_rows))
+        if has_top { op_ev.insert("top_rows", .List(move top_rows)) }
+        if !op_ev.contains("z_top") { op_ev.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(max_z))) }
+        if !op_ev.contains("z_bottom") { op_ev.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(min_z))) }
+    } catch {
+        err => add_eval_err(mut report, err, setup, step)
+    }
+}
+
+/// Expands an analytic `surface_finish` descriptor (`surface: cylinder|cone|torus|sphere|heightfield|bspline(...)`)
 /// into exact `patch_rows` + optional `top_rows`, `z_top`, and `z_bottom` so all downstream CSG,
 /// simulation, RTCP 5-axis, and verification stages work bit-identically with zero duplication.
 priv fn expand_analytic_surface_op(
@@ -835,6 +1297,16 @@ priv fn expand_analytic_surface_op(
 ) {
     let .Some(.Call { name, args: _, kwargs }) = op_ev.get_view("surface") else { return }
     let s_kind = name.clone()
+    if s_kind == "heightfield" {
+        let kw_hf = kwargs.clone()
+        expand_heightfield_surface_op(mut op_ev, kw_hf, setup, step, span, mut report)
+        return
+    }
+    if s_kind == "bspline" {
+        let kw_bs = kwargs.clone()
+        expand_bspline_surface_op(mut op_ev, kw_bs, setup, step, span, mut report)
+        return
+    }
     if s_kind != "cylinder" && s_kind != "cone" && s_kind != "torus" && s_kind != "sphere" {
         return
     }

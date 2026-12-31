@@ -287,7 +287,7 @@ priv fn meta_str_or(mv: clearnc_core.ir.Move, key: str, default: str) -> str {
 
 priv fn meta_num(mv: clearnc_core.ir.Move, key: str) -> Option<f64> {
     if mv.meta.extra_num.get_view(key) is .Some(v) {
-        return .Some(v.to_owned())
+        return .Some(v)
     }
     .None
 }
@@ -298,7 +298,7 @@ priv fn meta_num_or(mv: clearnc_core.ir.Move, key: str, default: f64) -> f64 {
 
 priv fn meta_bool_or(mv: clearnc_core.ir.Move, key: str, default: bool) -> bool {
     if mv.meta.extra_bool.get_view(key) is .Some(b) {
-        return b.to_owned()
+        return b
     }
     default
 }
@@ -348,7 +348,7 @@ priv fn build_pocket_map(
 
 priv fn pocket_of(pocket_map: Map<str, u64>, tname: str) -> u64 {
     if pocket_map.get_view(tname) is .Some(pk) {
-        return pk.to_owned()
+        return pk
     }
     1
 }

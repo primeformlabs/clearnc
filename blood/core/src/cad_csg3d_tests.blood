@@ -891,3 +891,37 @@ test "open_chain_chamfer_and_fillet_edge_break_exact_volume" {
     let (lok, _, lnm, lfe, _) = clearnc_core.step_export.check_balanced_closed(lm)
     assert lok && lnm == 0 && lfe == 0
 }
+
+test "CsgSubtractor preserves face across stacked near-coplanar T-junction seam" {
+    // Stock [0..20] x [0..20] x [-15..0]. Three sequential slabs sharing x=10 within ~2nm:
+    // b1 cuts x<=10, z in [-5, 0]; b2 cuts x<=10.000002 (2nm deeper!), z in [-10, -5];
+    // b3 cuts x<=10.000001 (1nm between b1 & b2!), z in [-15, 0], straddling the cap-less z=-5 seam.
+    let stock = box_solid(Vec3.new(0.0, 0.0, -15.0), Vec3.new(20.0, 20.0, 0.0), 0u8)
+    let b1 = box_solid(Vec3.new(-1.0, 2.0, -5.0), Vec3.new(10.0, 18.0, 1.0), 1u8)
+    let b2 = box_solid(Vec3.new(-1.0, 2.0, -10.0), Vec3.new(10.000002, 18.0, -5.0), 1u8)
+    let b3 = box_solid(Vec3.new(-1.0, 2.0, -15.0), Vec3.new(10.000001, 18.0, 1.0), 1u8)
+    let sub = CsgSubtractor.new(stock)
+    sub.subtract(b1)
+    sub.subtract(b2)
+    sub.subtract(b3)
+    let sol = sub.finish()
+    let expected = 20.0 * 20.0 * 15.0 - 10.0 * 16.0 * 15.0
+    assert (sol.volume_mm3() - expected).abs() < 0.05
+    // Must contain a wall polygon covering x~10, y~10, z=-7.5 (middle of the z=[-10,-5] slab).
+    let covered_mid = false
+    for p in sol.polys {
+        if p.normal.x < -0.99 {
+            let bb = p.bbox()
+            if bb.min.x <= 10.001 && bb.max.x >= 9.999
+                && bb.min.y <= 10.0 && bb.max.y >= 10.0
+                && bb.min.z <= -7.5 && bb.max.z >= -7.5
+            {
+                covered_mid = true
+            }
+        }
+    }
+    assert covered_mid
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(sol)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}

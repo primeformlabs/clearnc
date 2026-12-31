@@ -144,7 +144,7 @@ pub fn desired_smoothing_for_move(
     machine: clearnc_core.machines.MachineProfile,
 ) -> Option<SmoothingCommands> {
     let is_adaptive_rough: bool = match mv.meta.extra_bool.get_view("adaptive_rough") {
-        .Some(v) => v.to_owned(),
+        .Some(v) => v,
         .None => false,
     }
     match mv.op_kind {
@@ -990,7 +990,7 @@ priv fn emit_mill_tool_referencing_summary(
     let has_ref = for m in setup.moves {
         if m.kind == "tool_change" {
             if m.meta.extra_bool.get_view("ref_summary") is .Some(v) {
-                if v.to_owned() {
+                if v {
                     break true
                 }
             }
@@ -2490,7 +2490,7 @@ pub fn post_mill3_with_machine(
                         st.z_at_home = false
                     } else {
                         let z_top_cut: f64 = match mv.meta.extra_num.get_view("z_top_mm") {
-                            .Some(v) => v.to_owned(),
+                            .Some(v) => v,
                             .None => r_plane,
                         }
                         lines.push("G00 Z${fmt_num(r_plane)}")

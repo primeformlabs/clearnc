@@ -46,6 +46,14 @@ extern int32_t clearnc_raw_exact_eval_frame(
     uint8_t *frame_out_ptr, size_t frame_out_len,
     uint8_t *ckpt_out_ptr, size_t ckpt_out_len
 );
+extern int32_t clearnc_raw_exact_step_deviation(
+    const uint8_t *state_ptr, size_t state_len,
+    uint32_t setup_idx, uint32_t seg_idx,
+    const uint8_t *ckpt_in_ptr, size_t ckpt_in_len,
+    const uint8_t *step_tris_ptr, size_t step_tris_len,
+    double tol_mm,
+    uint8_t *frame_out_ptr, size_t frame_out_len
+);
 
 static uint8_t *g_result_buf = (uint8_t *)0;
 static size_t g_result_cap = 0;
@@ -402,6 +410,63 @@ const uint8_t *studio_clearnc_exact_eval_frame(
     return g_exact_frame_buf;
 }
 
+__attribute__((export_name("clearnc_exact_step_deviation")))
+const uint8_t *studio_clearnc_exact_step_deviation(
+    uint32_t session_id,
+    uint32_t setup_idx,
+    uint32_t seg_idx,
+    const uint8_t *step_tris_ptr,
+    size_t step_tris_floats,
+    float tol_mm
+) {
+    if (session_id == 0u || session_id != g_exact_session_id || g_exact_state_len == 0u) {
+        g_exact_last_len = 0;
+        return (const uint8_t *)0;
+    }
+    size_t init_cap = (g_exact_state_len > 20000u) ? 41943040u : 4194304u;
+    if (!ensure_buf(&g_exact_frame_buf, &g_exact_frame_cap, init_cap)) {
+        g_exact_last_len = 0;
+        return (const uint8_t *)0;
+    }
+    static const uint8_t empty[1] = { 0 };
+    const uint8_t *ckpt_in = g_exact_ckpt_valid
+        ? (g_exact_ckpt_active == 0 ? g_exact_ckpt_a : g_exact_ckpt_b)
+        : empty;
+    size_t ckpt_in_len = g_exact_ckpt_valid ? g_exact_ckpt_cap : 0u;
+    const uint8_t *tris_in = (step_tris_ptr != (const uint8_t *)0 && step_tris_floats > 0u) ? step_tris_ptr : empty;
+    size_t tris_len = (step_tris_ptr != (const uint8_t *)0) ? (step_tris_floats * 4u) : 0u;
+
+    int32_t rc = clearnc_raw_exact_step_deviation(
+        g_exact_state_buf, g_exact_state_len,
+        setup_idx, seg_idx,
+        ckpt_in, ckpt_in_len,
+        tris_in, tris_len,
+        (double)tol_mm,
+        g_exact_frame_buf, g_exact_frame_cap
+    );
+    if (rc < 0) {
+        size_t needed = (size_t)(-((int64_t)rc)) + 1048576u;
+        if (!ensure_buf(&g_exact_frame_buf, &g_exact_frame_cap, needed)) {
+            g_exact_last_len = 0;
+            return (const uint8_t *)0;
+        }
+        rc = clearnc_raw_exact_step_deviation(
+            g_exact_state_buf, g_exact_state_len,
+            setup_idx, seg_idx,
+            ckpt_in, ckpt_in_len,
+            tris_in, tris_len,
+            (double)tol_mm,
+            g_exact_frame_buf, g_exact_frame_cap
+        );
+    }
+    if (rc <= 0) {
+        g_exact_last_len = 0;
+        return (const uint8_t *)0;
+    }
+    g_exact_last_len = (size_t)rc;
+    return g_exact_frame_buf;
+}
+
 __attribute__((export_name("clearnc_exact_session_destroy")))
 void studio_clearnc_exact_session_destroy(uint32_t session_id) {
     if (session_id != 0u && session_id == g_exact_session_id) {
@@ -410,6 +475,11 @@ void studio_clearnc_exact_session_destroy(uint32_t session_id) {
         g_exact_ckpt_valid = 0;
         g_exact_last_len = 0;
     }
+}
+
+__attribute__((export_name("clearnc_exact_session_free")))
+void studio_clearnc_exact_session_free(uint32_t session_id) {
+    studio_clearnc_exact_session_destroy(session_id);
 }
 
 #endif /* __wasm__ */

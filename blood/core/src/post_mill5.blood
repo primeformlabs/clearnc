@@ -613,7 +613,7 @@ pub fn desired_smoothing_for_move_mill5(
     cfg: Mill5MachineConfig,
 ) -> Option<clearnc_core.post_mill3.SmoothingCommands> {
     let is_adaptive_rough: bool = match mv.meta.extra_bool.get_view("adaptive_rough") {
-        .Some(v) => v.to_owned(),
+        .Some(v) => v,
         .None => false,
     }
     match mv.op_kind {
@@ -691,7 +691,7 @@ priv fn effective_c_limits(mv: clearnc_core.ir.Move, cfg: Mill5MachineConfig) ->
         if mv.meta.extra_num.get_view("c_limit_hi") is .Some(hi_v) {
             return clearnc_core.surf3d_opt.intersect_rotary_limits(
                 mach_lim,
-                [lo_v.to_owned(), hi_v.to_owned()],
+                [lo_v, hi_v],
             )
         }
     }
@@ -927,14 +927,14 @@ priv fn opt_str_eq(opt: Option<str>, target: str) -> bool {
 
 priv fn meta_num_opt(mv: clearnc_core.ir.Move, key: str) -> Option<f64> {
     match mv.meta.extra_num.get_view(key) {
-        .Some(v) => .Some(v.to_owned()),
+        .Some(v) => .Some(v),
         .None => .None,
     }
 }
 
 priv fn meta_num_or_opt(mv: clearnc_core.ir.Move, key: str, fallback: Option<f64>) -> Option<f64> {
     match mv.meta.extra_num.get_view(key) {
-        .Some(v) => .Some(v.to_owned()),
+        .Some(v) => .Some(v),
         .None => fallback,
     }
 }

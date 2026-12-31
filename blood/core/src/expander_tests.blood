@@ -1110,3 +1110,137 @@ setup "Op1" (axis: +Z) {
     let .Tuple(gt1_0) = gr1_0[0] else { assert false; return }
     assert ((gt1_0[0].as_f64() ?? 0.0) - 24.0).abs() < 1e-6
 }
+
+test "P2C-1 heightfield expands flat and transposed nested grids and rejects bad length" {
+    let src = """
+clearnc v1
+program "HField" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "HF" {
+    surface_finish {
+      tool: b6
+      surface: heightfield(x: [0mm, 10mm], y: [20mm, 40mm], nu: 3, nv: 2, z: [-1, -2, -3, -4, -5, -6])
+    }
+    surface_finish {
+      tool: b6
+      surface: heightfield(x: 0mm..10mm, y: 20mm..40mm, nu: 2, nv: 3, transpose: true, z: [[-1, -2, -3], [-4, -5, -6]])
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let ops = prog.setups[0].steps[0].ops
+    assert ops.len() == 2
+    let .Some(.List(p0)) = ops[0].fields.get_view("patch_rows") else { assert false; return }
+    let .List(r1) = p0[1] else { assert false; return }
+    let .Tuple(c1) = r1[1] else { assert false; return }
+    assert ((c1[0].as_f64() ?? 0.0) - 5.0).abs() < 1e-6
+    assert ((c1[1].as_f64() ?? 0.0) - 40.0).abs() < 1e-6
+    assert ((c1[2].as_f64() ?? 0.0) + 4.0).abs() < 1e-6
+
+    let .Some(.List(p1)) = ops[1].fields.get_view("patch_rows") else { assert false; return }
+    let .List(tr1) = p1[1] else { assert false; return }
+    let .Tuple(tc2) = tr1[2] else { assert false; return }
+    assert ((tc2[0].as_f64() ?? 0.0) - 10.0).abs() < 1e-6
+    assert ((tc2[1].as_f64() ?? 0.0) - 40.0).abs() < 1e-6
+    assert ((tc2[2].as_f64() ?? 0.0) + 6.0).abs() < 1e-6
+
+    let bad = """
+clearnc v1
+program "BadHF" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    surface_finish {
+      tool: b6
+      surface: heightfield(x: [0mm, 10mm], y: [0mm, 10mm], nu: 2, nv: 2, z: [-1, -2, -3])
+    }
+  }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+}
+
+test "P2C-2 bspline evaluates exact rational NURBS quarter-cylinder and rejects bad knots" {
+    let src = """
+clearnc v1
+program "BSpl" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "N" {
+    surface_finish {
+      tool: b6
+      surface: bspline(
+        u_deg: 2, v_deg: 1,
+        u_knots: [0, 0, 0, 1, 1, 1],
+        v_knots: [0, 0, 1, 1],
+        poles: [
+          [(10mm, 0mm, 0mm), (10mm, 0mm, 5mm)],
+          [(10mm, 10mm, 0mm), (10mm, 10mm, 5mm)],
+          [(0mm, 10mm, 0mm), (0mm, 10mm, 5mm)]
+        ],
+        weights: [
+          [1, 1],
+          [0.7071067811865476, 0.7071067811865476],
+          [1, 1]
+        ],
+        nu: 3, nv: 2, convex: true, clearance: 2mm
+      )
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let op = prog.setups[0].steps[0].ops[0]
+    let .Some(.List(pr)) = op.fields.get_view("patch_rows") else { assert false; return }
+    let .List(r1) = pr[1] else { assert false; return }
+    let .Tuple(mid) = r1[0] else { assert false; return }
+    let mx = mid[0].as_f64() ?? 0.0
+    let my = mid[1].as_f64() ?? 0.0
+    let mz = mid[2].as_f64() ?? 0.0
+    let rr = (mx * mx + my * my).sqrt()
+    assert (rr - 10.0).abs() < 1e-6
+    assert (mx - my).abs() < 1e-6
+    assert mz.abs() < 1e-6
+    let .Some(.List(tr)) = op.fields.get_view("top_rows") else { assert false; return }
+    let .List(tr1) = tr[1] else { assert false; return }
+    let .Tuple(tmid) = tr1[0] else { assert false; return }
+    let tx = tmid[0].as_f64() ?? 0.0
+    let ty = tmid[1].as_f64() ?? 0.0
+    let trr = (tx * tx + ty * ty).sqrt()
+    assert (trr - 12.0).abs() < 1e-6
+
+    let bad = """
+clearnc v1
+program "BadBS" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 30mm) }
+tools { tool b6 { type: ball_end_mill, dia: 6mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Bad" {
+    surface_finish {
+      tool: b6
+      surface: bspline(u_deg: 2, v_deg: 1, u_knots: [0, 0, 1, 1], v_knots: [0, 0, 1, 1], poles: [[(0mm,0mm,0mm),(0mm,1mm,0mm)],[(1mm,0mm,0mm),(1mm,1mm,0mm)],[(2mm,0mm,0mm),(2mm,1mm,0mm)]], nu: 2, nv: 2)
+    }
+  }
+}
+"""
+    let (_, brep) = parse_and_expand(bad)
+    assert !brep.ok()
+}

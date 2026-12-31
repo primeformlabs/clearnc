@@ -315,14 +315,14 @@ priv fn meta_str(meta: clearnc_core.ir.MoveMeta, key: str) -> Option<str> {
 
 priv fn meta_num(meta: clearnc_core.ir.MoveMeta, key: str) -> Option<f64> {
     if meta.extra_num.get_view(key) is .Some(v) {
-        return .Some(v.to_owned())
+        return .Some(v)
     }
     .None
 }
 
 priv fn meta_bool(meta: clearnc_core.ir.MoveMeta, key: str) -> bool {
     match meta.extra_bool.get_view(key) {
-        .Some(v) => v.to_owned(),
+        .Some(v) => v,
         .None => false,
     }
 }

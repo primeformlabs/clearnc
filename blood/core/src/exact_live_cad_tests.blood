@@ -1219,3 +1219,90 @@ test "Law 2: tilted revolved_boss sweeps cleanly from outside stock along +W in 
     let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
     assert ok && nm == 0 && fe == 0
 }
+
+priv fn push_box_tris_f32_le(mut out: std.bytes.Bytes, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) {
+    let corners: [[f64; 3]; 8] = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0],
+        [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1],
+    ]
+    let faces: [[u64; 4]; 6] = [
+        [0, 3, 2, 1], [4, 5, 6, 7],
+        [0, 1, 5, 4], [2, 3, 7, 6],
+        [0, 4, 7, 3], [1, 2, 6, 5],
+    ]
+    for f in faces {
+        let a = corners[f[0]]
+        let b = corners[f[1]]
+        let c = corners[f[2]]
+        let d = corners[f[3]]
+        let tris: [[f64; 3]; 6] = [a, b, c, a, c, d]
+        for p in tris {
+            out.push_u32_le(std.f32.to_bits(p[0].to_f32()))
+            out.push_u32_le(std.f32.to_bits(p[1].to_f32()))
+            out.push_u32_le(std.f32.to_bits(p[2].to_f32()))
+        }
+    }
+}
+
+test "eval_live_step_deviation_cnce sets STEP_DEVIATION flag and detects exact match, excess, and gouge" {
+    let sess = ExactLiveSessionData {
+        flavor: "mill_3axis",
+        setups: [
+            ExactLiveSetup {
+                setup_index: 1,
+                stock_form: "block",
+                stock_min: [-10.0, -10.0, -10.0],
+                stock_max: [10.0, 10.0, 0.0],
+                hex_flat_r: 0.0,
+                carry_from_setup: 0,
+                carry_flip: "",
+                events: [],
+                provenance: [ProvenanceEntry { id: 1u32, line: 1u32, end_line: 1u32, start_seg: 0u32, end_seg: 0u32, step: "Stock", kind: "stock", tool: "", label: "Stock" }],
+            },
+        ],
+    }
+    let b_match = std.bytes.Bytes.with_capacity(512)
+    push_box_tris_f32_le(mut b_match, -10.0, -10.0, -10.0, 10.0, 10.0, 0.0)
+    let raw_match = std.bytes.Bytes.into_vec(move b_match)
+    let f_match = eval_live_step_deviation_cnce(sess, 0, 0, 0, 0, [], raw_match.view_of(), 0.05)
+    assert f_match.len() >= 32
+    assert read_u32_le_t(f_match.view_of(), 0) == EXACT_FRAME_MAGIC
+    assert read_u32_le_t(f_match.view_of(), 4) == EXACT_FRAME_VERSION
+    let flags_m = read_u32_le_t(f_match.view_of(), 20)
+    assert (flags_m & EXACT_FRAME_FLAG_STEP_DEVIATION) != 0u32
+    assert (flags_m & EXACT_FRAME_FLAG_PROVENANCE) == 0u32
+    let meta_len_m = read_u32_le_t(f_match.view_of(), 16).to_u64()
+    let meta_off_m = f_match.len() - meta_len_m
+    let meta_bytes_m: Vec<u8> = Vec.with_capacity(meta_len_m)
+    for i in 0..meta_len_m { meta_bytes_m.push(f_match[meta_off_m + i]) }
+    let meta_m = std.text.from_utf8_lossy(meta_bytes_m.view_of())
+    assert meta_m.contains("\"max_gouge_mm\":0")
+    assert meta_m.contains("\"max_excess_mm\":0")
+    assert meta_m.contains("\"within_tol_pct\":100")
+
+    // Smaller target box -> stock protrudes outside by 1mm (excess > 0, gouge == 0).
+    let b_exc = std.bytes.Bytes.with_capacity(512)
+    push_box_tris_f32_le(mut b_exc, -9.0, -9.0, -9.0, 9.0, 9.0, -1.0)
+    let raw_exc = std.bytes.Bytes.into_vec(move b_exc)
+    let f_exc = eval_live_step_deviation_cnce(sess, 0, 0, 0, 0, [], raw_exc.view_of(), 0.05)
+    let meta_len_e = read_u32_le_t(f_exc.view_of(), 16).to_u64()
+    let meta_off_e = f_exc.len() - meta_len_e
+    let meta_bytes_e: Vec<u8> = Vec.with_capacity(meta_len_e)
+    for i in 0..meta_len_e { meta_bytes_e.push(f_exc[meta_off_e + i]) }
+    let meta_e = std.text.from_utf8_lossy(meta_bytes_e.view_of())
+    assert meta_e.contains("\"max_gouge_mm\":0")
+    assert meta_e.contains("\"max_excess_mm\":1.7321")
+
+    // Larger target box -> stock lies inside by 1mm (gouge > 0, excess == 0).
+    let b_g = std.bytes.Bytes.with_capacity(512)
+    push_box_tris_f32_le(mut b_g, -11.0, -11.0, -11.0, 11.0, 11.0, 1.0)
+    let raw_g = std.bytes.Bytes.into_vec(move b_g)
+    let f_g = eval_live_step_deviation_cnce(sess, 0, 0, 0, 0, [], raw_g.view_of(), 0.05)
+    let meta_len_g = read_u32_le_t(f_g.view_of(), 16).to_u64()
+    let meta_off_g = f_g.len() - meta_len_g
+    let meta_bytes_g: Vec<u8> = Vec.with_capacity(meta_len_g)
+    for i in 0..meta_len_g { meta_bytes_g.push(f_g[meta_off_g + i]) }
+    let meta_g = std.text.from_utf8_lossy(meta_bytes_g.view_of())
+    assert meta_g.contains("\"max_gouge_mm\":1")
+    assert meta_g.contains("\"max_excess_mm\":0")
+}
