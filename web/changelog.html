@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Changelog &amp; Release Notes — ClearNC</title>
-  <meta name="description" content="Product updates, release notes, and verified manufacturing milestones for ClearNC — the human-readable, crash-verified CNC language for 3-Axis, 5-Axis, and Lathe." />
+  <title>Changelog &amp; Release Notes â€” ClearNC</title>
+  <meta name="description" content="Product updates, release notes, and verified manufacturing milestones for ClearNC â€” the human-readable, crash-verified CNC language for 3-Axis, 5-Axis, and Lathe." />
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cstyle%3Etext%7Bfill:%230c0c0d%7D%40media (prefers-color-scheme:dark)%7Btext%7Bfill:%23ededec%7D%7D%3C/style%3E%3Ctext x='12' y='20.1' text-anchor='middle' font-family='-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif' font-weight='700' font-size='23'%3EC%3C/text%3E%3C/svg%3E" />
   <script>
     (function () {
@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.30.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.30.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.30.2</span>
+        <span class="brand-tag">v0.30.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.30.2
+            Release Notes &middot; ClearNC v0.30.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -95,7 +95,7 @@
 
           <!--
           =====================================================================
-          FUTURE RELEASE TEMPLATE — copy, uncomment, and fill in newest-first:
+          FUTURE RELEASE TEMPLATE â€” copy, uncomment, and fill in newest-first:
           Categories (space-separated in data-categories): 5axis gcode sim language
           Badges (span.change-badge): added | improved | verified
           =====================================================================
@@ -125,10 +125,10 @@
           </article>
           -->
 
-          <!-- ===== v0.30.2 (LATEST): Pocket Wall Backoff Before Retract & SUS304 Small Endmill Stepdown Cap ===== -->
-          <article id="v0.30.2" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.30.3 (LATEST): Pocket Wall Backoff Before Retract & SUS304 Small Endmill Stepdown Cap ===== -->
+          <article id="v0.30.3" class="release-entry latest" data-categories="gcode sim">
             <div class="release-rail">
-              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.2" target="_blank" rel="noopener noreferrer">v0.30.2</a>
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.3" target="_blank" rel="noopener noreferrer">v0.30.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 28, 2026</span>
               <div class="release-tags">
                 <span class="release-tag tag-gcode">Pocket CAM Safety</span>
@@ -1176,7 +1176,7 @@
             </div>
           </article>
 
-          <!-- ===== v0.24.4: Companion Tool Setup — Always-On Studio UX, Shop-Floor Auto-Skim Fixes, Full Lathe/Mill-Turn Parity & Independent Verification ===== -->
+          <!-- ===== v0.24.4: Companion Tool Setup â€” Always-On Studio UX, Shop-Floor Auto-Skim Fixes, Full Lathe/Mill-Turn Parity & Independent Verification ===== -->
           <article id="v0.24.4" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.24.4" target="_blank" rel="noopener noreferrer">v0.24.4</a>
@@ -1227,7 +1227,7 @@
               </div>
               <ul class="change-list">
                 <li><span class="change-badge fixed">Fixed</span><span><strong>Corner-Datum <code>adaptive_rough</code> Frame Alignment (Issue #55):</strong> Keeps the pre-shift stock bounding box in the internal stock-center frame prior to final G54/G55 datum translation, eliminating off-center adaptive clipping, open-pocket entry distortion, and false <code>CNC-SIM01</code>/<code>CNC-SIM05</code> spikes across all <code>stock_*</code> and Op 2 <code>part_*</code> corner datums.</span></li>
-                <li><span class="change-badge fixed">Fixed</span><span><strong>Stepped-Cavity Reach &amp; Holder Clearance (Issue #56):</strong> Tracks chronological prior cleared stock surfaces in <code>CNC-M05</code> (tool flute/reach depth) and <code>CNC-M12</code> (stepped holder clearance) with top-down continuity, open-side extrusion, stock-to-leave allowances, and island preservation — allowing valid stepped L-cavities while strictly rejecting genuine holder crashes and un-roughed recessed cuts.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Stepped-Cavity Reach &amp; Holder Clearance (Issue #56):</strong> Tracks chronological prior cleared stock surfaces in <code>CNC-M05</code> (tool flute/reach depth) and <code>CNC-M12</code> (stepped holder clearance) with top-down continuity, open-side extrusion, stock-to-leave allowances, and island preservation â€” allowing valid stepped L-cavities while strictly rejecting genuine holder crashes and un-roughed recessed cuts.</span></li>
                 <li><span class="change-badge fixed">Fixed</span><span><strong>90&deg; Side-Flip <code>part_*</code> Datum Projection &amp; Guardrail (Issue #57):</strong> Projects machined 3D stock planes through full <code>Mat3i</code> setup rotations across all 6 orientations (<code>+Z</code>, <code>-Z</code>, <code>+Y</code>, <code>-Y</code>, <code>+X</code>, <code>-X</code> and composed flips), rejects selective local-pad <code>face_mill</code> ops as full datum faces, and emits a hard <code>CNC-M15</code> (<code>unresolved_part_datum_edge</code>) error instead of silently falling back on unmachined edges.</span></li>
                 <li><span class="change-badge fixed">Fixed</span><span><strong>Face-Mill <code>step_down</code> Ceiling &amp; Insert <code>corner_rad</code> Plowing Advisory (Issue #58):</strong> Enforces <code>ap &le; step_down</code> via <code>ceil(depth / step_down)</code> in both staged and unstaged <code>face_mill</code> while preserving exact multiples and golden G-code bytes, adds optional <code>corner_rad</code> and <code>lead_angle</code> face-mill tool fields, and upgrades <code>CNC-M14</code> (<code>face_mill_min_doc_plowing</code>) and Process Health advisories for work-hardening alloys.</span></li>
                 <li><span class="change-badge fixed">Fixed</span><span><strong>Narrow-Slot Centerline G41/G40 &amp; Cross-Op Split <code>face_mill</code> Clustering (Issue #53):</strong> Caps Wear-mode internal arc+linear lead-in/out inward reach at exact slot centerline with &ge;0.20 mm G41/G40 startup/cancel moves and extends cross-op region-first clustering to consecutive split <code>face_mill</code> rough+finish operations.</span></li>
@@ -1682,7 +1682,7 @@
                 </div>
               </div>
               <ul class="change-list">
-                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #33 — No Rapid Plunge Into Uncut Stock on Sub-Zero First Operations:</strong> Helical pocket, adaptive pocket, slot, and profile entries now respect the setup&rsquo;s actual deepest cleared cut depth across both Setup 1 and Setup 2 (as well as per-workplane 5-axis indexing), ensuring rapid descent always stops safely above uncut stock (at least <code>+0.5&nbsp;mm</code> margin) before starting controlled helical ramping or feed engagement.</span></li>
+                <li><span class="change-badge fixed">Fixed</span><span><strong>Issue #33 â€” No Rapid Plunge Into Uncut Stock on Sub-Zero First Operations:</strong> Helical pocket, adaptive pocket, slot, and profile entries now respect the setup&rsquo;s actual deepest cleared cut depth across both Setup 1 and Setup 2 (as well as per-workplane 5-axis indexing), ensuring rapid descent always stops safely above uncut stock (at least <code>+0.5&nbsp;mm</code> margin) before starting controlled helical ramping or feed engagement.</span></li>
                 <li><span class="change-badge improved">Improved</span><span><strong>Setup-Wide Rapid-Plunge Safety Guard:</strong> Added a deterministic setup-level rapid-plunge invariant matching Lean 4 formal safety semantics so no 3-axis milling operation can ever rapid downward below cleared depth plus safety margin.</span></li>
                 <li><span class="change-badge verified">Verified</span><span><strong>Verified Across All 55 Machines, 18 Examples &amp; Lean 4:</strong> Zero golden controller drift across all 9 legacy controllers, zero 3D voxel rapid collisions, and full Lean 4 formal certification on sub-zero and stepped first operations.</span></li>
               </ul>
@@ -1805,9 +1805,9 @@
                 <li><span class="change-badge added">Added</span><span><strong>Full 2D Adaptive Clearing &amp; High-Efficiency Milling (HEM):</strong> Constant-engagement trochoidal/adaptive pocket clearing with outside-in air entry for open pockets (preserving sloped/angled walls), floor micro-lift on non-cutting return moves, and radial chip-thinning (RCT) feed optimization.</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>True Stock-Aware Rest Machining:</strong> Computes exact uncut material remaining from prior roughing passes to peel only uncut corners with zero straight-wall air-cutting, and automatically infers the prior roughing tool when omitted.</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>Native Helical Thread Milling:</strong> Full single-point and multi-form carbide thread milling (ID/OD, RH/LH, metric &amp; imperial, multi-pass radial infeed, spring passes, wear/controller cutter compensation with open-air tangential lead-in) using the same hole-pattern syntax as tapping.</span></li>
-                <li><span class="change-badge added">Added</span><span><strong>Closed-Loop In-Process Probing &amp; Adaptive Tool-Wear Compensation:</strong> Inline <code>verify_size</code> (including <code>verify_size: 0.015mm</code> shorthand) and standalone probe-and-adjust cycles across Fanuc, Mitsubishi M80, Haas, Mazak, Siemens, and Okuma controls — with clamped wear-offset adjustments, out-of-tolerance halts, and a manual operator-gauge fallback mode.</span></li>
-                <li><span class="change-badge added">Added</span><span><strong>Intent-Only Auto-Parameters (Milling, Turning &amp; Mill-Turn):</strong> Automatically derives omitted speeds, feeds, CSS + safe max-RPM clamps, axial/radial cut depths, boring-bar L/D reach derating, threading pass schedules, entries, lead-ins, pecks, and coolant — cutting ~64% of milling parameter boilerplate with full G-code and Process Health transparency while never overriding explicit user values.</span></li>
-                <li><span class="change-badge verified">Verified</span><span><strong>118 Lean 4 Safety Proofs, Lathe ID-Bore &amp; G76 Parity &amp; 18 Verified Examples:</strong> Expanded formal verification to 118 standard-axiom Lean 4 theorems (zero shortcuts) covering advanced CAM safety, Siemens/Okuma 3-axis kernel parity, conservative lathe cleared-ID-bore tracking, and G76 multi-pass threading parity — plus two new Intent-Only showcase examples (SUS304 3-axis manifold &amp; EN8 lathe shaft) certified across all 55 machines.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Closed-Loop In-Process Probing &amp; Adaptive Tool-Wear Compensation:</strong> Inline <code>verify_size</code> (including <code>verify_size: 0.015mm</code> shorthand) and standalone probe-and-adjust cycles across Fanuc, Mitsubishi M80, Haas, Mazak, Siemens, and Okuma controls â€” with clamped wear-offset adjustments, out-of-tolerance halts, and a manual operator-gauge fallback mode.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Intent-Only Auto-Parameters (Milling, Turning &amp; Mill-Turn):</strong> Automatically derives omitted speeds, feeds, CSS + safe max-RPM clamps, axial/radial cut depths, boring-bar L/D reach derating, threading pass schedules, entries, lead-ins, pecks, and coolant â€” cutting ~64% of milling parameter boilerplate with full G-code and Process Health transparency while never overriding explicit user values.</span></li>
+                <li><span class="change-badge verified">Verified</span><span><strong>118 Lean 4 Safety Proofs, Lathe ID-Bore &amp; G76 Parity &amp; 18 Verified Examples:</strong> Expanded formal verification to 118 standard-axiom Lean 4 theorems (zero shortcuts) covering advanced CAM safety, Siemens/Okuma 3-axis kernel parity, conservative lathe cleared-ID-bore tracking, and G76 multi-pass threading parity â€” plus two new Intent-Only showcase examples (SUS304 3-axis manifold &amp; EN8 lathe shaft) certified across all 55 machines.</span></li>
               </ul>
               <div class="release-actions">
                 <a class="btn btn-secondary btn-sm" href="./studio.html?example=intent_only_manifold_mill3">Try Intent-Only Milling <span class="arr" aria-hidden="true">&rarr;</span></a>
@@ -2442,10 +2442,10 @@
                 <span class="metric-chip">268 / 268 Tests</span>
               </div>
               <ul class="change-list">
-                <li><span class="change-badge added">Added</span><span><strong>Pluggable External STEP-to-ClearNC WASM Infrastructure (#23):</strong> Drop or select <code>.step</code> / <code>.stp</code> 3D CAD models in Studio to invoke a lazy-loaded, zero-import external WebAssembly STEP provider inside an isolated Web Worker (supports HTTPS URLs, local <code>.wasm</code> drop-in with browser-local caching, embedder API, and built-in offline Mock provider — zero STEP engine bloat in ClearNC).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Pluggable External STEP-to-ClearNC WASM Infrastructure (#23):</strong> Drop or select <code>.step</code> / <code>.stp</code> 3D CAD models in Studio to invoke a lazy-loaded, zero-import external WebAssembly STEP provider inside an isolated Web Worker (supports HTTPS URLs, local <code>.wasm</code> drop-in with browser-local caching, embedder API, and built-in offline Mock provider â€” zero STEP engine bloat in ClearNC).</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>Interactive 3D STEP Preview, Default-Off STEP Overlay &amp; Live STEP Match % Heatmap:</strong> Preview uploaded 3D STEP solids before generation with dimensions and auto-detected process; after handoff, Studio displays pure ClearNC machined output by default with a live <strong>STEP Match %</strong> verification card (Matched %, Uncut Stock %, Overcut/Gouge %, exact mismatch locations) plus opt-in <strong>STEP Overlay</strong> and color-coded Green/Blue/Red <strong>STEP Diff</strong> toggles.</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>Local-First Tool Crib &amp; Workholding Setup Manager (#23):</strong> Manage Mill Magazine and CNC Lathe Turret tool cribs (curated metric starters, add/edit/duplicate/delete, search/filter, JSON export/import), Material/Stock/Workholding presets, and live decoupled <code>T</code>/<code>H</code>/<code>D</code> (<code>tool_offsets</code>) compiler integration persisted locally in IndexedDB.</span></li>
-                <li><span class="change-badge added">Added</span><span><strong>3-Tier Turning &amp; Milling Cutting-Load Safety:</strong> Blocks physically impossible cuts (e.g. <code>3.0 mm/rev</code> on an R0.8 mm insert, DOC exceeding 85% of ISO insert edge length, excessive drill/part-off plunge feeds, or chip-per-tooth &gt; 25% of end-mill diameter), warns on material-aware overload, stainless/titanium work-hardening rubbing, poor theoretical finish roughness, and machine-specific spindle kW overload — while honoring optional manufacturer tool-crib box ratings (<code>max_doc</code>, <code>max_feed</code>, <code>max_fz</code>, <code>vc_min</code>/<code>vc_max</code>, <code>wiper</code>, <code>high_feed</code>).</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>3-Tier Turning &amp; Milling Cutting-Load Safety:</strong> Blocks physically impossible cuts (e.g. <code>3.0 mm/rev</code> on an R0.8 mm insert, DOC exceeding 85% of ISO insert edge length, excessive drill/part-off plunge feeds, or chip-per-tooth &gt; 25% of end-mill diameter), warns on material-aware overload, stainless/titanium work-hardening rubbing, poor theoretical finish roughness, and machine-specific spindle kW overload â€” while honoring optional manufacturer tool-crib box ratings (<code>max_doc</code>, <code>max_feed</code>, <code>max_fz</code>, <code>vc_min</code>/<code>vc_max</code>, <code>wiper</code>, <code>high_feed</code>).</span></li>
                 <li><span class="change-badge added">Added</span><span><strong>Chamfer Cone Clearance, 3-Axis Stepped Holders &amp; 5-Axis Tilted Travel Limits:</strong> Models chamfer cone tip-to-floor &amp; upper-cone wall clearance, checks multi-stage <code>holder_stages</code> radially against pockets/slots/clamps, and validates 5-axis tilted workpiece + riser envelopes against machine X/Y/Z travel limits.</span></li>
                 <li><span class="change-badge verified">Verified</span><span>268/268 Rust tests passing (0 warnings), 9/9 legacy golden hashes untouched, 55/55 verified machines, 15/15 built-in examples verified in WebAssembly, and automated Tool Crib + zero-import STEP WASM ABI + deviation analysis tests passing (0 errors, 0 crashes, 0 gouges).</span></li>
               </ul>
@@ -2557,7 +2557,7 @@
             </div>
           </article>
 
-          <!-- ===== v0.13.0: Community PRs #9–#17, Issue #18 Safety Hardening & Datasheet Redesign ===== -->
+          <!-- ===== v0.13.0: Community PRs #9â€“#17, Issue #18 Safety Hardening & Datasheet Redesign ===== -->
           <article id="v0.13.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.13.0" target="_blank" rel="noopener noreferrer">v0.13.0</a>
@@ -2703,7 +2703,7 @@
               <ul class="change-list">
                 <li>
                   <span class="change-badge added">Added</span>
-                  <span><strong>24 New Controller-Verified CNC Machines (18 &rarr; 42 Total across 15 OEMs):</strong> Expanded catalog to 17 3-axis VMCs, 14 5-axis trunnions (A/C &amp; B/C), 9 2-axis lathes, and 2 mill-turn centers — adding Haas VF-4SS/UMC-750/UMC-500/ST-20/ST-25, Siemens 828D Mill &amp; Lathe, DMG MORI CMX 600 V (Fanuc &amp; Siemens)/DMU 65 monoBLOCK/NLX 2500|700, Hermle C 250 &amp; C 400, DN Solutions DVF 5000 &amp; PUMA 2600 II, Makino D200Z, Matsuura MX-520, Syntec 21MA VMC, plus India/Asia job-shop flagships (BFW BMV 45+/60+, Jyoti PX 20 &amp; DX 200, Ace Micromatic MCV-450, LMW JV 55).</span>
+                  <span><strong>24 New Controller-Verified CNC Machines (18 &rarr; 42 Total across 15 OEMs):</strong> Expanded catalog to 17 3-axis VMCs, 14 5-axis trunnions (A/C &amp; B/C), 9 2-axis lathes, and 2 mill-turn centers â€” adding Haas VF-4SS/UMC-750/UMC-500/ST-20/ST-25, Siemens 828D Mill &amp; Lathe, DMG MORI CMX 600 V (Fanuc &amp; Siemens)/DMU 65 monoBLOCK/NLX 2500|700, Hermle C 250 &amp; C 400, DN Solutions DVF 5000 &amp; PUMA 2600 II, Makino D200Z, Matsuura MX-520, Syntec 21MA VMC, plus India/Asia job-shop flagships (BFW BMV 45+/60+, Jyoti PX 20 &amp; DX 200, Ace Micromatic MCV-450, LMW JV 55).</span>
                 </li>
                 <li>
                   <span class="change-badge added">Added</span>
@@ -2735,7 +2735,7 @@
             </div>
           </article>
 
-          <!-- ===== v0.10.1: Finished-Part Gouge Verifier (CNC-GC06), Studio 3D Gouge Markers & Complex Polygon Toolpaths (PRs #5–#8) ===== -->
+          <!-- ===== v0.10.1: Finished-Part Gouge Verifier (CNC-GC06), Studio 3D Gouge Markers & Complex Polygon Toolpaths (PRs #5â€“#8) ===== -->
           <article id="v0.10.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.10.1" target="_blank" rel="noopener noreferrer">v0.10.1</a>
@@ -2764,7 +2764,7 @@
               <ul class="change-list">
                 <li>
                   <span class="change-badge added">Added</span>
-                  <span><strong>Finished-Part Gouge Verifier (<code>CNC-GC06</code>):</strong> Independently verifies both planned moves and directly replayed G-code against declared pocket walls, islands, floors, inside/outside profiles, lathe OD profiles, and stepped ID bores across 3-axis, 5-axis, lathe, and mill-turn — pinpointing exact NC line numbers, gouge depth (mm), and 3D coordinates.</span>
+                  <span><strong>Finished-Part Gouge Verifier (<code>CNC-GC06</code>):</strong> Independently verifies both planned moves and directly replayed G-code against declared pocket walls, islands, floors, inside/outside profiles, lathe OD profiles, and stepped ID bores across 3-axis, 5-axis, lathe, and mill-turn â€” pinpointing exact NC line numbers, gouge depth (mm), and 3D coordinates.</span>
                 </li>
                 <li>
                   <span class="change-badge added">Added</span>

@@ -168,7 +168,7 @@ test('FALLBACK_SCHEMA defines strategy, chip_thinning, tools, optimize, finish o
 test('normalizeSchema merges missing HEM & multi-tool params onto older remote profile_outside / profile_inside schemas', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.30.2',
+    engine_version: '0.30.3',
     operations: [
       {
         name: 'profile_outside',
@@ -250,7 +250,7 @@ test('profile_outside strategy value completions return auto, hem, conventional 
   );
   assert.equal(
     byName.get('hem').description,
-    'Deep-flute HEM outside-in peeling: light 10–14% radial step-over × deep axial depth + radial chip thinning to spread flute wear'
+    'Deep-flute HEM outside-in peeling: light 10â€“14% radial step-over Ã— deep axial depth + radial chip thinning to spread flute wear'
   );
   assert.equal(
     byName.get('conventional').description,
