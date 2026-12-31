@@ -2574,6 +2574,65 @@ pub fn export_machined_step(
     .Err("exact B-Rep STEP export failed (${sim.flavor}): missing expanded program or simulation setups (voxel/MT6 fallback removed)")
 }
 
+/// Exports the combined as-machined 3D AP214 STEP of a Turn-Mill chain (Op 1 Lathe revolved blank
+/// carried into Op 2 Milling and cut via exact 3D CSG).
+pub fn export_machined_step_with_upstream_revolved(
+    bundle: clearnc_core.pipeline.FullCompileBundle,
+    upstream_blank: clearnc_core.chain.RevolvedBlankSpec,
+) -> Result<StepExportSummary, str> {
+    let .Some(sim) = bundle.simulation else {
+        return .Err("turn-mill chain bundle has no simulation result")
+    }
+    let .Some(prog) = bundle.expanded_program else {
+        return .Err("turn-mill chain bundle has no expanded program")
+    }
+    if sim.setups.is_empty() || prog.setups.is_empty() {
+        return .Err("turn-mill chain bundle has no setups")
+    }
+    let name = bundle.program_name ?? "clearnc_turn_mill_machined"
+    let file_name = "${name}.step"
+    let su0 = sim.setups[0]
+    let (smin, smax): ([f64; 3], [f64; 3]) = match su0.mill {
+        .Some(m) => ([m.stock_min.x, m.stock_min.y, m.stock_min.z], [m.stock_max.x, m.stock_max.y, m.stock_max.z]),
+        .None => match su0.mill5 {
+            .Some(m5) => ([m5.stock_min.x, m5.stock_min.y, m5.stock_min.z], [m5.stock_max.x, m5.stock_max.y, m5.stock_max.z]),
+            .None => return .Err("turn-mill Stage 2 has no milling stock bounds"),
+        },
+    }
+    // Auto-select the revolved axis matching Stage 2's stock dimensions if not explicitly forced.
+    let dx = (smax[0] - smin[0]).abs()
+    let dy = (smax[1] - smin[1]).abs()
+    let dz = (smax[2] - smin[2]).abs()
+    let len = upstream_blank.length_mm.max(0.1)
+    let od = upstream_blank.max_od_mm.max(0.1)
+    let ex = (dx - len).abs() + (dy - od).abs() + (dz - od).abs()
+    let ey = (dy - len).abs() + (dx - od).abs() + (dz - od).abs()
+    let ez = (dz - len).abs() + (dx - od).abs() + (dy - od).abs()
+    let best_axis = if ez <= ex && ez <= ey { "z" } else if ex <= ey { "x" } else { "y" }
+    let aligned_blank = upstream_blank.with_axis(best_axis)
+    let .Some(turned_solid) = clearnc_core.exact_live_cad.revolved_blank_to_csg_in_stock(aligned_blank, smin, smax) else {
+        return .Err("failed to build revolved CSG solid from upstream lathe blank")
+    }
+    let .Some((live_solid, prov)) = clearnc_core.exact_live_cad.eval_final_csg_solid_with_base_opt(prog, sim, .Some(turned_solid), true) else {
+        return .Err("turn-mill chain CSG evaluation returned empty solid")
+    }
+    let lmm = csg_solid_to_manifold(live_solid)
+    populate_face_names_from_provenance(mut lmm, prov.view_of())
+    let (lok, _, lnm, lfe, lvol) = check_balanced_closed(lmm)
+    if lok && lnm == 0 && lfe == 0 && lvol > 1e-3 {
+        return write_manifold_mesh_to_step(lmm, "mill_turn", name, file_name)
+    }
+    let lmm2 = csg_solid_to_manifold_with_tol(live_solid, 5e-4, 5e-4)
+    populate_face_names_from_provenance(mut lmm2, prov.view_of())
+    let (lok2, _, lnm2, lfe2, lvol2) = check_balanced_closed(lmm2)
+    if lok2 && lnm2 == 0 && lfe2 == 0 && lvol2 > 1e-3 {
+        return write_manifold_mesh_to_step(lmm2, "mill_turn", name, file_name)
+    }
+    let d1 = format_non_manifold_err("tm_r1_1e-4", lmm, live_solid.polys.len(), live_solid.volume_mm3())
+    let d2 = format_non_manifold_err("tm_r2_5e-4", lmm2, live_solid.polys.len(), live_solid.volume_mm3())
+    .Err("${d1}\n  | ${d2}")
+}
+
 // ============================================================================
 // Exact Analytic Revolved + Localized AABB-Filtered 3D CSG Timeline Builders
 // ============================================================================

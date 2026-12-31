@@ -1001,7 +1001,7 @@ priv fn cmd_machines(flags: ParsedFlags) -> u8 needs { std.sys.Stdio, clearnc_co
     write_stdout("${std.text.join(lines, "\n")}\n")
 }
 
-priv fn cmd_chain(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_chain(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, clearnc_core.machines.MachineRegistry } {
     if flags.positional.len() < 2 {
         std.sys.Stdio.eprintln("error: chain requires at least 2 ClearNC files (<op1.cnc> <op2.cnc> ...)")
         return 2
@@ -1028,6 +1028,63 @@ priv fn cmd_chain(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio } 
         resolution: .Some(flags.resolution.clone()),
     }
     let res = clearnc_core.chain.compile_and_simulate_chain(req)
+    let out_step = if !flags.emit_step.is_empty() {
+        flags.emit_step.clone()
+    } else if !flags.out_dir.is_empty() {
+        flags.out_dir.clone()
+    } else {
+        ""
+    }
+    if !out_step.is_empty() {
+        if !res.ok || res.stages.len() < 2 {
+            std.sys.Stdio.eprintln("error: chain --emit-step requires a passing 2+ stage chain")
+            return 1
+        }
+        let upstream_opt: Option<clearnc_core.chain.RevolvedBlankSpec> = .None
+        for st in res.stages {
+            if st.finished_revolved_stock is .Some(rev) {
+                upstream_opt = .Some(rev.clone())
+            }
+        }
+        let .Some(up_blank) = upstream_opt else {
+            std.sys.Stdio.eprintln("error: chain --emit-step found no upstream lathe revolved blank")
+            return 1
+        }
+        let last_src = match read_source_file(flags.positional[flags.positional.len() - 1]) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: ${msg}")
+                return 1
+            }
+        }
+        let sim_res = clearnc_core.simulate.SimResolution.from_opt(.Some(flags.resolution.clone()))
+        let bundle = clearnc_core.pipeline.compile_program_bundle(
+            last_src,
+            ctrl_opt(flags.controller),
+            !flags.no_optimize,
+            sim_res,
+            1000u32,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+        let step_sum = match clearnc_core.step_export.export_machined_step_with_upstream_revolved(bundle, up_blank) {
+            .Ok(s) => s,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: chain STEP export failed: ${msg}")
+                return 1
+            }
+        }
+        try {
+            std.sys.write_text(out_step, step_sum.step_text)?
+        } catch {
+            std.sys.IoError { path: p, kind } => {
+                std.sys.Stdio.eprintln("error: failed to write '${p}': ${kind.message()}")
+                return 1
+            }
+        }
+    }
     if flags.json {
         let _ = write_stdout("${std.json.encode(res)}\n")
     } else {

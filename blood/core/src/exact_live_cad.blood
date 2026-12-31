@@ -5153,11 +5153,20 @@ priv fn eval_setup_initial_with_carry(
     si: u64,
     depth: u64,
 ) -> (clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>, Vec<u32>) {
+    eval_setup_initial_with_carry_base(sess, si, depth, .None)
+}
+
+priv fn eval_setup_initial_with_carry_base(
+    sess: ExactLiveSessionData,
+    si: u64,
+    depth: u64,
+    base_solid_opt: Option<clearnc_core.cad_csg3d.CsgSolid>,
+) -> (clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>, Vec<u32>) {
     let su = sess.setups[si]
     if depth < 8 && su.carry_from_setup >= 1 && su.carry_from_setup <= si {
         let prev_si = su.carry_from_setup - 1
         let prev_su = sess.setups[prev_si]
-        let (prev_init, prev_prov, prev_cur_map) = eval_setup_initial_with_carry(sess, prev_si, depth + 1)
+        let (prev_init, prev_prov, prev_cur_map) = eval_setup_initial_with_carry_base(sess, prev_si, depth + 1, base_solid_opt)
         let empty_skip: [bool] = []
         let prev_solid = eval_setup_events_filtered_with_prov_opt(
             sess,
@@ -5186,7 +5195,11 @@ priv fn eval_setup_initial_with_carry(
         let cur_remap = merge_setup_prov_lc(mut merged_prov, su.provenance.view_of())
         return (remapped_flipped, merged_prov, cur_remap)
     }
-    (make_initial_solid(su), su.provenance.clone(), [])
+    let init_s = match base_solid_opt {
+        .Some(bs) if !bs.polys.is_empty() => bs.clone(),
+        _ => make_initial_solid(su),
+    }
+    (init_s, su.provenance.clone(), [])
 }
 
 priv fn build_resume_skip_mask_from_base_setup(
@@ -5372,11 +5385,83 @@ pub fn eval_final_csg_solid_with_provenance_opt(
     sim: clearnc_core.simulate.SimulationResult,
     merge_final: bool,
 ) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
+    eval_final_csg_solid_with_base_opt(prog, sim, .None, merge_final)
+}
+
+/// Builds an exact revolved `CsgSolid` from an upstream lathe `RevolvedBlankSpec`
+/// aligned into a milling setup's stock bounding box `[smin..smax]`.
+pub fn revolved_blank_to_csg_in_stock(
+    blank: clearnc_core.chain.RevolvedBlankSpec,
+    smin: [f64; 3],
+    smax: [f64; 3],
+) -> Option<clearnc_core.cad_csg3d.CsgSolid> {
+    let n = std.num.min(std.num.min(blank.u_bins.len(), blank.od_r.len()), blank.id_r.len())
+    if n < 2 { return .None }
+    let od_pts: Vec<(f64, f64, u8)> = Vec.with_capacity(n)
+    let id_pts: Vec<(f64, f64, u8)> = Vec.with_capacity(n)
+    let u0 = blank.u_bins[0]
+    let has_id = false
+    for i in 0..n {
+        let u = blank.u_bins[i] - u0
+        let r_od = blank.od_r[i].max(0.0)
+        let r_id = blank.id_r[i].max(0.0).min(r_od)
+        if r_id > 0.05 { has_id = true }
+        od_pts.push((u, r_od, 0u8))
+        id_pts.push((u, r_id, 0u8))
+    }
+    let id_slice: Vec<(f64, f64, u8)> = if has_id { id_pts } else { [] }
+    let raw = clearnc_core.cad_csg3d.revolved_profile_to_csg(od_pts.view_of(), id_slice.view_of(), 0, .None)
+    if raw.polys.is_empty() { return .None }
+
+    let cx = 0.5 * (smin[0] + smax[0])
+    let cy = 0.5 * (smin[1] + smax[1])
+    let cz = 0.5 * (smin[2] + smax[2])
+    let sx = (smax[0] - smin[0]).abs()
+    let sy = (smax[1] - smin[1]).abs()
+    let sz = (smax[2] - smin[2]).abs()
+    let len = blank.length_mm.max(0.1)
+    let ax = std.text.ascii_lower_str(blank.axis.trim())
+    let (origin, u_vec, v_vec, w_vec) = if ax == "x" {
+        let x0 = cx - 0.5 * len
+        (
+            clearnc_core.cad_csg3d.Vec3.new(x0, cy, cz),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0),
+            clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0),
+        )
+    } else if ax == "y" {
+        let y0 = cy - 0.5 * len
+        (
+            clearnc_core.cad_csg3d.Vec3.new(cx, y0, cz),
+            clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, -1.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0),
+        )
+    } else {
+        // Default Z-axis (aligned to bottom of stock z0 = smax[2] - len so top face meets Z=0!)
+        let z0 = if (sz - len).abs() <= 0.5 { smin[2] } else { smax[2] - len }
+        (
+            clearnc_core.cad_csg3d.Vec3.new(cx, cy, z0),
+            clearnc_core.cad_csg3d.Vec3.new(1.0, 0.0, 0.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 1.0, 0.0),
+            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
+        )
+    }
+    let _ = (sx, sy)
+    .Some(clearnc_core.cad_csg3d.transform_csg_solid(raw, origin, u_vec, v_vec, w_vec))
+}
+
+pub fn eval_final_csg_solid_with_base_opt(
+    prog: clearnc_core.ir.ExpandedProgram,
+    sim: clearnc_core.simulate.SimulationResult,
+    base_solid_opt: Option<clearnc_core.cad_csg3d.CsgSolid>,
+    merge_final: bool,
+) -> Option<(clearnc_core.cad_csg3d.CsgSolid, Vec<ProvenanceEntry>)> {
     let sess = build_exact_live_session_data(prog, sim)
     if sess.setups.is_empty() { return .None }
     let last_si = sess.setups.len() - 1
     let su = sess.setups[last_si]
-    let (init_solid, merged_prov, cur_map) = eval_setup_initial_with_carry(sess, last_si, 0u64)
+    let (init_solid, merged_prov, cur_map) = eval_setup_initial_with_carry_base(sess, last_si, 0u64, base_solid_opt)
     let empty_skip: [bool] = []
     let solid = eval_setup_events_filtered_with_prov_opt(
         sess,
