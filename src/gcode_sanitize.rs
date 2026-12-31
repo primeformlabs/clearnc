@@ -41,6 +41,10 @@ pub struct ControllerGcodeLimits {
     /// When `true`, forbids macro brackets and unsafe control symbols
     /// (`[ ] { } | < > ! & % ; # $ @ \ "` and nested `(` / `)`) inside `(...)` comments.
     pub forbid_macro_brackets_in_comments: bool,
+    /// When `true`, requires every literal numeric coordinate / arc offset / R-plane / feed word
+    /// (`X/Y/Z/A/B/C/U/V/W/I/J/K/R/F`) to include a decimal point `.` so micron-input controls
+    /// (e.g. Mitsubishi M80A `#1078 DecPnt=0`, Fanuc `#3401.0 DPI=0`) never misread `Y-106` as `-0.106mm`.
+    pub require_coordinate_decimals: bool,
 }
 
 impl ControllerGcodeLimits {
@@ -52,6 +56,7 @@ impl ControllerGcodeLimits {
                 comment_style: CommentStyle::Semicolon,
                 max_comment_line_len: 100,
                 forbid_macro_brackets_in_comments: false,
+                require_coordinate_decimals: false,
             },
             ControllerDialect::MitsubishiM80
             | ControllerDialect::FanucIso
@@ -65,6 +70,7 @@ impl ControllerGcodeLimits {
                 comment_style: CommentStyle::Parens,
                 max_comment_line_len: 72,
                 forbid_macro_brackets_in_comments: true,
+                require_coordinate_decimals: true,
             },
         }
     }
@@ -76,6 +82,7 @@ impl ControllerGcodeLimits {
             comment_style: CommentStyle::Semicolon,
             max_comment_line_len: 100,
             forbid_macro_brackets_in_comments: false,
+            require_coordinate_decimals: false,
         }
     }
 }
@@ -91,6 +98,7 @@ pub enum ComplianceViolationKind {
     ForbiddenCommentSymbol,
     CommentLineTooLong,
     ParenCommentOnSemicolonController,
+    MissingCoordinateDecimal,
 }
 
 /// A single hardware-compliance violation found on a specific 1-based NC line.
@@ -763,6 +771,22 @@ pub fn audit_gcode_controller_compliance(
                         ),
                     });
                 }
+
+                if limits.require_coordinate_decimals {
+                    for bad_word in find_dotless_iso_coordinate_words(raw_line) {
+                        issues.push(GcodeComplianceIssue {
+                            line: line_no,
+                            kind: ComplianceViolationKind::MissingCoordinateDecimal,
+                            message: format!(
+                                "Dimensional/feed word '{bad_word}' lacks a decimal point on {} — micron-input mode (e.g. M80A #1078 DecPnt=0 / Fanuc DPI=0) misreads integer coordinates in microns (0.001mm).",
+                                dialect.display_name()
+                            ),
+                            hint: format!(
+                                "Append an explicit trailing decimal point (`{bad_word}.`) on all X/Y/Z/A/B/C/U/V/W/I/J/K/R/F values."
+                            ),
+                        });
+                    }
+                }
             }
             CommentStyle::Semicolon => {
                 let semi_idx = find_semicolon_outside_quotes(raw_line);
@@ -803,6 +827,82 @@ pub fn audit_gcode_controller_compliance(
     }
 
     issues
+}
+
+/// Strip ISO `(...)` comments (and any trailing `;...`) and return all literal integer
+/// dimensional/feed words (`X/Y/Z/A/B/C/U/V/W/I/J/K/R/F`) missing a decimal point `.`.
+///
+/// Exempts:
+/// - Header/framing & Macro B control lines (`%`, `$...`, `O1001`, `#...`, `IF`, `WHILE`, `GOTO`, `CALL`)
+/// - Comma-prefixed option flags like Mitsubishi M80 `,R1` synchronous rigid-tap mode
+/// - Macro B expressions (`X#101`, `R#189`, `Z[#100+2.]`)
+/// - Controller cycle integer arguments (`G131 ... J1` Okuma Super-NURBS level, `G76 ... A60` 1-line thread nose angle, `G65` macro flag letters `A/B/C/I/J/K`)
+fn find_dotless_iso_coordinate_words(raw_line: &str) -> Vec<String> {
+    let mut code = String::with_capacity(raw_line.len());
+    let mut paren_depth: usize = 0;
+    for ch in raw_line.chars() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ';' if paren_depth == 0 => break,
+            _ if paren_depth == 0 => code.push(ch),
+            _ => {}
+        }
+    }
+    let trimmed = code.trim().trim_start_matches('/').trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('%')
+        || trimmed.starts_with('$')
+        || trimmed.starts_with('#')
+    {
+        return Vec::new();
+    }
+    let up = trimmed.to_ascii_uppercase();
+    if (up.starts_with('O') && up[1..].chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || up.starts_with("IF")
+        || up.starts_with("WHILE")
+        || up.starts_with("END")
+        || up.starts_with("GOTO")
+        || up.starts_with("CALL ")
+    {
+        return Vec::new();
+    }
+
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    let has_gcode = |target: &str| -> bool {
+        tokens.iter().any(|t| t.eq_ignore_ascii_case(target))
+    };
+    let is_g131 = has_gcode("G131");
+    let is_g76 = has_gcode("G76");
+    let is_g65 = has_gcode("G65");
+
+    let mut bad = Vec::new();
+    for tok in tokens {
+        if tok.starts_with(',') || tok.len() < 2 {
+            continue;
+        }
+        let bytes = tok.as_bytes();
+        let addr = bytes[0].to_ascii_uppercase();
+        let requires_dot = match addr {
+            b'X' | b'Y' | b'Z' | b'U' | b'V' | b'W' | b'R' | b'F' => true,
+            b'A' => !is_g76 && !is_g65,
+            b'B' | b'C' | b'I' | b'K' => !is_g65,
+            b'J' => !is_g131 && !is_g65,
+            _ => false,
+        };
+        if !requires_dot {
+            continue;
+        }
+        let rest = &tok[1..];
+        let digits = rest
+            .strip_prefix('-')
+            .or_else(|| rest.strip_prefix('+'))
+            .unwrap_or(rest);
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            bad.push(tok.to_string());
+        }
+    }
+    bad
 }
 
 /// Normalize compiled G-code text to CNC-standard CRLF (`\r\n`) line endings,

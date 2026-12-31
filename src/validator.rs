@@ -102,7 +102,7 @@ const TOOL_ALLOWED_KEYS: &[&str] = &[
     "max_depth", "max_dia", "min_bore", "max_step_over", "spec", "lead_threads", "pitch", "teeth",
     "angle", "approach", "lead_angle", "tip_rad", "nose_rad", "corner_rad", "corner_radius", "lead_chamfer", "nose_comp", "tip_direction", "width",
     "hand", "insert", "mounting", "form", "pattern", "mode", "wheel_dia", "pitch_range", "tip_offset",
-    "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed",
+    "max_feed", "max_doc", "max_fz", "vc_min", "vc_max", "wiper", "high_feed", "worn_insert",
     "material", "coolant_type",
     "ref_edge", "depth_ref", "comp_mode", "second_offset", "sub_spindle_offset", "length_ref",
     "referenced", "station", "pocket", "tool_number", "index", "offset", "h_offset", "d_offset",
@@ -204,7 +204,7 @@ pub(crate) fn allowed_op_keys(kind: &str) -> Option<&'static [&'static str]> {
         ]),
         "face_mill" => Some(&[
             "tool", "boundary", "boundaries", "contour", "contours", "order", "from_z", "to_z", "stage_z", "step_down", "equal_z_steps", "step_over", "strategy", "pattern",
-            "trim_to_profile", "trim_margin",
+            "trim_to_profile", "trim_margin", "gentle_skim", "worn_insert",
             "speed", "feed", "coolant",
             "stages", "skip_stages",
         ]),
@@ -6670,9 +6670,60 @@ fn validate_milling_cutting_load(
         }
     };
     let eff_ap = ap.map(|sd| cut_span_z.map_or(sd, |span| sd.min(span)));
+    let gentle_skim_override = op
+        .fields
+        .get("gentle_skim")
+        .and_then(EvalVal::as_bool)
+        == Some(true)
+        || op
+            .fields
+            .get("worn_insert")
+            .and_then(EvalVal::as_bool)
+            == Some(true)
+        || tool.get("worn_insert").and_then(EvalVal::as_bool) == Some(true);
 
-    if op.kind == "face_mill" && env.work_hardening {
+    if op.kind == "face_mill" {
+        for bkey in ["gentle_skim", "worn_insert"] {
+            if let Some(v) = op.fields.get(bkey) {
+                if v.as_bool().is_none() {
+                    report.add_error(
+                        "CNC-U04",
+                        "invalid_boolean_param",
+                        format!("Operation 'face_mill' parameter `{bkey}` must be a boolean (`true` or `false`)."),
+                        Some(op.span),
+                        Some(s_title),
+                        Some(st_title),
+                        Some(&format!("Write `{bkey}: true` or `{bkey}: false`.")),
+                    );
+                }
+            }
+        }
+    }
+
+    if op.kind == "face_mill" && env.work_hardening && !gentle_skim_override {
         if let Some(doc_mm) = eff_ap {
+            let force_eq_z = op
+                .fields
+                .get("equal_z_steps")
+                .and_then(EvalVal::as_bool)
+                .unwrap_or(false);
+            let leftover_sliver_mm: Option<f64> = match (cut_span_z, ap) {
+                (Some(total), Some(sd)) if !force_eq_z && total > 1e-6 && sd > 0.05 => {
+                    let n_floor = ((total + 1e-6) / sd).floor() as usize;
+                    let rem = (total - (n_floor as f64) * sd).max(0.0);
+                    if n_floor >= 1 && rem > sd * 0.18 + 1e-4 {
+                        Some(rem)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let min_pass_mm = leftover_sliver_mm.map_or(doc_mm, |rem| doc_mm.min(rem));
+            let is_leftover_only = |thresh: f64| -> bool {
+                doc_mm >= thresh - 1e-6 && leftover_sliver_mm.is_some_and(|rem| rem < thresh - 1e-6)
+            };
+
             let explicit_corner_rad = q_val(tool.get("corner_rad"), &[Dimension::Length])
                 .or_else(|| q_val(tool.get("corner_radius"), &[Dimension::Length]))
                 .or_else(|| q_val(tool.get("nose_rad"), &[Dimension::Length]))
@@ -6695,96 +6746,117 @@ fn validate_milling_cutting_load(
                 // Solid carbide / HSS flat or bull-nose endmill facing: sharp ground bottom flutes
                 // shear cleanly down to ~0.10mm (or explicit `corner_rad` if declared on a bull-nose cutter).
                 if let Some(cr) = explicit_corner_rad {
-                    if doc_mm < cr - 1e-6 {
+                    if min_pass_mm < cr - 1e-6 {
+                        let pass_desc = if is_leftover_only(cr) {
+                            format!("Final leftover facing pass ({min_pass_mm:.2}mm)")
+                        } else {
+                            format!("Shallow facing skim ({min_pass_mm:.2}mm)")
+                        };
                         report.add_warning(
                             "CNC-M14",
                             "face_mill_min_doc_plowing",
                             format!(
-                                "Shallow facing skim ({doc_mm:.2}mm) with solid endmill '{tool_name}' is below its corner radius R{cr:.2}mm in work-hardening {} and may rub instead of shearing cleanly.",
+                                "{pass_desc} with solid endmill '{tool_name}' is below its corner radius R{cr:.2}mm in work-hardening {} and may rub instead of shearing cleanly.",
                                 env.name
                             ),
                             Some(op.span),
                             Some(s_title),
                             Some(st_title),
                             Some(&format!(
-                                "Increase facing `step_down` to >= {cr:.2}mm (>= 1× endmill `corner_rad`) or switch to a sharp-cornered flat endmill for light finishing skims."
+                                "Increase facing `step_down` to >= {cr:.2}mm (or set `equal_z_steps: true` to eliminate shallow final Z-slivers), switch to a sharp-cornered flat endmill, or set `gentle_skim: true` to acknowledge an intentional light skim."
                             )),
                         );
                     }
-                } else if doc_mm < 0.10 - 1e-6 {
+                } else if min_pass_mm < 0.10 - 1e-6 {
                     report.add_warning(
                         "CNC-M14",
                         "face_mill_min_doc_plowing",
                         format!(
-                            "Shallow facing skim ({doc_mm:.2}mm) with solid endmill '{tool_name}' in work-hardening {} may rub instead of shearing cleanly.",
+                            "Shallow facing skim ({min_pass_mm:.2}mm) with solid endmill '{tool_name}' in work-hardening {} may rub instead of shearing cleanly.",
                             env.name
                         ),
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
-                        Some("Increase facing `step_down` to >= 0.10mm so the sharp solid-carbide bottom flutes shear cleanly instead of rubbing."),
+                        Some("Increase facing `step_down` to >= 0.10mm (or set `equal_z_steps: true`), or set `gentle_skim: true` for an intentional light skim."),
                     );
                 }
             } else if let Some(cr) = explicit_corner_rad {
-                if doc_mm < cr - 1e-6 {
+                if min_pass_mm < cr - 1e-6 {
                     let lead_ctx = lead_angle_deg
                         .map(|a| format!(" ({a:.0}° lead angle)"))
                         .unwrap_or_default();
                     let edge_ctx = lead_angle_deg
                         .map(|a| format!(" the {a:.0}° straight cutting edge"))
                         .unwrap_or_else(|| " the straight cutting edge".to_string());
+                    let msg = if is_leftover_only(cr) {
+                        format!(
+                            "Face mill final leftover Z-pass (ap={min_pass_mm:.2}mm after {doc_mm:.2}mm steps) is below insert nose radius R{cr:.2}mm{lead_ctx} on '{tool_name}' in work-hardening {} — insert tip will rub/plow on the final pass without engaging{edge_ctx}.",
+                            env.name
+                        )
+                    } else {
+                        format!(
+                            "Face mill depth of cut (ap={min_pass_mm:.2}mm) is below insert nose radius R{cr:.2}mm{lead_ctx} on '{tool_name}' in work-hardening {} — insert tip will rub/plow below its nose radius without engaging{edge_ctx}.",
+                            env.name
+                        )
+                    };
                     report.add_warning(
                         "CNC-M14",
                         "face_mill_min_doc_plowing",
-                        format!(
-                            "Face mill depth of cut (ap={doc_mm:.2}mm) is below insert nose radius R{cr:.2}mm{lead_ctx} on '{tool_name}' in work-hardening {} — insert tip will rub/plow below its nose radius without engaging{edge_ctx}.",
-                            env.name
-                        ),
+                        msg,
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
                         Some(&format!(
-                            "Increase facing `step_down` to >= {cr:.2}mm (>= 1× insert `corner_rad`) so{edge_ctx} shears cleanly, or switch to a smaller nose radius / sharp ground wiper insert."
+                            "Keep every facing pass >= {cr:.2}mm (>= 1× insert `corner_rad`, or add `equal_z_steps: true` to absorb shallow leftover Z-slivers) so{edge_ctx} shears cleanly, or set `gentle_skim: true` / `worn_insert: true` when intentionally skimming gently."
                         )),
                     );
                 }
             } else if is_indexable_face_mill {
-                // Default advisory for indexable carbide face mills (typical APMT/SEHT R0.8mm nose radius):
-                // - Roughing / general facing with >= 0.80mm stock span: warn when ap < 0.80mm.
-                // - Thin single-pass finish/skin cut (< 0.80mm total stock): warn when ap < 0.50mm.
+                // Default advisory for indexable carbide face mills (typical APMT1604 / SEHT R0.8mm nose radius):
+                // - Roughing / general facing with >= 0.80mm stock span: warn whenever any pass (or leftover Z-sliver) is < 0.80mm.
+                // - Thin single-pass finish/skin cut (< 0.80mm total stock) without explicit `corner_rad`: warn when ap < 0.50mm (catches 0.30mm rubbing passes).
                 let is_general_or_rough = cut_span_z.map_or(true, |span| span >= 0.80 - 1e-6);
                 let min_doc_mm = if is_general_or_rough { 0.80 } else { 0.50 };
-                if doc_mm < min_doc_mm - 1e-6 {
+                if min_pass_mm < min_doc_mm - 1e-6 {
                     let lead_ctx = lead_angle_deg
                         .map(|a| format!(" ({a:.0}° lead angle)"))
                         .unwrap_or_default();
+                    let msg = if is_leftover_only(min_doc_mm) {
+                        format!(
+                            "Face mill final leftover Z-pass (ap={min_pass_mm:.2}mm after {doc_mm:.2}mm steps) is shallow for indexable carbide '{tool_name}'{lead_ctx} in work-hardening {} (recommended >= {min_doc_mm:.2}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface on the final pass.",
+                            env.name
+                        )
+                    } else {
+                        format!(
+                            "Face mill depth of cut (ap={min_pass_mm:.2}mm) is shallow for indexable carbide '{tool_name}'{lead_ctx} in work-hardening {} (recommended >= {min_doc_mm:.2}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface instead of shearing cleanly.",
+                            env.name
+                        )
+                    };
                     report.add_warning(
                         "CNC-M14",
                         "face_mill_min_doc_plowing",
-                        format!(
-                            "Face mill depth of cut (ap={doc_mm:.2}mm) is shallow for indexable carbide '{tool_name}'{lead_ctx} in work-hardening {} (recommended >= {min_doc_mm:.2}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface instead of shearing cleanly.",
-                            env.name
-                        ),
+                        msg,
                         Some(op.span),
                         Some(s_title),
                         Some(st_title),
                         Some(&format!(
-                            "Increase facing `step_down` to >= {min_doc_mm:.2}mm (typical R0.8mm insert nose radius), or declare explicit `corner_rad` on '{tool_name}' if using a sharper R0.4mm / ground finishing wiper insert."
+                            "Keep facing passes >= {min_doc_mm:.2}mm (or add `equal_z_steps: true` to balance multi-pass depths), declare explicit `corner_rad` on '{tool_name}' if using a sharper R0.4mm/wiper insert, or set `gentle_skim: true` / `worn_insert: true` for a gentle/worn-insert override."
                         )),
                     );
                 }
-            } else if doc_mm < 0.35 - 1e-6 {
+            } else if min_pass_mm < 0.35 - 1e-6 {
                 report.add_warning(
                     "CNC-M14",
                     "face_mill_min_doc_plowing",
                     format!(
-                        "Face mill depth of cut ({doc_mm:.2}mm) is very shallow for work-hardening {} — inserts may plow below their edge hone/nose radius instead of shearing cleanly.",
+                        "Face mill depth of cut ({min_pass_mm:.2}mm) is very shallow for work-hardening {} — inserts may plow below their edge hone/nose radius instead of shearing cleanly.",
                         env.name
                     ),
                     Some(op.span),
                     Some(s_title),
                     Some(st_title),
-                    Some("Increase facing depth of cut to >= 0.35–0.50mm (or use a sharp ground finishing wiper insert)."),
+                    Some("Increase facing depth of cut to >= 0.35–0.50mm, add `equal_z_steps: true`, or set `gentle_skim: true` for an intentional light skim."),
                 );
             }
         }
@@ -13131,14 +13203,148 @@ fn validate_mill3(
                         prog.contours.get(bname),
                         cur_tdia_opt,
                     ) {
-                        let open_edges = if op.kind == "pocket" {
-                            let lw = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                        let stock_poly_opt = if op.kind == "pocket" {
+                            crate::adaptive_mill::resolve_setup_stock_polygon_2d(prog, setup, None)
+                        } else {
+                            None
+                        };
+                        let stock_box_here = if op.kind == "pocket" {
                             crate::adaptive_mill::resolve_setup_stock_box_2d(prog, setup, None)
-                                .map(|st| crate::adaptive_mill::resolve_open_pocket_edges(op, cont, &op.transform, st, tdia, lw))
+                        } else {
+                            None
+                        };
+                        let lw_here = q_val(op.fields.get("leave_wall"), &[Dimension::Length]).unwrap_or(0.0);
+                        let open_edges = if op.kind == "pocket" {
+                            stock_box_here
+                                .map(|st| {
+                                    crate::adaptive_mill::resolve_open_pocket_edges_with_poly(
+                                        op,
+                                        cont,
+                                        &op.transform,
+                                        st,
+                                        stock_poly_opt.as_deref(),
+                                        tdia,
+                                        lw_here,
+                                    )
+                                })
                                 .unwrap_or_default()
                         } else {
                             crate::adaptive_mill::OpenEdges::default()
                         };
+                        // Shop-floor safety guard (`CNC-M16`): when an open `pocket` operates on
+                        // `stock { form: polygon }`, verify that at least one unblocked open side
+                        // offers a valid open-air plunge point clearing the actual stock polygon by
+                        // `>= tool_radius` (warn if walls/jaws force an entry plunge into polygon stock).
+                        if op.kind == "pocket" && open_edges.any() {
+                            if let (Some(st), Some(spoly)) = (stock_box_here, stock_poly_opt.as_deref()) {
+                                let tr = tdia * 0.5;
+                                let keep = tr + lw_here;
+                                let open_ext = tr + crate::adaptive_mill::OPEN_SIDE_EXTRA_MARGIN_MM;
+                                let z_top_p = q_val(op.fields.get("z_top"), &[Dimension::Length]).unwrap_or(0.0);
+                                let z_bot_p = q_val(op.fields.get("z_bottom"), &[Dimension::Length])
+                                    .or_else(|| {
+                                        q_val(op.fields.get("depth"), &[Dimension::Length])
+                                            .map(|d| z_top_p - d.abs())
+                                    })
+                                    .unwrap_or(-10.0);
+                                let jaw_top_z = q_val(setup.workholding.get("jaw_top_z"), &[Dimension::Length]);
+                                let mut eff_open = open_edges;
+                                if let Some(jtz) = jaw_top_z {
+                                    if z_bot_p <= jtz + 0.5 {
+                                        eff_open.pos_y = false;
+                                        eff_open.neg_y = false;
+                                    }
+                                }
+                                if eff_open.any() {
+                                    let mut has_clear_air_plunge = false;
+                                    let probe_point_ok = |pt: (f64, f64)| -> bool {
+                                        crate::adaptive_mill::stock_polygon_outside_clearance(pt, spoly)
+                                            >= tr - 1e-3
+                                            && crate::adaptive_mill::open_pocket_signed_dist_with_poly(
+                                                pt,
+                                                cont,
+                                                &op.transform,
+                                                st,
+                                                Some(spoly),
+                                                eff_open,
+                                                tdia,
+                                            )
+                                            .is_some_and(|sd| sd >= keep - 1e-3)
+                                    };
+                                    if let Some(cpoly) = contour_to_polygon(cont) {
+                                        let wpts: Vec<(f64, f64)> = cpoly
+                                            .into_iter()
+                                            .map(|(x, y)| op.transform.apply_xy(x, y))
+                                            .collect();
+                                        if let Some((bx0, bx1, by0, by1)) = polygon_bounds(&wpts) {
+                                            let n_samples = 24usize;
+                                            if eff_open.neg_x {
+                                                let x = st.x_min - open_ext;
+                                                for i in 0..=n_samples {
+                                                    let y = (by0 - open_ext)
+                                                        + ((by1 - by0 + 2.0 * open_ext) * (i as f64))
+                                                            / (n_samples as f64);
+                                                    if probe_point_ok((x, y)) {
+                                                        has_clear_air_plunge = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if !has_clear_air_plunge && eff_open.pos_x {
+                                                let x = st.x_max + open_ext;
+                                                for i in 0..=n_samples {
+                                                    let y = (by0 - open_ext)
+                                                        + ((by1 - by0 + 2.0 * open_ext) * (i as f64))
+                                                            / (n_samples as f64);
+                                                    if probe_point_ok((x, y)) {
+                                                        has_clear_air_plunge = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if !has_clear_air_plunge && eff_open.neg_y {
+                                                let y = st.y_min - open_ext;
+                                                for i in 0..=n_samples {
+                                                    let x = (bx0 - open_ext)
+                                                        + ((bx1 - bx0 + 2.0 * open_ext) * (i as f64))
+                                                            / (n_samples as f64);
+                                                    if probe_point_ok((x, y)) {
+                                                        has_clear_air_plunge = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if !has_clear_air_plunge && eff_open.pos_y {
+                                                let y = st.y_max + open_ext;
+                                                for i in 0..=n_samples {
+                                                    let x = (bx0 - open_ext)
+                                                        + ((bx1 - bx0 + 2.0 * open_ext) * (i as f64))
+                                                            / (n_samples as f64);
+                                                    if probe_point_ok((x, y)) {
+                                                        has_clear_air_plunge = true;
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !has_clear_air_plunge {
+                                        report.add_warning(
+                                            "CNC-M16",
+                                            "open_pocket_plunge_intersects_stock",
+                                            format!(
+                                                "Open pocket '{bname}' has no unobstructed open-air plunge position clearing the `stock` polygon by >= tool radius ({:.2}mm); entry will fall back to helical ramping inside the pocket.",
+                                                tr
+                                            ),
+                                            Some(op.span),
+                                            Some(s_title),
+                                            Some(st_title),
+                                            Some("Extend the open pocket boundary past the sloped/polygon stock edge by at least `tool_radius + 2mm` (or verify `open_sides` / `jaw_top_z` leave an unobstructed open stock edge)."),
+                                        );
+                                    }
+                                }
+                            }
+                        }
                         if !open_edges.any() {
                             if let Some(min_span) = contour_min_span_mm(cont) {
                                 if tdia >= min_span - 1e-6 {

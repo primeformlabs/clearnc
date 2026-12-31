@@ -72,13 +72,16 @@ pub(crate) fn path_total_length(path: &ContourPath2D) -> f64 {
 /// 2. Explicit `helix_ramp: false` -> disabled (stepped Z levels).
 /// 3. Explicit `helix_ramp: true` or `entry: helix(...)` / `entry: ramp(...)` -> enabled
 ///    whenever `z_top > z_bot + 1e-6`.
-/// 4. Default (both omitted): auto-enabled for multi-depth profiles (`z_top - z_bot > step_down + 1e-6`),
-///    keeping single-pass finish profiles unchanged.
+/// 4. Default (both omitted): auto-enabled for un-roughed multi-depth profiles
+///    (`!wall_already_roughed && z_top - z_bot > step_down + 1e-6`), and auto-disabled when
+///    following a matching `pocket` / roughing profile pass (`wall_already_roughed == true`)
+///    or on single-pass profiles.
 pub(crate) fn resolve_profile_helix_mode(
     op: &ExpandedOp,
     z_top: f64,
     z_bot: f64,
     step_down: f64,
+    wall_already_roughed: bool,
 ) -> ProfileHelixMode {
     let dz = z_top - z_bot;
     if dz <= 1e-6 {
@@ -129,7 +132,9 @@ pub(crate) fn resolve_profile_helix_mode(
     }
 
     let is_multi_depth = dz > step_down + 1e-6;
-    let enabled = explicit_helix_flag == Some(true) || explicit_ramp_entry || is_multi_depth;
+    let enabled = explicit_helix_flag == Some(true)
+        || explicit_ramp_entry
+        || (!wall_already_roughed && is_multi_depth);
     ProfileHelixMode {
         enabled,
         max_ramp_deg: explicit_angle,

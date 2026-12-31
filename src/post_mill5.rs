@@ -22,12 +22,11 @@ fn fmt_num(v: f64) -> String {
         return "0.".into();
     }
     let s = format!("{r:.3}");
-    let trimmed = s.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        trimmed.to_string()
-    } else {
-        trimmed.to_string()
+    let mut out = s.trim_end_matches('0').to_string();
+    if !out.contains('.') {
+        out.push('.');
     }
+    out
 }
 
 /// Sanitize comment text into strictly controller-safe uppercase 7-bit ASCII

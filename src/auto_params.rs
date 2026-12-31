@@ -881,6 +881,13 @@ pub fn apply_milling_auto_params(
                         };
                         pct = pct.min(max_pct.clamp(10.0, 90.0));
                     }
+                    let is_gentle_face_skim_so = kind == "face_mill"
+                        && (op.fields.get("gentle_skim").and_then(EvalVal::as_bool) == Some(true)
+                            || op.fields.get("worn_insert").and_then(EvalVal::as_bool) == Some(true)
+                            || tool_map.get("worn_insert").and_then(EvalVal::as_bool) == Some(true));
+                    if is_gentle_face_skim_so && !is_hem_face_mill {
+                        pct = pct.min(55.0);
+                    }
                     let pct_r = pct.round();
                     op.fields.insert(
                         "step_over".into(),
@@ -1174,11 +1181,22 @@ pub fn apply_milling_auto_params(
                         };
                         chosen_fz = chosen_vf_mm_min / (actual_rpm * flutes).max(1.0);
                     } else {
-                        let frac = if kind == "thread_mill" { 0.35 } else { 0.50 };
+                        let is_gentle_face_skim = kind == "face_mill"
+                            && (op.fields.get("gentle_skim").and_then(EvalVal::as_bool) == Some(true)
+                                || op.fields.get("worn_insert").and_then(EvalVal::as_bool) == Some(true)
+                                || tool_map.get("worn_insert").and_then(EvalVal::as_bool) == Some(true));
+                        let frac = if kind == "thread_mill" {
+                            0.35
+                        } else if is_gentle_face_skim {
+                            0.15
+                        } else {
+                            0.50
+                        };
                         chosen_fz = lerp(fz_min, fz_max, frac);
                         if env.work_hardening {
+                            let rub_mult = if is_gentle_face_skim { 1.06 } else { 1.18 };
                             chosen_fz = chosen_fz
-                                .max(bounds.diag_rubbing_min * 1.18)
+                                .max(bounds.diag_rubbing_min * rub_mult)
                                 .clamp(fz_min, fz_max);
                         }
                         chosen_vf_mm_min =

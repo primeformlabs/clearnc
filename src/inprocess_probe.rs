@@ -1667,12 +1667,11 @@ fn emit_closed_loop_moves(
 fn fmt_num(v: f64) -> String {
     let v = if v.abs() < 1e-9 { 0.0 } else { v };
     let s = format!("{v:.3}");
-    let trimmed = s.trim_end_matches('0');
-    if trimmed.ends_with('.') {
-        trimmed.to_string()
-    } else {
-        trimmed.to_string()
+    let mut out = s.trim_end_matches('0').to_string();
+    if !out.contains('.') {
+        out.push('.');
     }
+    out
 }
 
 fn fmt_comment(is_siemens: bool, text: &str) -> String {
