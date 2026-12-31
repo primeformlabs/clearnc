@@ -55,6 +55,7 @@ priv struct ParsedFlags {
     no_optimize: bool = false,
     no_macros: bool = false,
     exact_brep: bool = false,
+    flip_axial: bool = false,
 }
 
 priv fn parse_u64_flag(raw: str) -> Option<u64> {
@@ -167,6 +168,9 @@ priv fn parse_flags(args: [str], start: u64) -> Result<ParsedFlags, str> {
             i += 1
         } else if a == "--exact-brep" {
             f.exact_brep = true
+            i += 1
+        } else if a == "--flip-axial" {
+            f.flip_axial = true
             i += 1
         } else if a.starts_with("-") {
             return .Err("Unknown flag '${a}'")
@@ -1069,7 +1073,7 @@ priv fn cmd_chain(flags: ParsedFlags) -> u8 needs { std.sys.Fs, std.sys.Stdio, c
             clearnc_core.ir.Mill5PostOptions {},
             clearnc_core.ir.MillTurnPostOptions {},
         )
-        let step_sum = match clearnc_core.step_export.export_machined_step_with_upstream_revolved(bundle, up_blank) {
+        let step_sum = match clearnc_core.step_export.export_machined_step_with_upstream_revolved(bundle, up_blank, flags.flip_axial) {
             .Ok(s) => s,
             .Err(msg) => {
                 std.sys.Stdio.eprintln("error: chain STEP export failed: ${msg}")

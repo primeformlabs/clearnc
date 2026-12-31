@@ -2579,6 +2579,7 @@ pub fn export_machined_step(
 pub fn export_machined_step_with_upstream_revolved(
     bundle: clearnc_core.pipeline.FullCompileBundle,
     upstream_blank: clearnc_core.chain.RevolvedBlankSpec,
+    flip_axial: bool,
 ) -> Result<StepExportSummary, str> {
     let .Some(sim) = bundle.simulation else {
         return .Err("turn-mill chain bundle has no simulation result")
@@ -2609,7 +2610,8 @@ pub fn export_machined_step_with_upstream_revolved(
     let ey = (dy - len).abs() + (dx - od).abs() + (dz - od).abs()
     let ez = (dz - len).abs() + (dx - od).abs() + (dy - od).abs()
     let best_axis = if ez <= ex && ez <= ey { "z" } else if ex <= ey { "x" } else { "y" }
-    let aligned_blank = upstream_blank.with_axis(best_axis)
+    let base_blank = if flip_axial { upstream_blank.flipped_axial() } else { upstream_blank }
+    let aligned_blank = base_blank.with_axis(best_axis)
     let .Some(turned_solid) = clearnc_core.exact_live_cad.revolved_blank_to_csg_in_stock(aligned_blank, smin, smax) else {
         return .Err("failed to build revolved CSG solid from upstream lathe blank")
     }
