@@ -925,3 +925,27 @@ test "CsgSubtractor preserves face across stacked near-coplanar T-junction seam"
     let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
     assert ok && nm == 0 && fe == 0
 }
+
+test "build_swarf_strip_cutter_solid_padded respects zero end_pad without tangent overshoot" {
+    let top_pts: Vec<Vec3> = [
+        Vec3.new(0.0, 0.0, 0.0),
+        Vec3.new(10.0, 0.0, 0.0),
+        Vec3.new(20.0, 0.0, 0.0),
+    ]
+    let bot_pts: Vec<Vec3> = [
+        Vec3.new(0.0, 0.0, -10.0),
+        Vec3.new(10.0, 0.0, -10.0),
+        Vec3.new(20.0, 0.0, -10.0),
+    ]
+    let s_pad = build_swarf_strip_cutter_solid(top_pts.view_of(), bot_pts.view_of(), 2.0, 1u8)
+    let s_zero = build_swarf_strip_cutter_solid_padded(top_pts.view_of(), bot_pts.view_of(), 2.0, 0.0, 1u8)
+    // Exact box: x in [0, 20], y in [-2, 2], z in [-10, 0] -> vol = 20 * 4 * 10 = 800 mm^3
+    assert (s_zero.volume_mm3() - 800.0).abs() < 1e-2
+    let bb0 = s_zero.bbox()
+    assert bb0.min.x.abs() < 1e-6 && (bb0.max.x - 20.0).abs() < 1e-6
+    // Default padded strip extends by 0.85 * 2.0 = 1.7mm on each end -> length 23.4, vol = 936 mm^3
+    assert (s_pad.volume_mm3() - 936.0).abs() < 1e-2
+    let mm = clearnc_core.step_export.csg_solid_to_manifold(s_zero)
+    let (ok, _, nm, fe, _) = clearnc_core.step_export.check_balanced_closed(mm)
+    assert ok && nm == 0 && fe == 0
+}

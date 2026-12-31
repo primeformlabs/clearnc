@@ -1973,11 +1973,15 @@ pub fn build_exact_live_session_data(
                             z_pairs.push((top_pts[i][2], bot_pts[i][2], 0u8))
                             bot_xy.push((bot_pts[i][0], bot_pts[i][1], 0u8))
                         }
+                        let end_pad = match map_f64_lc(op.fields, "end_pad") {
+                            .Some(ep) => ep.max(0.0),
+                            .None => tr * 0.85,
+                        }
                         step_evs.push(ExactLiveEvent {
                             kind: EV_SWARF_STRIP,
                             tag: 1u8,
                             op_id,
-                            p0: [n_st.to_f64(), tr, 0.0],
+                            p0: [n_st.to_f64(), tr, end_pad],
                             pts2d: top_xy,
                             meridian_od: z_pairs,
                             meridian_id: bot_xy,
@@ -2869,6 +2873,7 @@ priv fn apply_event_at_progress(
     if ev.kind == EV_SWARF_STRIP {
         let n_st = ev.p0[0].round().to_u64()
         let tr = ev.p0[1]
+        let ep = ev.p0[2].max(0.0)
         if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
             return cur.clone()
         }
@@ -2878,8 +2883,8 @@ priv fn apply_event_at_progress(
             top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
             bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
         }
-        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
-            top_pts.view_of(), bot_pts.view_of(), tr, ev.tag,
+        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
+            top_pts.view_of(), bot_pts.view_of(), tr, ep, ev.tag,
         ).with_op_id(ev.op_id)
         return cur.subtract_fast(cutter)
     }
@@ -4753,6 +4758,7 @@ priv fn apply_event_to_sub_lc(
     if ev.kind == EV_SWARF_STRIP {
         let n_st = ev.p0[0].round().to_u64()
         let tr = ev.p0[1]
+        let ep = ev.p0[2].max(0.0)
         if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
             return true
         }
@@ -4762,8 +4768,8 @@ priv fn apply_event_to_sub_lc(
             top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
             bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
         }
-        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid(
-            top_pts.view_of(), bot_pts.view_of(), tr, ev.tag,
+        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
+            top_pts.view_of(), bot_pts.view_of(), tr, ep, ev.tag,
         ).with_op_id(ev.op_id)
         sub.subtract(cutter)
         return true

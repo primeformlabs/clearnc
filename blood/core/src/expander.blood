@@ -1522,6 +1522,82 @@ priv fn transform_sf_rows(
     .List(move out_rows)
 }
 
+/// Transforms a `swarf` 3D rail list by `Transform2D` and optional `WorkPlaneSpec`
+/// (`origin + x*u + y*v + z*w`), reversing station order on reflected transforms.
+priv fn transform_swarf_rail(
+    pts_v: [clearnc_core.ir.EvalVal],
+    tf: clearnc_core.ir.Transform2D,
+    has_tf: bool,
+    wp_opt: Option<clearnc_core.ir.WorkPlaneSpec>,
+    flip: bool,
+) -> clearnc_core.ir.EvalVal {
+    let n = pts_v.len()
+    let out: Vec<clearnc_core.ir.EvalVal> = Vec.with_capacity(n)
+    for i in 0..n {
+        let src_i = if flip { n - 1u64 - i } else { i }
+        if pts_v[src_i] is .Tuple(pt) && pt.len() >= 3 {
+            let px = pt[0].as_f64() ?? 0.0
+            let py = pt[1].as_f64() ?? 0.0
+            let pz = pt[2].as_f64() ?? 0.0
+            let (lx, ly, lz) = if has_tf {
+                let (nx, ny) = tf.apply_xy(px, py)
+                (nx, ny, pz + tf.dz)
+            } else {
+                (px, py, pz)
+            }
+            let (gx, gy, gz) = match wp_opt {
+                .Some(wp) => {
+                    let (u, v, w) = clearnc_core.surf3d_opt.work_plane_basis(wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg)
+                    (
+                        wp.origin_mm.x + lx * u[0] + ly * v[0] + lz * w[0],
+                        wp.origin_mm.y + lx * u[1] + ly * v[1] + lz * w[1],
+                        wp.origin_mm.z + lx * u[2] + ly * v[2] + lz * w[2],
+                    )
+                }
+                .None => (lx, ly, lz),
+            }
+            out.push(sf_pt_val((gx, gy, gz)))
+        } else {
+            out.push(pts_v[src_i].clone())
+        }
+    }
+    .List(move out)
+}
+
+/// Bakes `Transform2D` (`apply mirror_x/y`, `grid`, `bolt_circle`, `translate`, `rotate`) and
+/// active `WorkPlaneSpec` directly into `swarf` `top_rail` / `bot_rail` global 3D coordinates so
+/// RTCP G-code, exact CSG (`EV_SWARF_STRIP`), gouge verification, STEP export, and WASM share
+/// one identical transformed rail representation.
+priv fn bake_swarf_transform(
+    mut op_ev: Map<str, clearnc_core.ir.EvalVal>,
+    tf: clearnc_core.ir.Transform2D,
+    wp_opt: Option<clearnc_core.ir.WorkPlaneSpec>,
+) -> bool {
+    let has_tf = !((tf.a - 1.0).abs() < 1e-12 && tf.b.abs() < 1e-12 && tf.tx.abs() < 1e-12
+        && tf.c.abs() < 1e-12 && (tf.d - 1.0).abs() < 1e-12 && tf.ty.abs() < 1e-12
+        && tf.dz.abs() < 1e-12)
+    let has_wp = match wp_opt {
+        .Some(wp) => wp.tilt_a_deg.abs() > 1e-9 || wp.tilt_b_deg.abs() > 1e-9
+            || wp.rotate_c_deg.abs() > 1e-9 || wp.origin_mm.x.abs() > 1e-9
+            || wp.origin_mm.y.abs() > 1e-9 || wp.origin_mm.z.abs() > 1e-9,
+        .None => false,
+    }
+    if !has_tf && !has_wp { return false }
+    let flip = has_tf && tf.is_reflected()
+    let baked = false
+    if op_ev.get_view("top_rail") is .Some(.List(tr)) {
+        let ntr = transform_swarf_rail(tr, tf, has_tf, if has_wp { wp_opt.clone() } else { .None }, flip)
+        op_ev.insert("top_rail", move ntr)
+        baked = true
+    }
+    if op_ev.get_view("bot_rail") is .Some(.List(br)) {
+        let nbr = transform_swarf_rail(br, tf, has_tf, if has_wp { wp_opt.clone() } else { .None }, flip)
+        op_ev.insert("bot_rail", move nbr)
+        baked = true
+    }
+    baked
+}
+
 /// Bakes `Transform2D` (`apply mirror_x/y`, `grid`, `bolt_circle`, `translate`, `rotate`) directly
 /// into `surface_finish` `patch_rows`/`top_rows`/`z_top`/`z_bottom`, reversing row order when
 /// reflected so outward patch winding stays right-handed across CSG, 5X G-code, and WASM.
@@ -1674,10 +1750,16 @@ priv fn expand_stmts(
                     } else {
                         let out_ev = op_ev.clone()
                         let out_tf = transform.clone()
+                        let out_wp = work_plane.clone()
                         if kind == "surface_finish" && out_ev.contains("patch_rows") {
                             if bake_surface_transform(mut out_ev, out_tf.clone()) {
                                 out_tf = clearnc_core.ir.Transform2D.identity()
                             }
+                        } else if kind == "swarf" {
+                            if bake_swarf_transform(mut out_ev, out_tf.clone(), out_wp.clone()) {
+                                out_tf = clearnc_core.ir.Transform2D.identity()
+                            }
+                            out_wp = .None
                         }
                         exp.op_counter += 1
                         out_ops.push(clearnc_core.ir.ExpandedOp {
@@ -1688,7 +1770,7 @@ priv fn expand_stmts(
                             step_index,
                             op_index: exp.op_counter,
                             transform: move out_tf,
-                            work_plane: work_plane.clone(),
+                            work_plane: move out_wp,
                             macro_trace: vec_str_from_slice(macro_stack),
                             span,
                         })

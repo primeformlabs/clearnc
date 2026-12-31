@@ -5814,7 +5814,22 @@ pub fn build_swarf_segment_cutter_solid(
     tool_r: f64,
     tag: u8,
 ) -> CsgSolid {
+    build_swarf_segment_cutter_solid_padded(top0, bot0, top1, bot1, tool_r, tool_r * 0.85, tag)
+}
+
+/// Variant of `build_swarf_segment_cutter_solid` accepting explicit `end_pad_mm` (`>= 0.0`) so
+/// bounded blade-root/shroud sweeps never overshoot into adjacent hub or shroud walls.
+pub fn build_swarf_segment_cutter_solid_padded(
+    top0: Vec3,
+    bot0: Vec3,
+    top1: Vec3,
+    bot1: Vec3,
+    tool_r: f64,
+    end_pad_mm: f64,
+    tag: u8,
+) -> CsgSolid {
     let r = tool_r.max(0.1)
+    let ep = end_pad_mm.max(0.0)
     let mid0 = bot0.add(top0).scale(0.5)
     let mid1 = bot1.add(top1).scale(0.5)
     let tan_raw = mid1.sub(mid0)
@@ -5830,7 +5845,7 @@ pub fn build_swarf_segment_cutter_solid(
         axis.cross(fb).normalize()
     }
     let off_l = n.scale(r)
-    let pad = tan.scale(r * 0.85)
+    let pad = tan.scale(ep)
     let b0 = bot0.sub(pad)
     let t0 = top0.sub(pad)
     let b1 = bot1.add(pad)
@@ -5858,14 +5873,27 @@ pub fn build_swarf_strip_cutter_solid(
     tool_r: f64,
     tag: u8,
 ) -> CsgSolid {
+    build_swarf_strip_cutter_solid_padded(top_pts_in, bot_pts_in, tool_r, tool_r * 0.85, tag)
+}
+
+/// Variant of `build_swarf_strip_cutter_solid` accepting explicit `end_pad_mm` (`>= 0.0`) so
+/// bounded blade-root/shroud swarf strips (`end_pad: 0mm`) never over-cut adjacent walls.
+pub fn build_swarf_strip_cutter_solid_padded(
+    top_pts_in: [Vec3],
+    bot_pts_in: [Vec3],
+    tool_r: f64,
+    end_pad_mm: f64,
+    tag: u8,
+) -> CsgSolid {
     let n = if top_pts_in.len() < bot_pts_in.len() { top_pts_in.len() } else { bot_pts_in.len() }
     if n < 2 { return CsgSolid {} }
     if n == 2 {
-        return build_swarf_segment_cutter_solid(
-            top_pts_in[0], bot_pts_in[0], top_pts_in[1], bot_pts_in[1], tool_r, tag,
+        return build_swarf_segment_cutter_solid_padded(
+            top_pts_in[0], bot_pts_in[0], top_pts_in[1], bot_pts_in[1], tool_r, end_pad_mm, tag,
         )
     }
     let r = tool_r.max(0.1)
+    let ep = end_pad_mm.max(0.0)
     let tops: Vec<Vec3> = Vec.with_capacity(n)
     let bots: Vec<Vec3> = Vec.with_capacity(n)
     for i in 0..n {
@@ -5879,7 +5907,7 @@ pub fn build_swarf_strip_cutter_solid(
     let m = tops.len()
     if m < 2 { return CsgSolid {} }
     if m == 2 {
-        return build_swarf_segment_cutter_solid(tops[0], bots[0], tops[1], bots[1], tool_r, tag)
+        return build_swarf_segment_cutter_solid_padded(tops[0], bots[0], tops[1], bots[1], tool_r, end_pad_mm, tag)
     }
     let mids: Vec<Vec3> = Vec.with_capacity(m)
     for i in 0..m {
@@ -5912,12 +5940,14 @@ pub fn build_swarf_strip_cutter_solid(
         tans.push(tan)
         norms.push(nn)
     }
-    let pad0 = tans[0].scale(r * 0.85)
-    let pad1 = tans[m - 1].scale(r * 0.85)
-    bots[0] = bots[0].sub(pad0)
-    tops[0] = tops[0].sub(pad0)
-    bots[m - 1] = bots[m - 1].add(pad1)
-    tops[m - 1] = tops[m - 1].add(pad1)
+    if ep > 1e-9 {
+        let pad0 = tans[0].scale(ep)
+        let pad1 = tans[m - 1].scale(ep)
+        bots[0] = bots[0].sub(pad0)
+        tops[0] = tops[0].sub(pad0)
+        bots[m - 1] = bots[m - 1].add(pad1)
+        tops[m - 1] = tops[m - 1].add(pad1)
+    }
 
     let bl: Vec<Vec3> = Vec.with_capacity(m)
     let br: Vec<Vec3> = Vec.with_capacity(m)

@@ -1244,3 +1244,49 @@ setup "Op1" (axis: +Z) {
     let (_, brep) = parse_and_expand(bad)
     assert !brep.ok()
 }
+
+test "expand repeat 13 work_plane rotates swarf rails into global setup frame" {
+    let src = """
+clearnc v1
+program "RotorSwarf13" { flavor: mill_5axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (100mm, 100mm, 30mm) }
+tools { tool e4 { type: flat_end_mill, dia: 4mm, flute_len: 18mm, reach: 30mm } }
+setup "Op1" (axis: +Z) {
+  datum { x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 25mm, clearance_z: 2mm }
+  step "Blades" {
+    repeat 13 as i {
+      work_plane(rotate_c: i * (360deg / 13), name: "BL_SEC") {
+        swarf {
+          tool: e4
+          end_pad: 0mm
+          top_rail: [(20mm, 0mm, 0mm), (35mm, 0mm, -2mm)]
+          bot_rail: [(20mm, 0mm, -10mm), (35mm, 0mm, -12mm)]
+          feed: 800 mm/min
+        }
+      }
+    }
+  }
+}
+"""
+    let (prog_opt, rep) = parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    assert prog.setups.len() == 1
+    let ops = prog.setups[0].steps[0].ops
+    assert ops.len() == 13
+    for idx in 0..13u64 {
+        let op = ops[idx]
+        assert op.kind == "swarf"
+        assert op.work_plane.is_none()
+        let ang = (idx.to_f64() * 360.0 / 13.0) * std.f64.PI / 180.0
+        let .Some(.List(tr)) = op.fields.get_view("top_rail") else { assert false; return }
+        let .Tuple(t0) = tr[0] else { assert false; return }
+        let tx = t0[0].as_f64() ?? 0.0
+        let ty = t0[1].as_f64() ?? 0.0
+        let tz = t0[2].as_f64() ?? 0.0
+        assert (tx - 20.0 * ang.cos()).abs() < 1e-6
+        assert (ty - 20.0 * ang.sin()).abs() < 1e-6
+        assert tz.abs() < 1e-6
+    }
+}
