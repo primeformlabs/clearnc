@@ -1,6 +1,6 @@
 # ClearNC
 
-> ClearNC (`v0.30.2`) is a human-readable, deterministic, crash-verified CNC programming language (`.cnc` -> controller-native G-code) across 3-axis milling (`mill_3axis`), 2-axis turning (`lathe`), 5-axis milling (`mill_5axis`), and mill-turn (`mill_turn`) for 55 built-in CNC machines.
+> ClearNC (`v0.30.3`) is a human-readable, deterministic, crash-verified CNC programming language (`.cnc` -> controller-native G-code) across 3-axis milling (`mill_3axis`), 2-axis turning (`lathe`), 5-axis milling (`mill_5axis`), and mill-turn (`mill_turn`) for 55 built-in CNC machines.
 
 ## Fast Agent Workflow
 

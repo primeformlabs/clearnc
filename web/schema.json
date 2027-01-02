@@ -1,6 +1,6 @@
 {
   "spec_version": "v1",
-  "engine_version": "0.30.2",
+  "engine_version": "0.30.3",
   "flavors": [
     "lathe",
     "mill_3axis",
@@ -4914,6 +4914,18 @@
           "choices": []
         },
         {
+          "name": "equal_z_steps",
+          "unit_type": "bool",
+          "required": false,
+          "default_value": "false",
+          "placeholder": "true",
+          "description": "When true, divides total facing depth into equal Z passes to eliminate shallow final Z-sliver passes",
+          "choices": [
+            "false",
+            "true"
+          ]
+        },
+        {
           "name": "step_over",
           "unit_type": "%",
           "required": false,
@@ -4945,6 +4957,30 @@
           "choices": [
             "zigzag",
             "one_way"
+          ]
+        },
+        {
+          "name": "gentle_skim",
+          "unit_type": "bool",
+          "required": false,
+          "default_value": "false",
+          "placeholder": "true",
+          "description": "Gentle/light skim override: acknowledges shallow (< corner_rad / < 0.8mm) work-hardening facing skims and gently caps auto step-over & feed",
+          "choices": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "worn_insert",
+          "unit_type": "bool",
+          "required": false,
+          "default_value": "false",
+          "placeholder": "true",
+          "description": "Worn-insert facing override (alias of gentle_skim): suppresses shallow DOC plowing warning and gently derates auto step-over & feed",
+          "choices": [
+            "false",
+            "true"
           ]
         },
         {
@@ -10358,6 +10394,18 @@
           "default_value": "false",
           "placeholder": "false",
           "description": "Set true for specialty high-feed cutters/inserts",
+          "choices": [
+            "false",
+            "true"
+          ]
+        },
+        {
+          "name": "worn_insert",
+          "unit_type": "bool",
+          "required": false,
+          "default_value": "false",
+          "placeholder": "true",
+          "description": "Set true when running slightly worn face-mill inserts to allow gentle shallow skims and derate auto facing feed/step-over",
           "choices": [
             "false",
             "true"

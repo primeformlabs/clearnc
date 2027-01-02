@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes face_mill.strategy with auto, conventional, hem ch
 test('normalizeSchema preserves face_mill.strategy even when remote schema omits it', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.30.2',
+    engine_version: '0.30.3',
     operations: [
       {
         name: 'face_mill',
@@ -188,11 +188,11 @@ test('face_mill { from_z: 10mm, to_z: 0.8mm, strategy: | } lists auto, conventio
   assert.ok(hemItem, 'hem value completion must be present');
   assert.equal(
     hemItem.description,
-    'Deep-flute side-facing for solid endmills: light 12–15% radial step-over × deep axial depth + chip thinning to spread flute wear'
+    'Deep-flute side-facing for solid endmills: light 12â€“15% radial step-over Ã— deep axial depth + chip thinning to spread flute wear'
   );
 
   const convItem = res.items.find((it) => it.name === 'conventional');
-  assert.ok(convItem && /65–75%/.test(convItem.description), 'conventional description should explain wide shallow passes');
+  assert.ok(convItem && /65â€“75%/.test(convItem.description), 'conventional description should explain wide shallow passes');
 });
 
 test('face_mill { from_z: 10mm, to_z: 0.8mm, strategy: he| } completes hem cleanly', () => {
@@ -231,7 +231,7 @@ test('multi-line face_mill key/value completions and hover docs for strategy and
   const hemHover = resolveHoverInfo(src, hemOffset, FALLBACK_SCHEMA);
   assert.ok(hemHover, 'Hover on hem value should return docs');
   assert.equal(hemHover.title, 'hem');
-  assert.match(hemHover.detail, /12–15%/);
+  assert.match(hemHover.detail, /12â€“15%/);
 });
 
 /* =========================================================================

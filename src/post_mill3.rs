@@ -22,11 +22,15 @@ use crate::motion::{
 fn fmt_num(v: f64) -> String {
     let raw = format!("{v:.3}");
     let trimmed = raw.trim_end_matches('0');
-    if trimmed.is_empty() || trimmed == "0." || trimmed == "-0." {
+    let mut out: String = if trimmed.is_empty() || trimmed == "0." || trimmed == "-0." {
         "0.".into()
     } else {
         trimmed.to_string()
+    };
+    if !out.contains('.') {
+        out.push('.');
     }
+    out
 }
 
 fn comment_dialect(is_siemens: bool) -> ControllerDialect {

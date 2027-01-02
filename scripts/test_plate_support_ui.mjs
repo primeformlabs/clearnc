@@ -133,7 +133,7 @@ test('FALLBACK_SCHEMA exposes workholding.risers, workholding.parallels, and wor
 test('normalizeSchema merges workholding.risers and workholding.parallels when remote schema omits them', () => {
   const olderRemote = {
     version: 'v1',
-    engine_version: '0.30.2',
+    engine_version: '0.30.3',
     blocks: [
       {
         name: 'workholding',
@@ -326,7 +326,7 @@ test('buildFixtureSolidAndEdgeMesh constructs exact 265x250x25mm bounds, steel-s
   assert.equal(b.minZ, -45.0);
   assert.equal(b.maxZ, -20.0);
 
-  // Top face (+Z normal) should be steel-slate #64748b (~0.392, 0.455, 0.545) — clearly distinct from orange clamps
+  // Top face (+Z normal) should be steel-slate #64748b (~0.392, 0.455, 0.545) â€” clearly distinct from orange clamps
   const topR = built.triData[6];
   const topG = built.triData[7];
   const topB = built.triData[8];
@@ -562,21 +562,21 @@ test('3D fixture labels stay hidden by default and only appear on hover', () => 
     name: 's1_clamp_1_mx',
     kindLabel: 'STRAP CLAMP',
     color: '#fb923c',
-    boundsStr: '40.0 × 20.0mm · Top Z 15.0mm',
+    boundsStr: '40.0 Ã— 20.0mm Â· Top Z 15.0mm',
   });
   mock._pushFixtureHitBox(proj, [-85, -75, -5, 5, 15, 25], {
     id: 'clamp:1:s1_clamp_1_mx_stud',
     name: 's1_clamp_1_mx_stud',
     kindLabel: 'CLAMP STUD',
     color: '#fb923c',
-    boundsStr: '10.0 × 10.0mm · Top Z 25.0mm',
+    boundsStr: '10.0 Ã— 10.0mm Â· Top Z 25.0mm',
   });
   mock._pushFixtureHitBox(proj, [-20, 20, -25, -15, -25, -20], {
     id: 'sup:0:parallel_2_my',
     name: 'parallel_2_my',
     kindLabel: 'UNDER-SUPPORT',
     color: '#94a3b8',
-    boundsStr: '40.0 × 10.0mm · Z -25.0 to -20.0mm',
+    boundsStr: '40.0 Ã— 10.0mm Â· Z -25.0 to -20.0mm',
   });
 
   // Hovering empty canvas returns null
