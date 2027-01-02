@@ -9,7 +9,7 @@
  *   Safe / Balanced / Fast presets, and an airtight brace-aware ClearNC source patcher.
  */
 
-import { escapeHtml } from './clearnc-highlighter.js?v=0.31.1';
+import { escapeHtml } from './clearnc-highlighter.js?v=0.31.2';
 import {
   groupByMachiningHierarchy,
   filterHierarchyAndPruneEmpty,
@@ -19,7 +19,7 @@ import {
   formatSetupBadge,
   formatStepCode,
   formatOpCode,
-} from './clearnc-hierarchy.js?v=0.31.1';
+} from './clearnc-hierarchy.js?v=0.31.2';
 
 /* ===== FORMATTING HELPERS ===== */
 
@@ -1835,7 +1835,16 @@ export function getOperationTunerParamSpecs(healthOp, auditOp = null, source = n
     keys = healthOp.doc ? ['step_down', 'speed', 'feed'] : ['speed', 'feed'];
   } else if (kind === 'drill' || kind === 'peck_drill') {
     keys = ['speed', 'feed', 'peck'];
-  } else if (kind === 'spot_drill' || kind === 'bore' || kind === 'finish_bore' || kind === 'ream' || kind === 'tap' || kind === 'rigid_tap') {
+  } else if (kind === 'bore' || kind === 'finish_bore') {
+    keys =
+      healthOp.doc ||
+      inlineParamRaw.has('step_down') ||
+      recipeParamByKey.has('step_down') ||
+      diffByKey.has('step_down') ||
+      autoByKey.has('step_down')
+        ? ['step_down', 'speed', 'feed']
+        : ['speed', 'feed'];
+  } else if (kind === 'spot_drill' || kind === 'ream' || kind === 'tap' || kind === 'rigid_tap') {
     keys = ['speed', 'feed'];
   } else if (!isMilling) {
     keys = [];
@@ -3259,10 +3268,13 @@ export class ClearNCHealthPanel {
         }
       }
     }
-    // Clear drafts/sandboxes and close stale Auto All preview on fresh compile
+    // Clear drafts/sandboxes, stale loading benchmarks, and close stale Auto All preview on fresh compile
     this.draftByOpKey.clear();
     this._clearSandboxTimers();
     this.sandboxByOpKey.clear();
+    for (const [k, v] of this._opAutoBenchmarkCache.entries()) {
+      if (v?.loading) this._opAutoBenchmarkCache.delete(k);
+    }
     this.autoAllOpen = false;
     this.autoAllLoading = false;
     this.autoAllError = null;
@@ -3575,42 +3587,81 @@ export class ClearNCHealthPanel {
     if (removableKeys.length === 0) return null;
 
     const cacheKey = this._benchmarkCacheKey(op);
+    const refreshActiveTunerDom = () => {
+      const curOp = this.report?.ops?.[this.selectedOpIdx];
+      if (!curOp || this._benchmarkCacheKey(curOp) !== cacheKey) return;
+      const activeTuner =
+        this.mountEl?.querySelector?.(`.ph-tuner[data-tuner-op-idx="${this.selectedOpIdx}"]`) ||
+        this.mountEl?.querySelector?.('.ph-tuner');
+      if (activeTuner) {
+        this._updateAutoBenchmarkDom(activeTuner, curOp);
+      }
+    };
+
     const cached = this._opAutoBenchmarkCache.get(cacheKey);
     if (cached && !cached.error) {
-      return cached;
+      if (!cached.loading) {
+        refreshActiveTunerDom();
+        return cached;
+      }
+      if (cached.promise && Date.now() - (cached.startedAt || 0) < 12000) {
+        await cached.promise;
+        refreshActiveTunerDom();
+        return cached;
+      }
+      this._opAutoBenchmarkCache.delete(cacheKey);
     }
 
     const editsMap = {};
     for (const k of removableKeys) editsMap[k] = null;
 
-    const entry = { loading: true, comparison: null, candidateSource: null, error: null };
+    const entry = {
+      loading: true,
+      startedAt: Date.now(),
+      comparison: null,
+      candidateSource: null,
+      error: null,
+      promise: null,
+    };
     this._opAutoBenchmarkCache.set(cacheKey, entry);
 
-    const tunerEl = this.mountEl?.querySelector?.(`.ph-tuner[data-tuner-op-idx="${op._origIdx ?? this.selectedOpIdx}"]`);
+    const tunerEl =
+      this.mountEl?.querySelector?.(`.ph-tuner[data-tuner-op-idx="${op._origIdx ?? this.selectedOpIdx}"]`) ||
+      this.mountEl?.querySelector?.('.ph-tuner');
     if (tunerEl) this._updateAutoBenchmarkDom(tunerEl, op);
 
-    try {
-      const res = await this.onPreviewOpEdit({
-        sourceLine: op.source_line,
-        opKind: op.op_kind,
-        editsMap,
-        allAuto: true,
-        op,
-      });
-      entry.loading = false;
-      entry.comparison = res?.comparison || null;
-      entry.candidateSource = res?.candidateSource || null;
-      entry.error = null;
-    } catch (err) {
-      entry.loading = false;
-      entry.error = err?.message || 'Unable to compute All-Auto benchmark';
-    }
-
-    const activeTuner = this.mountEl?.querySelector?.('.ph-tuner');
-    if (activeTuner && this.report?.ops?.[this.selectedOpIdx] === op) {
-      this._updateAutoBenchmarkDom(activeTuner, op);
-    }
-    return entry;
+    let timeoutId = null;
+    const runPromise = (async () => {
+      try {
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('Auto benchmark timed out')), 12000);
+        });
+        const res = await Promise.race([
+          this.onPreviewOpEdit({
+            sourceLine: op.source_line,
+            opKind: op.op_kind,
+            editsMap,
+            allAuto: true,
+            op,
+          }),
+          timeoutPromise,
+        ]);
+        entry.loading = false;
+        entry.comparison = res?.comparison || null;
+        entry.candidateSource = res?.candidateSource || null;
+        entry.error = null;
+      } catch (err) {
+        entry.loading = false;
+        entry.error = err?.message || 'Unable to compute All-Auto benchmark';
+      } finally {
+        if (timeoutId !== null) clearTimeout(timeoutId);
+        entry.promise = null;
+      }
+      refreshActiveTunerDom();
+      return entry;
+    })();
+    entry.promise = runPromise;
+    return await runPromise;
   }
 
   _scheduleOpSandboxPreview(op, { immediate = false } = {}) {

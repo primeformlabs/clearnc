@@ -1077,18 +1077,35 @@ priv fn try_compile_polygon_stock_open_pocket(
     }
     if z_levels.is_empty() { return false }
 
-    // Build peel slices along X (stepping Y from open Y edge inward)
-    let y_lo = if open_edges.neg_y { by0 - req_clear } else { by0 + keep }
-    let y_hi = if open_edges.pos_y { by1 + req_clear } else { by1 - keep }
+    // Build peel slices along X (stepping Y from open Y stock edge inward)
+    let y_lo = if open_edges.neg_y { stock.y_min.max(by0) - tr } else { by0 + keep }
+    let y_hi = if open_edges.pos_y { stock.y_max.min(by1) + tr } else { by1 - keep }
     if y_hi < y_lo - 1e-3 { return false }
 
+    let peel_from_neg_y = open_edges.neg_y && !open_edges.pos_y
+    let peel_from_pos_y = open_edges.pos_y && !open_edges.neg_y
     let slice_ys: Vec<f64> = []
-    if open_edges.neg_y && !open_edges.pos_y {
-        let y = y_lo
-        while y <= y_hi + 1e-4 && slice_ys.len() < 240 {
-            slice_ys.push(round3(y.min(y_hi)))
-            if (y - y_hi).abs() < 1e-4 { break }
-            y += ae_mm
+    if peel_from_neg_y {
+        let total_y = (y_hi - y_lo).max(0.0)
+        if total_y > 1e-4 {
+            let n_steps = (total_y / ae_mm).ceil().clamp(1.0, 240.0).to_u64()
+            let dy = total_y / (n_steps.to_f64())
+            for k in 1..=n_steps {
+                slice_ys.push(round3((y_lo + (k.to_f64()) * dy).min(y_hi)))
+            }
+        } else {
+            slice_ys.push(round3(y_hi))
+        }
+    } else if peel_from_pos_y {
+        let total_y = (y_hi - y_lo).max(0.0)
+        if total_y > 1e-4 {
+            let n_steps = (total_y / ae_mm).ceil().clamp(1.0, 240.0).to_u64()
+            let dy = total_y / (n_steps.to_f64())
+            for k in 1..=n_steps {
+                slice_ys.push(round3((y_hi - (k.to_f64()) * dy).max(y_lo)))
+            }
+        } else {
+            slice_ys.push(round3(y_lo))
         }
     } else {
         let y = y_hi
@@ -1100,8 +1117,17 @@ priv fn try_compile_polygon_stock_open_pocket(
     }
     if slice_ys.is_empty() { return false }
 
-    // Determine entry side along X (`+1.0` = enter from -X and cut +X; `-1.0` = enter from +X and cut -X)
-    let cut_pos_x = open_edges.neg_x || !open_edges.pos_x
+    // Determine climb-milling entry side along X:
+    // - Peeling -Y from +Y open edge: solid is in -Y -> climb cuts +X (`cut_pos_x = true`)
+    // - Peeling +Y from -Y open edge: solid is in +Y -> climb cuts -X (`cut_pos_x = false`)
+    // - Otherwise (open X): enter from open X side.
+    let cut_pos_x = if peel_from_pos_y {
+        true
+    } else if peel_from_neg_y {
+        false
+    } else {
+        open_edges.neg_x || !open_edges.pos_x
+    }
     let x_scan_lo = ex0.min(bx0 - ext)
     let x_scan_hi = ex1.max(bx1 + ext)
 
@@ -1221,11 +1247,36 @@ priv fn try_compile_polygon_stock_open_pocket(
     }
     if slices.is_empty() { return false }
 
-    // Verify the initial open-air entry plunge point clears `spoly` by >= `tr`!
-    // If no slice start clears `spoly`, fall back to helical pocket entry.
+    // Resolve an open-air initial plunge point `(entry_x, entry_y)` that clears `spoly` by >= `tr`.
+    // When only +Y or -Y is open (e.g., an overhanging circular rear/front notch), the first cutting
+    // slice `first_sl` engages the stock edge, so we plunge in open air outside the open Y stock face
+    // (`stock.y_max + req_clear` or `stock.y_min - req_clear`) and feed horizontally into `first_sl`.
     let first_sl = slices[0]
-    if stock_polygon_outside_clearance((first_sl.1, first_sl.0), spoly) < tr - 1e-3 {
-        return false
+    let entry_x = first_sl.1
+    let entry_y = first_sl.0
+    if stock_polygon_outside_clearance((entry_x, entry_y), spoly) < tr - 1e-3 {
+        let found_air = false
+        if open_edges.pos_y {
+            let cand_y = round3(stock.y_max + req_clear)
+            if stock_polygon_outside_clearance((entry_x, cand_y), spoly) >= tr - 1e-3
+                && signed_dist_poly_world((entry_x, cand_y), ext_poly.view_of()) >= keep - 1e-3
+            {
+                entry_y = cand_y
+                found_air = true
+            }
+        }
+        if !found_air && open_edges.neg_y {
+            let cand_y = round3(stock.y_min - req_clear)
+            if stock_polygon_outside_clearance((entry_x, cand_y), spoly) >= tr - 1e-3
+                && signed_dist_poly_world((entry_x, cand_y), ext_poly.view_of()) >= keep - 1e-3
+            {
+                entry_y = cand_y
+                found_air = true
+            }
+        }
+        if !found_air {
+            return false
+        }
     }
 
     let safe_link_z = (z_top + clearance_z).max(clearance_z).min(retract_z)
@@ -1237,7 +1288,7 @@ priv fn try_compile_polygon_stock_open_pocket(
         moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(hop_z)), ..base.clone() })
 
         let approach_z = clearnc_core.cycle_opt.live_z_approach(z_cur, z_top, clearance_z, hop_z)
-        moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(first_sl.1), y: .Some(first_sl.0), ..base.clone() })
+        moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(entry_x), y: .Some(entry_y), ..base.clone() })
         moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(approach_z)), ..base.clone() })
         moves.push(clearnc_core.ir.Move {
             kind: "linear",
@@ -1247,11 +1298,24 @@ priv fn try_compile_polygon_stock_open_pocket(
             meta: adaptive_move_meta(),
             ..base.clone()
         })
+        if (entry_x - first_sl.1).hypot(entry_y - first_sl.0) > 1e-3 {
+            moves.push(clearnc_core.ir.Move {
+                kind: "linear",
+                x: .Some(first_sl.1),
+                y: .Some(first_sl.0),
+                z: .Some(round3(z_next)),
+                feed: .Some(rct_feed),
+                feed_mode: .Some("mm_min"),
+                meta: adaptive_move_meta(),
+                ..base.clone()
+            })
+        }
 
         let z_lift = round3((z_next + micro_lift).min(safe_link_z))
         for s_idx in 0..slices.len() {
             let sl = slices[s_idx]
             if s_idx > 0 {
+                let prev_sl = slices[s_idx - 1]
                 let lift_meta = adaptive_move_meta()
                 lift_meta.extra_bool.insert("micro_lift", true)
                 moves.push(clearnc_core.ir.Move {
@@ -1262,24 +1326,71 @@ priv fn try_compile_polygon_stock_open_pocket(
                     meta: lift_meta.clone(),
                     ..base.clone()
                 })
-                moves.push(clearnc_core.ir.Move {
-                    kind: "linear",
-                    x: .Some(sl.1),
-                    y: .Some(sl.0),
-                    z: .Some(z_lift),
-                    feed: .Some(reposition_feed),
-                    feed_mode: .Some("mm_min"),
-                    meta: lift_meta,
-                    ..base.clone()
-                })
-                // Only plunge vertically if clear of stock polygon; otherwise ramp smoothly!
+                let prev_lo = prev_sl.1.min(prev_sl.2)
+                let prev_hi = prev_sl.1.max(prev_sl.2)
+                let in_prev_cleared_slot = (peel_from_pos_y || peel_from_neg_y)
+                    && sl.1 >= prev_lo - 0.1
+                    && sl.1 <= prev_hi + 0.1
+                    && (sl.0 - prev_sl.0).abs() <= tr + 0.05
                 if stock_polygon_outside_clearance((sl.1, sl.0), spoly) >= tr - 1e-3 {
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(sl.1),
+                        y: .Some(sl.0),
+                        z: .Some(z_lift),
+                        feed: .Some(reposition_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: lift_meta,
+                        ..base.clone()
+                    })
                     moves.push(clearnc_core.ir.Move {
                         kind: "linear",
                         z: .Some(round3(z_next)),
                         feed: .Some(plunge_feed),
                         feed_mode: .Some("mm_min"),
                         meta: adaptive_move_meta(),
+                        ..base.clone()
+                    })
+                } else if in_prev_cleared_slot {
+                    // Descend cleanly into the already-cleared slot of `prev_sl`, then feed horizontally
+                    // into the new slice Y so the floor stays flat with zero in-stock plunges.
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(sl.1),
+                        y: .Some(prev_sl.0),
+                        z: .Some(z_lift),
+                        feed: .Some(reposition_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: lift_meta,
+                        ..base.clone()
+                    })
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        z: .Some(round3(z_next)),
+                        feed: .Some(plunge_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: adaptive_move_meta(),
+                        ..base.clone()
+                    })
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(sl.1),
+                        y: .Some(sl.0),
+                        z: .Some(round3(z_next)),
+                        feed: .Some(rct_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: adaptive_move_meta(),
+                        ..base.clone()
+                    })
+                } else {
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(sl.1),
+                        y: .Some(sl.0),
+                        z: .Some(z_lift),
+                        feed: .Some(reposition_feed),
+                        feed_mode: .Some("mm_min"),
+                        meta: lift_meta,
                         ..base.clone()
                     })
                 }

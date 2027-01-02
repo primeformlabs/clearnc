@@ -1453,3 +1453,273 @@ setup "Op1" (axis: +Z) {
     }
     assert saw_u01 && saw_u03 && saw_u18
 }
+
+test "issue105 check_tool emits M01 operator check without probe and G65 P9858 with probe" {
+    let src_manual = """
+clearnc v1
+program "CheckToolManual" { flavor: mill_3axis, units: metric, material: "IS2062 E250 Mild Steel", author: engineer }
+stock { form: block, size: (200mm, 100mm, 25mm), pre_machined: [top, bottom, left, right, front, rear] }
+tools {
+  tool drill_65 { pocket: 4, type: twist_drill, dia: 6.5mm, angle: 118deg, flute_len: 55mm, reach: 65mm, material: hss }
+  tool em_6     { pocket: 6, type: flat_end_mill, dia: 6.0mm, flutes: 4, flute_len: 22mm, reach: 26mm, center_cutting: true }
+}
+points holes { (0mm, 0mm) }
+setup "Op1" (axis: +Z) {
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 50mm, clearance_z: 5mm }
+  step "DrillAndCheck" {
+    drill { tool: drill_65, at: holes, z_top: 0mm, depth: 10mm, speed: 750 rpm, feed: 75 mm/min }
+    check_tool { tool: drill_65, mode: breakage }
+    bore { tool: em_6, at: holes, dia: 8.0mm, pilot_dia: 6.5mm, z_top: 0mm, z_bottom: -10mm, step_down: 1.0mm, speed: 3600 rpm, feed: 120 mm/min }
+    check_tool { tool: em_6, mode: length_and_radius }
+  }
+}
+"""
+    let (p1_opt, r1) = clearnc_core.expander.parse_and_expand(src_manual)
+    assert r1.ok()
+    let .Some(p1) = p1_opt else { assert false; return }
+    let plan1 = compile_mill3(p1)
+    let .Some(m80) = clearnc_core.machines.resolve_builtin_machine("mitsubishi_m80") else { assert false; return }
+    let (files1, _) = clearnc_core.post_mill3.post_mill3_with_machine(
+        plan1,
+        m80,
+        .None,
+        1001,
+        clearnc_core.ir.Mill3PostOptions {},
+    )
+    let gcode1 = ""
+    for (_, v) in files1.entries() {
+        gcode1 = "${gcode1}\n${v}"
+    }
+    assert gcode1.contains("M01 (OPERATOR CHECK: INSPECT TOOL DRILL_65 FOR BREAKAGE")
+    assert gcode1.contains("M01 (OPERATOR CHECK: INSPECT TOOL EM_6 FOR LENGTH_AND_RADIUS")
+
+    let src_probe = """
+clearnc v1
+program "CheckToolProbe" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (200mm, 100mm, 25mm) }
+tools {
+  tool probe    { pocket: 99, type: touch_probe, dia: 6.0mm, reach: 50mm }
+  tool drill_65 { pocket: 4,  type: twist_drill, dia: 6.5mm, angle: 118deg, flute_len: 55mm, reach: 65mm }
+}
+points holes { (0mm, 0mm) }
+setup "Op1" (axis: +Z) {
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 50mm, clearance_z: 5mm }
+  step "DrillAndProbeCheck" {
+    drill { tool: drill_65, at: holes, z_top: 0mm, depth: 10mm, speed: 750 rpm, feed: 75 mm/min }
+    check_tool { tool: drill_65, mode: breakage, tol: 0.05mm }
+  }
+}
+"""
+    let (p2_opt, r2) = clearnc_core.expander.parse_and_expand(src_probe)
+    assert r2.ok()
+    let .Some(p2) = p2_opt else { assert false; return }
+    let plan2 = compile_mill3(p2)
+    let (files2, _) = clearnc_core.post_mill3.post_mill3_with_machine(
+        plan2,
+        m80,
+        .None,
+        1001,
+        clearnc_core.ir.Mill3PostOptions {},
+    )
+    let gcode2 = ""
+    for (_, v) in files2.entries() {
+        gcode2 = "${gcode2}\n${v}"
+    }
+    assert gcode2.contains("G65 P9858 T4 H4")
+}
+
+test "issue105 pre-M06 transition rapid stays attached to outgoing step before tool_change" {
+    let src = """
+clearnc v1
+program "StepTransitionMeta" { flavor: mill_3axis, units: metric, material: "6061-T6", author: engineer }
+stock { form: block, size: (200mm, 100mm, 25mm) }
+tools {
+  tool em_6     { pocket: 6,  type: flat_end_mill, dia: 6.0mm,  flutes: 4, flute_len: 22mm, reach: 26mm, center_cutting: true }
+  tool drill_16 { pocket: 21, type: twist_drill,   dia: 16.0mm, angle: 118deg, flute_len: 70mm, reach: 85mm }
+  tool rough_12 { pocket: 2,  type: flat_end_mill, dia: 12.0mm, flutes: 4, flute_len: 37mm, reach: 50mm, center_cutting: true }
+}
+points holes { (0mm, 0mm) }
+contour pkt { rect center: (0mm, 0mm), size: (40mm, 30mm) }
+setup "Op1" (axis: +Z) {
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 80mm, clearance_z: 5mm, optional_stop: true }
+  defaults { coolant: flood }
+  step "Step1_EM6" {
+    bore { tool: em_6, at: holes, dia: 8.0mm, z_top: 0mm, z_bottom: -10mm, step_down: 2.0mm, speed: 3600 rpm, feed: 150 mm/min }
+  }
+  step "Step2_Drill16" {
+    drill { tool: drill_16, at: holes, z_top: 0mm, depth: 12mm, speed: 800 rpm, feed: 100 mm/min }
+  }
+  step "Step3_Rough12" {
+    pocket { tool: rough_12, boundary: pkt, z_top: 0mm, z_bottom: -8mm, step_down: 4mm, step_over: 40%, speed: 2400 rpm, feed: 500 mm/min }
+  }
+}
+"""
+    let (prog_opt, rep) = clearnc_core.expander.parse_and_expand(src)
+    assert rep.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+
+    let first_step2: Option<clearnc_core.ir.Move> = .None
+    let first_step3: Option<clearnc_core.ir.Move> = .None
+    for mv in moves {
+        if mv.step_index == 2 && first_step2.is_none() {
+            first_step2 = .Some(mv.clone())
+        }
+        if mv.step_index == 3 && first_step3.is_none() {
+            first_step3 = .Some(mv.clone())
+        }
+    }
+    let .Some(m2) = first_step2 else { assert false; return }
+    assert m2.kind == "tool_change"
+    assert m2.tool_name == .Some("drill_16")
+
+    let .Some(m3) = first_step3 else { assert false; return }
+    assert m3.kind == "tool_change"
+    assert m3.tool_name == .Some("rough_12")
+}
+
+test "issue105 end-to-end bearing deck repro fixes #3, #7, #8, #9" {
+    let src = """
+clearnc v1
+program "SSL_REL_M_018_Bearing_Deck_500x150x33_G54" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "IS2062 E250 Mild Steel" (135 HB)
+  author:   engineer
+}
+params {
+  part_x          = 500.0mm
+  part_y          = 150.0mm
+  part_h          = 33.0mm
+  nom_y           = 140.0mm
+  extra_half_y    = (part_y - nom_y) / 2
+  hole18_dia      = 18.0mm
+  hole18_x1       = 158.0mm
+  hole18_pitch    = 184.0mm
+  hole18_x2       = hole18_x1 + hole18_pitch
+  small_dia       = 6.80mm
+  small1_x        = 37.0mm
+  small2_x        = 37.0mm + 26.0mm
+  small_from_rear = 13.0mm
+  small_depth     = 20.0mm
+  arc_x           = 313.0mm
+  arc_rad         = 55.0mm + extra_half_y
+  arc_depth       = 25.0mm + extra_half_y
+}
+stock {
+  form:         block
+  size:         (part_x, part_y, part_h)
+  pre_machined: [top, bottom, left, right, front, rear]
+}
+tools {
+  referenced: false
+  tool rough_12 { pocket: 2,  type: flat_end_mill, dia: 12.0mm, flutes: 4, flute_len: 37mm, reach: 50mm, shank_dia: 12.0mm, holder_dia: 40mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool drill_65 { pocket: 4,  type: twist_drill,   dia: 6.5mm,  angle: 118deg, flute_len: 55mm, reach: 65mm, max_depth: 45mm, shank_dia: 6.5mm,  holder_dia: 36mm, depth_ref: full_dia, material: hss }
+  tool em_6     { pocket: 6,  type: flat_end_mill, dia: 6.0mm,  flutes: 4, flute_len: 22mm, reach: 26mm, shank_dia: 6.0mm,  holder_dia: 32mm, center_cutting: true, comp_mode: wear, material: coated_carbide }
+  tool drill_16 { pocket: 21, type: twist_drill,   dia: 16.0mm, angle: 118deg, flute_len: 70mm, reach: 85mm, max_depth: 65mm, shank_dia: 16.0mm, holder_dia: 40mm, depth_ref: full_dia, material: hss }
+}
+safety {
+  retract_z:       80mm
+  clearance_z:     5.0mm
+  cut_direction:   climb
+  optional_stop:   true
+  max_drill_tip_z: -40.0mm
+}
+points holes_18 {
+  (hole18_x1 - part_x / 2, 0.0mm),
+  (hole18_x2 - part_x / 2, 0.0mm)
+}
+points holes_68 {
+  (small1_x - part_x / 2, part_y / 2 - small_from_rear),
+  (small2_x - part_x / 2, part_y / 2 - small_from_rear)
+}
+contour rear_arc_notch {
+  circle center: (arc_x - part_x / 2, part_y / 2 + arc_rad - arc_depth), dia: arc_rad * 2
+}
+setup "SSL-REL-M-018 Bearing Deck 500x150x33 - Single Setup (G54 Rear-Left)" (axis: +Z) {
+  datum {
+    work_offset: "G54"
+    x_zero:      stock_left
+    y_zero:      stock_rear
+    z_zero:      finished_top_face
+  }
+  defaults { coolant: flood }
+  step "Step 1" {
+    drill      { tool: drill_65, at: holes_68, z_top: 0mm, depth: small_depth, depth_ref: full_dia, peck: 1.5mm, peck_mode: full_retract, speed: 750 rpm, feed: 75 mm/min }
+    drill      { tool: drill_65, at: holes_18, z_top: 0mm, depth: 1.4mm,       depth_ref: tip,      speed: 750 rpm, feed: 65 mm/min }
+    check_tool { tool: drill_65, mode: breakage }
+    bore       { tool: em_6,     at: holes_68, dia: small_dia, pilot_dia: 6.5mm, z_top: 0mm, z_bottom: -small_depth, step_down: 0.30mm, comp_mode: wear, lead_in: arc(rad: 0.15mm), speed: 3600 rpm, feed: 45 mm/min }
+    check_tool { tool: em_6,     mode: length_and_radius }
+  }
+  step "Step 2" {
+    drill      { tool: drill_16, at: holes_18, z_top: 0mm, depth: part_h + 0.5mm, depth_ref: full_dia, peck: 2.0mm, peck_mode: full_retract, speed: 350 rpm, feed: 95 mm/min }
+    check_tool { tool: drill_16, mode: breakage }
+  }
+  step "Step 3" {
+    pocket         { tool: rough_12, boundary: rear_arc_notch, z_top: 0mm, z_bottom: -(part_h + 0.5mm), step_down: 4.2mm, step_over: 28%, leave_wall: 0.25mm, speed: 2400 rpm, feed: 500 mm/min }
+    profile_inside { tool: rough_12, contour:  rear_arc_notch, z_top: 0mm, z_bottom: -(part_h + 0.5mm), step_down: 11.2mm, helix_ramp: false, comp_mode: wear, lead_in: arc(rad: 3.0mm), speed: 2400 rpm, feed: 420 mm/min }
+    bore           { tool: rough_12, at: holes_18, dia: hole18_dia, pilot_dia: 16.0mm, z_top: 0mm, z_bottom: -(part_h + 0.5mm), step_down: 1.50mm, finish_step_down: 4.0mm, leave_wall: 0.15mm, finish_pass: true, comp_mode: wear, lead_in: arc(rad: 1.5mm), speed: 2400 rpm, feed: 170 mm/min, finish_feed: 145 mm/min }
+    check_tool     { tool: rough_12, mode: length_and_radius }
+  }
+}
+"""
+    let (prog_opt, er) = clearnc_core.expander.parse_and_expand(src)
+    assert er.ok()
+    let .Some(prog) = prog_opt else { assert false; return }
+
+    // Issue #9: no CNC-M14 mill scale warning when top is pre_machined
+    let vrep = clearnc_core.validator.validate_expanded(prog, .None)
+    assert vrep.ok()
+    for d in vrep.diagnostics {
+        assert !(d.code == "CNC-M14" && d.rule == "unspotted_hss_mill_scale_entry")
+    }
+
+    let plan = compile_mill3(prog)
+    let moves = plan.setups[0].moves
+
+    // Issue #3: pocket on rear_arc_notch has 0 arc moves (directional peel, no 360-deg air circles)
+    let pocket_linear_count: u64 = 0
+    let pocket_arc_count: u64 = 0
+    let first_step2_kind = ""
+    let first_step3_kind = ""
+    for mv in moves {
+        if mv.op_kind == "pocket" {
+            if mv.kind == "linear" { pocket_linear_count += 1 }
+            if mv.kind == "arc_cw" || mv.kind == "arc_ccw" { pocket_arc_count += 1 }
+        }
+        if mv.step_index == 2 && first_step2_kind.is_empty() {
+            first_step2_kind = mv.kind.clone()
+        }
+        if mv.step_index == 3 && first_step3_kind.is_empty() {
+            first_step3_kind = mv.kind.clone()
+        }
+    }
+    assert pocket_linear_count >= 50
+    assert pocket_arc_count == 0
+
+    // Issue #8: Step 2 and Step 3 start directly on tool_change
+    assert first_step2_kind == "tool_change"
+    assert first_step3_kind == "tool_change"
+
+    // Issue #7: All 4 check_tool ops emit M01 operator checks in Mitsubishi M80 G-code
+    let .Some(m80) = clearnc_core.machines.resolve_builtin_machine("mitsubishi_m80") else { assert false; return }
+    let (files, _) = clearnc_core.post_mill3.post_mill3_with_machine(
+        plan,
+        m80,
+        .None,
+        1001,
+        clearnc_core.ir.Mill3PostOptions {},
+    )
+    let gcode = ""
+    for (_, v) in files.entries() {
+        gcode = "${gcode}\n${v}"
+    }
+    assert gcode.contains("M01 (OPERATOR CHECK: INSPECT TOOL DRILL_65 FOR BREAKAGE")
+    assert gcode.contains("M01 (OPERATOR CHECK: INSPECT TOOL EM_6 FOR LENGTH_AND_RADIUS")
+    assert gcode.contains("M01 (OPERATOR CHECK: INSPECT TOOL DRILL_16 FOR BREAKAGE")
+    assert gcode.contains("M01 (OPERATOR CHECK: INSPECT TOOL ROUGH_12 FOR LENGTH_AND_RADIUS")
+}

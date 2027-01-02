@@ -144,6 +144,38 @@ pub struct EditableFields {
     pub doc_key: Option<str> = .None,
 }
 
+/// Validated operator override envelope (Rapid / Feed / Spindle %) for a single operation.
+@derive(Eq, Show, std.Json)
+pub struct OverrideEnvelope {
+    pub rapid_prove_out_pct: u64 = 25,
+    pub rapid_max_pct: u64 = 100,
+    pub feed_min_pct: u64 = 100,
+    pub feed_safer_pct: u64 = 100,
+    pub feed_max_pct: u64 = 100,
+    pub spindle_min_pct: u64 = 100,
+    pub spindle_safer_pct: u64 = 100,
+    pub spindle_max_pct: u64 = 100,
+    pub locked_100: bool = false,
+    pub forbid_joint_spindle_drop: bool = false,
+    @std.Json(omit_empty: true)
+    pub bue_floor_vc_m_min: Option<f64> = .None,
+    pub kienzle_mc: f64 = 0.25,
+    pub base_rpm: f64 = 0.0,
+    pub base_feed_mm_min: f64 = 0.0,
+    pub base_vc_m_min: f64 = 0.0,
+    pub base_fz_mm: f64 = 0.0,
+    pub fz_opt_min_mm: f64 = 0.0,
+    pub fz_opt_max_mm: f64 = 0.0,
+    pub vc_opt_max_m_min: f64 = 0.0,
+    @std.Json(omit_empty: true)
+    pub base_stress_pct: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub base_force_n: Option<f64> = .None,
+    pub max_rpm: f64 = 0.0,
+    pub make_safer_tip: str = "",
+    pub do_not_do: str = "",
+}
+
 /// Per-operation physics health, load, deflection, and preset report.
 @derive(Eq, Show, std.Json)
 pub struct ProcessHealthOp {
@@ -179,6 +211,15 @@ pub struct ProcessHealthOp {
     @std.Json(omit_empty: true)
     pub torque_status: Option<str> = .None,
     pub cutting_force_n: f64,
+    @std.Json(omit_empty: true)
+    pub peak_force_n: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub von_mises_stress_mpa: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub stress_utilization_pct: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub gullet_packing_pct: Option<f64> = .None,
+    pub in_bue_zone: bool = false,
     pub deflection_um: f64,
     /// `"optimal"` | `"caution"` | `"risk"`
     pub deflection_status: str,
@@ -205,6 +246,8 @@ pub struct ProcessHealthOp {
     pub nose_rad_mm: Option<f64> = .None,
     @std.Json(omit_empty: true)
     pub auto_derived: Vec<AutoDerivedField> = [],
+    @std.Json(omit_empty: true)
+    pub override_envelope: Option<OverrideEnvelope> = .None,
 }
 
 /// Proactive cumulative tool-life / cut-distance advisory for work-hardening & abrasive alloys.
@@ -1452,10 +1495,28 @@ pub fn tool_is_solid_endmill(tool: Map<str, clearnc_core.ir.EvalVal>) -> bool {
             return match tt {
                 "flat_end_mill" | "flat_endmill" | "roughing_end_mill" | "roughing_endmill"
                 | "bull_nose_end_mill" | "bullnose_end_mill" | "bullnose_endmill"
+                | "bull_end_mill" | "bull_endmill"
                 | "ball_end_mill" | "ball_endmill" | "end_mill" => true,
                 _ => false,
             }
         }
+    }
+    false
+}
+
+/// Returns `true` when a `bore` or `circle_mill` op executes via helical interpolation with a milling cutter.
+pub fn is_helical_bore_op(
+    op: clearnc_core.ir.ExpandedOp,
+    tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
+) -> bool {
+    if op.kind == "circle_mill" {
+        return true
+    }
+    if op.kind != "bore" {
+        return false
+    }
+    if tool is .Some(t) {
+        return tool_is_solid_endmill(t)
     }
     false
 }
@@ -2601,6 +2662,21 @@ priv fn evaluate_lathe_op(
         .None,
     )
 
+    let override_envelope: Option<OverrideEnvelope> = Option.Some(build_lathe_override_envelope(
+        kind,
+        is_pitch_locked,
+        fam,
+        actual_rpm,
+        actual_vc,
+        fpr,
+        speed_gauge,
+        feed_gauge,
+        torque_load_pct,
+        power_load_pct,
+        max_rpm,
+        cutting_force_n,
+    ))
+
     .Some(ProcessHealthOp {
         setup_index: setup.index,
         setup_title: setup.title.clone(),
@@ -2641,7 +2717,560 @@ priv fn evaluate_lathe_op(
         work_hardening: fam.work_hardening(),
         tool_dia_mm: .Some(round2(tool_dia)),
         nose_rad_mm: .Some(round2(nose_rad)),
+        override_envelope,
     })
+}
+
+@derive(Copy)
+priv struct KienzleMatParams {
+    kc1_1_mpa: f64,
+    mc: f64,
+    mu_r: f64,
+    kte_n_mm: f64,
+    kre_n_mm: f64,
+    chip_swell: f64,
+    bue_amp: f64,
+    bue_min_vc: f64,
+}
+
+priv fn kienzle_params_for_family(fam: MaterialFamily, is_hss: bool) -> KienzleMatParams {
+    let base = match fam {
+        .Aluminum => KienzleMatParams { kc1_1_mpa: 750.0, mc: 0.22, mu_r: 0.32, kte_n_mm: 9.0, kre_n_mm: 12.0, chip_swell: 2.6, bue_amp: 1.15, bue_min_vc: 60.0 },
+        .MildSteel => KienzleMatParams { kc1_1_mpa: 1850.0, mc: 0.25, mu_r: 0.38, kte_n_mm: 18.0, kre_n_mm: 24.0, chip_swell: 2.8, bue_amp: 1.25, bue_min_vc: 55.0 },
+        .AlloySteel => KienzleMatParams { kc1_1_mpa: 2150.0, mc: 0.25, mu_r: 0.40, kte_n_mm: 20.0, kre_n_mm: 26.0, chip_swell: 2.8, bue_amp: 1.20, bue_min_vc: 50.0 },
+        .Stainless => KienzleMatParams { kc1_1_mpa: 2450.0, mc: 0.26, mu_r: 0.44, kte_n_mm: 24.0, kre_n_mm: 32.0, chip_swell: 3.0, bue_amp: 1.38, bue_min_vc: 45.0 },
+        .Titanium => KienzleMatParams { kc1_1_mpa: 1750.0, mc: 0.24, mu_r: 0.45, kte_n_mm: 22.0, kre_n_mm: 30.0, chip_swell: 2.6, bue_amp: 1.30, bue_min_vc: 22.0 },
+        .Superalloy => KienzleMatParams { kc1_1_mpa: 2850.0, mc: 0.27, mu_r: 0.48, kte_n_mm: 28.0, kre_n_mm: 38.0, chip_swell: 3.0, bue_amp: 1.35, bue_min_vc: 15.0 },
+        .BrassCopper => KienzleMatParams { kc1_1_mpa: 950.0, mc: 0.21, mu_r: 0.30, kte_n_mm: 10.0, kre_n_mm: 14.0, chip_swell: 2.4, bue_amp: 1.10, bue_min_vc: 50.0 },
+        .CastIron => KienzleMatParams { kc1_1_mpa: 1350.0, mc: 0.24, mu_r: 0.36, kte_n_mm: 14.0, kre_n_mm: 18.0, chip_swell: 2.2, bue_amp: 1.10, bue_min_vc: 45.0 },
+        .Polymer => KienzleMatParams { kc1_1_mpa: 350.0, mc: 0.18, mu_r: 0.28, kte_n_mm: 5.0, kre_n_mm: 7.0, chip_swell: 2.5, bue_amp: 1.0, bue_min_vc: 20.0 },
+    }
+    if is_hss {
+        KienzleMatParams {
+            kc1_1_mpa: base.kc1_1_mpa,
+            mc: base.mc,
+            mu_r: base.mu_r,
+            kte_n_mm: base.kte_n_mm * 0.70,
+            kre_n_mm: base.kre_n_mm * 0.70,
+            chip_swell: base.chip_swell,
+            bue_amp: base.bue_amp,
+            bue_min_vc: base.bue_min_vc * 0.32,
+        }
+    } else {
+        base
+    }
+}
+
+@derive(Copy)
+priv struct MillingMechanicsEval {
+    peak_fxy_n: f64,
+    peak_torque_nm: f64,
+    cutting_power_kw: f64,
+    von_mises_stress_mpa: f64,
+    stress_utilization_pct: f64,
+    gullet_packing_ratio: f64,
+    in_bue_zone: bool,
+}
+
+priv fn evaluate_milling_mechanics_blood(
+    fam: MaterialFamily,
+    substrate: str,
+    tdia: f64,
+    flutes_f: f64,
+    flute_len_mm: f64,
+    ae_mm: f64,
+    ap_mm: f64,
+    rpm: f64,
+    vf_mm_min: f64,
+    cut_dir: str,
+    is_tsc: bool,
+) -> MillingMechanicsEval {
+    let is_hss = substrate == "hss" || substrate == "hss_oxide" || substrate == "hss_co"
+    let km = kienzle_params_for_family(fam, is_hss)
+    let n_rpm = rpm.max(1.0)
+    let zf: u64 = flutes_f.round().max(1.0).to_u64()
+    let d = tdia.max(0.2)
+    let r = 0.5 * d
+    let vc_m_min = std.f64.PI * d * n_rpm / 1000.0
+    let fz = (vf_mm_min.max(0.0)) / (n_rpm * zf.to_f64())
+
+    let in_bue_zone = vc_m_min < km.bue_min_vc
+    let bue_mult = if in_bue_zone && km.bue_amp > 1.0 {
+        let depth_in_bue = ((km.bue_min_vc - vc_m_min) / (0.12 * km.bue_min_vc.max(1.0))).clamp(0.65, 1.0)
+        1.0 + (km.bue_amp - 1.0) * depth_in_bue
+    } else {
+        1.0
+    }
+
+    let (phi_st, phi_ex): (f64, f64) = if ae_mm >= d * 0.85 - 1e-6 {
+        (0.0, std.f64.PI)
+    } else {
+        let cos_a = (1.0 - (2.0 * ae_mm / d)).clamp(-1.0, 1.0)
+        let ang = cos_a.acos()
+        if cut_dir == "conventional" {
+            (0.0, ang)
+        } else {
+            (std.f64.PI - ang, std.f64.PI)
+        }
+    }
+    let wrap_rad = (phi_ex - phi_st).max(0.0)
+    if ap_mm <= 1e-9 || wrap_rad <= 1e-9 || fz <= 1e-12 {
+        return MillingMechanicsEval {
+            peak_fxy_n: 0.0,
+            peak_torque_nm: 0.0,
+            cutting_power_kw: 0.0,
+            von_mises_stress_mpa: 0.0,
+            stress_utilization_pct: 0.0,
+            gullet_packing_ratio: 0.0,
+            in_bue_zone,
+        }
+    }
+
+    let tau = 2.0 * std.f64.PI
+    let n_theta: u64 = 16
+    let n_z_raw: u64 = (ap_mm / 0.50).ceil().to_u64()
+    let n_z: u64 = if n_z_raw < 6 { 6 } else if n_z_raw > 24 { 24 } else { n_z_raw }
+    let dz = ap_mm / n_z.to_f64()
+
+    let tan_beta = (35.0 * std.f64.PI / 180.0).tan()
+    let k_psi = 2.0 * tan_beta / d
+    let tooth_pitch_rad = tau / zf.to_f64()
+    let one_minus_mc = (1.0 - km.mc).clamp(0.40, 0.95)
+    let kc_fz_pow = km.kc1_1_mpa * fz.pow(one_minus_mc)
+    let l_crit = flute_len_mm.max(ap_mm)
+
+    let peak_fxy_n: f64 = 0.0
+    let peak_m_root_nmm: f64 = 0.0
+    let peak_fz_n: f64 = 0.0
+    let peak_ft_n: f64 = 0.0
+    let sum_ft_n: f64 = 0.0
+
+    for i_theta in 0..n_theta {
+        let theta = tooth_pitch_rad * i_theta.to_f64() / n_theta.to_f64()
+        let fx: f64 = 0.0
+        let fy: f64 = 0.0
+        let fz_ax: f64 = 0.0
+        let ft_step: f64 = 0.0
+        let mx_root: f64 = 0.0
+        let my_root: f64 = 0.0
+
+        for j_flute in 0..zf {
+            let flute_base = theta + tooth_pitch_rad * j_flute.to_f64()
+            for k_slice in 0..n_z {
+                let z_mid = (k_slice.to_f64() + 0.5) * dz
+                let phi_raw = flute_base - k_psi * z_mid
+                let phi = phi_raw - (phi_raw / tau).floor() * tau
+                if phi >= phi_st && phi <= phi_ex {
+                    let sin_phi = phi.sin()
+                    let cos_phi = phi.cos()
+                    if sin_phi > 1e-9 {
+                        let shear_n_mm = kc_fz_pow * sin_phi.pow(one_minus_mc)
+                        let dft = bue_mult * (shear_n_mm + km.kte_n_mm) * dz
+                        let dfr = bue_mult * (km.mu_r * shear_n_mm + km.kre_n_mm) * dz
+                        let dfa = tan_beta * dft
+
+                        let dfx = -dft * cos_phi - dfr * sin_phi
+                        let dfy = dft * sin_phi - dfr * cos_phi
+
+                        let arm = (l_crit - z_mid).max(0.0)
+                        fx += dfx
+                        fy += dfy
+                        fz_ax += dfa
+                        ft_step += dft
+                        mx_root += arm * dfx
+                        my_root += arm * dfy
+                    }
+                }
+            }
+        }
+
+        let fxy = fx.hypot(fy)
+        let m_root = mx_root.hypot(my_root)
+        if fxy > peak_fxy_n { peak_fxy_n = fxy }
+        if m_root > peak_m_root_nmm { peak_m_root_nmm = m_root }
+        if fz_ax.abs() > peak_fz_n { peak_fz_n = fz_ax.abs() }
+        if ft_step > peak_ft_n { peak_ft_n = ft_step }
+        sum_ft_n += ft_step
+    }
+
+    let mean_ft_n = sum_ft_n / n_theta.to_f64()
+    let mean_torque_nm = mean_ft_n * r / 1000.0
+    let peak_torque_nm = peak_ft_n * r / 1000.0
+    let cutting_power_kw = mean_torque_nm * n_rpm / 9549.3
+
+    let core_ratio: f64 = if zf <= 2 { 0.56 } else if zf == 3 { 0.60 } else if zf == 4 { 0.64 } else { 0.70 }
+    let d_core = (d * core_ratio).max(0.15)
+    let d_core3 = d_core * d_core * d_core
+    let w_bending = std.f64.PI * d_core3 / 32.0
+    let w_polar = std.f64.PI * d_core3 / 16.0
+    let a_core = 0.25 * std.f64.PI * d_core * d_core
+
+    let trs_mpa: f64 = match substrate {
+        "hss" | "hss_oxide" => 2100.0,
+        "hss_co" => 2400.0,
+        "carbide" => 3200.0,
+        _ => 3500.0,
+    }
+    let cyclic_sf: f64 = if is_hss { 2.5 } else { 2.8 }
+    let allowable_stress_mpa = trs_mpa / cyclic_sf
+
+    let flute_root_bending_mpa = 1.35 * (peak_m_root_nmm / w_bending) + (peak_fz_n / a_core)
+    let flute_root_torsion_mpa = 1.25 * (1000.0 * peak_torque_nm / w_polar)
+    let von_mises_stress_mpa = (flute_root_bending_mpa * flute_root_bending_mpa
+        + 3.0 * flute_root_torsion_mpa * flute_root_torsion_mpa)
+        .sqrt()
+    let stress_utilization_pct = 100.0 * von_mises_stress_mpa / allowable_stress_mpa.max(1.0)
+
+    let cos_diff = (phi_st.cos() - phi_ex.cos()).max(0.0)
+    let v_chip_mm3 = fz * ap_mm * r * cos_diff
+    let v_gullet_mm3 = (ap_mm / zf.to_f64()) * (0.25 * std.f64.PI * (d * d - d_core * d_core).max(0.01)) * 0.52
+    let psi_evac = if !is_tsc {
+        (0.45 * (ap_mm / d - 0.80).max(0.0) * (wrap_rad / std.f64.PI)).exp()
+    } else {
+        (0.06 * (ap_mm / d - 2.00).max(0.0)).exp()
+    }
+    let gullet_packing_ratio = if v_gullet_mm3 > 1e-9 {
+        (km.chip_swell * v_chip_mm3 / v_gullet_mm3) * psi_evac
+    } else {
+        0.0
+    }
+
+    MillingMechanicsEval {
+        peak_fxy_n,
+        peak_torque_nm,
+        cutting_power_kw,
+        von_mises_stress_mpa,
+        stress_utilization_pct,
+        gullet_packing_ratio,
+        in_bue_zone,
+    }
+}
+
+priv fn build_mill_override_envelope(
+    kind: str,
+    is_pitch_locked: bool,
+    is_hss: bool,
+    fam: MaterialFamily,
+    actual_rpm: f64,
+    actual_vc: f64,
+    vf_mm_min: f64,
+    flutes: f64,
+    base_fz: f64,
+    speed_gauge: ParamGauge,
+    feed_gauge: ParamGauge,
+    vc_opt_min: f64,
+    vc_opt_max: f64,
+    spindle_curve: SpindleCurve,
+    torque_load_pct: f64,
+    power_load_pct: f64,
+    drill_torsion_pct: Option<f64>,
+    base_stress_pct: Option<f64>,
+    base_force_n: Option<f64>,
+    max_rpm: f64,
+    mill_phys: Option<MillingMechanicsEval>,
+) -> OverrideEnvelope {
+    let km = kienzle_params_for_family(fam, is_hss)
+    let is_axial_hole = match kind {
+        "tap" | "ream" | "spot_drill" | "center_drill" | "drill" | "cross_drill" | "axial_drill" => true,
+        _ => false,
+    }
+    let bue_floor_vc: Option<f64> = if fam.work_hardening() && !is_hss && !is_axial_hole {
+        .Some(round1(km.bue_min_vc))
+    } else {
+        .None
+    }
+    let fz_opt_min = (feed_gauge.opt_min / (actual_rpm.max(1.0) * flutes.max(1.0))).max(0.004)
+    let fz_opt_max = (feed_gauge.opt_max / (actual_rpm.max(1.0) * flutes.max(1.0))).max(fz_opt_min * 1.2)
+
+    if is_pitch_locked {
+        return OverrideEnvelope {
+            rapid_prove_out_pct: 25,
+            rapid_max_pct: 100,
+            feed_min_pct: 100,
+            feed_safer_pct: 100,
+            feed_max_pct: 100,
+            spindle_min_pct: 100,
+            spindle_safer_pct: 100,
+            spindle_max_pct: 100,
+            locked_100: true,
+            forbid_joint_spindle_drop: false,
+            bue_floor_vc_m_min: .None,
+            kienzle_mc: round2(km.mc),
+            base_rpm: actual_rpm.round(),
+            base_feed_mm_min: round1(vf_mm_min),
+            base_vc_m_min: round1(actual_vc),
+            base_fz_mm: round4(base_fz),
+            fz_opt_min_mm: round4(fz_opt_min),
+            fz_opt_max_mm: round4(fz_opt_max),
+            vc_opt_max_m_min: round1(vc_opt_max),
+            base_stress_pct,
+            base_force_n,
+            max_rpm: max_rpm.round(),
+            make_safer_tip: "Rapid 25% on approach · Keep Feed & Spindle locked at 100% (synchronized pitch).",
+            do_not_do: "DO NOT change Feed or Spindle override during tapping — breaks tap immediately.",
+        }
+    }
+
+    let rub_fz_floor = if fam.work_hardening() && !(kind == "chamfer" || kind == "edge_break" || kind == "engrave") {
+        fz_opt_min * 0.90
+    } else {
+        base_fz * 0.50
+    }
+    let feed_min_pct: u64 = 100
+    for step in 10..21 {
+        let pct = step * 5
+        let fz_p = base_fz * (pct.to_f64() / 100.0)
+        if fz_p >= rub_fz_floor - 1e-6 {
+            feed_min_pct = pct
+            break
+        }
+    }
+    let kienzle_exp = (1.0 - km.mc).clamp(0.5, 1.0)
+    let (akw_100, atq_100) = spindle_curve.available_at_rpm(actual_rpm)
+    let feed_max_pct: u64 = feed_min_pct
+    for step in 10..31 {
+        let pct = step * 5
+        let scale = pct.to_f64() / 100.0
+        let force_scale = scale.pow(kienzle_exp)
+        let ok = if mill_phys is .Some(mrep) {
+            mrep.stress_utilization_pct * force_scale <= 100.0
+                && mrep.gullet_packing_ratio * scale <= 0.35
+                && mrep.peak_torque_nm * force_scale <= 0.85 * atq_100
+                && mrep.cutting_power_kw * force_scale <= 0.85 * akw_100
+        } else {
+            let scaled_f = vf_mm_min * scale
+            let tq_ok = torque_load_pct * force_scale <= 85.0 && power_load_pct * scale <= 85.0
+            let drill_ok = match drill_torsion_pct {
+                .Some(dt) => dt * force_scale <= 75.0,
+                .None => true,
+            }
+            let cap_ok = if kind == "spot_drill" { pct <= 110 } else { scaled_f <= feed_gauge.opt_max * 1.15 }
+            tq_ok && drill_ok && cap_ok
+        }
+        if ok {
+            feed_max_pct = pct
+        }
+    }
+    if feed_max_pct < feed_min_pct {
+        feed_max_pct = feed_min_pct
+    }
+    let feed_safer_pct: u64 = if feed_max_pct < 100 {
+        feed_max_pct
+    } else if feed_min_pct >= 90 {
+        feed_min_pct
+    } else {
+        let mid = ((feed_min_pct + 100) / 2 + 2) / 5 * 5
+        if mid < feed_min_pct { feed_min_pct } else if mid > 90 { 90 } else { mid }
+    }
+
+    let spindle_min_pct: u64 = 100
+    for step in 10..21 {
+        let pct = step * 5
+        let scale = pct.to_f64() / 100.0
+        let rpm_s = actual_rpm * scale
+        let vc_s = actual_vc * scale
+        let fz_ratio = 1.0 / scale.max(0.1)
+        let fz_s = base_fz * fz_ratio
+        let bue_ok = match bue_floor_vc {
+            .Some(bue) => vc_s >= bue - 0.1,
+            .None => true,
+        }
+        if !bue_ok {
+            continue
+        }
+        let force_scale = fz_ratio.pow(kienzle_exp)
+        let ok = if mill_phys is .Some(mrep) {
+            if vc_s < km.bue_min_vc - 0.1 || mrep.in_bue_zone {
+                false
+            } else {
+                let (akw, atq) = spindle_curve.available_at_rpm(rpm_s)
+                mrep.stress_utilization_pct * force_scale <= 100.0
+                    && mrep.gullet_packing_ratio * fz_ratio <= 0.35
+                    && mrep.peak_torque_nm * force_scale <= 0.85 * atq
+                    && mrep.cutting_power_kw * force_scale * scale <= 0.85 * akw
+            }
+        } else {
+            let vc_floor = bue_floor_vc ?? (vc_opt_min * 0.75)
+            vc_s >= vc_floor - 0.1 && fz_s <= fz_opt_max * 1.15 && torque_load_pct * force_scale <= 85.0
+        }
+        if ok {
+            spindle_min_pct = pct
+            break
+        }
+    }
+
+    let spindle_max_pct: u64 = 100
+    for step in 20..25 {
+        let pct = step * 5
+        let scale = pct.to_f64() / 100.0
+        let rpm_s = actual_rpm * scale
+        let vc_s = actual_vc * scale
+        let fz_s = base_fz / scale
+        let rpm_ok = rpm_s <= max_rpm + 1e-6
+        let vc_ok = vc_s <= vc_opt_max * 1.15 + 0.5
+        let fz_ok = !fam.work_hardening() || fz_s >= rub_fz_floor * 0.90
+        if rpm_ok && vc_ok && fz_ok {
+            spindle_max_pct = pct
+        }
+    }
+    let spindle_safer_pct: u64 = if fam.work_hardening() {
+        100
+    } else if spindle_max_pct < 100 {
+        spindle_max_pct
+    } else {
+        100
+    }
+    let forbid_joint_spindle_drop = fam.work_hardening() && bue_floor_vc.is_some()
+
+    let safer_stress_note = match base_stress_pct {
+        .Some(s) => {
+            let est = s * (feed_safer_pct.to_f64() / 100.0).pow(1.0 - km.mc)
+            " (stress ${f0(s)}% -> ${f0(est)}%)"
+        }
+        .None => "",
+    }
+
+    let make_safer_tip = if fam.work_hardening() {
+        "Rapid 25% on approach · Keep Spindle 100% · Lower Feed to ${feed_safer_pct}%${safer_stress_note}."
+    } else {
+        "Rapid 25% on approach · Lower Feed to ${feed_safer_pct}%${safer_stress_note} · Keep Spindle ${spindle_safer_pct}%."
+    }
+
+    let do_not_do = if forbid_joint_spindle_drop {
+        let bue = bue_floor_vc ?? 45.0
+        "DO NOT drop Spindle < ${spindle_min_pct}% (${fam.display_name()} BUE < ${f0(bue)} m/min), DO NOT drop Feed & Spindle together, DO NOT push Feed > ${feed_max_pct}%."
+    } else if kind == "spot_drill" {
+        "DO NOT exceed Feed > ${feed_max_pct}% (chips spot cone tip) or drop Spindle < ${spindle_min_pct}%."
+    } else {
+        "DO NOT push Feed > ${feed_max_pct}% (tool load limit), DO NOT drop Feed < ${feed_min_pct}% (rubbing), DO NOT drop Spindle < ${spindle_min_pct}%."
+    }
+
+    OverrideEnvelope {
+        rapid_prove_out_pct: 25,
+        rapid_max_pct: 100,
+        feed_min_pct,
+        feed_safer_pct,
+        feed_max_pct,
+        spindle_min_pct,
+        spindle_safer_pct,
+        spindle_max_pct,
+        locked_100: false,
+        forbid_joint_spindle_drop,
+        bue_floor_vc_m_min: bue_floor_vc,
+        kienzle_mc: round2(km.mc),
+        base_rpm: actual_rpm.round(),
+        base_feed_mm_min: round1(vf_mm_min),
+        base_vc_m_min: round1(actual_vc),
+        base_fz_mm: round4(base_fz),
+        fz_opt_min_mm: round4(fz_opt_min),
+        fz_opt_max_mm: round4(fz_opt_max),
+        vc_opt_max_m_min: round1(vc_opt_max.max(speed_gauge.opt_max.min(vc_opt_max * 1.2))),
+        base_stress_pct,
+        base_force_n,
+        max_rpm: max_rpm.round(),
+        make_safer_tip,
+        do_not_do,
+    }
+}
+
+priv fn build_lathe_override_envelope(
+    kind: str,
+    is_pitch_locked: bool,
+    fam: MaterialFamily,
+    actual_rpm: f64,
+    actual_vc: f64,
+    fpr: f64,
+    speed_gauge: ParamGauge,
+    feed_gauge: ParamGauge,
+    torque_load_pct: f64,
+    power_load_pct: f64,
+    max_rpm: f64,
+    cutting_force_n: f64,
+) -> OverrideEnvelope {
+    let bue_floor_vc: Option<f64> = if fam.work_hardening() && !is_pitch_locked {
+        .Some(45.0)
+    } else {
+        .None
+    }
+    if is_pitch_locked {
+        return OverrideEnvelope {
+            rapid_prove_out_pct: 25,
+            rapid_max_pct: 100,
+            feed_min_pct: 100,
+            feed_safer_pct: 100,
+            feed_max_pct: 100,
+            spindle_min_pct: 100,
+            spindle_safer_pct: 100,
+            spindle_max_pct: 100,
+            locked_100: true,
+            forbid_joint_spindle_drop: false,
+            bue_floor_vc_m_min: .None,
+            kienzle_mc: 0.25,
+            base_rpm: actual_rpm.round(),
+            base_feed_mm_min: round1(fpr * actual_rpm),
+            base_vc_m_min: round1(actual_vc),
+            base_fz_mm: round4(fpr),
+            fz_opt_min_mm: round4(feed_gauge.opt_min),
+            fz_opt_max_mm: round4(feed_gauge.opt_max),
+            vc_opt_max_m_min: round1(speed_gauge.opt_max),
+            base_stress_pct: .None,
+            base_force_n: .Some(cutting_force_n.round()),
+            max_rpm: max_rpm.round(),
+            make_safer_tip: "Rapid 25% on approach · Keep Feed & Spindle locked at 100% (synchronized thread pitch).",
+            do_not_do: "DO NOT change Feed or Spindle override during threading/tapping.",
+        }
+    }
+    let feed_min_pct: u64 = if fam.work_hardening() { 75 } else { 60 }
+    let max_load = torque_load_pct.max(power_load_pct).max(1.0)
+    let raw_fmax: u64 = ((85.0 / max_load) * 100.0 / 5.0).floor().clamp(0.0, 200.0).to_u64() * 5
+    let feed_max_pct: u64 = if raw_fmax < feed_min_pct { feed_min_pct } else if raw_fmax > 130 { 130 } else { raw_fmax }
+    let feed_safer_pct: u64 = if feed_max_pct < 100 { feed_max_pct } else if feed_min_pct > 85 { feed_min_pct } else { 85 }
+    let spindle_min_pct: u64 = match bue_floor_vc {
+        .Some(bue) => {
+            let r: u64 = ((bue / actual_vc.max(1.0)) * 100.0 / 5.0).ceil().clamp(0.0, 200.0).to_u64() * 5
+            if r < 70 { 70 } else if r > 100 { 100 } else { r }
+        }
+        .None => 80,
+    }
+    let spindle_max_pct: u64 = if actual_rpm > 1.0 {
+        let r: u64 = ((max_rpm / actual_rpm) * 100.0 / 5.0).floor().clamp(0.0, 200.0).to_u64() * 5
+        if r < 100 { 100 } else if r > 120 { 120 } else { r }
+    } else {
+        110
+    }
+    let forbid_joint = fam.work_hardening() && bue_floor_vc.is_some()
+    OverrideEnvelope {
+        rapid_prove_out_pct: 25,
+        rapid_max_pct: 100,
+        feed_min_pct,
+        feed_safer_pct,
+        feed_max_pct,
+        spindle_min_pct,
+        spindle_safer_pct: 100,
+        spindle_max_pct,
+        locked_100: false,
+        forbid_joint_spindle_drop: forbid_joint,
+        bue_floor_vc_m_min: bue_floor_vc,
+        kienzle_mc: 0.25,
+        base_rpm: actual_rpm.round(),
+        base_feed_mm_min: round1(fpr * actual_rpm),
+        base_vc_m_min: round1(actual_vc),
+        base_fz_mm: round4(fpr),
+        fz_opt_min_mm: round4(feed_gauge.opt_min),
+        fz_opt_max_mm: round4(feed_gauge.opt_max),
+        vc_opt_max_m_min: round1(speed_gauge.opt_max),
+        base_stress_pct: .None,
+        base_force_n: .Some(cutting_force_n.round()),
+        max_rpm: max_rpm.round(),
+        make_safer_tip: "Rapid 25% on approach · Lower Feed to ${feed_safer_pct}% · Keep Spindle 100%.",
+        do_not_do: if forbid_joint {
+            "DO NOT drop Spindle < ${spindle_min_pct}% (${fam.display_name()} BUE), DO NOT push Feed > ${feed_max_pct}%."
+        } else if kind == "part_off" || kind == "groove" {
+            "DO NOT exceed Feed > ${feed_max_pct}% (blade deflection) or drop Feed < ${feed_min_pct}% (rubbing)."
+        } else {
+            "DO NOT push Feed > ${feed_max_pct}% (load limit) or drop Feed < ${feed_min_pct}% (rubbing)."
+        },
+    }
 }
 
 priv fn evaluate_milling_op(
@@ -2680,10 +3309,10 @@ priv fn evaluate_milling_op(
         default_milling_flutes(kind)
     }
     let is_pitch_locked = kind == "tap"
-    let is_hole_op = match kind {
-        "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill" => {
-            !(kind == "bore" && is_solid_em)
-        }
+    let is_helical_bore = is_helical_bore_op(op, tool)
+    let physics_kind = if is_helical_bore { "profile_inside" } else { kind }
+    let is_hole_op = !is_helical_bore && match kind {
+        "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill" => true,
         _ => false,
     }
     let hole_depth = q_len(op.fields, "depth") ?? (tdia * 2.0)
@@ -2703,10 +3332,10 @@ priv fn evaluate_milling_op(
         _ => return .None,
     }
 
-    let (vc_opt_min, vc_opt_max) = if is_udrill && (kind == "drill" || kind == "cross_drill" || kind == "axial_drill") {
+    let (vc_opt_min, vc_opt_max) = if is_udrill && (physics_kind == "drill" || physics_kind == "cross_drill" || physics_kind == "axial_drill") {
         fam.udrill_vc_window(udrill_ld)
     } else {
-        fam.mill_vc_window(kind, substrate, is_tsc)
+        fam.mill_vc_window(physics_kind, substrate, is_tsc)
     }
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let rmin = (1000.0 * vc_opt_min) / (std.f64.PI * tdia.max(0.5))
@@ -2766,7 +3395,7 @@ priv fn evaluate_milling_op(
                     let (fst, fnt) = evaluate_band(fp_val, opt_lo, opt_hi, "Drill feed", fam.display_name())
                     (fp_val, fp_unit, vf, .None, opt_lo, opt_hi, fst, fnt, .Some("${f3(fpr)} mm/rev (opt ${f3(fpr_min)}-${f3(fpr_max)})"))
                 } else {
-                    let (fz_min, fz_max) = mill_fz_window_for(mech.name, kind, tool_type, tdia)
+                    let (fz_min, fz_max) = mill_fz_window_for(mech.name, physics_kind, tool_type, tdia)
                     let (fp_val, fp_unit, vf, fz, opt_lo, opt_hi) = match fq.dimension {
                         .FeedPerTooth => (fq.value, "mm/tooth", fq.value * actual_rpm * flutes, fq.value, fz_min, fz_max),
                         .FeedPerRev => (fq.value, "mm/rev", fq.value * actual_rpm, fq.value / flutes.max(1.0), round3(fz_min * flutes), round3(fz_max * flutes)),
@@ -2786,13 +3415,13 @@ priv fn evaluate_milling_op(
                     (fp_val, fp_unit, vf, .Some(round4(fz)), opt_lo, opt_hi, fst, fnt, .Some("fz ${f3(fz)} mm/tooth (opt ${f3(fz_min)}-${f3(fz_max)})"))
                 }
             } else {
-                let (fz_min, fz_max) = mill_fz_window_for(mech.name, kind, tool_type, tdia)
+                let (fz_min, fz_max) = mill_fz_window_for(mech.name, physics_kind, tool_type, tdia)
                 let mid = 0.5 * (fz_min + fz_max)
                 let vf = mid * actual_rpm * flutes
                 (round_feed_min(vf), "mm/min", vf, .Some(round4(mid)), round_feed_min(fz_min * actual_rpm * flutes), round_feed_min(fz_max * actual_rpm * flutes), "optimal", .None, .None)
             }
         } else {
-            let (fz_min, fz_max) = mill_fz_window_for(mech.name, kind, tool_type, tdia)
+            let (fz_min, fz_max) = mill_fz_window_for(mech.name, physics_kind, tool_type, tdia)
             let mid = 0.5 * (fz_min + fz_max)
             let vf = mid * actual_rpm * flutes
             (round_feed_min(vf), "mm/min", vf, .Some(round4(mid)), round_feed_min(fz_min * actual_rpm * flutes), round_feed_min(fz_max * actual_rpm * flutes), "optimal", .None, .None)
@@ -2820,6 +3449,12 @@ priv fn evaluate_milling_op(
             if sq.dimension == .Percent { tdia * (sq.value / 100.0) } else { sq.value }
         } else {
             tdia * 0.45
+        }
+    } else if is_helical_bore {
+        let bore_d = q_mm(op.fields, "dia") ?? (tdia * 1.5)
+        match q_mm(op.fields, "pilot_dia") {
+            .Some(pd) => ((bore_d - pd) * 0.5).clamp(0.05, tdia),
+            .None => ((bore_d - tdia) * 0.5).clamp(0.1, tdia),
         }
     } else {
         match kind {
@@ -2854,8 +3489,8 @@ priv fn evaluate_milling_op(
             let (ap_min, ap_max) = if dk == "peck" {
                 fam.mill_peck_window(tdia, substrate, is_tsc, is_gummy_mild)
             } else {
-                let (lo, hi) = fam.mill_ap_window(kind, tdia)
-                if ae_mm <= tdia * 0.25 + 1e-6 && is_solid_em {
+                let (lo, hi) = fam.mill_ap_window(physics_kind, tdia)
+                if ae_mm <= tdia * 0.25 + 1e-6 && is_solid_em && !is_helical_bore {
                     let fl = if tool is .Some(t) { q_len(t, "flute_len") ?? (tdia * 2.0) } else { tdia * 2.0 }
                     (lo, hi.max((fl * 0.85).min(tdia * 2.2)))
                 } else {
@@ -2914,6 +3549,57 @@ priv fn evaluate_milling_op(
     let torque_status = torque_load_band(torque_load_pct)
     let spindle_load_pct = power_load_pct.max(torque_load_pct)
     let cutting_force_n = if actual_vc > 0.5 { (power_kw * 0.80 * 60000.0) / actual_vc } else { 0.0 }
+
+    // First-principles milling mechanics (peak force, flute-root von Mises stress, gullet packing, BUE)
+    let peak_force_n: Option<f64> = .None
+    let von_mises_stress_mpa: Option<f64> = .None
+    let stress_utilization_pct: Option<f64> = .None
+    let gullet_packing_pct: Option<f64> = .None
+    let in_bue_zone = false
+    let mill_phys_rep: Option<MillingMechanicsEval> = .None
+
+    let is_mech_milling_op = is_solid_em
+        && !is_hole_op
+        && !is_pitch_locked
+        && !(physics_kind == "chamfer"
+            || physics_kind == "edge_break"
+            || physics_kind == "engrave"
+            || physics_kind == "thread_mill"
+            || physics_kind == "t_slot")
+    if is_mech_milling_op {
+        let flute_len = if tool is .Some(t) { q_len(t, "flute_len") ?? (tdia * 2.0) } else { tdia * 2.0 }
+        let eff_flute_len = if ae_mm <= tdia * 0.25 + 1e-6 && !is_helical_bore {
+            flute_len.min(ap_mm.max(tdia * 1.6))
+        } else {
+            flute_len
+        }
+        let cut_dir = f_str(setup.safety, "cut_direction") ?? "climb"
+        let use_rct_m = !is_helical_bore && ae_mm <= tdia * 0.25 + 1e-6 && (f_bool(op.fields, "chip_thinning") ?? true)
+        let eff_vf_m = vf_mm_min * (if use_rct_m { compute_rct_factor(ae_mm, tdia) } else { 1.0 })
+        let mrep = evaluate_milling_mechanics_blood(
+            fam,
+            substrate,
+            tdia,
+            flutes,
+            eff_flute_len,
+            ae_mm,
+            ap_mm,
+            actual_rpm,
+            eff_vf_m,
+            cut_dir,
+            is_tsc,
+        )
+        peak_force_n = .Some(round1(mrep.peak_fxy_n))
+        von_mises_stress_mpa = .Some(round1(mrep.von_mises_stress_mpa))
+        stress_utilization_pct = .Some(round1(mrep.stress_utilization_pct))
+        gullet_packing_pct = .Some(round1(mrep.gullet_packing_ratio * 100.0))
+        in_bue_zone = mrep.in_bue_zone
+        mill_phys_rep = .Some(mrep)
+    } else if kind == "spot_drill" {
+        let fpr = vf_mm_min / actual_rpm.max(1.0)
+        let f_thrust = 0.55 * mech.specific_cutting_force_n_mm2 * fpr * tdia * 0.5
+        peak_force_n = .Some(round1(f_thrust))
+    }
 
     // Euler-Bernoulli endmill / U-drill cantilever deflection (um)
     let deflection_um = if is_udrill && (kind == "drill" || kind == "cross_drill" || kind == "axial_drill") {
@@ -3020,7 +3706,7 @@ priv fn evaluate_milling_op(
         is_hole_op,
         fam,
         substrate,
-        kind,
+        physics_kind,
         tool_type,
         tdia,
         flutes,
@@ -3082,6 +3768,54 @@ priv fn evaluate_milling_op(
         drill_torsion_status,
     )
 
+    if stress_utilization_pct is .Some(spct) {
+        if von_mises_stress_mpa is .Some(smpa) {
+            if spct > 125.0 || (spct > 100.0 && in_bue_zone) {
+                overall_status = "risk"
+                status_reason = .Some("Core stress ${f0(spct)}% (${f0(smpa)} MPa)")
+            } else if spct > 100.0 {
+                if overall_status == "optimal" {
+                    overall_status = "caution"
+                }
+                if status_reason is .Some(sr) {
+                    if sr == "Parameter caution" {
+                        status_reason = .Some("Core stress ${f0(spct)}% (${f0(smpa)} MPa)")
+                    }
+                } else {
+                    status_reason = .Some("Core stress ${f0(spct)}% (${f0(smpa)} MPa)")
+                }
+            }
+        }
+    }
+
+    let base_force_for_ovr: Option<f64> = match peak_force_n {
+        .Some(pf) => .Some(pf),
+        .None => .Some(cutting_force_n.round()),
+    }
+    let override_envelope: Option<OverrideEnvelope> = Option.Some(build_mill_override_envelope(
+        kind,
+        is_pitch_locked,
+        is_hss,
+        fam,
+        actual_rpm,
+        actual_vc,
+        vf_mm_min,
+        flutes,
+        actual_fz ?? cur_fz,
+        speed_gauge,
+        feed_gauge,
+        vc_opt_min,
+        vc_opt_max,
+        spindle_curve,
+        torque_load_pct,
+        power_load_pct,
+        drill_torsion_pct,
+        stress_utilization_pct,
+        base_force_for_ovr,
+        max_rpm,
+        mill_phys_rep,
+    ))
+
     let contour_opt: Option<str> = match f_str(op.fields, "contour") {
         .Some(c) => .Some(c),
         .None => f_str(op.fields, "boundary"),
@@ -3110,6 +3844,11 @@ priv fn evaluate_milling_op(
         torque_load_pct: .Some(round1(torque_load_pct)),
         torque_status: .Some(torque_status),
         cutting_force_n: cutting_force_n.round(),
+        peak_force_n,
+        von_mises_stress_mpa,
+        stress_utilization_pct,
+        gullet_packing_pct,
+        in_bue_zone,
         deflection_um: round1(deflection_um),
         deflection_status: defl_status,
         drill_torsion_pct,
@@ -3129,6 +3868,7 @@ priv fn evaluate_milling_op(
         work_hardening: fam.work_hardening(),
         tool_dia_mm: .Some(round2(tdia)),
         flutes: .Some(flutes),
+        override_envelope,
     })
 }
 

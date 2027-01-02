@@ -531,3 +531,41 @@ test "auto_params clamps step_down <= flute_len (Law 3) and supports open_pocket
         assert ap > 0.0 && ap <= 3.0 + 1e-9
     }
 }
+
+test "helical end-mill bore auto-derives milling RPM and peripheral wall feed inside optimal window" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "IS2062 E250 Mild Steel"
+    prog.tools.insert("rough_12", mk_mill_tool("rough_12", "flat_end_mill", 12.0, 4.0, 37.0, 50.0, "coated_carbide"))
+    let f: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    f.insert("tool", .Ident("rough_12"))
+    f.insert("dia", .Qty(clearnc_core.units.Quantity.mm(18.0)))
+    f.insert("pilot_dia", .Qty(clearnc_core.units.Quantity.mm(16.0)))
+    f.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(0.0)))
+    f.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(-33.5)))
+    prog.setups = [clearnc_core.ir.ExpandedSetup {
+        index: 1,
+        title: "Op 1",
+        steps: [clearnc_core.ir.ExpandedStep {
+            index: 1,
+            title: "Helical Bore",
+            ops: [
+                clearnc_core.ir.ExpandedOp { kind: "bore", fields: move f, step_index: 1, op_index: 1, span: clearnc_core.diagnostics.SourceSpan.new(106, 1) },
+            ],
+        }],
+    }]
+
+    let env = clearnc_core.process_health.MachineEnvelope.default_mill()
+    let derived = apply_auto_params(mut prog, .Some(env.clone()))
+    assert derived.len() == 1
+    let op = prog.setups[0].steps[0].ops[0]
+    assert op.fields.contains("speed")
+    assert op.fields.contains("feed")
+    assert op.fields.contains("step_down")
+
+    let rep = clearnc_core.process_health.evaluate_process_health(prog, .Some(env), .None)
+    assert rep.ops.len() == 1
+    assert rep.ops[0].speed.status == "optimal"
+    assert rep.ops[0].feed.status == "optimal"
+    assert rep.ops[0].speed.prog_value >= 2400.0
+}

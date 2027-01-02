@@ -235,7 +235,7 @@ pub fn preview_json(req_json: str) -> str needs { clearnc_core.machines.MachineR
         .None => .None,
     }
     let sim_proj: Option<StudioSimulationResult> = match sim_opt {
-        .Some(s) => .Some(project_simulation(s, wh_types)),
+        .Some(s) => .Some(project_simulation(s, wh_types, prog_opt)),
         .None => .None,
     }
     let ok = report.ok()
@@ -263,7 +263,7 @@ pub fn simulate_json(req_json: str) -> str needs { clearnc_core.machines.Machine
     let (report, program_name, flavor, sim_opt, opt_summary, wh_types) =
         clearnc_core.pipeline.simulate_program_bundle(req.source, req.optimize_tool_changes ?? true, res)
     let sim_proj: Option<StudioSimulationResult> = match sim_opt {
-        .Some(s) => .Some(project_simulation(s, wh_types)),
+        .Some(s) => .Some(project_simulation(s, wh_types, .None)),
         .None => .None,
     }
     let sim_ok = match sim_proj {

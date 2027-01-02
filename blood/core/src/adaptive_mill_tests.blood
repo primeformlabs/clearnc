@@ -198,3 +198,76 @@ test "sloped polygon stock open pocket keeps every plunge clear of sloped stock 
     }
     assert plunge_count >= 3
 }
+
+test "overhanging circle pocket on +Y stock edge uses open-edge directional peel with zero air circles" {
+    let stock: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    stock.insert("form", .Ident("block"))
+    stock.insert("size", .Tuple([
+        .Qty(clearnc_core.units.Quantity.new(500.0, .Length)),
+        .Qty(clearnc_core.units.Quantity.new(150.0, .Length)),
+        .Qty(clearnc_core.units.Quantity.new(33.0, .Length)),
+    ]))
+    let prog = clearnc_core.ir.ExpandedProgram {
+        flavor: "mill_3axis",
+        stock,
+    }
+    let cf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    cf.insert("center", xy_val(63.0, 105.0))
+    cf.insert("dia", .Qty(clearnc_core.units.Quantity.new(120.0, .Length)))
+    let cont = clearnc_core.ir.EvaluatedContour {
+        name: "rear_arc_notch",
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "circle", fields: cf }],
+    }
+    let op_fields: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    op_fields.insert("step_over", .Qty(clearnc_core.units.Quantity.new(28.0, .Percent)))
+    let op = clearnc_core.ir.ExpandedOp { kind: "pocket", fields: op_fields }
+    let base = clearnc_core.ir.Move { op_kind: "pocket" }
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let handled = try_compile_adaptive_or_open_pocket(
+        mut moves,
+        base,
+        op,
+        prog,
+        cont,
+        12.0,
+        0.0,
+        -33.5,
+        4.2,
+        0.25,
+        0.0,
+        500.0,
+        80.0,
+        5.0,
+    )
+    assert handled
+    assert !moves.is_empty()
+
+    let has_arc = false
+    let max_cut_y = -1e9
+    let air_plunge_count: u64 = 0
+    let cx = 0.0
+    let cy = 0.0
+    let cz = 80.0
+    for mv in moves {
+        if mv.kind == "arc_cw" || mv.kind == "arc_ccw" {
+            has_arc = true
+        }
+        let nx = mv.x ?? cx
+        let ny = mv.y ?? cy
+        let nz = mv.z ?? cz
+        if mv.kind == "linear" && nz < -0.5 {
+            if ny > max_cut_y { max_cut_y = ny }
+            // Initial full-depth Z plunge for each Z level must occur in open air behind Y = +75mm
+            if (nx - cx).hypot(ny - cy) < 1e-3 && cz - nz > 1.0 {
+                air_plunge_count += 1
+                assert ny >= 75.0 + 6.0 - 0.1
+            }
+        }
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+    assert !has_arc
+    assert max_cut_y <= 83.0
+    assert air_plunge_count >= 8
+}

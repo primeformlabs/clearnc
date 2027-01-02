@@ -257,6 +257,24 @@ pub struct StudioSimSegment {
 }
 
 @derive(Eq, Show, std.Json)
+pub struct StudioProfileOverlay {
+    pub name: str,
+    pub kind: str,
+    @std.Json(omit_empty: true)
+    pub points_rz: Vec<Vec<f64>> = [],
+    @std.Json(omit_empty: true)
+    pub points_xy: Vec<Vec<f64>> = [],
+    pub closed: bool = false,
+    @std.Json(omit_empty: true)
+    pub z_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub z_bottom_mm: Option<f64> = .None,
+    @std.Json(omit_empty: true)
+    pub used_by: Vec<str> = [],
+    pub source_line: u64 = 0,
+}
+
+@derive(Eq, Show, std.Json)
 pub struct StudioSetupSimulation {
     pub setup_index: u64,
     pub title: str,
@@ -264,11 +282,316 @@ pub struct StudioSetupSimulation {
     pub tools: Map<str, clearnc_core.simulate.SimToolInfo> = Map.new(),
     pub segments: Vec<StudioSimSegment> = [],
     @std.Json(omit_empty: true)
+    pub profiles: Vec<StudioProfileOverlay> = [],
+    @std.Json(omit_empty: true)
     pub lathe: Option<StudioLatheSimData> = .None,
     @std.Json(omit_empty: true)
     pub mill: Option<StudioMillSimData> = .None,
     @std.Json(omit_empty: true)
     pub mill5: Option<StudioMill5SimData> = .None,
+}
+
+priv fn round3_sj(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+priv fn round2_sj(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+priv fn collect_contour_refs_sj(fields: Map<str, clearnc_core.ir.EvalVal>) -> Vec<str> {
+    let names: Vec<str> = []
+    for key in ["contour", "outer", "boundary", "profile"] {
+        if fields.get_view(key) is .Some(v) {
+            if v.as_str() is .Some(s) {
+                if !s.is_empty() && !names.contains(s) {
+                    names.push(s.clone())
+                }
+            }
+        }
+    }
+    for list_key in ["contours", "islands"] {
+        if fields.get_view(list_key) is .Some(.List(items)) {
+            for item in items {
+                if item.as_str() is .Some(s) {
+                    if !s.is_empty() && !names.contains(s) {
+                        names.push(s.clone())
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn map_f64_sj(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+priv fn map_str_sj(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
+    let .Some(v) = m.get_view(key) else { return .None }
+    v.as_str()
+}
+
+priv struct ContourUseInfo {
+    used_by: Vec<str> = [],
+    z_top: Option<f64> = .None,
+    z_bot: Option<f64> = .None,
+    xf: clearnc_core.ir.Transform2D = clearnc_core.ir.Transform2D {},
+}
+
+/// Extracts declared turning profiles and 2D milling contours for `setup`, shifted into the
+/// active setup's datum coordinate frame (`mill_3axis` corner datum `(shift_x, shift_y)`),
+/// matching `src/simulate.rs::extract_setup_profiles` and `web/clearnc-visualizer.js`.
+pub fn extract_setup_profiles_studio(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> Vec<StudioProfileOverlay> {
+    let all_used_profiles: Map<str, bool> = Map.new()
+    let all_used_contours: Map<str, bool> = Map.new()
+    for s in prog.setups {
+        for st in s.steps {
+            for op in st.ops {
+                if map_str_sj(op.fields, "profile") is .Some(p) {
+                    if prog.profiles.contains(p) {
+                        all_used_profiles.insert(p.clone(), true)
+                    }
+                }
+                for c in collect_contour_refs_sj(op.fields) {
+                    if prog.contours.contains(c) {
+                        all_used_contours.insert(c.clone(), true)
+                    }
+                }
+            }
+        }
+    }
+
+    let setup_prof_ops: Map<str, Vec<str>> = Map.new()
+    let setup_cont_ops: Map<str, ContourUseInfo> = Map.new()
+    for st in setup.steps {
+        for op in st.ops {
+            if map_str_sj(op.fields, "profile") is .Some(p) {
+                if prog.profiles.contains(p) {
+                    let ops_list: Vec<str> = []
+                    if setup_prof_ops.get_view(p) is .Some(prev) {
+                        for x in prev { ops_list.push(x.clone()) }
+                    }
+                    if !ops_list.contains(op.kind) {
+                        ops_list.push(op.kind.clone())
+                    }
+                    setup_prof_ops.insert(p.clone(), move ops_list)
+                }
+            }
+            let z_top_raw: Option<f64> = match map_f64_sj(op.fields, "z_top") {
+                .Some(z) => .Some(z + op.transform.dz),
+                .None => match map_f64_sj(op.fields, "top_z") {
+                    .Some(z) => .Some(z + op.transform.dz),
+                    .None => .None,
+                },
+            }
+            let z_bot_raw: Option<f64> = match map_f64_sj(op.fields, "z_bottom") {
+                .Some(z) => .Some(z + op.transform.dz),
+                .None => match map_f64_sj(op.fields, "bottom_z") {
+                    .Some(z) => .Some(z + op.transform.dz),
+                    .None => match map_f64_sj(op.fields, "depth") {
+                        .Some(d) => .Some((z_top_raw ?? op.transform.dz) - d.abs()),
+                        .None => .None,
+                    },
+                },
+            }
+
+            for c in collect_contour_refs_sj(op.fields) {
+                if prog.contours.contains(c) {
+                    let info = ContourUseInfo {
+                        used_by: [],
+                        z_top: z_top_raw,
+                        z_bot: z_bot_raw,
+                        xf: op.transform.clone(),
+                    }
+                    if setup_cont_ops.get_view(c) is .Some(prev) {
+                        info.used_by = []
+                        for x in prev.used_by { info.used_by.push(x.clone()) }
+                        info.z_top = prev.z_top
+                        info.z_bot = prev.z_bot
+                        info.xf = prev.xf.clone()
+                    }
+                    if !info.used_by.contains(op.kind) {
+                        info.used_by.push(op.kind.clone())
+                    }
+                    if info.z_top.is_none() && z_top_raw.is_some() {
+                        info.z_top = z_top_raw
+                    }
+                    if z_bot_raw is .Some(zb) {
+                        info.z_bot = match info.z_bot {
+                            .Some(prev) => .Some(prev.min(zb)),
+                            .None => .Some(zb),
+                        }
+                    }
+                    setup_cont_ops.insert(c.clone(), move info)
+                }
+            }
+        }
+    }
+
+    let (datum_shift_x, datum_shift_y): (f64, f64) = if prog.flavor == "mill_3axis" {
+        let df = clearnc_core.datum_frame.resolve_mill3_xy_datum(prog, setup)
+        (df.shift_x, df.shift_y)
+    } else {
+        (0.0, 0.0)
+    }
+
+    let overlays: Vec<StudioProfileOverlay> = []
+
+    // 1. Turning profiles (OD / ID / Face), sorted by declaration line then name.
+    let prof_list: Vec<clearnc_core.ir.EvaluatedProfile> = []
+    prog.profiles.for_each { _k, v => prof_list.push(v.clone()) }
+    for i in 1..prof_list.len() {
+        let j = i
+        while j > 0 {
+            let swap = prof_list[j - 1].span.line > prof_list[j].span.line
+                || (prof_list[j - 1].span.line == prof_list[j].span.line && prof_list[j - 1].name > prof_list[j].name)
+            if swap {
+                let a = prof_list[j - 1].clone()
+                let b = prof_list[j].clone()
+                prof_list[j - 1] = b
+                prof_list[j] = a
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    for prof in prof_list {
+        let used_here = setup_prof_ops.contains(prof.name)
+        let unused_anywhere = !all_used_profiles.contains(prof.name)
+        if !used_here && !(unused_anywhere && setup.index == 1) {
+            continue
+        }
+        let segs = clearnc_core.lathe_path.explicit(prof)
+        let pts_rz: Vec<Vec<f64>> = []
+        if !segs.is_empty() {
+            for p in clearnc_core.lathe_path.polyline(segs.view_of()) {
+                pts_rz.push([round3_sj(p.r), round3_sj(p.z)])
+            }
+        } else {
+            for s in prof.segments {
+                pts_rz.push([round3_sj(s.dia_mm * 0.5), round3_sj(s.z_mm)])
+            }
+        }
+        if pts_rz.len() < 2 {
+            continue
+        }
+        let used_by: Vec<str> = []
+        if setup_prof_ops.get_view(prof.name) is .Some(u) {
+            for x in u { used_by.push(x.clone()) }
+        }
+        overlays.push(StudioProfileOverlay {
+            name: prof.name.clone(),
+            kind: std.text.ascii_lower_str(prof.side),
+            points_rz: pts_rz,
+            points_xy: [],
+            closed: false,
+            z_mm: .None,
+            z_bottom_mm: .None,
+            used_by,
+            source_line: prof.span.line,
+        })
+    }
+
+    // 2. 2D Milling contours, sorted by declaration line then name.
+    let cont_list: Vec<clearnc_core.ir.EvaluatedContour> = []
+    prog.contours.for_each { _k, v => cont_list.push(v.clone()) }
+    for i in 1..cont_list.len() {
+        let j = i
+        while j > 0 {
+            let swap = cont_list[j - 1].span.line > cont_list[j].span.line
+                || (cont_list[j - 1].span.line == cont_list[j].span.line && cont_list[j - 1].name > cont_list[j].name)
+            if swap {
+                let a = cont_list[j - 1].clone()
+                let b = cont_list[j].clone()
+                cont_list[j - 1] = b
+                cont_list[j] = a
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+    for cont in cont_list {
+        let used_here = setup_cont_ops.contains(cont.name)
+        let unused_anywhere = !all_used_contours.contains(cont.name)
+        if !used_here && !(unused_anywhere && setup.index == 1) {
+            continue
+        }
+        let info = ContourUseInfo {
+            used_by: [],
+            z_top: .Some(0.0),
+            z_bot: .None,
+            xf: clearnc_core.ir.Transform2D {},
+        }
+        if setup_cont_ops.get_view(cont.name) is .Some(prev) {
+            for x in prev.used_by { info.used_by.push(x.clone()) }
+            info.z_top = prev.z_top
+            info.z_bot = prev.z_bot
+            info.xf = prev.xf.clone()
+        }
+        let explicitly_open = false
+        for it in cont.items {
+            if it.fields.get_view("closed") is .Some(cv) {
+                if cv.as_bool() == .Some(false) {
+                    explicitly_open = true
+                }
+            }
+        }
+        let (raw_pts, closed): (Vec<(f64, f64)>, bool) = match clearnc_core.geom2d.contour_to_polygon(cont) {
+            .Some(poly) => {
+                let pts: Vec<(f64, f64)> = Vec.with_capacity(poly.len())
+                for p in poly { pts.push((p.x, p.y)) }
+                (pts, !explicitly_open)
+            }
+            .None => {
+                let open_pts: Vec<(f64, f64)> = []
+                for it in cont.items {
+                    if it.kind == "start" || it.kind == "line" || it.kind == "arc" {
+                        if it.fields.get_view("point") is .Some(.Tuple(t)) && t.len() >= 2 {
+                            if t[0].as_f64() is .Some(px) {
+                                if t[1].as_f64() is .Some(py) {
+                                    open_pts.push((px, py))
+                                }
+                            }
+                        }
+                    }
+                }
+                (open_pts, false)
+            }
+        }
+        if raw_pts.len() < 2 {
+            continue
+        }
+        let pts_xy: Vec<Vec<f64>> = Vec.with_capacity(raw_pts.len())
+        for pt in raw_pts {
+            let (tx, ty) = info.xf.apply_xy(pt.0, pt.1)
+            pts_xy.push([round3_sj(tx + datum_shift_x), round3_sj(ty + datum_shift_y)])
+        }
+        let z_bot_out: Option<f64> = match info.z_bot {
+            .Some(zb) => .Some(round3_sj(zb)),
+            .None => .None,
+        }
+        overlays.push(StudioProfileOverlay {
+            name: cont.name.clone(),
+            kind: "contour",
+            points_rz: [],
+            points_xy: pts_xy,
+            closed,
+            z_mm: .Some(round3_sj(info.z_top ?? 0.0)),
+            z_bottom_mm: z_bot_out,
+            used_by: info.used_by,
+            source_line: cont.span.line,
+        })
+    }
+
+    overlays
 }
 
 @derive(Eq, Show, std.Json)
@@ -283,9 +606,31 @@ pub struct StudioSimulationResult {
 pub fn project_simulation(
     sim: clearnc_core.simulate.SimulationResult,
     wh_types: Map<u64, str>,
+    prog_opt: Option<clearnc_core.ir.ExpandedProgram>,
 ) -> StudioSimulationResult {
     let setups: Vec<StudioSetupSimulation> = []
-    for su in sim.setups {
+    for si in 0..sim.setups.len() {
+        let su = sim.setups[si]
+        let exp_setup_opt: Option<clearnc_core.ir.ExpandedSetup> = match prog_opt {
+            .Some(p) => {
+                let found: Option<clearnc_core.ir.ExpandedSetup> = .None
+                for es in p.setups {
+                    if es.index == su.setup_index {
+                        found = .Some(es.clone())
+                        break
+                    }
+                }
+                if found.is_none() && si < p.setups.len() {
+                    found = .Some(p.setups[si].clone())
+                }
+                found
+            }
+            .None => .None,
+        }
+        let profiles: Vec<StudioProfileOverlay> = match (prog_opt, exp_setup_opt) {
+            (.Some(p), .Some(es)) => extract_setup_profiles_studio(p, es),
+            _ => [],
+        }
         let segs: Vec<StudioSimSegment> = []
         for s in su.segments {
             segs.push(StudioSimSegment {
@@ -341,11 +686,35 @@ pub fn project_simulation(
                     })
                 }
                 let wh_opt: Option<str> = wh_types.lookup(su.setup_index)
+                let wo_str: str = match exp_setup_opt {
+                    .Some(es) => map_str_sj(es.datum, "work_offset") ?? "G54",
+                    .None => "G54",
+                }
+                let smin_v = pt3_vec(m.stock_min)
+                let smax_v = pt3_vec(m.stock_max)
+                if sim.flavor == "mill_3axis" {
+                    match (prog_opt, exp_setup_opt) {
+                        (.Some(p), .Some(es)) => {
+                            let df = clearnc_core.datum_frame.resolve_mill3_xy_datum(p, es)
+                            if df.shift_x.abs() > 1e-6 || df.shift_y.abs() > 1e-6 {
+                                let cx_s = (smin_v[0] + smax_v[0]) * 0.5
+                                let cy_s = (smin_v[1] + smax_v[1]) * 0.5
+                                if (cx_s - df.shift_x).abs() > 1e-3 || (cy_s - df.shift_y).abs() > 1e-3 {
+                                    smin_v[0] += df.shift_x
+                                    smax_v[0] += df.shift_x
+                                    smin_v[1] += df.shift_y
+                                    smax_v[1] += df.shift_y
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 .Some(StudioMillSimData {
                     resolution: m.resolution.clone(),
-                    work_offset: "G54",
-                    stock_min: pt3_vec(m.stock_min),
-                    stock_max: pt3_vec(m.stock_max),
+                    work_offset: wo_str,
+                    stock_min: smin_v,
+                    stock_max: smax_v,
                     nx: m.nx,
                     ny: m.ny,
                     height_scale: clearnc_core.simulate.HEIGHT_SCALE_MM,
@@ -455,6 +824,7 @@ pub fn project_simulation(
             orientation: su.orientation.clone(),
             tools: su.tools.clone(),
             segments: segs,
+            profiles,
             lathe: lathe_out,
             mill: mill_out,
             mill5: mill5_out,
@@ -684,7 +1054,7 @@ pub struct StudioCertifyResponse {
     pub status: str = "failed",
     pub engine: str = "wasm_safety_gate",
     pub engine_label: str = "ClearNC Safety Gate (Blood WASM 1:1 Lean 4 Semantics)",
-    pub clearnc_version: str = "0.31.1",
+    pub clearnc_version: str = "0.31.2",
     pub program_name: Option<str> = .None,
     pub flavor: str = "",
     pub controller: str = "",
@@ -744,6 +1114,158 @@ priv fn push_field(mut parts: Vec<str>, key: str, raw_json: str) {
     parts.push("${std.json.encode(key)}:${raw_json}")
 }
 
+// ============================================================================
+// Cycle-Time Reconciliation DTOs (Single Source of Truth from MotionPlan)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+pub struct StudioOpCycleTime {
+    pub source_line: u64 = 0,
+    pub op_kind: str = "",
+    @std.Json(omit_empty: true)
+    pub tool_name: Option<str> = .None,
+    pub cycle_seconds: f64 = 0.0,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioStepCycleTime {
+    pub step_index: u64 = 0,
+    pub step_title: str = "",
+    pub cycle_seconds: f64 = 0.0,
+    @std.Json(omit_empty: true)
+    pub ops: Vec<StudioOpCycleTime> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioSetupCycleTime {
+    pub setup_index: u64 = 0,
+    pub title: str = "",
+    pub cycle_seconds: f64 = 0.0,
+    pub steps: Vec<StudioStepCycleTime> = [],
+}
+
+@derive(Eq, Show, std.Json)
+pub struct StudioCycleBreakdown {
+    pub total_seconds: f64 = 0.0,
+    pub setups: Vec<StudioSetupCycleTime> = [],
+}
+
+/// Computes reconciled total, per-setup, per-step, and per-op cycle durations directly from
+/// `MotionPlan` using `clearnc_core.ir.estimate_move_seconds(15000.0, 6.0)` — the exact same
+/// arc-length and peck-cycle physics replay as `MotionPlan.estimate_cycle_seconds`, `setup_card`,
+/// and `process_health`.
+pub fn compute_cycle_breakdown(mp: clearnc_core.ir.MotionPlan) -> StudioCycleBreakdown {
+    let total_s: f64 = 0.0
+    let setups_out: Vec<StudioSetupCycleTime> = []
+
+    for su in mp.setups {
+        let cx: f64 = 0.0
+        let cy: f64 = 0.0
+        let cz: f64 = 0.0
+        let cur_feed: f64 = 300.0
+        let cur_rpm: f64 = 1000.0
+        let setup_s: f64 = 0.0
+
+        let steps_out: Vec<StudioStepCycleTime> = []
+        let step_idx_pos: Map<u64, u64> = Map.new()
+        let op_key_pos: Map<str, (u64, u64)> = Map.new()
+
+        for mv in su.moves {
+            if mv.kind == "spindle" {
+                if mv.spindle_rpm is .Some(rpm) {
+                    cur_rpm = rpm
+                } else if mv.surface_speed_m_min.is_some() {
+                    cur_rpm = (mv.max_rpm ?? 2500.0).min(1200.0)
+                }
+                continue
+            }
+            if mv.feed is .Some(f) {
+                let is_mm_rev = match mv.feed_mode {
+                    .Some(fm) => fm == "mm_rev",
+                    .None => false,
+                }
+                cur_feed = if is_mm_rev { f * cur_rpm } else { f }
+            }
+            let (dt, nx, ny, nz) = clearnc_core.ir.estimate_move_seconds(
+                mv,
+                cx,
+                cy,
+                cz,
+                cur_feed,
+                cur_rpm,
+                15000.0,
+                6.0,
+            )
+            cx = nx
+            cy = ny
+            cz = nz
+            if dt <= 0.0 { continue }
+
+            setup_s += dt
+            total_s += dt
+
+            if mv.op_kind == "setup_end" || mv.step_index == 0 {
+                continue
+            }
+            let s_pos: u64 = match step_idx_pos.lookup(mv.step_index) {
+                .Some(pos) => pos,
+                .None => {
+                    let pos = steps_out.len()
+                    step_idx_pos.insert(mv.step_index, pos)
+                    steps_out.push(StudioStepCycleTime {
+                        step_index: mv.step_index,
+                        step_title: mv.step_title.clone(),
+                        cycle_seconds: 0.0,
+                        ops: [],
+                    })
+                    pos
+                }
+            }
+            steps_out[s_pos].cycle_seconds += dt
+
+            if !mv.op_kind.is_empty() && mv.op_kind != "tool_change" && mv.op_kind != "setup_end" {
+                let ok = "${mv.step_index}:${mv.source_line}:${mv.op_kind}"
+                match op_key_pos.get_view(ok) {
+                    .Some(pair) => {
+                        steps_out[pair.0].ops[pair.1].cycle_seconds += dt
+                        if steps_out[pair.0].ops[pair.1].tool_name.is_none() && mv.tool_name.is_some() {
+                            steps_out[pair.0].ops[pair.1].tool_name = mv.tool_name.clone()
+                        }
+                    }
+                    .None => {
+                        let o_pos = steps_out[s_pos].ops.len()
+                        op_key_pos.insert(ok, (s_pos, o_pos))
+                        steps_out[s_pos].ops.push(StudioOpCycleTime {
+                            source_line: mv.source_line,
+                            op_kind: mv.op_kind.clone(),
+                            tool_name: mv.tool_name.clone(),
+                            cycle_seconds: dt,
+                        })
+                    }
+                }
+            }
+        }
+
+        for si in 0..steps_out.len() {
+            steps_out[si].cycle_seconds = round2_sj(steps_out[si].cycle_seconds)
+            for oi in 0..steps_out[si].ops.len() {
+                steps_out[si].ops[oi].cycle_seconds = round2_sj(steps_out[si].ops[oi].cycle_seconds)
+            }
+        }
+        setups_out.push(StudioSetupCycleTime {
+            setup_index: su.index,
+            title: su.title.clone(),
+            cycle_seconds: round2_sj(setup_s),
+            steps: steps_out,
+        })
+    }
+
+    StudioCycleBreakdown {
+        total_seconds: round2_sj(total_s),
+        setups: setups_out,
+    }
+}
+
 /// Encodes `FullCompileBundle` into the exact JSON shape expected by ClearNC Studio & `ci_web_verify.mjs`,
 /// including Rust's `#[serde(untagged)] enum CompiledGcode` (single string for 1 setup, object map for >=2 setups).
 pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) -> str {
@@ -762,8 +1284,16 @@ pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) ->
         sim_collisions,
     )
     let sim_proj: Option<StudioSimulationResult> = match b.simulation {
-        .Some(s) => .Some(project_simulation(s, b.workholding_types)),
+        .Some(s) => .Some(project_simulation(s, b.workholding_types, b.expanded_program)),
         .None => .None,
+    }
+    let cycle_bd_opt: Option<StudioCycleBreakdown> = match b.motion_plan {
+        .Some(mp) => .Some(compute_cycle_breakdown(mp)),
+        .None => .None,
+    }
+    let reconciled_cycle_s: Option<f64> = match cycle_bd_opt {
+        .Some(cbd) => .Some(cbd.total_seconds),
+        .None => b.estimated_cycle_seconds,
     }
 
     let parts: Vec<str> = []
@@ -772,7 +1302,10 @@ pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) ->
     push_field(mut parts, "flavor", std.json.encode(b.flavor))
     push_field(mut parts, "controller", std.json.encode(b.controller))
     push_field(mut parts, "machine_name", std.json.encode(b.machine_name))
-    push_field(mut parts, "estimated_cycle_seconds", std.json.encode(b.estimated_cycle_seconds))
+    push_field(mut parts, "estimated_cycle_seconds", std.json.encode(reconciled_cycle_s))
+    if cycle_bd_opt is .Some(cbd) {
+        push_field(mut parts, "cycle_breakdown", std.json.encode(cbd))
+    }
     push_field(mut parts, "validation", std.json.encode(b.validation))
 
     // Untagged `CompiledGcode`: Single(String) when 1 setup, Setups(Map<String, String>) when >= 2 setups.

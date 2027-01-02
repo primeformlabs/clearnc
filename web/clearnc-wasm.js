@@ -11,7 +11,7 @@
  * breaking changes to any exported function.
  */
 
-export const CLEARNC_WASM_VERSION = '0.31.1';
+export const CLEARNC_WASM_VERSION = '0.31.2';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8');

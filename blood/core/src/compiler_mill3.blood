@@ -3776,6 +3776,7 @@ pub fn compile_mill3_with_smoothing(
 
         let moves: Vec<clearnc_core.ir.Move> = []
         let active_tool: Option<str> = .None
+        let prev_op_base: Option<clearnc_core.ir.Move> = .None
         let at_z_home = true
         let last_spindle_rpm: Option<f64> = .None
         let last_coolant: Option<str> = .None
@@ -3790,6 +3791,7 @@ pub fn compile_mill3_with_smoothing(
             }
             if step_already_done != prev_step_already_done {
                 active_tool = .None
+                prev_op_base = .None
                 last_spindle_rpm = .None
                 last_coolant = .None
                 at_z_home = true
@@ -3887,6 +3889,102 @@ pub fn compile_mill3_with_smoothing(
                     continue
                 }
 
+                // Handle `check_tool` (breakage / length / radius / length_and_radius).
+                if op.kind == "check_tool" {
+                    let chk_tool = str_opt(op.fields, "tool") ?? ""
+                    let mode = str_opt(op.fields, "mode") ?? "breakage"
+                    let tol = q_or(op.fields, "tol", 0.1)
+                    let manual_note = str_opt(op.fields, "manual_note") ?? ""
+                    if !chk_tool.is_empty() && !tools_used.contains(chk_tool) {
+                        tools_used.push(chk_tool.clone())
+                    }
+                    if !at_z_home {
+                        if last_coolant.is_some() {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "coolant",
+                                coolant: .Some("off"),
+                                ..base.clone()
+                            })
+                        }
+                        push_rapid_z(mut moves, base, retract_z)
+                        if last_spindle_rpm.is_some() {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "spindle",
+                                spindle_dir: .Some("stop"),
+                                ..base.clone()
+                            })
+                        }
+                    } else if last_spindle_rpm.is_some() {
+                        moves.push(clearnc_core.ir.Move {
+                            kind: "spindle",
+                            spindle_dir: .Some("stop"),
+                            ..base.clone()
+                        })
+                    }
+                    last_spindle_rpm = .None
+                    last_coolant = .None
+                    at_z_home = true
+                    let setup_has_probe = match str_opt(setup.safety, "datum_pickup") {
+                        .Some(dm) => {
+                            let low = std.text.ascii_lower_str(dm.trim())
+                            if low == "manual" || low == "guided_macro" {
+                                false
+                            } else {
+                                clearnc_core.datum_frame.first_touch_probe_tool(prog).is_some()
+                            }
+                        }
+                        .None => clearnc_core.datum_frame.first_touch_probe_tool(prog).is_some(),
+                    }
+                    if setup_has_probe {
+                        let need_tc = match active_tool {
+                            .Some(prev) => prev != chk_tool,
+                            .None => true,
+                        }
+                        if !chk_tool.is_empty() && need_tc {
+                            moves.push(clearnc_core.ir.Move {
+                                kind: "tool_change",
+                                tool_name: .Some(chk_tool.clone()),
+                                ..base.clone()
+                            })
+                            active_tool = .Some(chk_tool.clone())
+                        }
+                        let chk_meta = clearnc_core.ir.MoveMeta {
+                            mode: .Some(mode.clone()),
+                        }
+                        chk_meta.extra_str.insert("tool_name", chk_tool.clone())
+                        chk_meta.extra_num.insert("tol_mm", tol)
+                        chk_meta.extra_bool.insert("probe", true)
+                        moves.push(clearnc_core.ir.Move {
+                            kind: "check_tool",
+                            tool_name: .Some(chk_tool.clone()),
+                            meta: chk_meta,
+                            ..base.clone()
+                        })
+                    } else {
+                        let reason = if !manual_note.trim().is_empty() {
+                            manual_note.trim().clone()
+                        } else {
+                            let tol_s = std.text.fmt_f64_fixed_ties_even(tol, 3)
+                            "OPERATOR CHECK: INSPECT TOOL ${std.text.ascii_upper_str(chk_tool)} FOR ${std.text.ascii_upper_str(mode)} TOL ${tol_s}MM"
+                        }
+                        let chk_meta = clearnc_core.ir.MoveMeta {
+                            mode: .Some(mode.clone()),
+                            reason: .Some(reason),
+                        }
+                        chk_meta.extra_str.insert("tool_name", chk_tool.clone())
+                        chk_meta.extra_num.insert("tol_mm", tol)
+                        chk_meta.extra_bool.insert("probe", false)
+                        moves.push(clearnc_core.ir.Move {
+                            kind: "optional_stop",
+                            tool_name: .Some(chk_tool.clone()),
+                            meta: chk_meta,
+                            ..base.clone()
+                        })
+                    }
+                    prev_op_base = .Some(base.clone())
+                    continue
+                }
+
                 // Resolve tool definition & track modal tool/spindle/coolant state.
                 let tool_name = str_opt(op.fields, "tool") ?? ""
                 let empty_tool: Map<str, clearnc_core.ir.EvalVal> = Map.new()
@@ -3914,33 +4012,37 @@ pub fn compile_mill3_with_smoothing(
                 }
                 if tool_changed {
                     if active_tool.is_some() {
+                        let teardown_base = match prev_op_base {
+                            .Some(pb) => pb.clone(),
+                            .None => base.clone(),
+                        }
                         if !at_z_home {
                             if last_coolant.is_some() {
                                 moves.push(clearnc_core.ir.Move {
                                     kind: "coolant",
                                     coolant: .Some("off"),
-                                    ..base.clone()
+                                    ..teardown_base.clone()
                                 })
                             }
-                            push_rapid_z(mut moves, base, retract_z)
+                            push_rapid_z(mut moves, teardown_base, retract_z)
                             if last_spindle_rpm.is_some() {
                                 moves.push(clearnc_core.ir.Move {
                                     kind: "spindle",
                                     spindle_dir: .Some("stop"),
-                                    ..base.clone()
+                                    ..teardown_base.clone()
                                 })
                             }
                         } else if last_spindle_rpm.is_some() {
                             moves.push(clearnc_core.ir.Move {
                                 kind: "spindle",
                                 spindle_dir: .Some("stop"),
-                                ..base.clone()
+                                ..teardown_base.clone()
                             })
                         }
                         if safety_optional_stop {
                             let prev_paused = if moves.len() > 0 {
                                 let lk = moves[moves.len() - 1].kind
-                                lk == "pause" || lk == "optional_stop"
+                                lk == "pause" || lk == "optional_stop" || lk == "check_tool"
                             } else {
                                 false
                             }
@@ -3951,7 +4053,7 @@ pub fn compile_mill3_with_smoothing(
                                     meta: clearnc_core.ir.MoveMeta {
                                         reason: .Some("OPTIONAL STOP BEFORE ${tool_name}"),
                                     },
-                                    ..base.clone()
+                                    ..teardown_base.clone()
                                 })
                             }
                         }
@@ -4192,6 +4294,7 @@ pub fn compile_mill3_with_smoothing(
                     ipw.carve_moves(op_view, tdia * 0.5, 0.0, 0.0, retract_z)
                     ipw.rest_stock.record_op_moves(op, tool_name, tdia, op_view, 0.0, 0.0, retract_z)
                 }
+                prev_op_base = .Some(base.clone())
             }
             if step_already_done {
                 for mi in step_moves_start..moves.len() {
@@ -4201,8 +4304,14 @@ pub fn compile_mill3_with_smoothing(
             prev_step_already_done = step_already_done
         }
 
-        // Setup-end coolant off, retract, and spindle stop.
-        if !moves.is_empty() && any_active_step {
+        // Setup-end coolant off, retract, and spindle stop (skip when already retracted/stopped by trailing check_tool/optional_stop).
+        let already_stopped_at_end = if moves.len() > 0 {
+            let lk = moves[moves.len() - 1].kind
+            lk == "optional_stop" || lk == "check_tool"
+        } else {
+            false
+        }
+        if !moves.is_empty() && any_active_step && !already_stopped_at_end {
             let last_step_idx = if setup.steps.len() > 0 {
                 setup.steps[setup.steps.len() - 1].index
             } else {

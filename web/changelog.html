@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.31.1" />
+  <link rel="stylesheet" href="./landing.css?v=0.31.2" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.31.1</span>
+        <span class="brand-tag">v0.31.2</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.31.1
+            Release Notes &middot; ClearNC v0.31.2
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,34 @@
           </article>
           -->
 
-          <!-- ===== v0.31.1 (LATEST): Blood WASM Shop-Floor Parity & Physics Fixes ===== -->
-          <article id="v0.31.1" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.31.2 (LATEST): Issue #105 Consolidated Pure-Blood Studio & Engine Parity Fixes ===== -->
+          <article id="v0.31.2" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.2" target="_blank" rel="noopener noreferrer">v0.31.2</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Exact 3D &amp; Profiles</span>
+                <span class="release-tag tag-gcode">CAM &amp; Health Parity</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issue #105 Complete Fix</span>
+                  <h2>Exact 3D Corner-Datum Alignment, Open-Edge Circle Peels, Helical Bore Health &amp; Studio Polish</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Fixed</span><span><strong>Exact 3D Solid Mesh Datum Alignment &amp; <code>Profiles (N)</code> Overlays:</strong> Exact 3D B-Rep stock and cuts now align 1:1 with corner <code>G54</code> datums (<code>x_zero</code>/<code>y_zero</code>), and setup 2D contour overlays serialize into Studio's <code>Profiles</code> toggle.</span></li>
+                <li><span class="change-badge improved">Fixed</span><span><strong>Open-Edge Circular Pocket Peeling &amp; <code>check_tool</code> G-Code:</strong> Stock-overhanging circular pockets now clip cleanly into open-edge directional peel slices with zero 360&deg; air circles, and <code>check_tool</code> emits <code>M01</code> operator checks or probe macros.</span></li>
+                <li><span class="change-badge improved">Fixed</span><span><strong>Helical Bore Health, Force/Stress Metrics &amp; Tuner:</strong> End-mill helical <code>bore</code> now uses milling speed/feed windows with peripheral wall feed semantics, populates cutting force / flute stress / override envelopes, restores the <code>Step-down</code> slider, and fixes the <code>All Auto</code> benchmark hang.</span></li>
+                <li><span class="change-badge improved">Fixed</span><span><strong>Timeline Reconciliation, Scrubber HUD, <code>CNC-M14</code> &amp; Split-View Layout:</strong> Header, setup, step, and per-op cycle times reconcile 1:1; scrubber HUD tool display and step jumping work accurately; <code>CNC-M14</code> honors <code>stock.pre_machined</code> with G54 coordinates; fixed title encoding and 1280px tab clipping.</span></li>
+              </ul>
+            </div>
+          </article>
+
+          <!-- ===== v0.31.1: Blood WASM Shop-Floor Parity & Physics Fixes ===== -->
+          <article id="v0.31.1" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.1" target="_blank" rel="noopener noreferrer">v0.31.1</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>

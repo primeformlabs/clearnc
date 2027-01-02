@@ -1359,3 +1359,99 @@ setup "Op 1" (axis: +Z) {
     }
     assert hit_holder_wall
 }
+
+test "mill_3axis corner datum (x_zero: stock_left, y_zero: stock_rear) aligns initial and carved 3D mesh to [0, 500] x [-150, 0]" {
+    let src = """
+clearnc v1
+program "CornerDatum500x150x33" {
+  flavor: mill_3axis
+  units: metric
+  material: "6061-T6" (95 HB)
+}
+stock {
+  form: block
+  size: (500mm, 150mm, 33mm)
+  allowance: 0mm
+}
+tools {
+  tool d16 { type: twist_drill, dia: 16mm, flute_len: 70mm, reach: 85mm, max_depth: 65mm, holder_dia: 40mm }
+  tool em12 { type: flat_end_mill, dia: 12mm, flutes: 4, flute_len: 37mm, reach: 50mm, shank_dia: 12mm, holder_dia: 40mm }
+}
+contour rear_pocket {
+  rect center: (0mm, 0mm), size: (40mm, 30mm), corner_rad: 6mm
+}
+setup "Op 1 - Rear Left G54" (axis: +Z) {
+  workholding { type: strap_clamps }
+  datum { work_offset: "G54", x_zero: stock_left, y_zero: stock_rear, z_zero: finished_top_face }
+  safety { retract_z: 80mm, clearance_z: 5mm }
+  step "Drill & Pocket" {
+    drill  { tool: d16,  at: [(-92mm, 0mm)], z_top: 0mm, depth: 33.5mm, speed: 1200 rpm, feed: 150 mm/min, coolant: flood }
+    pocket { tool: em12, boundary: rear_pocket, z_top: 0mm, z_bottom: -10mm, step_down: 5mm, step_over: 50%, speed: 3000 rpm, feed: 500 mm/min, coolant: flood }
+  }
+}
+"""
+    let (prog_opt, _) = clearnc_core.expander.parse_and_expand(src)
+    let .Some(prog) = prog_opt else { assert false; return }
+    let plan = clearnc_core.compiler_mill3.compile_mill3(prog)
+    let sim = clearnc_core.simulate.simulate_program_with_resolution(prog, plan, .Standard)
+
+    let sess = build_exact_live_session_data(prog, sim)
+    assert sess.setups.len() == 1
+    assert (sess.setups[0].stock_min[0] - 0.0).abs() < 1e-3
+    assert (sess.setups[0].stock_max[0] - 500.0).abs() < 1e-3
+    assert (sess.setups[0].stock_min[1] - (-150.0)).abs() < 1e-3
+    assert (sess.setups[0].stock_max[1] - 0.0).abs() < 1e-3
+    assert (sess.setups[0].stock_min[2] - (-33.0)).abs() < 1e-3
+    assert (sess.setups[0].stock_max[2] - 0.0).abs() < 1e-3
+
+    // Check BOTH initial (seg=0) and carved (seg=99999) CNCE v2 mesh vertices lie in X in [0, 500], Y in [-150, 0].
+    let check_segs: [u64; 2] = [0u64, 99999u64]
+    for seg in check_segs {
+        let (frame, _, _, _) = eval_live_frame_cnce(sess, 0, seg, 1.0, 999, 0, [])
+        assert frame.len() >= 32
+        let tri_count = read_u32_le_t(frame.view_of(), 8).to_u64()
+        assert tri_count > 0
+        let min_x = 1e9
+        let max_x = -1e9
+        let min_y = 1e9
+        let max_y = -1e9
+        for ti in 0..tri_count {
+            let base = 32 + ti * 108
+            for vi in 0..3u64 {
+                let vx = read_f32_le_t(frame.view_of(), base + vi * 36)
+                let vy = read_f32_le_t(frame.view_of(), base + vi * 36 + 4)
+                if vx < min_x { min_x = vx }
+                if vx > max_x { max_x = vx }
+                if vy < min_y { min_y = vy }
+                if vy > max_y { max_y = vy }
+            }
+        }
+        assert (min_x - 0.0).abs() < 0.05
+        assert (max_x - 500.0).abs() < 0.05
+        assert (min_y - (-150.0)).abs() < 0.05
+        assert (max_y - 0.0).abs() < 0.05
+    }
+
+    // Verify carved volume reflects both the Ø16mm thru-hole (at WCS X=158, Y=-75) and the 40x30x10 pocket (at WCS X=250, Y=-75).
+    let .Some((final_solid, _)) = eval_final_csg_solid_with_provenance(prog, sim) else {
+        assert false
+        return
+    }
+    let raw_vol = 500.0 * 150.0 * 33.0
+    let removed = raw_vol - final_solid.volume_mm3()
+    // Hole = pi * 64 * 33 ≈ 6635 mm^3; rounded pocket ≈ (40*30 - 4*(36 - 9*pi))*10 ≈ 11691 mm^3 -> total ≈ 18326 mm^3
+    assert removed > 17000.0 && removed < 19500.0
+
+    // Also verify unshifted preview_program_bundle stock gets aligned into [0, 500] x [-150, 0].
+    let (_, _, _, p_prev_opt, s_prev_opt, _) = provide { clearnc_core.machines.BuiltinMachines } {
+        clearnc_core.pipeline.preview_program_bundle(src, .None, true)
+    }
+    let .Some(p_prev) = p_prev_opt else { assert false; return }
+    let .Some(s_prev) = s_prev_opt else { assert false; return }
+    let sess_prev = build_exact_live_session_data(p_prev, s_prev)
+    assert sess_prev.setups.len() == 1
+    assert (sess_prev.setups[0].stock_min[0] - 0.0).abs() < 1e-3
+    assert (sess_prev.setups[0].stock_max[0] - 500.0).abs() < 1e-3
+    assert (sess_prev.setups[0].stock_min[1] - (-150.0)).abs() < 1e-3
+    assert (sess_prev.setups[0].stock_max[1] - 0.0).abs() < 1e-3
+}

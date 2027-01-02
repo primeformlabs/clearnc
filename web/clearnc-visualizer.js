@@ -7,7 +7,7 @@
  * - Transparent 2D overlay canvas for wireframes, toggleable toolpaths, cutter & 3D crash markers
  */
 
-export const CLEARNC_VIEWER_VERSION = '0.31.1';
+export const CLEARNC_VIEWER_VERSION = '0.31.2';
 
 import {
   buildCadMillMesh,
@@ -24,7 +24,7 @@ import {
   buildUnderSupportsCacheKey,
   inferActiveStageName,
   underSupportStageMatches,
-} from './clearnc-cad.js?v=0.31.1';
+} from './clearnc-cad.js?v=0.31.2';
 
 export {
   buildFixtureSolidAndEdgeMesh,
@@ -41,7 +41,7 @@ import {
   parseExactStepDeviationSummary,
   computeStepDeviationAnalysis,
   transformCadMeshForSetup,
-} from './clearnc-step-preview.js?v=0.31.1';
+} from './clearnc-step-preview.js?v=0.31.2';
 import {
   drawMillingTool3D,
   drawLatheTool2D,
@@ -49,8 +49,8 @@ import {
   buildMillingToolWebGLMesh,
   buildLatheToolWebGLMesh,
   isCenterlineLatheTool,
-} from './clearnc-tools-viz.js?v=0.31.1';
-import { MeasureController } from './clearnc-measure.js?v=0.31.1';
+} from './clearnc-tools-viz.js?v=0.31.2';
+import { MeasureController } from './clearnc-measure.js?v=0.31.2';
 
 /* ===== FROZEN EXACT FRAME BINARY PROTOCOL (v0.27.0 — MAGIC "CNCE") ===== */
 
@@ -6518,10 +6518,11 @@ export class ClearNCVisualizer {
       if (this.mCStepTitleEl) {
         this.mCStepTitleEl.textContent = `${opTag}${stepTag} · ${seg.step_title || seg.op_kind}`;
       }
-      const toolInfo = setup.tools?.[seg.tool_name];
+      const effToolName = this._resolveEffectiveToolName(setup, seg);
+      const toolInfo = effToolName ? setup.tools?.[effToolName] : null;
       const toolMeta = toolInfo
-        ? `${seg.tool_name}${toolInfo.dia_mm ? ` Ø${toolInfo.dia_mm}mm` : ''}`
-        : (seg.tool_name || seg.op_kind || '');
+        ? `${effToolName}${toolInfo.dia_mm ? ` Ø${toolInfo.dia_mm}mm` : ''}`
+        : (effToolName || '—');
       const kindLabel = seg.collision ? 'CRASH' : String(seg.kind || 'cut').toUpperCase();
       const kindCls = seg.collision ? ' is-crash' : seg.kind === 'rapid' ? ' is-rapid' : '';
       if (this.mCStepSubEl) {
@@ -9058,38 +9059,102 @@ export class ClearNCVisualizer {
     }
   }
 
+  _resolveEffectiveToolName(setup, seg) {
+    if (!seg) return '';
+    if (seg.tool_name) return String(seg.tool_name);
+    const segs = setup?.segments;
+    if (!Array.isArray(segs) || segs.length === 0) return '';
+    let idx = segs.indexOf(seg);
+    if (idx < 0) {
+      idx = _resolvePlayPosSegmentIndex(this.playPos, segs.length);
+    }
+    const stepIdx = seg.step_index;
+    // Prefer nearest segment with a tool_name in the same step (forward first for pre-cut M06/rapid, then backward)
+    for (let i = idx + 1; i < segs.length && segs[i].step_index === stepIdx; i++) {
+      if (segs[i]?.tool_name) return String(segs[i].tool_name);
+    }
+    for (let i = idx - 1; i >= 0 && segs[i].step_index === stepIdx; i--) {
+      if (segs[i]?.tool_name) return String(segs[i].tool_name);
+    }
+    for (let i = idx - 1; i >= 0; i--) {
+      if (segs[i]?.tool_name) return String(segs[i].tool_name);
+    }
+    return '';
+  }
+
   stepBy(delta) {
     const setup = this._activeSetup();
     if (!setup || !setup.segments?.length) return;
     this.pause({ silent: true });
     this.clearFocusedOperation();
     const segs = setup.segments;
-    const stepEndsSet = new Set([0, segs.length]);
-    let curStep = segs[0].step_index;
-    for (let i = 0; i < segs.length; i++) {
-      if (segs[i].step_index !== curStep) {
-        stepEndsSet.add(i);
-        curStep = segs[i].step_index;
+
+    // Build canonical step jump targets: 0 (Raw Stock), each step's first approach/cutting
+    // move after M06/tool_change (never skipping the final step straight to SETUP_END),
+    // tailstock engage/retract events, and segs.length (Completed Part).
+    const targets = [0, segs.length];
+    let runStart = 0;
+    while (runStart < segs.length) {
+      const runStep = segs[runStart].step_index;
+      let runEnd = runStart;
+      while (runEnd + 1 < segs.length && segs[runEnd + 1].step_index === runStep) {
+        runEnd++;
       }
+      let firstNonMeta = -1;
+      let firstCutting = -1;
+      let seenToolChange = false;
+      for (let i = runStart; i <= runEnd; i++) {
+        const s = segs[i];
+        const k = String(s?.kind || '').toLowerCase();
+        const ok = String(s?.op_kind || '').toLowerCase();
+        if (k === 'tool_change' || ok === 'tool_change') {
+          seenToolChange = true;
+          continue;
+        }
+        if (ok === 'setup_end' || k === 'pause' || ok === 'pause' || ok === 'check_tool') {
+          continue;
+        }
+        if (firstNonMeta < 0 || (seenToolChange && firstNonMeta < runStart)) {
+          firstNonMeta = i;
+        }
+        if (firstCutting < 0 && k !== 'rapid' && k !== 'tailstock_engage' && k !== 'tailstock_retract') {
+          firstCutting = i;
+        }
+      }
+      const landSeg = firstNonMeta >= 0 ? firstNonMeta : firstCutting;
+      if (landSeg >= 0) {
+        // Land slightly inside the step's first approach/cutting move so _resolvePlayPosSegmentIndex
+        // resolves to `landSeg` (active step + tool) rather than the previous step's last move.
+        targets.push(landSeg + 0.01);
+      }
+      runStart = runEnd + 1;
+    }
+
+    for (let i = 0; i < segs.length; i++) {
       if (segs[i].kind === 'tailstock_engage' || segs[i].kind === 'tailstock_retract') {
-        stepEndsSet.add(i);
-        stepEndsSet.add(Math.min(segs.length, i + 1));
+        targets.push(i + 0.01);
       }
     }
     if (Array.isArray(setup.lathe?.tailstock_events)) {
       for (const ev of setup.lathe.tailstock_events) {
         const ei = this._resolveTailstockEventSegIdx(ev, segs);
         if (ei >= 0) {
-          stepEndsSet.add(ei);
-          stepEndsSet.add(Math.min(segs.length, ei + 1));
+          targets.push(ei + 0.01);
         }
       }
     }
-    const stepEnds = Array.from(stepEndsSet).sort((a, b) => a - b);
 
-    const cur = Math.round(this.playPos);
+    targets.sort((a, b) => a - b);
+    const stepTargets = [];
+    for (const t of targets) {
+      if (stepTargets.length === 0 || t - stepTargets[stepTargets.length - 1] > 1e-3) {
+        stepTargets.push(t);
+      }
+    }
+
+    const cur = Number.isFinite(this.playPos) ? this.playPos : 0;
     if (delta > 0) {
-      const nxt = stepEnds.find((p) => p > cur);
+      const nxt = stepTargets.find((p) => p > cur + 1e-3);
       if (nxt !== undefined) {
         this.playPos = nxt;
       } else if (this.stages.length > 1 && this.stageIdx + 1 < this.stages.length) {
@@ -9099,7 +9164,7 @@ export class ClearNCVisualizer {
         this.playPos = segs.length;
       }
     } else {
-      const prevs = stepEnds.filter((p) => p < cur);
+      const prevs = stepTargets.filter((p) => p < cur - 1e-3);
       if (prevs.length > 0) {
         this.playPos = prevs[prevs.length - 1];
       } else if (this.stages.length > 1 && this.stageIdx > 0) {
@@ -9108,17 +9173,6 @@ export class ClearNCVisualizer {
       } else {
         this.playPos = 0;
       }
-    }
-    // If stepping right onto a tailstock event or manual checkpoint segment, nudge +0.01 so activeIdx & panel sync cleanly
-    const landIdx = Math.floor(this.playPos);
-    if (
-      landIdx < segs.length &&
-      this.playPos === landIdx &&
-      (segs[landIdx]?.kind === 'tailstock_engage' ||
-        segs[landIdx]?.kind === 'tailstock_retract' ||
-        this._getSegmentCheckpoint(setup, landIdx))
-    ) {
-      this.playPos = landIdx + 0.01;
     }
     this._pendingNextSetupIdx = -1;
     this._dismissedCheckpointSegIdx = -1;
@@ -10518,10 +10572,11 @@ export class ClearNCVisualizer {
       return;
     }
 
-    const toolInfo = setup.tools?.[seg.tool_name];
+    const effToolName = this._resolveEffectiveToolName(setup, seg);
+    const toolInfo = effToolName ? setup.tools?.[effToolName] : null;
     const toolMeta = toolInfo
-      ? `${seg.tool_name} (${toolInfo.dia_mm ? `Ø${toolInfo.dia_mm}mm` : toolInfo.tool_type})`
-      : (seg.tool_name || seg.op_kind);
+      ? `${effToolName} (${toolInfo.dia_mm ? `Ø${toolInfo.dia_mm}mm` : toolInfo.tool_type})`
+      : (effToolName || '—');
 
     this.hudStepEl.textContent = `${opPrefix}S${seg.setup_index}.${seg.step_index} · ${seg.step_title}`;
     this.hudSubEl.textContent = `${seg.op_kind.toUpperCase()} · Tool: ${toolMeta} · ${seg.kind.toUpperCase()}`;

@@ -1462,9 +1462,11 @@ export const STUDIO_CSS = /* css */ `
 /* ===== RIGHT PANEL TABS ===== */
 .panel-tabs {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  column-gap: 8px;
+  row-gap: 2px;
   background: var(--bg-app);
   border-bottom: 1px solid var(--border);
   padding: 0 6px;
@@ -1475,7 +1477,8 @@ export const STUDIO_CSS = /* css */ `
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-  padding-right: 4px;
+  padding: 4px 4px 4px 0;
+  margin-left: auto;
 }
 .panel-stage-select,
 .panel-stage-btn {
@@ -1485,6 +1488,7 @@ export const STUDIO_CSS = /* css */ `
 }
 .tab-list {
   display: flex;
+  flex: 1 1 420px;
   gap: 2px;
   min-width: 0;
   overflow-x: auto;
@@ -1509,6 +1513,13 @@ export const STUDIO_CSS = /* css */ `
   gap: 7px;
   font-family: inherit;
   transition: color 0.15s;
+}
+@media (max-width: 1440px) {
+  .tab-btn {
+    font-size: 12px;
+    padding: 10px 7px;
+    gap: 5px;
+  }
 }
 .tab-btn:hover { color: var(--text-primary); }
 .tab-btn.active {
@@ -14136,6 +14147,16 @@ select.btn-ide option {
 .tl-op-xform {
   color: var(--text-muted);
   font-size: 10px;
+}
+.tl-op-time {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  padding: 1px 5px;
 }
 .tl-op-loc,
 .tl-op-nc {

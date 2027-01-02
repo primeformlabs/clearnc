@@ -525,7 +525,8 @@ pub fn apply_milling_auto_params(
                 let has_from_z = op_snap.fields.contains("from_z")
 
                 let is_solid_em = if tool_view is .Some(tv) { clearnc_core.process_health.tool_is_solid_endmill(tv) } else { false }
-                let is_helical_bore = kind == "bore" && is_solid_em
+                let is_helical_bore = clearnc_core.process_health.is_helical_bore_op(op_snap, tool_view)
+                let physics_kind = if is_helical_bore { "profile_inside" } else { kind }
                 let is_hole_op = !is_helical_bore && match kind {
                     "drill" | "spot_drill" | "countersink" | "ream" | "bore" | "cross_drill" | "axial_drill" => true,
                     _ => false,
@@ -784,7 +785,7 @@ pub fn apply_milling_auto_params(
                 } else {
                     0.0
                 }
-                let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, kind, tool_view, eff_tsc)
+                let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, physics_kind, tool_view, eff_tsc)
                 let actual_rpm = if has_speed {
                     match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
                         .Some(sv) => match sv.as_qty() {
@@ -875,6 +876,12 @@ pub fn apply_milling_auto_params(
                     if sv.as_qty() is .Some(sq) {
                         if sq.dimension == .Percent { tdia * (sq.value / 100.0) } else { sq.value }
                     } else { tdia * 0.45 }
+                } else if is_helical_bore {
+                    let bore_d = q_mm(op_snap.fields, "dia") ?? (tdia * 1.5)
+                    match q_mm(op_snap.fields, "pilot_dia") {
+                        .Some(pd) => ((bore_d - pd) * 0.5).clamp(0.05, tdia),
+                        .None => ((bore_d - tdia) * 0.5).clamp(0.1, tdia),
+                    }
                 } else if kind == "slot" || kind == "keyway" {
                     tdia
                 } else if kind == "profile_inside" || kind == "profile_outside" {
@@ -916,7 +923,7 @@ pub fn apply_milling_auto_params(
                     tokens.push("F${f0(vf)}")
                     vf
                 } else {
-                    let bounds = clearnc_core.process_health.milling_chip_load_bounds(material, kind, tool_type, tdia)
+                    let bounds = clearnc_core.process_health.milling_chip_load_bounds(material, physics_kind, tool_type, tdia)
                     let fz_min = bounds.opt_min
                     let fz_max = bounds.opt_max
                     let fz_frac = if kind == "thread_mill" {
@@ -931,7 +938,7 @@ pub fn apply_milling_auto_params(
                         let rub_mult = if is_gentle_face_skim { 1.06 } else { 1.18 }
                         target_fz = target_fz.max(bounds.diag_rubbing_min * rub_mult).clamp(fz_min, fz_max)
                     }
-                    let rct = if is_adaptive || ae_mm <= tdia * 0.25 + 1e-6 {
+                    let rct = if !is_helical_bore && (is_adaptive || ae_mm <= tdia * 0.25 + 1e-6) {
                         clearnc_core.process_health.compute_rct_factor(ae_mm, tdia)
                     } else {
                         1.0
@@ -965,7 +972,7 @@ pub fn apply_milling_auto_params(
                 }
 
                 if uses_step_down && !has_step_down {
-                    let (ap_min, ap_max) = clearnc_core.process_health.mill_ap_window_for(material, kind, tdia)
+                    let (ap_min, ap_max) = clearnc_core.process_health.mill_ap_window_for(material, physics_kind, tdia)
                     let flute_len = q_len(tmap, "flute_len") ?? (tdia * 2.0)
                     let reach = q_len(tmap, "reach") ?? (flute_len * 1.2)
                     let reach_ld = reach / tdia.max(0.5)
@@ -977,8 +984,16 @@ pub fn apply_milling_auto_params(
                     }
                     let ap_floor = if is_solid_em && reach_ld > 5.0 { 0.15 } else { ap_min.min(0.4) }
                     let target_ap = if is_helical_bore {
-                        let bore_cap = (tdia * 0.20 * ld_ap_scale).clamp(0.2, ap_max)
-                        bore_cap.min(cut_depth_z)
+                        let bore_d = q_mm(op_snap.fields, "dia") ?? (tdia * 1.5)
+                        let orbit_r = ((bore_d - tdia) * 0.5).max(0.25)
+                        let has_pilot = match q_mm(op_snap.fields, "pilot_dia") {
+                            .Some(pd) => pd >= bore_d * 0.40,
+                            .None => false,
+                        }
+                        let max_ramp_deg: f64 = if has_pilot { 5.0 } else { 3.0 }
+                        let ramp_pitch_cap = (2.0 * std.f64.PI * orbit_r * (max_ramp_deg * std.f64.PI / 180.0).tan()).max(ap_min)
+                        let bore_cap = ap_max.min(ramp_pitch_cap).min((tdia * 0.35 * ld_ap_scale).max(ap_min))
+                        lerp(ap_min.min(bore_cap), bore_cap, 0.65).min(cut_depth_z)
                     } else if is_adaptive || (ae_mm <= tdia * 0.22 + 1e-6 && is_solid_em) {
                         // Deep axial HEM cutting up to min(1.5*D, 0.85*flute_len, cut_depth), scaled for high-L/D
                         let hem_max = (tdia * 1.5 * ld_ap_scale).min(flute_len * 0.85).max(ap_max * ld_ap_scale)

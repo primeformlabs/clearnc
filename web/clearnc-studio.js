@@ -4,22 +4,22 @@
  * live validation/compilation, G-code inspection, and bidirectional step traceability.
  */
 
-import { STUDIO_CSS } from './clearnc-styles.js?v=0.31.1';
+import { STUDIO_CSS } from './clearnc-styles.js?v=0.31.2';
 import {
   CONTROLLERS_BY_FLAVOR,
   FALLBACK_SCHEMA,
   FALLBACK_EXAMPLES,
   NEW_TEMPLATES,
   normalizeSchema,
-} from './clearnc-schema.js?v=0.31.1';
+} from './clearnc-schema.js?v=0.31.2';
 import {
   escapeHtml,
   highlightGcodeLine,
   extractProgramContext,
-} from './clearnc-highlighter.js?v=0.31.1';
-import { ClearNCEditor } from './clearnc-editor.js?v=0.31.1';
-import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.31.1';
-import * as ClearNCWasm from './clearnc-wasm.js?v=0.31.1';
+} from './clearnc-highlighter.js?v=0.31.2';
+import { ClearNCEditor } from './clearnc-editor.js?v=0.31.2';
+import { ClearNCVisualizer } from './clearnc-visualizer.js?v=0.31.2';
+import * as ClearNCWasm from './clearnc-wasm.js?v=0.31.2';
 import {
   ClearNCWorkspace,
   parseImportedCncFile,
@@ -33,24 +33,24 @@ import {
   saveFilesPanelWidth,
   clearSavedFilesPanelWidth,
   resolveEffectiveFilesPanelWidth,
-} from './clearnc-workspace.js?v=0.31.1';
-import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.31.1';
+} from './clearnc-workspace.js?v=0.31.2';
+import { openReviewSubmitModal } from './clearnc-review-submit.js?v=0.31.2';
 import {
   formatCertificationBadgeState,
   hasReportableVerificationFailure,
   openCertificationModal,
   submitVerificationFailureToGitHub,
-} from './clearnc-certify.js?v=0.31.1';
+} from './clearnc-certify.js?v=0.31.2';
 import {
   buildToolOffsetsMap,
   buildToolReferencedOverrides,
   extractDeclaredToolReferencedMap,
-} from './clearnc-tooling.js?v=0.31.1';
-import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.31.1';
+} from './clearnc-tooling.js?v=0.31.2';
+import { ClearNCStepProviderClient } from './clearnc-step-provider.js?v=0.31.2';
 import {
   openToolsAndSetupModal,
   openStepImportModal,
-} from './clearnc-tooling-ui.js?v=0.31.1';
+} from './clearnc-tooling-ui.js?v=0.31.2';
 import {
   ClearNCHealthPanel,
   patchClearncSourceOps,
@@ -65,7 +65,7 @@ import {
   extractMultiToolPlans,
   matchMultiToolPlansForStep,
   renderTimelineMultiToolChipHtml,
-} from './clearnc-health.js?v=0.31.1';
+} from './clearnc-health.js?v=0.31.2';
 import {
   stripRedundantSetupPrefix,
   formatSetupHeaderTitle,
@@ -81,12 +81,12 @@ import {
   sortDiagnosticsBySetup,
   normalizeVizHudStepText,
   formatVizSetupButton,
-} from './clearnc-hierarchy.js?v=0.31.1';
-import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.31.1';
+} from './clearnc-hierarchy.js?v=0.31.2';
+import { ClearNCDropzone } from './clearnc-dropzone.js?v=0.31.2';
 import {
   openVisualOrienterModal,
   patchSetupOrientationInSource,
-} from './clearnc-orienter.js?v=0.31.1';
+} from './clearnc-orienter.js?v=0.31.2';
 import {
   TeamWorkspaceClient,
   TeamConflictError,
@@ -101,8 +101,8 @@ import {
   resolveTeamDropTarget,
   computeLineDiff,
   decideRemoteFileUpdateAction,
-} from './clearnc-team.js?v=0.31.1';
-import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.31.1';
+} from './clearnc-team.js?v=0.31.2';
+import { installClearNCDevApi } from './clearnc-dev-api.js?v=0.31.2';
 import {
   CNC_QUICK_SYMBOLS,
   MOBILE_SUBSHEET_TITLES,
@@ -112,7 +112,7 @@ import {
   normalizeMobileSubsheet,
   insertQuickSymbolAtSelection,
   resolveDefaultSimulationResolution,
-} from './clearnc-mobile.js?v=0.31.1';
+} from './clearnc-mobile.js?v=0.31.2';
 
 function formatCycleTime(seconds) {
   if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return '—';
@@ -131,6 +131,8 @@ function formatCycleTime(seconds) {
 function estimateSetupCycleBreakdown(mSetup, rapidMmMin = 15000.0, toolChangeS = 6.0) {
   const byStepIdx = new Map();
   const byStepTitle = new Map();
+  const byStepOpLine = new Map();
+  const byOpLine = new Map();
   let setupTotalS = 0;
   const moves = mSetup?.moves || [];
   let cx = 0;
@@ -143,11 +145,20 @@ function estimateSetupCycleBreakdown(mSetup, rapidMmMin = 15000.0, toolChangeS =
     if (!Number.isFinite(dt) || dt <= 0) return;
     setupTotalS += dt;
     if (mv.op_kind === 'setup_end') return;
-    if (mv.step_index != null && mv.step_index > 0) {
-      byStepIdx.set(mv.step_index, (byStepIdx.get(mv.step_index) || 0) + dt);
+    const sIdx = mv.step_index != null && mv.step_index > 0 ? mv.step_index : 0;
+    if (sIdx > 0) {
+      byStepIdx.set(sIdx, (byStepIdx.get(sIdx) || 0) + dt);
     }
     if (mv.step_title) {
       byStepTitle.set(mv.step_title, (byStepTitle.get(mv.step_title) || 0) + dt);
+    }
+    const ln = Number(mv.source_line || 0);
+    if (ln > 0 && mv.kind !== 'tool_change') {
+      if (sIdx > 0) {
+        const key = `${sIdx}:${ln}`;
+        byStepOpLine.set(key, (byStepOpLine.get(key) || 0) + dt);
+      }
+      byOpLine.set(ln, (byOpLine.get(ln) || 0) + dt);
     }
   };
 
@@ -175,7 +186,26 @@ function estimateSetupCycleBreakdown(mSetup, rapidMmMin = 15000.0, toolChangeS =
     const nx = mv.dia != null ? mv.dia / 2.0 : (mv.x ?? cx);
     const ny = mv.y ?? cy;
     const nz = mv.z ?? cz;
-    const dist = Math.hypot(nx - cx, ny - cy, nz - cz);
+    let dist = Math.hypot(nx - cx, ny - cy, nz - cz);
+
+    if ((mv.kind === 'arc_cw' || mv.kind === 'arc_ccw') && (mv.i != null || mv.j != null)) {
+      const ai = Number(mv.i || 0);
+      const aj = Number(mv.j || 0);
+      const rad = Math.hypot(ai, aj);
+      if (rad > 1e-6) {
+        const ccx = cx + ai;
+        const ccy = cy + aj;
+        const a0 = Math.atan2(cy - ccy, cx - ccx);
+        const a1 = Math.atan2(ny - ccy, nx - ccx);
+        let sweep = mv.kind === 'arc_ccw' ? a1 - a0 : a0 - a1;
+        while (sweep < 0) sweep += 2 * Math.PI;
+        if (sweep < 1e-6 && Math.hypot(nx - cx, ny - cy) < 1e-4) {
+          sweep = 2 * Math.PI;
+        }
+        const xyArc = rad * sweep;
+        dist = Math.hypot(xyArc, nz - cz);
+      }
+    }
 
     let dt = 0;
     if (mv.kind === 'rapid') {
@@ -200,7 +230,7 @@ function estimateSetupCycleBreakdown(mSetup, rapidMmMin = 15000.0, toolChangeS =
     cz = nz;
   }
 
-  return { setupTotalS, byStepIdx, byStepTitle };
+  return { setupTotalS, byStepIdx, byStepTitle, byStepOpLine, byOpLine };
 }
 
 function formatRelativeTime(ts) {
@@ -2160,7 +2190,7 @@ export class ClearNCStudioElement extends HTMLElement {
             <div class="brand">
               <span>ClearNC</span>
               <span class="brand-sub">Studio</span>
-              <a class="version-pill" href="./changelog.html" title="ClearNC v0.31.1 Release Notes">v0.31.1</a>
+              <a class="version-pill" href="./changelog.html" title="ClearNC v0.31.2 Release Notes">v0.31.2</a>
               <a class="cloud-brand-credit" data-el="cloud-brand-credit" style="display:none;" target="_blank" rel="noopener noreferrer"></a>
             </div>
             <span class="flavor-badge" data-flavor="mill_3axis">3-AXIS MILL</span>
@@ -2602,7 +2632,7 @@ export class ClearNCStudioElement extends HTMLElement {
               <div class="m-drawer-head">
                 <div class="m-drawer-brand">
                   <span class="m-drawer-title">ClearNC Studio</span>
-                  <span class="m-drawer-ver">v0.31.1</span>
+                  <span class="m-drawer-ver">v0.31.2</span>
                 </div>
                 <button type="button" class="m-drawer-close" data-m-action="close-drawer" aria-label="Close menu">&times;</button>
               </div>
@@ -5973,7 +6003,57 @@ export class ClearNCStudioElement extends HTMLElement {
     const allStepKeys = [];
     let totalOpsCount = 0;
 
-    const buildOpRowsForStep = (setupIndex, stepIndex, stOps, stepMoves, trace) => {
+    // Prefer authoritative backend cycle_breakdown when present (1:1 reconciled with estimated_cycle_seconds)
+    const backendCycleSetups = new Map();
+    const cb = this.lastCompile?.cycle_breakdown;
+    if (cb && Array.isArray(cb.setups)) {
+      for (const csu of cb.setups) {
+        if (!csu) continue;
+        const sIdx = Number(csu.setup_index || 0);
+        const stepMap = new Map();
+        for (const cst of csu.steps || []) {
+          if (!cst) continue;
+          const stIdx = Number(cst.step_index || 0);
+          const opByIndex = new Map();
+          const opList = Array.isArray(cst.ops) ? cst.ops : [];
+          for (const cop of opList) {
+            if (!cop) continue;
+            const oi = Number(cop.op_index || 0);
+            const sec = Number(cop.seconds);
+            if (oi > 0 && Number.isFinite(sec) && sec > 0) {
+              opByIndex.set(oi, sec);
+            }
+          }
+          stepMap.set(stIdx, {
+            total_seconds: Number(cst.total_seconds),
+            ops: opList,
+            opByIndex,
+          });
+        }
+        backendCycleSetups.set(sIdx, {
+          total_seconds: Number(csu.total_seconds),
+          steps: stepMap,
+        });
+      }
+    }
+
+    const healthOpCycleByKey = new Map();
+    const healthOpCycleByLine = new Map();
+    for (const hop of this.lastCompile?.process_health?.ops || []) {
+      const sec = Number(hop?.est_cycle_s);
+      if (!Number.isFinite(sec) || sec <= 0) continue;
+      const sIdx = Number(hop.setup_index || 0);
+      const stIdx = Number(hop.step_index || 0);
+      const ln = Number(hop.source_line || 0);
+      if (ln > 0) {
+        healthOpCycleByKey.set(`${sIdx}:${stIdx}:${ln}`, sec);
+        if (!healthOpCycleByLine.has(`${sIdx}:${ln}`)) {
+          healthOpCycleByLine.set(`${sIdx}:${ln}`, sec);
+        }
+      }
+    }
+
+    const buildOpRowsForStep = (setupIndex, stepIndex, stOps, stepMoves, trace, timing = null) => {
       // Index gcode line ranges per source_line from motion moves belonging to this step
       const gcRangeBySrcLine = new Map();
       for (const mv of stepMoves || []) {
@@ -5989,19 +6069,56 @@ export class ClearNCStudioElement extends HTMLElement {
         }
       }
 
+      const resolveOpCycleSec = (ln, opIdx = -1, opSeq = 0, opKind = '', opTool = '') => {
+        const bStep = backendCycleSetups.get(setupIndex)?.steps?.get(stepIndex);
+        if (bStep) {
+          if (opSeq > 0) {
+            const bySeq = bStep.opByIndex.get(opSeq);
+            if (Number.isFinite(bySeq) && bySeq > 0) return bySeq;
+          }
+          if (opIdx >= 0 && bStep.ops[opIdx]) {
+            const s = Number(bStep.ops[opIdx].seconds);
+            if (Number.isFinite(s) && s > 0) return s;
+          }
+          if (opKind) {
+            const matched = bStep.ops.find(
+              (o) =>
+                o &&
+                o.kind === opKind &&
+                (!opTool || !o.tool || o.tool === opTool) &&
+                Number.isFinite(Number(o.seconds)) &&
+                Number(o.seconds) > 0
+            );
+            if (matched) return Number(matched.seconds);
+          }
+        }
+        if (!ln || ln <= 0) return null;
+        const fromStepPlan = timing?.byStepOpLine?.get(`${stepIndex}:${ln}`);
+        if (Number.isFinite(fromStepPlan) && fromStepPlan > 0) return fromStepPlan;
+        const fromPlan = timing?.byOpLine?.get(ln);
+        if (Number.isFinite(fromPlan) && fromPlan > 0) return fromPlan;
+        const fromHealth =
+          healthOpCycleByKey.get(`${setupIndex}:${stepIndex}:${ln}`) ??
+          healthOpCycleByLine.get(`${setupIndex}:${ln}`);
+        return Number.isFinite(fromHealth) && fromHealth > 0 ? fromHealth : null;
+      };
+
       if (Array.isArray(stOps) && stOps.length > 0) {
         return stOps.map((op, opIdx) => {
           const ln = Number(op.line || 0);
           const gc = ln > 0 ? gcRangeBySrcLine.get(ln) : null;
+          const kindStr = op.kind || op.op_kind || 'op';
+          const toolStr = op.tool || op.tool_name || '';
           return {
             opSeq: opIdx + 1,
             opCode: formatOpCode(setupIndex, stepIndex, opIdx + 1),
-            kind: op.kind || op.op_kind || 'op',
-            tool: op.tool || op.tool_name || '',
+            kind: kindStr,
+            tool: toolStr,
             line: ln,
             transformLabel: op.transform_label || '',
             gcodeStart: gc?.start || null,
             gcodeEnd: gc?.end || null,
+            cycleSec: resolveOpCycleSec(ln, opIdx, opIdx + 1, kindStr, toolStr),
           };
         });
       }
@@ -6015,15 +6132,17 @@ export class ClearNCStudioElement extends HTMLElement {
         const kind = mv.op_kind || mv.kind || 'op';
         const k = `${ln}:${kind}`;
         if (!seen.has(k)) {
+          const opIdx = derived.length;
           const item = {
-            opSeq: derived.length + 1,
-            opCode: formatOpCode(setupIndex, stepIndex, derived.length + 1),
+            opSeq: opIdx + 1,
+            opCode: formatOpCode(setupIndex, stepIndex, opIdx + 1),
             kind,
             tool: mv.tool_name || '',
             line: ln,
             transformLabel: mv.transform_label || '',
             gcodeStart: Number(mv.gcode_line || 0) || null,
             gcodeEnd: Number(mv.gcode_line || 0) || null,
+            cycleSec: resolveOpCycleSec(ln, opIdx, opIdx + 1, kind, mv.tool_name || ''),
           };
           seen.set(k, item);
           derived.push(item);
@@ -6065,7 +6184,31 @@ export class ClearNCStudioElement extends HTMLElement {
           : null;
       const workOffset = refPlan?.work_offset || mSetup?.work_offset || `G${53 + setupIndex}`;
       const orient = su.orientation || mSetup?.orientation || '';
-      const timing = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
+      const rawTiming = mSetup ? estimateSetupCycleBreakdown(mSetup) : null;
+      const bSetupCycle = backendCycleSetups.get(setupIndex) || null;
+      const timing =
+        bSetupCycle || rawTiming
+          ? {
+              setupTotalS:
+                bSetupCycle && Number.isFinite(bSetupCycle.total_seconds) && bSetupCycle.total_seconds > 0
+                  ? bSetupCycle.total_seconds
+                  : (rawTiming?.setupTotalS || 0),
+              byStepIdx: (() => {
+                const m = new Map(rawTiming?.byStepIdx || []);
+                if (bSetupCycle) {
+                  for (const [stIdx, info] of bSetupCycle.steps.entries()) {
+                    if (Number.isFinite(info.total_seconds) && info.total_seconds > 0) {
+                      m.set(stIdx, info.total_seconds);
+                    }
+                  }
+                }
+                return m;
+              })(),
+              byStepTitle: rawTiming?.byStepTitle || new Map(),
+              byStepOpLine: rawTiming?.byStepOpLine || new Map(),
+              byOpLine: rawTiming?.byOpLine || new Map(),
+            }
+          : null;
       const mMoves = mSetup?.moves || [];
 
       const setupEntries = entries.filter((e) => e.setup_index === setupIndex);
@@ -6103,7 +6246,7 @@ export class ClearNCStudioElement extends HTMLElement {
           const matchedVal = isClampSwap ? null : findValStepForCompiled(entry, stageInfo.cleanStepTitle);
           const ops = isClampSwap
             ? []
-            : buildOpRowsForStep(setupIndex, stepIndex, matchedVal?.ops || null, stepMoves, entry);
+            : buildOpRowsForStep(setupIndex, stepIndex, matchedVal?.ops || null, stepMoves, entry, timing);
           totalOpsCount += ops.length;
           const tools = isClampSwap
             ? []
@@ -6149,7 +6292,7 @@ export class ClearNCStudioElement extends HTMLElement {
             st.ops || null,
             matchingTraces.flatMap((t) => t.tools || [])
           );
-          const ops = buildOpRowsForStep(setupIndex, stepIndex, st.ops || null, stepMoves, trace);
+          const ops = buildOpRowsForStep(setupIndex, stepIndex, st.ops || null, stepMoves, trace, timing);
           totalOpsCount += ops.length;
           const stepSec = timing
             ? (timing.byStepIdx.get(stepIndex) ?? timing.byStepTitle.get(st.title) ?? null)
@@ -6279,6 +6422,7 @@ export class ClearNCStudioElement extends HTMLElement {
                         ${op.transformLabel ? `<span class="tl-op-xform">${escapeHtml(op.transformLabel)}</span>` : ''}
                       </span>
                       <span class="tl-op-right">
+                        ${op.cycleSec != null && op.cycleSec > 0 ? `<span class="tl-op-time" title="Estimated operation time: ${formatCycleTime(op.cycleSec)}">${formatCycleTime(op.cycleSec)}</span>` : ''}
                         ${op.line ? `<span class="tl-op-loc">L${op.line}</span>` : ''}
                         ${ncOpStr ? `<span class="tl-op-nc">${escapeHtml(ncOpStr)}</span>` : ''}
                       </span>
@@ -9358,7 +9502,7 @@ export class ClearNCStudioElement extends HTMLElement {
       [];
     const version = this.schema?.engine_version
       ? `v${this.schema.engine_version}`
-      : 'v0.31.1';
+      : 'v0.31.2';
     const fallbackBase = (this._activeExampleId || this.programCtx.programName || 'program').replace(/[^A-Za-z0-9_-]/g, '_');
 
     return {

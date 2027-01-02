@@ -735,6 +735,30 @@ priv fn validate_multistage_workholding(
     }
 }
 
+priv fn setup_top_is_pre_machined(
+    prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+) -> bool {
+    if setup.datum.get_view("pre_machined") is .Some(local_val) {
+        if clearnc_core.datum_frame.parse_pre_machined_val(local_val) is .Ok(f) {
+            return f.max[2]
+        }
+        return false
+    }
+    if prog.stock.get_view("pre_machined") is .Some(stock_val) {
+        if clearnc_core.datum_frame.parse_pre_machined_val(stock_val) is .Ok(f) {
+            let v = clearnc_core.datum_frame.axis_to_vec(setup.orientation)
+            if v[0] > 0 { return f.max[0] }
+            if v[0] < 0 { return f.min[0] }
+            if v[1] > 0 { return f.max[1] }
+            if v[1] < 0 { return f.min[1] }
+            if v[2] < 0 { return f.min[2] }
+            return f.max[2]
+        }
+    }
+    false
+}
+
 priv fn validate_mill3_setup(
     prog: clearnc_core.ir.ExpandedProgram,
     setup: clearnc_core.ir.ExpandedSetup,
@@ -840,6 +864,9 @@ priv fn validate_mill3_setup(
 
     let prior_holes: Vec<HoleRecord> = []
     let prior_pockets: Set<str> = Set.new()
+    let datum_frame = clearnc_core.datum_frame.resolve_mill3_xy_datum(prog, setup)
+    let top_is_pre_machined = setup_top_is_pre_machined(prog, setup)
+    let top_faced_in_setup = false
 
     for step in setup.steps {
         let st_title = step.title
@@ -1317,6 +1344,7 @@ priv fn validate_mill3_setup(
 
             // Op-specific checks:
             if kind == "face_mill" {
+                top_faced_in_setup = true
                 // Validate boolean overrides (`gentle_skim`, `worn_insert`)
                 for bkey in ["gentle_skim", "worn_insert"] {
                     if op.fields.get_view(bkey) is .Some(bv) {
@@ -2297,6 +2325,8 @@ priv fn validate_mill3_setup(
                             }
                             // CNC-M14: unspotted 118deg HSS entry onto hot-rolled low-carbon steel mill scale
                             if !warned_mill_scale_entry
+                                && !top_is_pre_machined
+                                && !top_faced_in_setup
                                 && is_gummy_mild_m3
                                 && is_hss_sub
                                 && tip_angle_m3 <= 125.0
@@ -2307,8 +2337,9 @@ priv fn validate_mill3_setup(
                             {
                                 warned_mill_scale_entry = true
                                 let ang_s = std.text.fmt_f64_fixed_ties_even(tip_angle_m3, 0)
-                                let px_s = std.text.fmt_f64_fixed_ties_even(px, 2)
-                                let py_s = std.text.fmt_f64_fixed_ties_even(py, 2)
+                                let (dx, dy) = datum_frame.to_machine_xy(px, py)
+                                let px_s = std.text.fmt_f64_fixed_ties_even(dx, 2)
+                                let py_s = std.text.fmt_f64_fixed_ties_even(dy, 2)
                                 report.add_warning(
                                     "CNC-M14",
                                     "unspotted_hss_mill_scale_entry",

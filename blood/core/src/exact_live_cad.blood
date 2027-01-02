@@ -493,13 +493,17 @@ priv fn map_bool_lc(m: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<bo
     v.as_bool()
 }
 
-priv fn op_wp_basis_lc(op: clearnc_core.ir.ExpandedOp) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
+priv fn op_wp_basis_lc(
+    op: clearnc_core.ir.ExpandedOp,
+    datum_dx: f64,
+    datum_dy: f64,
+) -> ([f64; 3], [f64; 3], [f64; 3], [f64; 3]) {
     match op.work_plane {
         .Some(wp) => {
             let (u, v, w) = clearnc_core.simulate_mill5.work_plane_basis_5x(wp.tilt_a_deg, wp.tilt_b_deg, wp.rotate_c_deg)
-            ([wp.origin_mm.x, wp.origin_mm.y, wp.origin_mm.z], u, v, w)
+            ([wp.origin_mm.x + datum_dx, wp.origin_mm.y + datum_dy, wp.origin_mm.z], u, v, w)
         }
-        .None => ([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        .None => ([datum_dx, datum_dy, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
     }
 }
 
@@ -1072,6 +1076,22 @@ pub fn build_exact_live_session_data(
                 },
             },
         }
+        let (datum_dx, datum_dy): (f64, f64) = if sim.flavor == "mill_3axis" {
+            let df = clearnc_core.datum_frame.resolve_mill3_xy_datum(prog, exp_su)
+            (df.shift_x, df.shift_y)
+        } else {
+            (0.0, 0.0)
+        }
+        if sim.flavor == "mill_3axis" && (datum_dx.abs() > 1e-6 || datum_dy.abs() > 1e-6) {
+            let cx_s = (smin[0] + smax[0]) * 0.5
+            let cy_s = (smin[1] + smax[1]) * 0.5
+            if (cx_s - datum_dx).abs() > 1e-3 || (cy_s - datum_dy).abs() > 1e-3 {
+                smin[0] += datum_dx
+                smax[0] += datum_dx
+                smin[1] += datum_dy
+                smax[1] += datum_dy
+            }
+        }
         let stock_r = ((smax[0] - smin[0]).max(smax[1] - smin[1]) * 0.5).max(1.0)
         let events: Vec<ExactLiveEvent> = []
         let prov: Vec<ProvenanceEntry> = [ProvenanceEntry {
@@ -1584,7 +1604,7 @@ pub fn build_exact_live_session_data(
                         let pts_rz = clearnc_core.compiler_mill3.revolved_boss_profile_rz(bp)
                         if pts_rz.len() >= 2 {
                             let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                            let (orig, _u, _v, w) = op_wp_basis_lc(op)
+                            let (orig, _u, _v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                             let z_max_p = pts_rz[0].0
                             let max_r_p = 0.0
                             let m_od: Vec<(f64, f64, u8)> = Vec.with_capacity(pts_rz.len())
@@ -1615,7 +1635,7 @@ pub fn build_exact_live_session_data(
                     }
                 } else if op.kind == "face_mill" {
                     let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                    let (orig, u, v, w) = op_wp_basis_lc(op)
+                    let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                     let default_top = if op.work_plane.is_some() { 0.0 } else { smax[2] }
                     let z_top_raw = (map_f64_lc(op.fields, "from_z") ?? (map_f64_lc(op.fields, "z_top") ?? default_top)) + op.transform.dz
                     let z_bot = (map_f64_lc(op.fields, "to_z") ?? (map_f64_lc(op.fields, "z_bottom") ?? 0.0)) + op.transform.dz
@@ -1652,7 +1672,7 @@ pub fn build_exact_live_session_data(
                             pts2d_raw.view_of(), arc_edges_raw.view_of(), cutter_r, true,
                         ) is .Some((pts2d, arc_edges)) {
                             let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                            let (orig, u, v, w) = op_wp_basis_lc(op)
+                            let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                             let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? smax[2]) + op.transform.dz
                             let z_bot = match map_f64_lc(op.fields, "z_bottom") {
                                 .Some(zb) => zb + op.transform.dz,
@@ -1701,7 +1721,7 @@ pub fn build_exact_live_session_data(
                 } else if op.kind == "pocket" || op.kind == "rest_pocket" || op.kind == "slot" || op.kind == "profile_inside" {
                     if eval_contour_pts_with_arcs_lc(prog, op) is .Some((pts2d_raw, arc_edges_raw)) {
                         let cutter_r = op_rotary_cutter_rad_lc(prog, op_tn)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let z_bot = match map_f64_lc(op.fields, "z_bottom") {
                             .Some(zb) => zb + op.transform.dz,
@@ -1795,7 +1815,7 @@ pub fn build_exact_live_session_data(
                     let clist = eval_edge_break_contour_list_ex_lc(prog, op, side_str_eb)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let z_face = (map_f64_lc(op.fields, "z_face") ?? (map_f64_lc(op.fields, "z_top") ?? 0.0)) + op.transform.dz
                         let sz = (map_f64_lc(op.fields, "size") ?? 0.5).abs()
                         let side_str = map_str_lc(op.fields, "side") ?? "outside"
@@ -1868,7 +1888,7 @@ pub fn build_exact_live_session_data(
                 } else if op.kind == "t_slot" {
                     if eval_tslot_endpoints_lc(op) is .Some((x0, y0, x1, y1)) {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? -10.0) + op.transform.dz
                         let slot_w = (map_f64_lc(op.fields, "slot_width") ?? 12.0).max(0.5)
@@ -2060,7 +2080,7 @@ pub fn build_exact_live_session_data(
                             }
                         }
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let z_top = if has_top_rows || is_undercut_tool_lc(prog, op_tn) {
                             z_top_raw
@@ -2083,7 +2103,7 @@ pub fn build_exact_live_session_data(
                     let clist = eval_contour_list_lc(prog, op)
                     if !clist.is_empty() {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let z_top_raw = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
                         let z_bot = (map_f64_lc(op.fields, "z_bottom") ?? (z_top_raw - 4.0)) + op.transform.dz
                         let is_undercut = is_undercut_tool_lc(prog, op_tn)
@@ -2116,7 +2136,7 @@ pub fn build_exact_live_session_data(
                     }
                 } else if op.kind == "engrave" {
                     let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                    let (orig, u, v, w) = op_wp_basis_lc(op)
+                    let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                     let z_face = (map_f64_lc(op.fields, "z_face") ?? 0.0) + op.transform.dz
                     let depth = (map_f64_lc(op.fields, "depth") ?? 0.25).abs().max(0.05)
                     let clist = eval_contour_list_lc(prog, op)
@@ -2210,7 +2230,7 @@ pub fn build_exact_live_session_data(
                         })
                     } else {
                         let z_top = (map_f64_lc(op.fields, "z_top") ?? 0.0) + op.transform.dz
-                        let (orig, u, v, w) = op_wp_basis_lc(op)
+                        let (orig, u, v, w) = op_wp_basis_lc(op, datum_dx, datum_dy)
                         let pts = eval_drill_pts_lc(prog, op)
                         for xy in pts {
                             let pt_top: [f64; 3] = [
@@ -2317,8 +2337,10 @@ priv fn make_initial_solid(su: ExactLiveSetup) -> clearnc_core.cad_csg3d.CsgSoli
     let smax = su.stock_max
     let stock_r = ((smax[0] - smin[0]).max(smax[1] - smin[1]) * 0.5).max(1.0)
     if su.stock_form.contains("bar") || su.stock_form.contains("cyl") || su.stock_form.contains("tube") {
+        let cx = (smin[0] + smax[0]) * 0.5
+        let cy = (smin[1] + smax[1]) * 0.5
         clearnc_core.cad_csg3d.cylinder_solid(
-            clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, smin[2]),
+            clearnc_core.cad_csg3d.Vec3.new(cx, cy, smin[2]),
             clearnc_core.cad_csg3d.Vec3.new(0.0, 0.0, 1.0),
             stock_r,
             (smax[2] - smin[2]).max(1.0),

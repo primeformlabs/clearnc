@@ -302,3 +302,46 @@ test "tool life advisories trigger on cumulative engaged cut distance in Inconel
     assert rep.tool_life_advisories[0].severity == "warning"
     assert rep.tool_life_advisories[0].total_cut_dist_m >= 2.4
 }
+
+test "helical end-mill bore uses milling Vc/fz windows and populates mechanics + override envelope" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.flavor = "mill_3axis"
+    prog.material = "IS2062 E250 Mild Steel"
+    prog.tools.insert("rough_12", make_tool("rough_12", "flat_end_mill", 12.0, 4.0, "coated_carbide", 37.0))
+
+    let opf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    opf.insert("tool", .Ident("rough_12"))
+    opf.insert("dia", .Qty(clearnc_core.units.Quantity.mm(18.0)))
+    opf.insert("pilot_dia", .Qty(clearnc_core.units.Quantity.mm(16.0)))
+    opf.insert("z_top", .Qty(clearnc_core.units.Quantity.mm(0.0)))
+    opf.insert("z_bottom", .Qty(clearnc_core.units.Quantity.mm(-33.5)))
+    opf.insert("step_down", .Qty(clearnc_core.units.Quantity.mm(1.5)))
+    opf.insert("speed", .Qty(clearnc_core.units.Quantity.rpm(2400.0)))
+    opf.insert("feed", .Qty(clearnc_core.units.Quantity.mm_min(520.0)))
+
+    let op = clearnc_core.ir.ExpandedOp {
+        kind: "bore",
+        fields: move opf,
+        step_index: 1,
+        op_index: 1,
+        span: clearnc_core.diagnostics.SourceSpan.new(106, 1),
+    }
+    let step = clearnc_core.ir.ExpandedStep { index: 1, title: "Helical Bore", ops: [move op] }
+    let setup = clearnc_core.ir.ExpandedSetup { index: 1, title: "Op1", steps: [move step] }
+    prog.setups = [move setup]
+
+    let rep = evaluate_process_health(prog, .Some(MachineEnvelope.default_mill()), .None)
+    assert rep.ops.len() == 1
+    let bop = rep.ops[0]
+    // Must use milling profile_inside window (~2400-5050 rpm), NOT HSS boring bar (~325-750 rpm)
+    assert bop.speed.opt_min >= 2000.0 && bop.speed.opt_max >= 4500.0
+    assert bop.speed.status == "optimal"
+    assert bop.feed.status == "optimal"
+    assert bop.doc is .Some(_)
+    // Issue #5: mechanics & override envelope populated
+    assert bop.peak_force_n is .Some(pf) && pf > 0.0
+    assert bop.von_mises_stress_mpa is .Some(vm) && vm > 0.0
+    assert bop.stress_utilization_pct is .Some(su) && su > 0.0
+    assert bop.gullet_packing_pct is .Some(gp) && gp >= 0.0
+    assert bop.override_envelope is .Some(oe) && oe.feed_max_pct >= oe.feed_min_pct
+}

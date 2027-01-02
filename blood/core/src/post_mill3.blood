@@ -2043,6 +2043,47 @@ pub fn post_mill3_with_machine(
                         st.need_prove_z_check = true
                     }
                 }
+                "check_tool" => {
+                    cancel_smoothing(mut lines, mut st)
+                    let tn = opt_str_or(mv.tool_name, "TOOL")
+                    if mv.meta.extra_str.get_view("tool_name") is .Some(s) {
+                        tn = "${s}"
+                    }
+                    let mode = opt_str_or(mv.meta.mode, "breakage")
+                    let tol = match mv.meta.extra_num.get_view("tol_mm") {
+                        .Some(v) => v,
+                        .None => 0.1,
+                    }
+                    let slot = lookup_slot(slot_map, tn, st.active_slot)
+                    let pk = slot.tool_number
+                    let h_num = slot.h_offset()
+                    let note = "TOOL SETTER CHECK: ${std.text.ascii_upper_str(tn)} MODE=${std.text.ascii_upper_str(mode)} TOL=${std.text.fmt_f64_fixed_ties_even(tol, 3)}MM"
+                    emit_safe_home(mut lines, safe_home_style, is_siemens)
+                    st.z_at_home = true
+                    if is_siemens {
+                        lines.push(fmt_inline_comment(
+                            true,
+                            "CYCLE982(1,${pk},1,${fmt_num(tol)})",
+                            note,
+                        ))
+                        if st.has_active_tool {
+                            lines.push("D1")
+                        }
+                    } else if is_okuma {
+                        lines.push(fmt_inline_comment(
+                            false,
+                            "CALL OO30 PT=${pk} PH=${h_num}",
+                            note,
+                        ))
+                    } else {
+                        lines.push(fmt_inline_comment(
+                            false,
+                            "G65 P9858 T${pk} H${h_num}",
+                            note,
+                        ))
+                    }
+                    reset_modal(mut st.modal)
+                }
                 "optional_stop" => {
                     cancel_smoothing(mut lines, mut st)
                     let reason = opt_str_or(mv.meta.reason, "OPERATOR TOOL CHECK")
