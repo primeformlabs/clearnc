@@ -3400,7 +3400,6 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             }
             continue
         }
-        retire_ids.push(orig_k)
         let pa = s.polys[orig_k].clone()
         let frags_raw = if use_full_b {
             split_poly_against_indexed(pa, b.polys.view_of(), b_bbs.view_of(), ids_buf.view_of())
@@ -3412,6 +3411,8 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
         } else {
             refine_frags_by_coplanar_seams(move frags_raw, b_near.view_of(), b_near_bbs.view_of(), ids_buf.view_of())
         }
+        let saved_len = new_polys.len()
+        let any_deleted = false
         for fa in frags {
             let c = poly_centroid(fa)
             let eps = if use_full_b {
@@ -3433,6 +3434,15 @@ pub fn CsgSubtractor.subtract(mut s: CsgSubtractor, b: CsgSolid) {
             }
             if !inside_b {
                 new_polys.push(fa.clone())
+            } else {
+                any_deleted = true
+            }
+        }
+        if any_deleted {
+            retire_ids.push(orig_k)
+        } else {
+            while new_polys.len() > saved_len {
+                try { let _ = new_polys.pop()? } catch { std.NotFound { .. } => break }
             }
         }
     }
