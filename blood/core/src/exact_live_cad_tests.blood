@@ -1306,3 +1306,56 @@ test "eval_live_step_deviation_cnce sets STEP_DEVIATION flag and detects exact m
     assert meta_g.contains("\"max_gouge_mm\":1")
     assert meta_g.contains("\"max_excess_mm\":0")
 }
+
+test "swarf sweeps full shank and holder column above top_rail to catch overhanging collisions" {
+    // Stock block with a solid overhanging roof slab spanning z in [-4, 0] above a buried swarf cut
+    // running from bot_rail z=-18 to top_rail z=-10 (roof starts 6mm above top_rail!).
+    let src_shank = """
+clearnc v1
+program "SwarfShankCrash" { flavor: mill_5axis, units: metric, material: "6061-T6" (95 HB) }
+stock { form: block, size: (60mm, 40mm, 20mm), allowance: 0mm }
+tools {
+  tool em4 { type: flat_end_mill, dia: 4mm, flutes: 4, flute_len: 12mm, reach: 16mm, shank_dia: 4mm, holder_dia: 18mm }
+}
+setup "Op 1" (axis: +Z) {
+  datum { work_offset: G54, z_zero: top_of_part }
+  safety { retract_z: 35mm, clearance_z: 3mm }
+  step "Buried Swarf" {
+    swarf {
+      tool: em4,
+      top_rail: [(-10mm, 0mm, -10mm), (0mm, 0mm, -10mm), (10mm, 0mm, -10mm)],
+      bot_rail: [(-10mm, 0mm, -18mm), (0mm, 0mm, -18mm), (10mm, 0mm, -18mm)],
+      end_pad: 0mm,
+      feed: 800 mm/min
+    }
+  }
+}
+"""
+    let (po1, _) = clearnc_core.expander.parse_and_expand(src_shank)
+    let .Some(p1) = po1 else { assert false; return }
+    let plan1 = clearnc_core.compiler_mill5.compile_mill5(p1)
+    let sim1 = clearnc_core.simulate.simulate_program_with_resolution(p1, plan1, .Standard)
+    let .Some((sol1, _)) = eval_final_csg_solid_with_provenance(p1, sim1) else { assert false; return }
+    // Exact analytic removed volume:
+    //   flute  z in [-18, -10]: 20 * 4 * 8  =  640 mm^3 (end_pad=0)
+    //   shank  z in [-10,  -2]: 24 * 4 * 8  =  768 mm^3 (end_pad=r_shank=2)
+    //   holder z in [ -2,   0]: 38 * 18 * 2 = 1368 mm^3 (end_pad=r_holder=9)
+    //   total = 2,776 mm^3 (far above flute-only 640 mm^3!).
+    let rem1 = 48000.0 - sol1.volume_mm3()
+    assert (rem1 - 2776.0).abs() < 2.0
+    // Must stay watertight 2-manifold after cutting all 3 stacked swarf columns.
+    let mm1 = clearnc_core.step_export.csg_solid_to_manifold(sol1)
+    let (ok1, _, nm1, fe1, _) = clearnc_core.step_export.check_balanced_closed(mm1)
+    assert ok1 && nm1 == 0 && fe1 == 0
+    // Verify top face z=0 was actually carved out at y=+-9mm (holder width) & x=+-19mm (holder pad).
+    let hit_holder_wall = false
+    for p in sol1.polys {
+        if (p.normal.y.abs() > 0.99 || p.normal.x.abs() > 0.99) {
+            let bb = p.bbox()
+            if bb.max.z >= -0.05 && (bb.max.y.abs() - 9.0).abs() < 0.05 && bb.min.x >= -20.0 && bb.max.x <= 20.0 {
+                hit_holder_wall = true
+            }
+        }
+    }
+    assert hit_holder_wall
+}

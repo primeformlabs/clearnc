@@ -1961,10 +1961,29 @@ pub fn build_exact_live_session_data(
                     let n_st = if top_pts.len() < bot_pts.len() { top_pts.len() } else { bot_pts.len() }
                     if n_st >= 2 {
                         let op_id = alloc_prov_entry(mut prov, mut prov_dedup, st.index, st.title, op, op_tn, op_el)
-                        let tr = match prog.tools.get_view(op_tn) {
-                            .Some(td) => ((map_f64_lc(td.fields, "dia") ?? 6.0) * 0.5).max(0.2),
-                            .None => 3.0,
+                        let (r_flute, r_shank, r_holder, reach): (f64, f64, f64, f64) = match prog.tools.get_view(op_tn) {
+                            .Some(td) => {
+                                let dia = (map_f64_lc(td.fields, "dia") ?? 6.0).max(0.4)
+                                let rf = (dia * 0.5).max(0.2)
+                                let sd = (map_f64_lc(td.fields, "shank_dia") ?? dia).max(dia)
+                                let fl = (map_f64_lc(td.fields, "flute_len") ?? (dia * 2.5).clamp(14.0, 45.0)).max(2.0)
+                                let rc = match map_f64_lc(td.fields, "reach") {
+                                    .Some(rv) => rv.max(fl),
+                                    .None => match map_f64_lc(td.fields, "max_depth") {
+                                        .Some(mv) => mv.max(fl),
+                                        .None => (fl + 14.0).max(28.0),
+                                    },
+                                }
+                                let hd = (map_f64_lc(td.fields, "holder_dia") ?? (dia * 2.8).clamp(32.0, 56.0)).max(sd)
+                                (rf, sd * 0.5, hd * 0.5, rc)
+                            }
+                            .None => (3.0, 3.0, 16.0, 28.0),
                         }
+                        let sdx = smax[0] - smin[0]
+                        let sdy = smax[1] - smin[1]
+                        let sdz = smax[2] - smin[2]
+                        let stock_diag = (sdx * sdx + sdy * sdy + sdz * sdz).sqrt().max(20.0)
+                        let h_clear = (stock_diag + 10.0).max(reach + 10.0)
                         let top_xy: Vec<(f64, f64)> = Vec.with_capacity(n_st)
                         let z_pairs: Vec<(f64, f64, u8)> = Vec.with_capacity(n_st)
                         let bot_xy: Vec<(f64, f64, u8)> = Vec.with_capacity(n_st)
@@ -1975,13 +1994,15 @@ pub fn build_exact_live_session_data(
                         }
                         let end_pad = match map_f64_lc(op.fields, "end_pad") {
                             .Some(ep) => ep.max(0.0),
-                            .None => tr * 0.85,
+                            .None => r_flute * 0.85,
                         }
                         step_evs.push(ExactLiveEvent {
                             kind: EV_SWARF_STRIP,
                             tag: 1u8,
                             op_id,
-                            p0: [n_st.to_f64(), tr, end_pad],
+                            p0: [n_st.to_f64(), r_flute, end_pad],
+                            p1: [r_shank, r_holder, reach],
+                            p2: [h_clear, 0.0, 0.0],
                             pts2d: top_xy,
                             meridian_od: z_pairs,
                             meridian_id: bot_xy,
@@ -2597,6 +2618,94 @@ priv fn wp_is_non_identity_lc(
         || w.x.abs() > 1e-12 || w.y.abs() > 1e-12 || (w.z - 1.0).abs() > 1e-12
 }
 
+/// Builds the full watertight 5-axis `swarf` cutter assembly solids for `EV_SWARF_STRIP`:
+/// 1. Flute solid `[bot_rail, top_rail]` at `r_flute` with explicit `end_pad`.
+/// 2. Shank column `[top_rail, max(top, reach)]` at `r_shank` with `max(end_pad, r_shank)`.
+/// 3. Holder column `[max(top, reach), h_clear]` at `r_holder` with `max(end_pad, r_holder)`.
+/// Sweeping the full shank + holder column guarantees overhanging blades/shrouds above `top_rail`
+/// are carved away and flagged as gouges (`G > 0`) by `audit-faces` instead of silently passing.
+priv fn build_swarf_strip_assembly_solids_lc(ev: ExactLiveEvent) -> Vec<clearnc_core.cad_csg3d.CsgSolid> {
+    let n_st = ev.p0[0].round().to_u64()
+    let r_flute = ev.p0[1]
+    let ep = ev.p0[2].max(0.0)
+    let r_shank = ev.p1[0]
+    let r_holder = ev.p1[1]
+    let reach = ev.p1[2]
+    let h_clear = ev.p2[0]
+    if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
+        return []
+    }
+    let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    for i in 0..n_st {
+        top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
+        bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
+    }
+    let out: Vec<clearnc_core.cad_csg3d.CsgSolid> = Vec.with_capacity(3)
+    let flute = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
+        top_pts.view_of(), bot_pts.view_of(), r_flute, ep, ev.tag,
+    ).with_op_id(ev.op_id)
+    if !flute.polys.is_empty() {
+        out.push(move flute)
+    }
+    // Backward compatibility: synthetic events with default `p1 == [0, 0, 0]` carry flute only.
+    if r_shank <= 0.0 && r_holder <= 0.0 {
+        return out
+    }
+    let need_shank = false
+    let need_holder = false
+    let sh_bot: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    let sh_top: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    let hd_bot: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    let hd_top: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
+    for i in 0..n_st {
+        let b = bot_pts[i]
+        let t = top_pts[i]
+        let d = t.sub(b)
+        let seg_len = d.len()
+        if seg_len < 1e-6 {
+            sh_bot.push(t)
+            sh_top.push(t)
+            hd_bot.push(t)
+            hd_top.push(t)
+            continue
+        }
+        let ax = d.scale(1.0 / seg_len)
+        let h_sh = if reach > seg_len { reach } else { seg_len }
+        let sb = if (r_shank - r_flute).abs() < 1e-6 { b.add(ax.scale((seg_len - 0.01).max(0.0))) } else { t }
+        let st = b.add(ax.scale(h_sh))
+        if h_sh > seg_len + 1e-3 { need_shank = true }
+        sh_bot.push(sb)
+        sh_top.push(st)
+
+        let h_hd = if h_clear > h_sh { h_clear } else { h_sh }
+        let hb = if (r_holder - r_shank).abs() < 1e-6 { b.add(ax.scale((h_sh - 0.01).max(0.0))) } else { st }
+        let ht = b.add(ax.scale(h_hd))
+        if h_hd > h_sh + 1e-3 { need_holder = true }
+        hd_bot.push(hb)
+        hd_top.push(ht)
+    }
+    if need_shank && r_shank > 0.0 {
+        let shank_ep = if ep > r_shank { ep } else { r_shank }
+        let shank = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
+            sh_top.view_of(), sh_bot.view_of(), r_shank, shank_ep, ev.tag,
+        ).with_op_id(ev.op_id)
+        if !shank.polys.is_empty() {
+            out.push(move shank)
+        }
+    }
+    if need_holder && r_holder > 0.0 {
+        let hold_ep = if ep > r_holder { ep } else { r_holder }
+        let holder = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
+            hd_top.view_of(), hd_bot.view_of(), r_holder, hold_ep, ev.tag,
+        ).with_op_id(ev.op_id)
+        if !holder.polys.is_empty() {
+            out.push(move holder)
+        }
+    }
+    out
+}
+
 priv fn apply_event_at_progress(
     cur: clearnc_core.cad_csg3d.CsgSolid,
     ev: ExactLiveEvent,
@@ -2871,22 +2980,12 @@ priv fn apply_event_at_progress(
         return cur.subtract_fast(cutter)
     }
     if ev.kind == EV_SWARF_STRIP {
-        let n_st = ev.p0[0].round().to_u64()
-        let tr = ev.p0[1]
-        let ep = ev.p0[2].max(0.0)
-        if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
-            return cur.clone()
+        let cutters = build_swarf_strip_assembly_solids_lc(ev)
+        let out = cur.clone()
+        for c in cutters {
+            out = out.subtract_fast(c)
         }
-        let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
-        let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
-        for i in 0..n_st {
-            top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
-            bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
-        }
-        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
-            top_pts.view_of(), bot_pts.view_of(), tr, ep, ev.tag,
-        ).with_op_id(ev.op_id)
-        return cur.subtract_fast(cutter)
+        return out
     }
     if ev.kind == EV_PATCH_GRID {
         let nr = ev.p0[0].round().to_u64()
@@ -4756,22 +4855,10 @@ priv fn apply_event_to_sub_lc(
         return true
     }
     if ev.kind == EV_SWARF_STRIP {
-        let n_st = ev.p0[0].round().to_u64()
-        let tr = ev.p0[1]
-        let ep = ev.p0[2].max(0.0)
-        if n_st < 2 || ev.pts2d.len() < n_st || ev.meridian_od.len() < n_st || ev.meridian_id.len() < n_st {
-            return true
+        let cutters = build_swarf_strip_assembly_solids_lc(ev)
+        for c in cutters {
+            sub.subtract(c)
         }
-        let top_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
-        let bot_pts: Vec<clearnc_core.cad_csg3d.Vec3> = Vec.with_capacity(n_st)
-        for i in 0..n_st {
-            top_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.pts2d[i].0, ev.pts2d[i].1, ev.meridian_od[i].0))
-            bot_pts.push(clearnc_core.cad_csg3d.Vec3.new(ev.meridian_id[i].0, ev.meridian_id[i].1, ev.meridian_od[i].1))
-        }
-        let cutter = clearnc_core.cad_csg3d.build_swarf_strip_cutter_solid_padded(
-            top_pts.view_of(), bot_pts.view_of(), tr, ep, ev.tag,
-        ).with_op_id(ev.op_id)
-        sub.subtract(cutter)
         return true
     }
     if ev.kind == EV_PATCH_GRID {
