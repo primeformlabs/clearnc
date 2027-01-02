@@ -1024,6 +1024,15 @@ pub fn apply_milling_auto_params(
                     let mut chosen_rpm = round_rpm(lerp(opt_min, opt_max, frac))
                         .clamp(opt_min, opt_max)
                         .min(setup_max_rpm);
+                    let tool_reach_ld = if is_solid_em {
+                        let fl_est = q_val(tool_map.get("flute_len"), &[Dimension::Length])
+                            .unwrap_or(tdia * 2.0);
+                        let r_est = q_val(tool_map.get("reach"), &[Dimension::Length])
+                            .unwrap_or(fl_est * 1.2);
+                        r_est / tdia.max(0.5)
+                    } else {
+                        0.0
+                    };
                     let mut rpm_note = String::new();
                     if let Some(pd) = oversized_pilot_dia {
                         chosen_rpm = round_rpm(chosen_rpm * 0.75).max(150.0);
@@ -1031,6 +1040,10 @@ pub fn apply_milling_auto_params(
                     } else if is_unspotted_mill_scale_hss {
                         chosen_rpm = round_rpm(chosen_rpm * 0.85).max(150.0);
                         rpm_note = " (-15% derate for unspotted hot-rolled mill-scale entry)".to_string();
+                    } else if is_solid_em && tool_reach_ld > 5.0 {
+                        let ld_vc_scale = (1.0 - 0.06 * (tool_reach_ld - 5.0).clamp(0.0, 5.0)).clamp(0.70, 1.0);
+                        chosen_rpm = round_rpm(chosen_rpm * ld_vc_scale).max(150.0);
+                        rpm_note = format!(" (L/D={tool_reach_ld:.1} high-reach chatter derate)");
                     }
                     let chosen_vc = (PI * eff_dia * chosen_rpm) / 1000.0;
                     op.fields.insert(
@@ -1595,6 +1608,24 @@ pub fn apply_milling_auto_params(
                         ap = (ap * (power_limit_kw / req_kw)).clamp(ap_min, ap_max);
                     }
 
+                    let tool_reach_ld_ap = if is_solid_em {
+                        let fl_est = q_val(tool_map.get("flute_len"), &[Dimension::Length])
+                            .unwrap_or(tdia * 2.0);
+                        let r_est = q_val(tool_map.get("reach"), &[Dimension::Length])
+                            .unwrap_or(fl_est * 1.2);
+                        r_est / tdia.max(0.5)
+                    } else {
+                        0.0
+                    };
+                    if is_solid_em && tool_reach_ld_ap > 5.0 {
+                        let ld_ap_scale = (5.0 / tool_reach_ld_ap).powf(1.5).clamp(0.20, 1.0);
+                        ap = (ap * ld_ap_scale).max(0.15);
+                    }
+                    let ap_defl_floor = if is_solid_em && tool_reach_ld_ap > 5.0 {
+                        0.15
+                    } else {
+                        ap_min
+                    };
                     let mut defl_um = estimate_endmill_deflection_um(
                         &kind,
                         is_hem_face_mill_ap,
@@ -1611,11 +1642,11 @@ pub fn apply_milling_auto_params(
                         // Refine `ap` iteratively because distributed-flute `L_eff = stickout - 0.5*ap`
                         // increases slightly as `ap` shrinks.
                         for _ in 0..4 {
-                            if defl_um <= 22.0 || ap <= ap_min + 1e-6 {
+                            if defl_um <= 22.0 || ap <= ap_defl_floor + 1e-6 {
                                 break;
                             }
                             let scale = (20.0 / defl_um).min(0.92);
-                            ap = (ap * scale).clamp(ap_min, ap_max);
+                            ap = (ap * scale).clamp(ap_defl_floor, ap_max);
                             defl_um = estimate_endmill_deflection_um(
                                 &kind,
                                 is_hem_face_mill_ap,

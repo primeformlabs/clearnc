@@ -717,32 +717,39 @@ pub fn try_compile_adaptive_or_open_pocket(
     if !use_open_entry && !use_adaptive {
         return false
     }
-    // Handle sloped/polygon-stock open pockets (non-rect contours over `stock { form: polygon }`)
-    // with open-air plunge margin >= `tool_r + OPEN_SIDE_EXTRA_MARGIN_MM` outside the polygon stock!
+    // Handle non-rect open pockets (circles, polygons, rounded rects overhanging block OR polygon stock)
+    // with open-air plunge margin >= `tool_r + OPEN_SIDE_EXTRA_MARGIN_MM` outside the stock!
     let is_rect_only = cont.items.len() == 1 && cont.items[0].kind == "rect"
     if !is_rect_only {
         if use_open_entry && !has_islands {
             if stock_opt is .Some(st) {
-                if stock_poly_opt is .Some(spoly) {
-                    return try_compile_polygon_stock_open_pocket(
-                        mut moves,
-                        base,
-                        op,
-                        cont,
-                        st,
-                        spoly.view_of(),
-                        open_edges,
-                        tdia,
-                        z_top,
-                        z_bottom,
-                        step_down,
-                        leave_w,
-                        leave_f,
-                        feed,
-                        retract_z,
-                        clearance_z,
-                    )
+                let eff_spoly: Vec<(f64, f64)> = match stock_poly_opt {
+                    .Some(sp) => sp,
+                    .None => [
+                        (st.x_min, st.y_min),
+                        (st.x_max, st.y_min),
+                        (st.x_max, st.y_max),
+                        (st.x_min, st.y_max),
+                    ],
                 }
+                return try_compile_polygon_stock_open_pocket(
+                    mut moves,
+                    base,
+                    op,
+                    cont,
+                    st,
+                    eff_spoly.view_of(),
+                    open_edges,
+                    tdia,
+                    z_top,
+                    z_bottom,
+                    step_down,
+                    leave_w,
+                    leave_f,
+                    feed,
+                    retract_z,
+                    clearance_z,
+                )
             }
         }
         return false

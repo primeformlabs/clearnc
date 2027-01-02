@@ -777,6 +777,13 @@ pub fn apply_milling_auto_params(
                     && drill_tip_ang <= 125.0
                     && all_holes_unspotted
 
+                let tool_reach_ld = if is_solid_em {
+                    let fl_est = q_len(tmap, "flute_len") ?? (tdia * 2.0)
+                    let r_est = q_len(tmap, "reach") ?? (fl_est * 1.2)
+                    r_est / tdia.max(0.5)
+                } else {
+                    0.0
+                }
                 let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, kind, tool_view, eff_tsc)
                 let actual_rpm = if has_speed {
                     match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
@@ -800,6 +807,10 @@ pub fn apply_milling_auto_params(
                     } else if is_unspotted_mill_scale_hss {
                         rpm = round_rpm(rpm * 0.85).max(150.0)
                         rpm_note = " (-15% derate for unspotted hot-rolled mill-scale entry)"
+                    } else if is_solid_em && tool_reach_ld > 5.0 {
+                        let ld_vc_scale = (1.0 - 0.06 * (tool_reach_ld - 5.0).clamp(0.0, 5.0)).clamp(0.70, 1.0)
+                        rpm = round_rpm(rpm * ld_vc_scale).max(150.0)
+                        rpm_note = " (L/D=${f1(tool_reach_ld)} high-reach chatter derate)"
                     }
                     prog.setups[si].steps[sti].ops[oi].fields.insert(
                         "speed",
@@ -957,14 +968,25 @@ pub fn apply_milling_auto_params(
                     let (ap_min, ap_max) = clearnc_core.process_health.mill_ap_window_for(material, kind, tdia)
                     let flute_len = q_len(tmap, "flute_len") ?? (tdia * 2.0)
                     let reach = q_len(tmap, "reach") ?? (flute_len * 1.2)
-                    let target_ap = if is_adaptive || (ae_mm <= tdia * 0.22 + 1e-6 && is_solid_em) {
-                        // Deep axial HEM cutting up to min(1.5*D, 0.85*flute_len, cut_depth)
-                        let hem_max = (tdia * 1.5).min(flute_len * 0.85).max(ap_max)
+                    let reach_ld = reach / tdia.max(0.5)
+                    let ld_ap_scale = if is_solid_em && reach_ld > 5.0 {
+                        let r_ratio = 5.0 / reach_ld
+                        (r_ratio * r_ratio.sqrt()).clamp(0.20, 1.0)
+                    } else {
+                        1.0
+                    }
+                    let ap_floor = if is_solid_em && reach_ld > 5.0 { 0.15 } else { ap_min.min(0.4) }
+                    let target_ap = if is_helical_bore {
+                        let bore_cap = (tdia * 0.20 * ld_ap_scale).clamp(0.2, ap_max)
+                        bore_cap.min(cut_depth_z)
+                    } else if is_adaptive || (ae_mm <= tdia * 0.22 + 1e-6 && is_solid_em) {
+                        // Deep axial HEM cutting up to min(1.5*D, 0.85*flute_len, cut_depth), scaled for high-L/D
+                        let hem_max = (tdia * 1.5 * ld_ap_scale).min(flute_len * 0.85).max(ap_max * ld_ap_scale)
                         if cut_depth_z <= hem_max { cut_depth_z } else { hem_max }
                     } else if kind == "face_mill" {
                         if cut_depth_z <= ap_max { cut_depth_z } else { lerp(ap_min, ap_max, 0.55) }
                     } else {
-                        lerp(ap_min, ap_max, 0.50).min(cut_depth_z)
+                        (lerp(ap_min, ap_max, 0.50) * ld_ap_scale).min(cut_depth_z)
                     }
 
                     // Couple against spindle power (<= 65%)
@@ -973,7 +995,7 @@ pub fn apply_milling_auto_params(
                         mech.specific_cutting_force_n_mm2, target_ap, ae_mm, vf_mm_min, 0.80,
                     )
                     if p_req > p_cap && p_req > 0.01 {
-                        target_ap = (target_ap * (p_cap / p_req)).max(ap_min.min(0.4))
+                        target_ap = (target_ap * (p_cap / p_req)).max(ap_floor)
                     }
 
                     // Couple against endmill deflection (<= 22 um)
@@ -982,7 +1004,7 @@ pub fn apply_milling_auto_params(
                             mech.specific_cutting_force_n_mm2, tdia, reach, target_ap, ae_mm, vf_mm_min, actual_vc, is_hss, is_adaptive,
                         )
                         if defl > 22.0 {
-                            target_ap = (target_ap * (20.0 / defl)).max(ap_min.min(0.4))
+                            target_ap = (target_ap * (20.0 / defl)).max(ap_floor)
                         }
                     }
 

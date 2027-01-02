@@ -1517,13 +1517,18 @@ priv fn simulate_mill_setup(
             }
         }
     }
+    let datum_frame = clearnc_core.datum_frame.resolve_mill3_xy_datum(prog, exp_setup)
+    let d_sx = datum_frame.shift_x
+    let d_sy = datum_frame.shift_y
     let rot = clearnc_core.volumetric_mill3.default_rotation_for_axis(exp_setup.orientation)
     let frame = clearnc_core.volumetric_mill3.SetupFrame3D.new([raw_w, raw_y, raw_h], rot, z_top)
     let sx = frame.local_raw_dims[0]
     let sy = frame.local_raw_dims[1]
     let sz = frame.local_raw_dims[2]
-    let stock_min: [f64; 3] = [-sx * 0.5, -sy * 0.5, z_top - sz]
-    let stock_max: [f64; 3] = [sx * 0.5, sy * 0.5, z_top]
+    let raw_stock_min: [f64; 3] = [-sx * 0.5, -sy * 0.5, z_top - sz]
+    let raw_stock_max: [f64; 3] = [sx * 0.5, sy * 0.5, z_top]
+    let stock_min: [f64; 3] = [-sx * 0.5 + d_sx, -sy * 0.5 + d_sy, z_top - sz]
+    let stock_max: [f64; 3] = [sx * 0.5 + d_sx, sy * 0.5 + d_sy, z_top]
 
     let (nx, ny) = res.mill_grid_dims(sx, sy)
     let dx = sx / nx.to_f64()
@@ -1543,8 +1548,8 @@ priv fn simulate_mill_setup(
         }
         vol_block.project_to_heightfield(
             frame,
-            stock_min,
-            stock_max,
+            raw_stock_min,
+            raw_stock_max,
             nx,
             ny,
             mut tmp_top.slice_mut(0, total_cells),
@@ -1568,6 +1573,14 @@ priv fn simulate_mill_setup(
     let jaw_top_z = map_f64(exp_setup.workholding, "jaw_top_z")
     let grip_z = (map_f64(exp_setup.workholding, "grip_z") ?? 4.0).max(0.0)
     let clamps = extract_clamps_for_setup(exp_setup)
+    if datum_frame.is_shifted() {
+        for ci in 0..clamps.len() {
+            clamps[ci].x_min += d_sx
+            clamps[ci].x_max += d_sx
+            clamps[ci].y_min += d_sy
+            clamps[ci].y_max += d_sy
+        }
+    }
     let (planned_by_line, planned_by_step_op) = clearnc_core.simulate_mill5.build_planned_engagement_maps(prog, exp_setup)
 
     let warnings: Vec<SimCollision> = []
