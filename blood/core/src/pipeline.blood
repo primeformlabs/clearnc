@@ -337,8 +337,14 @@ pub fn validate_program_bundle(
         }
     }
     let m_env = machine_envelope_of(machine)
+    if prog.flavor == "mill_3axis" {
+        clearnc_core.workholding_stages.resolve_edge_clamps_in_program(mut prog, mut report)
+    }
     let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, .Some(m_env.clone()), mut report)
     let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .Some(m_env.clone()))
+    if prog.flavor == "mill_3axis" {
+        prog = clearnc_core.workholding_stages.distribute_multistage_program(prog)
+    }
     let limits = machine_limits_of(machine)
     let val_rep = clearnc_core.validator.validate_expanded(prog, .Some(limits))
     append_diagnostics(mut report, val_rep)
@@ -382,6 +388,9 @@ pub fn simulate_program_bundle(
     let m_env_opt: Option<clearnc_core.process_health.MachineEnvelope> = match machine_opt {
         .Some(m) => .Some(machine_envelope_of(m)),
         .None => .None,
+    }
+    if flavor == "mill_3axis" {
+        clearnc_core.workholding_stages.resolve_edge_clamps_in_program(mut prog, mut validation)
     }
     let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, m_env_opt.clone(), mut validation)
     let _ = clearnc_core.auto_params.apply_auto_params(mut prog, m_env_opt)
@@ -752,6 +761,9 @@ pub fn preview_program_bundle(
         .Some(m) => .Some(machine_envelope_of(m)),
         .None => .None,
     }
+    if flavor == "mill_3axis" {
+        clearnc_core.workholding_stages.resolve_edge_clamps_in_program(mut prog, mut validation)
+    }
     let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, m_env_opt.clone(), mut validation)
     let _ = clearnc_core.auto_params.apply_auto_params(mut prog, m_env_opt)
     if flavor == "mill_3axis" {
@@ -838,7 +850,10 @@ pub fn compile_program_bundle_with_tooling(
     let mname = if machine.name.is_empty() { machine.id.clone() } else { machine.name.clone() }
     let m_env = machine_envelope_of(machine)
 
-    // 3. Multi-tool planner + intent-only auto-params + multi-stage workholding distribution.
+    // 3. Edge-relative clamp resolution + multi-tool planner + intent-only auto-params + multi-stage workholding distribution.
+    if flavor == "mill_3axis" {
+        clearnc_core.workholding_stages.resolve_edge_clamps_in_program(mut prog, mut validation)
+    }
     let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, .Some(m_env.clone()), mut validation)
     let auto_defaults_audit = clearnc_core.auto_params.audit_program_defaults(prog, .Some(m_env.clone()))
     let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .Some(m_env.clone()))
@@ -1114,6 +1129,25 @@ pub fn compile_program_bundle_with_tooling(
                 }
                 _ => {
                     let env = build_setup_safety_env(setup, machine)
+                    let df = clearnc_core.datum_frame.resolve_mill3_xy_datum(opt_prog, setup)
+                    if df.is_shifted() {
+                        let sx_um = clearnc_core.certify.mm_to_um(df.shift_x)
+                        let sy_um = clearnc_core.certify.mm_to_um(df.shift_y)
+                        for ki in 0..env.keep_outs.len() {
+                            env.keep_outs[ki].x_min += sx_um
+                            env.keep_outs[ki].x_max += sx_um
+                            env.keep_outs[ki].y_min += sy_um
+                            env.keep_outs[ki].y_max += sy_um
+                        }
+                        for si in 0..env.stage_keep_outs.len() {
+                            for ki in 0..env.stage_keep_outs[si].len() {
+                                env.stage_keep_outs[si][ki].x_min += sx_um
+                                env.stage_keep_outs[si][ki].x_max += sx_um
+                                env.stage_keep_outs[si][ki].y_min += sy_um
+                                env.stage_keep_outs[si][ki].y_max += sy_um
+                            }
+                        }
+                    }
                     clearnc_core.certify.verify_mill3_safety_gate(nc_text, env)
                 }
             }

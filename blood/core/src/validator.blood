@@ -406,28 +406,28 @@ priv fn validate_tools(
                         if fl_opt is .Some(fl) && fl > 0.0 {
                             let max_fl = 5.0 * d
                             if fl > max_fl + 0.5 {
-                                report.add_error(
+                                report.add_warning(
                                     "CNC-U15",
                                     "tool_rigidity_exceeded",
-                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds physical rigidity limit 5xD (${max_fl}mm + 0.5mm tol) for D=${d}mm.",
+                                    "Milling end mill '${tname}' flute_len (${fl}mm) exceeds nominal 5xD rigidity threshold (${max_fl}mm) for D=${d}mm — verify long-series tool deflection and derate feed/step_down.",
                                     .Some(tdef.span),
                                     .None,
                                     .None,
-                                    .Some("Use a larger rigid diameter (dia >= flute_len / 5) or reduce flute_len."),
+                                    .Some("Use reduced radial/axial engagement for long-series end mills or a larger rigid diameter."),
                                 )
                             }
                         }
                         if r_opt is .Some(r) && r > 0.0 {
                             let max_r = 8.0 * d
                             if r > max_r + 0.5 {
-                                report.add_error(
+                                report.add_warning(
                                     "CNC-U15",
                                     "tool_rigidity_exceeded",
-                                    "Milling end mill '${tname}' reach (${r}mm) exceeds physical rigidity limit 8xD (${max_r}mm + 0.5mm tol) for D=${d}mm.",
+                                    "Milling end mill '${tname}' reach (${r}mm) exceeds nominal 8xD rigidity threshold (${max_r}mm) for D=${d}mm — verify long-reach tool deflection and derate feed/step_down.",
                                     .Some(tdef.span),
                                     .None,
                                     .None,
-                                    .Some("Use a larger rigid diameter (dia >= reach / 8) or reduce reach."),
+                                    .Some("Use reduced radial/axial engagement for long-reach end mills or a shorter stickout."),
                                 )
                             }
                         }
@@ -1776,7 +1776,28 @@ priv fn validate_mill3_setup(
                             )
                         }
                     }
-                    if tool_dia > 0.0 && tool_dia >= min_span - 2.0 * leave_wall - 1e-4 {
+                    let open_edges = match clearnc_core.adaptive_mill.resolve_setup_stock_box_2d(prog) {
+                        .Some(st_box) => {
+                            let sp_opt = clearnc_core.adaptive_mill.resolve_setup_stock_polygon_2d(prog)
+                            match sp_opt {
+                                .Some(sp) => clearnc_core.adaptive_mill.resolve_open_pocket_edges_with_poly(op, bcontour, op.transform, st_box, .Some(sp.view_of()), tool_dia, leave_wall),
+                                .None => clearnc_core.adaptive_mill.resolve_open_pocket_edges_with_poly(op, bcontour, op.transform, st_box, .None, tool_dia, leave_wall),
+                            }
+                        }
+                        .None => clearnc_core.adaptive_mill.OpenPocketEdges {},
+                    }
+                    let x_open = open_edges.neg_x || open_edges.pos_x
+                    let y_open = open_edges.neg_y || open_edges.pos_y
+                    let effective_closed_span = if kind == "open_pocket" || (x_open && y_open) {
+                        1.0e9
+                    } else if x_open {
+                        bbox.height()
+                    } else if y_open {
+                        bbox.width()
+                    } else {
+                        min_span
+                    }
+                    if tool_dia > 0.0 && tool_dia >= effective_closed_span - 2.0 * leave_wall - 1e-4 {
                         report.add_error(
                             "CNC-M10",
                             "mill_pocket_tool_fit",
