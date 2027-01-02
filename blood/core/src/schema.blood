@@ -2053,7 +2053,7 @@ priv fn build_schema_from_machines(
 
     ClearncSchema {
         spec_version: "v1",
-        engine_version: "0.31.2",
+        engine_version: "0.31.3",
         flavors: ["lathe", "mill_3axis", "mill_5axis", "mill_turn"],
         controllers,
         machines,

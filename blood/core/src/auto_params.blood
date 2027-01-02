@@ -786,6 +786,13 @@ pub fn apply_milling_auto_params(
                     0.0
                 }
                 let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, physics_kind, tool_view, eff_tsc)
+                if is_helical_bore {
+                    let bore_d = q_mm(op_snap.fields, "dia") ?? (tdia * 1.5)
+                    if tdia > 0.5 && (bore_d / tdia) <= 1.35 {
+                        vc_min = vc_min * 0.70
+                        vc_max = vc_max * 0.70
+                    }
+                }
                 let actual_rpm = if has_speed {
                     match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
                         .Some(sv) => match sv.as_qty() {

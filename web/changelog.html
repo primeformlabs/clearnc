@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.31.2" />
+  <link rel="stylesheet" href="./landing.css?v=0.31.3" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.31.2</span>
+        <span class="brand-tag">v0.31.3</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.31.2
+            Release Notes &middot; ClearNC v0.31.3
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,33 @@
           </article>
           -->
 
-          <!-- ===== v0.31.2 (LATEST): Issue #105 Consolidated Pure-Blood Studio & Engine Parity Fixes ===== -->
-          <article id="v0.31.2" class="release-entry latest" data-categories="gcode sim language">
+          <!-- ===== v0.31.3 (LATEST): Issue #106 Helical Bore Feed/Vc, Top-Level Profiles & Drill Stress Telemetry ===== -->
+          <article id="v0.31.3" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.3" target="_blank" rel="noopener noreferrer">v0.31.3</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Helical Bore Physics</span>
+                <span class="release-tag tag-sim">Drill Force &amp; Profiles</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Issue #106 Follow-Up</span>
+                  <h2>Single-Derate Helical Bore Feed, Tight-Orbit Bore Speed Window, Drill Stress &amp; Top-Level Profiles</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Fixed</span><span><strong>Helical Bore Single-Conversion Feed:</strong> Removed the extra <code>0.85&times;</code> lead-in double-derate on <code>G41</code> bore passes and lowered the center-orbit feed floor from <code>F10</code> to <code>F1</code> so small-orbit bores honor exact programmed peripheral wall feed.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Tight-Orbit Helical Bore Speed Window:</strong> Applied a <code>0.70&times;</code> <code>Vc</code> derate for tight-orbit helical bores (<code>dia / D &le; 1.35</code>) to account for ~180&deg; cutter wrap and blind-hole chip evacuation.</span></li>
+                <li><span class="change-badge added">Added</span><span><strong>Drill Force &amp; Stress Telemetry + Top-Level Profiles:</strong> Twist-drill ops now report axial thrust force, von Mises shank stress, and stress utilization %, <code>clearnc_compile</code> exposes top-level <code>profiles</code> alongside setup profiles, and header / health tool-change timing reconciles identically.</span></li>
+              </ul>
+            </div>
+          </article>
+
+          <!-- ===== v0.31.2: Issue #105 Consolidated Pure-Blood Studio & Engine Parity Fixes ===== -->
+          <article id="v0.31.2" class="release-entry" data-categories="gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.2" target="_blank" rel="noopener noreferrer">v0.31.2</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>

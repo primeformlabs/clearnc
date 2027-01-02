@@ -3337,6 +3337,14 @@ priv fn evaluate_milling_op(
     } else {
         fam.mill_vc_window(physics_kind, substrate, is_tsc)
     }
+    if is_helical_bore {
+        let bore_d = q_len(op.fields, "dia") ?? (tdia * 1.5)
+        if tdia > 0.5 && (bore_d / tdia) <= 1.35 {
+            // Tight-orbit helical boring (~180-deg wrap angle, restricted blind chip evacuation)
+            vc_opt_min = round1(vc_opt_min * 0.70)
+            vc_opt_max = round1(vc_opt_max * 0.70)
+        }
+    }
     let (spd_opt_min, spd_opt_max) = if speed_prog_unit == "rpm" {
         let rmin = (1000.0 * vc_opt_min) / (std.f64.PI * tdia.max(0.5))
         let rmax = ((1000.0 * vc_opt_max) / (std.f64.PI * tdia.max(0.5))).min(max_rpm)
@@ -3686,8 +3694,15 @@ priv fn evaluate_milling_op(
 
             let peak_pct = torsion_pct.max(buckling_pct)
             let t_status = if peak_pct > 75.0 { "risk" } else if peak_pct > 50.0 { "caution" } else { "optimal" }
+            let tau_eff_mpa = (t_eff_nm * 1000.0) / wp_mm3.max(0.01)
+            peak_force_n = Option.Some(round1(f_thrust_n))
+            von_mises_stress_mpa = Option.Some(round1(tau_eff_mpa * 1.73205))
+            stress_utilization_pct = Option.Some(round1(peak_pct))
             (.Some(round1(peak_pct)), .Some(t_status))
         } else {
+            if is_hole_op && peak_force_n.is_none() && cutting_force_n > 0.0 {
+                peak_force_n = Option.Some(round1(cutting_force_n))
+            }
             (.None, .None)
         }
 
@@ -4057,7 +4072,7 @@ priv fn estimate_op_cycle_times(plan: clearnc_core.ir.MotionPlan) -> Map<str, f6
                 if r > 0.0 { cur_rpm = r }
             }
             let (dt, nx, ny, nz) = clearnc_core.ir.estimate_move_seconds(
-                mv, cx, cy, cz, cur_feed, cur_rpm, 15000.0, 5.0,
+                mv, cx, cy, cz, cur_feed, cur_rpm, 15000.0, 6.0,
             )
             cx = nx
             cy = ny

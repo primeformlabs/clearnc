@@ -17034,7 +17034,7 @@ fn emit_helical_bore_op(
             let r_orb_q = r3(raw_r_orb).max(0.05);
             // Internal-bore center-orbit feed compensation: F_center = F_wall * (R_orbit / R_wall)
             let r_wall_eff = (r_orb_q + r_tool).max(0.1);
-            let orbit_feed = r2((pass_feed * (r_orb_q / r_wall_eff)).max(10.0));
+            let orbit_feed = r2((pass_feed * (r_orb_q / r_wall_eff)).max(1.0));
             let r_half = r3(lead_arc_rad
                 .map(|r| r.clamp(0.05, r_orb_q * 0.5))
                 .unwrap_or(r_orb_q * 0.5))
@@ -17052,7 +17052,7 @@ fn emit_helical_bore_op(
 
             let approach_feed = r2((pass_feed * 2.0).clamp(200.0, 900.0));
             let plunge_feed = r2((pass_feed * 0.6).clamp(40.0, 500.0));
-            let lead_feed = r2((orbit_feed * 0.85).max(10.0));
+            let lead_feed = orbit_feed;
             let descend_feed = if bg.z_top < 0.0 {
                 approach_feed
             } else {

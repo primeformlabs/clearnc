@@ -3084,7 +3084,7 @@ priv fn compile_helical_bore(
             let r_orb_q = round3(raw_r_orb).max(0.05)
             // Internal-bore center-orbit feed compensation: F_center = F_wall * (R_orbit / R_wall)
             let r_wall_eff = (r_orb_q + r_tool).max(0.1)
-            let orbit_feed = round2((p_wall_feed * (r_orb_q / r_wall_eff)).max(10.0))
+            let orbit_feed = round2((p_wall_feed * (r_orb_q / r_wall_eff)).max(1.0))
 
             let r_half = round3(match lead_arc_rad {
                 .Some(lr) => lr.clamp(0.05, r_orb_q * 0.5),
@@ -3099,7 +3099,7 @@ priv fn compile_helical_bore(
 
             let approach_feed = round2((p_wall_feed * 2.0).clamp(200.0, 900.0))
             let plunge_feed = round2((p_wall_feed * 0.6).clamp(40.0, 500.0))
-            let lead_feed = round2((orbit_feed * 0.85).max(10.0))
+            let lead_feed = orbit_feed
             let descend_feed = if z_top < 0.0 { approach_feed } else { plunge_feed }
 
             if p_idx > 0 {

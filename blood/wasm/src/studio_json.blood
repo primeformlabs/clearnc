@@ -1054,7 +1054,7 @@ pub struct StudioCertifyResponse {
     pub status: str = "failed",
     pub engine: str = "wasm_safety_gate",
     pub engine_label: str = "ClearNC Safety Gate (Blood WASM 1:1 Lean 4 Semantics)",
-    pub clearnc_version: str = "0.31.2",
+    pub clearnc_version: str = "0.31.3",
     pub program_name: Option<str> = .None,
     pub flavor: str = "",
     pub controller: str = "",
@@ -1354,7 +1354,14 @@ pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) ->
         }
     }
     if sim_proj is .Some(sp) {
+        let top_profiles: Vec<StudioProfileOverlay> = []
+        for su_p in sp.setups {
+            for pf in su_p.profiles {
+                top_profiles.push(pf.clone())
+            }
+        }
         push_field(mut parts, "simulation", std.json.encode(sp))
+        push_field(mut parts, "profiles", std.json.encode(top_profiles))
     }
     if b.optimization is .Some(opt) {
         push_field(mut parts, "optimization", std.json.encode(opt))
