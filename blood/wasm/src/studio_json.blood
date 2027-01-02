@@ -684,7 +684,7 @@ pub struct StudioCertifyResponse {
     pub status: str = "failed",
     pub engine: str = "wasm_safety_gate",
     pub engine_label: str = "ClearNC Safety Gate (Blood WASM 1:1 Lean 4 Semantics)",
-    pub clearnc_version: str = "0.31.0",
+    pub clearnc_version: str = "0.31.1",
     pub program_name: Option<str> = .None,
     pub flavor: str = "",
     pub controller: str = "",

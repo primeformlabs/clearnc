@@ -816,9 +816,9 @@ setup "Op 1" (axis: +Z) {
     }
 }
 
-test "face_mill sliver guard, gentle_skim/worn_insert overrides, smart helix skip, and schema 0.31.0" {
+test "face_mill sliver guard, gentle_skim/worn_insert overrides, smart helix skip, and schema 0.31.1" {
     let sch = clearnc_core.schema.build_schema()
-    assert sch.engine_version == "0.31.0"
+    assert sch.engine_version == "0.31.1"
 
     let src_sliver = """
 clearnc v1

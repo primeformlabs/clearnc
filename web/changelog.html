@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.31.0" />
+  <link rel="stylesheet" href="./landing.css?v=0.31.1" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.31.0</span>
+        <span class="brand-tag">v0.31.1</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.31.0
+            Release Notes &middot; ClearNC v0.31.1
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -125,8 +125,33 @@
           </article>
           -->
 
-          <!-- ===== v0.31.0 (LATEST): Pure-Blood WebAssembly Studio Engine Cutover ===== -->
-          <article id="v0.31.0" class="release-entry latest" data-categories="5axis gcode sim language">
+          <!-- ===== v0.31.1 (LATEST): Blood WASM Shop-Floor Parity & Physics Fixes ===== -->
+          <article id="v0.31.1" class="release-entry latest" data-categories="gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.1" target="_blank" rel="noopener noreferrer">v0.31.1</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>
+              <div class="release-tags">
+                <span class="release-tag tag-gcode">Shop-Floor Parity</span>
+                <span class="release-tag tag-sim">Blood WASM &amp; Physics</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Shop-Floor Parity</span>
+                  <h2>3-Axis Datum Shift, Helical Bore Orbit Feed, Full-Dia Cone &amp; High-L/D Coupling</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge improved">Fixed</span><span>3-axis Blood compiler now applies <code>datum { x_zero, y_zero }</code> shifts + 2-edge corner pickup comments across G-code, 3D simulator, and safety certification.</span></li>
+                <li><span class="change-badge added">Added</span><span>Full 3-axis helical end-mill <code>bore</code> with internal-bore center-orbit feed compensation (<code>F_center = F_wall &times; R_orbit / R_wall</code>), <code>G41</code>/<code>G42</code> wear compensation, and <code>depth_ref: full_dia</code> drill-cone compensation.</span></li>
+                <li><span class="change-badge improved">Fixed</span><span>Preserved <code>step (already_done: true)</code> through path smoothing, enabled open-edge directional peeling on non-rect block-stock pockets, lowered edge-relative <code>clamp(edge: ...)</code> shorthand, and added high-<code>L/D &gt; 5</code> AUTO RPM/step-down coupling.</span></li>
+              </ul>
+            </div>
+          </article>
+
+          <!-- ===== v0.31.0: Pure-Blood WebAssembly Studio Engine Cutover ===== -->
+          <article id="v0.31.0" class="release-entry" data-categories="5axis gcode sim language">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.0" target="_blank" rel="noopener noreferrer">v0.31.0</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>
