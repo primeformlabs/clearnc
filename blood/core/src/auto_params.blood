@@ -141,6 +141,15 @@ priv fn q_rpm(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64
     .None
 }
 
+priv fn q_angle(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<f64> {
+    if fields.get_view(key) is .Some(v) {
+        if v.as_qty() is .Some(q) {
+            if q.dimension == .Angle { return .Some(q.value) }
+        }
+    }
+    .None
+}
+
 priv fn f_str(fields: Map<str, clearnc_core.ir.EvalVal>, key: str) -> Option<str> {
     if fields.get_view(key) is .Some(v) { return v.as_str() }
     .None
@@ -479,6 +488,7 @@ pub fn apply_milling_auto_params(
     let material = prog.material.clone()
     let tools = prog.tools.clone()
     let params = prog.params.clone()
+    let prog_snapshot = prog.clone()
 
     let derived_ops: Vec<AutoDerivedOp> = []
 
@@ -486,6 +496,8 @@ pub fn apply_milling_auto_params(
         let setup_max_rpm = (q_rpm(prog.setups[si].safety, "max_spindle") ?? machine_max_rpm).min(machine_max_rpm)
         let live_top_z: Map<str, f64> = Map.new()
         let prior_pockets: Map<str, PriorPocketState> = Map.new()
+        let prior_drills: Map<str, f64> = Map.new()
+        let prior_spots: Map<str, bool> = Map.new()
 
         for sti in 0..prog.setups[si].steps.len() {
             for oi in 0..prog.setups[si].steps[sti].ops.len() {
@@ -709,6 +721,62 @@ pub fn apply_milling_auto_params(
                 )
 
                 // 3. Speed (RPM) auto-default
+                let is_gummy_mild = clearnc_core.turning_geom.is_low_carbon_gummy_steel(material)
+                let is_twist_drill_op = (kind == "drill" || kind == "cross_drill" || kind == "axial_drill")
+                    && !is_udrill
+                    && (tool_type == "twist_drill" || tool_type == "")
+                let hole_pts_for_op: Vec<(f64, f64)> = if kind == "drill"
+                    || kind == "cross_drill"
+                    || kind == "axial_drill"
+                    || kind == "spot_drill"
+                    || kind == "center_drill"
+                {
+                    clearnc_core.validator.resolve_op_points(op_snap, prog_snapshot)
+                } else {
+                    []
+                }
+                let oversized_pilot_dia: Option<f64> = if is_twist_drill_op {
+                    let best_pd: Option<f64> = .None
+                    for pt in hole_pts_for_op {
+                        let x100 = (pt.0 * 100.0).round().to_i64()
+                        let y100 = (pt.1 * 100.0).round().to_i64()
+                        let hkey = "${wp_key}|${x100}|${y100}"
+                        if prior_drills.lookup(hkey) is .Some(pd) {
+                            if pd < tdia - 0.05 && pd > 0.35 * tdia {
+                                best_pd = match best_pd {
+                                    .Some(cur) => .Some(cur.max(pd)),
+                                    .None => .Some(pd),
+                                }
+                            }
+                        }
+                    }
+                    best_pd
+                } else {
+                    .None
+                }
+                let op_z_top_eff = q_len(prog.setups[si].steps[sti].ops[oi].fields, "z_top") ?? cur_top_z
+                let drill_tip_ang = q_angle(tmap, "angle") ?? 118.0
+                let all_holes_unspotted = !hole_pts_for_op.is_empty()
+                if all_holes_unspotted {
+                    for pt in hole_pts_for_op {
+                        let x100 = (pt.0 * 100.0).round().to_i64()
+                        let y100 = (pt.1 * 100.0).round().to_i64()
+                        let hkey = "${wp_key}|${x100}|${y100}"
+                        if prior_spots.contains(hkey) || prior_drills.contains(hkey) {
+                            all_holes_unspotted = false
+                            break
+                        }
+                    }
+                }
+                let is_unspotted_mill_scale_hss = is_twist_drill_op
+                    && is_hss
+                    && is_gummy_mild
+                    && oversized_pilot_dia.is_none()
+                    && cur_top_z >= -0.05
+                    && op_z_top_eff >= -0.05
+                    && drill_tip_ang <= 125.0
+                    && all_holes_unspotted
+
                 let (vc_min, vc_max) = clearnc_core.process_health.mill_vc_window_for(material, kind, tool_view, eff_tsc)
                 let actual_rpm = if has_speed {
                     match prog.setups[si].steps[sti].ops[oi].fields.get_view("speed") {
@@ -725,15 +793,27 @@ pub fn apply_milling_auto_params(
                 } else {
                     let target_vc = lerp(vc_min, vc_max, 0.50)
                     let rpm = round_rpm(((1000.0 * target_vc) / (std.f64.PI * tdia.max(0.5))).clamp(100.0, setup_max_rpm))
+                    let rpm_note = ""
+                    if oversized_pilot_dia is .Some(pd) {
+                        rpm = round_rpm(rpm * 0.75).max(150.0)
+                        rpm_note = " (-25% derate for counter-drilling D${f1(pd)}mm pilot)"
+                    } else if is_unspotted_mill_scale_hss {
+                        rpm = round_rpm(rpm * 0.85).max(150.0)
+                        rpm_note = " (-15% derate for unspotted hot-rolled mill-scale entry)"
+                    }
                     prog.setups[si].steps[sti].ops[oi].fields.insert(
                         "speed",
                         .Qty(clearnc_core.units.Quantity.rpm(rpm)),
+                    )
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "_auto_speed",
+                        .Bool(true),
                     )
                     let eff_vc = (std.f64.PI * tdia * rpm) / 1000.0
                     fields_log.push(clearnc_core.process_health.AutoDerivedField {
                         field: "speed",
                         value: "${f0(rpm)} rpm",
-                        reason: "Vc=${f0(eff_vc)} m/min (${f0(vc_min)}-${f0(vc_max)} m/min) for ${substrate} in ${mech.name}",
+                        reason: "Vc=${f0(eff_vc)} m/min (${f0(vc_min)}-${f0(vc_max)} m/min) for ${substrate} in ${mech.name}${rpm_note}",
                     })
                     tokens.push("S${f0(rpm)}")
                     rpm
@@ -745,6 +825,10 @@ pub fn apply_milling_auto_params(
                     .Some(s) => s == "adaptive" || s == "hem" || s == "trochoidal",
                     .None => false,
                 }
+                let is_gentle_face_skim = kind == "face_mill"
+                    && (f_bool(prog.setups[si].steps[sti].ops[oi].fields, "gentle_skim") == .Some(true)
+                        || f_bool(prog.setups[si].steps[sti].ops[oi].fields, "worn_insert") == .Some(true)
+                        || f_bool(tmap, "worn_insert") == .Some(true))
                 if wants_auto_secondary
                     && !prog.setups[si].steps[sti].ops[oi].fields.contains("step_over")
                     && (kind == "face_mill" || kind == "pocket" || kind == "open_pocket" || kind == "rest_pocket" || kind == "level_rough")
@@ -755,7 +839,8 @@ pub fn apply_milling_auto_params(
                                 if mq.dimension == .Percent { mq.value } else { (mq.value / tdia) * 100.0 }
                             } else { 70.0 }
                         } else { 70.0 }
-                        tool_cap.clamp(40.0, 75.0)
+                        let base_pct = tool_cap.clamp(40.0, 75.0)
+                        if is_gentle_face_skim && !is_adaptive { base_pct.min(55.0) } else { base_pct }
                     } else if is_adaptive {
                         if fam.work_hardening() { 10.0 } else if fam is .MildSteel | .AlloySteel | .CastIron { 12.0 } else { 18.0 }
                     } else if kind == "rest_pocket" {
@@ -820,8 +905,21 @@ pub fn apply_milling_auto_params(
                     tokens.push("F${f0(vf)}")
                     vf
                 } else {
-                    let (fz_min, fz_max) = clearnc_core.process_health.mill_fz_window_for(material, kind, tool_type, tdia)
-                    let target_fz = lerp(fz_min, fz_max, 0.50)
+                    let bounds = clearnc_core.process_health.milling_chip_load_bounds(material, kind, tool_type, tdia)
+                    let fz_min = bounds.opt_min
+                    let fz_max = bounds.opt_max
+                    let fz_frac = if kind == "thread_mill" {
+                        0.35
+                    } else if is_gentle_face_skim {
+                        0.15
+                    } else {
+                        0.50
+                    }
+                    let target_fz = lerp(fz_min, fz_max, fz_frac)
+                    if fam.work_hardening() {
+                        let rub_mult = if is_gentle_face_skim { 1.06 } else { 1.18 }
+                        target_fz = target_fz.max(bounds.diag_rubbing_min * rub_mult).clamp(fz_min, fz_max)
+                    }
                     let rct = if is_adaptive || ae_mm <= tdia * 0.25 + 1e-6 {
                         clearnc_core.process_health.compute_rct_factor(ae_mm, tdia)
                     } else {
@@ -918,7 +1016,12 @@ pub fn apply_milling_auto_params(
                 {
                     if fam.work_hardening() || cut_depth_z > tdia * 1.5 {
                         let (pmin, pmax) = clearnc_core.process_health.mill_peck_window_for(material, tdia, tool_view, eff_tsc)
-                        let peck = round_doc(lerp(pmin, pmax, 0.45).min(cut_depth_z).max(0.5))
+                        let raw_peck = if is_gummy_mild && is_hss && !eff_tsc {
+                            (tdia * 0.30).clamp(pmin, pmax)
+                        } else {
+                            lerp(pmin, pmax, 0.45)
+                        }
+                        let peck = round_doc(raw_peck.min(cut_depth_z).max(0.5))
                         prog.setups[si].steps[sti].ops[oi].fields.insert(
                             "peck",
                             .Qty(clearnc_core.units.Quantity.mm(peck)),
@@ -994,6 +1097,22 @@ pub fn apply_milling_auto_params(
                             leave_floor: q_len(prog.setups[si].steps[sti].ops[oi].fields, "leave_floor"),
                             islands: prog.setups[si].steps[sti].ops[oi].fields.lookup("islands"),
                         })
+                    }
+                } else if kind == "spot_drill" || kind == "center_drill" {
+                    for pt in hole_pts_for_op {
+                        let x100 = (pt.0 * 100.0).round().to_i64()
+                        let y100 = (pt.1 * 100.0).round().to_i64()
+                        prior_spots.insert("${wp_key}|${x100}|${y100}", true)
+                    }
+                } else if kind == "drill" || kind == "cross_drill" || kind == "axial_drill" {
+                    for pt in hole_pts_for_op {
+                        let x100 = (pt.0 * 100.0).round().to_i64()
+                        let y100 = (pt.1 * 100.0).round().to_i64()
+                        let hkey = "${wp_key}|${x100}|${y100}"
+                        let prev = prior_drills.lookup(hkey) ?? 0.0
+                        if tdia > prev {
+                            prior_drills.insert(hkey, tdia)
+                        }
                     }
                 }
 
@@ -1193,6 +1312,10 @@ pub fn apply_turning_auto_params(
                         "speed",
                         .Qty(clearnc_core.units.Quantity.rpm(rpm)),
                     )
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "_auto_speed",
+                        .Bool(true),
+                    )
                     let eff_vc = (std.f64.PI * ref_dia * rpm) / 1000.0
                     fields_log.push(clearnc_core.process_health.AutoDerivedField {
                         field: "speed",
@@ -1207,6 +1330,10 @@ pub fn apply_turning_auto_params(
                     prog.setups[si].steps[sti].ops[oi].fields.insert(
                         "speed",
                         .Qty(clearnc_core.units.Quantity.surface_speed(vc_out)),
+                    )
+                    prog.setups[si].steps[sti].ops[oi].fields.insert(
+                        "_auto_speed",
+                        .Bool(true),
                     )
                     any_auto_css = true
                     if kind == "part_off" || kind == "part_transfer" {

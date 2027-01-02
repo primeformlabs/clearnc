@@ -16,7 +16,7 @@
       } catch (e) {}
     })();
   </script>
-  <link rel="stylesheet" href="./landing.css?v=0.30.3" />
+  <link rel="stylesheet" href="./landing.css?v=0.31.0" />
 </head>
 <body>
 
@@ -25,7 +25,7 @@
     <div class="container nav-inner">
       <a class="brand" href="./index.html" aria-label="ClearNC Home">
         <span>ClearNC</span>
-        <span class="brand-tag">v0.30.3</span>
+        <span class="brand-tag">v0.31.0</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary Navigation">
@@ -67,7 +67,7 @@
         <div class="changelog-hero-inner">
           <div class="hero-eyebrow">
             <span class="status-dot" aria-hidden="true"></span>
-            Release Notes &middot; ClearNC v0.30.3
+            Release Notes &middot; ClearNC v0.31.0
           </div>
           <h1>Changelog &amp; Release Notes</h1>
           <p>
@@ -83,7 +83,7 @@
             <button type="button" class="filter-pill" data-filter="sim" aria-pressed="false">3D Simulation</button>
             <button type="button" class="filter-pill" data-filter="language" aria-pressed="false">Language &amp; Editor</button>
           </div>
-          <span id="changelog-count" class="changelog-count">Showing 85 of 85 releases</span>
+          <span id="changelog-count" class="changelog-count">Showing 86 of 86 releases</span>
         </div>
       </div>
     </section>
@@ -125,8 +125,34 @@
           </article>
           -->
 
-          <!-- ===== v0.30.3 (LATEST): Pocket Wall Backoff Before Retract & SUS304 Small Endmill Stepdown Cap ===== -->
-          <article id="v0.30.3" class="release-entry latest" data-categories="gcode sim">
+          <!-- ===== v0.31.0 (LATEST): Pure-Blood WebAssembly Studio Engine Cutover ===== -->
+          <article id="v0.31.0" class="release-entry latest" data-categories="5axis gcode sim language">
+            <div class="release-rail">
+              <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.31.0" target="_blank" rel="noopener noreferrer">v0.31.0</a>
+              <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Jan 2, 2027</span>
+              <div class="release-tags">
+                <span class="release-tag tag-sim">Blood WASM Engine</span>
+                <span class="release-tag tag-gcode">61 Machines Verified</span>
+              </div>
+            </div>
+            <div class="release-card">
+              <div class="release-card-header">
+                <div>
+                  <span class="release-kicker">Latest Release &middot; Pure-Blood Engine Cutover</span>
+                  <h2>ClearNC Studio Powered by Pure-Blood WebAssembly Engine</h2>
+                </div>
+              </div>
+              <ul class="change-list">
+                <li><span class="change-badge added">Added</span><span><strong>Pure-Blood WebAssembly Studio Engine:</strong> Live ClearNC Studio and the offline Android app now compile, simulate, and certify programs using the zero-dependency Pure-Blood engine with full 18/18 Studio ABI parity, live exact 3D B-Rep/CSG playback, and STEP deviation checks.</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Major CSG &amp; Compile Speedups:</strong> 3-tier BVH acceleration, shortest-escape parity rays, and seam/crossing precision fixes cut full 19-example Studio compile time to ~2.4s total (~486ms on MOCHA-01).</span></li>
+                <li><span class="change-badge improved">Improved</span><span><strong>Full v0.30.3 Shop-Floor Parity:</strong> Includes E250/IS2062 mild-steel HSS drilling physics, pilot chatter &amp; mill-scale entry guards, sloped polygon stock plunge guards, face-mill sliver protection, smart helix skip, and M80 decimal enforcement.</span></li>
+                <li><span class="change-badge verified">Verified</span><span>61/61 machines, 19/19 examples (0 errors, 0 collisions, 0 gouges), 486/486 Blood core tests, Measure Tool, Auto-Defaults, Volumetric Playback, and Cloud/Team suites passing cleanly.</span></li>
+              </ul>
+            </div>
+          </article>
+
+          <!-- ===== v0.30.3: Pocket Wall Backoff Before Retract & SUS304 Small Endmill Stepdown Cap ===== -->
+          <article id="v0.30.3" class="release-entry" data-categories="gcode sim">
             <div class="release-rail">
               <a class="release-version" href="https://github.com/primeformlabs/clearnc/releases/tag/v0.30.3" target="_blank" rel="noopener noreferrer">v0.30.3</a>
               <span class="release-date"><span class="release-dot" aria-hidden="true"></span>Dec 28, 2026</span>

@@ -26,6 +26,7 @@ pub struct ControllerGcodeLimits {
     pub comment_style: CommentStyle,
     pub max_comment_line_len: u64,
     pub forbid_macro_brackets_in_comments: bool,
+    pub require_coordinate_decimals: bool,
 }
 
 /// Resolve controller-specific G-code limits for a `ControllerDialect`.
@@ -38,12 +39,14 @@ pub fn ControllerGcodeLimits.for_dialect(
             comment_style: .Semicolon,
             max_comment_line_len: 100,
             forbid_macro_brackets_in_comments: false,
+            require_coordinate_decimals: false,
         },
         _ => ControllerGcodeLimits {
             strict_ascii: true,
             comment_style: .Parens,
             max_comment_line_len: 72,
             forbid_macro_brackets_in_comments: true,
+            require_coordinate_decimals: true,
         },
     }
 }
@@ -55,6 +58,7 @@ pub fn ControllerGcodeLimits.heidenhain() -> ControllerGcodeLimits {
         comment_style: .Semicolon,
         max_comment_line_len: 100,
         forbid_macro_brackets_in_comments: false,
+        require_coordinate_decimals: false,
     }
 }
 
@@ -69,6 +73,7 @@ pub enum ComplianceViolationKind {
     ForbiddenCommentSymbol,
     CommentLineTooLong,
     ParenCommentOnSemicolonController,
+    MissingCoordinateDecimal,
 }
 
 /// A single hardware-compliance violation found on a specific 1-based NC line.
@@ -845,6 +850,17 @@ pub fn audit_gcode_controller_compliance(
                         hint: "Wrap or truncate comment lines to <= ${limits.max_comment_line_len} characters for ${dialect.display_name()}.",
                     })
                 }
+
+                if limits.require_coordinate_decimals {
+                    for bad_word in find_dotless_iso_coordinate_words(raw_line) {
+                        issues.push(GcodeComplianceIssue {
+                            line: line_no,
+                            kind: .MissingCoordinateDecimal,
+                            message: "Dimensional/feed word '${bad_word}' lacks a decimal point on ${dialect.display_name()} — micron-input mode (e.g. M80A #1078 DecPnt=0 / Fanuc DPI=0) misreads integer coordinates in microns (0.001mm).",
+                            hint: "Append an explicit trailing decimal point (`${bad_word}.`) on all X/Y/Z/A/B/C/U/V/W/I/J/K/R/F values.",
+                        })
+                    }
+                }
             }
             .Semicolon => {
                 let semi_idx = find_semicolon_outside_quotes(raw_line)
@@ -874,6 +890,126 @@ pub fn audit_gcode_controller_compliance(
     }
 
     issues
+}
+
+priv fn ascii_upper_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 'a' && ch <= 'z' {
+            b.push_byte(ch - 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    bytes_to_str_unchecked(b)
+}
+
+/// Strip ISO `(...)` comments (and any trailing `;...`) and return all literal integer
+/// dimensional/feed words (`X/Y/Z/A/B/C/U/V/W/I/J/K/R/F`) missing a decimal point `.`.
+priv fn find_dotless_iso_coordinate_words(raw_line: str) -> Vec<str> {
+    let code_bytes = std.bytes.Bytes.new()
+    let paren_depth: u64 = 0
+    for bi in 0..raw_line.len() {
+        let b = raw_line.byte(bi)
+        if b == '(' {
+            paren_depth += 1
+        } else if b == ')' {
+            if paren_depth > 0 { paren_depth -= 1 }
+        } else if b == ';' && paren_depth == 0 {
+            break
+        } else if paren_depth == 0 {
+            code_bytes.push_byte(b)
+        }
+    }
+    let code = bytes_to_str_unchecked(code_bytes)
+    let t0 = code.trim()
+    let s_idx: u64 = 0
+    while s_idx < t0.len() && t0.byte(s_idx) == '/' {
+        s_idx += 1
+    }
+    let trimmed = t0[s_idx..t0.len()].trim()
+    if trimmed.is_empty()
+        || trimmed.starts_with("%")
+        || trimmed.starts_with("$")
+        || trimmed.starts_with("#")
+    {
+        return []
+    }
+    let up = ascii_upper_str(trimmed.clone())
+    if (up.len() >= 2 && up.byte(0) == 'O' && up.byte(1) >= '0' && up.byte(1) <= '9')
+        || up.starts_with("IF")
+        || up.starts_with("WHILE")
+        || up.starts_with("END")
+        || up.starts_with("GOTO")
+        || up.starts_with("CALL ")
+    {
+        return []
+    }
+
+    // Split on ASCII whitespace
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let n = trimmed.len()
+    while i < n {
+        while i < n && (trimmed.byte(i) == ' ' || trimmed.byte(i) == '\t' || trimmed.byte(i) == '\r' || trimmed.byte(i) == '\n') {
+            i += 1
+        }
+        let start = i
+        while i < n && trimmed.byte(i) != ' ' && trimmed.byte(i) != '\t' && trimmed.byte(i) != '\r' && trimmed.byte(i) != '\n' {
+            i += 1
+        }
+        if i > start {
+            tokens.push(trimmed[start..i].clone())
+        }
+    }
+
+    let is_g131 = false
+    let is_g76 = false
+    let is_g65 = false
+    for tok in tokens {
+        let tu = ascii_upper_str(tok.clone())
+        if tu == "G131" { is_g131 = true }
+        if tu == "G76" { is_g76 = true }
+        if tu == "G65" { is_g65 = true }
+    }
+
+    let bad: Vec<str> = []
+    for tok in tokens {
+        if tok.starts_with(",") || tok.len() < 2 {
+            continue
+        }
+        let b0 = tok.byte(0)
+        let addr: u8 = if b0 >= 'a' && b0 <= 'z' { b0 - 32 } else { b0 }
+        let requires_dot = match addr {
+            'X' | 'Y' | 'Z' | 'U' | 'V' | 'W' | 'R' | 'F' => true,
+            'A' => !is_g76 && !is_g65,
+            'B' | 'C' | 'I' | 'K' => !is_g65,
+            'J' => !is_g131 && !is_g65,
+            _ => false,
+        }
+        if !requires_dot {
+            continue
+        }
+        let d_start: u64 = 1
+        if d_start < tok.len() && (tok.byte(d_start) == '-' || tok.byte(d_start) == '+') {
+            d_start += 1
+        }
+        if d_start < tok.len() {
+            let all_digits = true
+            for di in d_start..tok.len() {
+                let db = tok.byte(di)
+                if db < '0' || db > '9' {
+                    all_digits = false
+                    break
+                }
+            }
+            if all_digits {
+                bad.push(tok.clone())
+            }
+        }
+    }
+    bad
 }
 
 /// Normalize compiled G-code text to CNC-standard CRLF (`\r\n`) line endings,

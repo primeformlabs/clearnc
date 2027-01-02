@@ -138,3 +138,41 @@ test "normalize_gcode_crlf and sanitize_controller_filename" {
     assert sanitize_controller_filename("12mm_part-test.cnc", .OkumaOsp, .None, ".min") == "P12MMPARTTEST.MIN"
     assert sanitize_controller_filename("  --- () Ø !!! .cnc", .MitsubishiM80, .None, ".nc") == "PROGRAM.NC"
 }
+
+test "audit_gcode_controller_compliance enforces M80 coordinate decimals and catches dotless words" {
+    let valid_m80 = std.text.join([
+        "O1001 (M80 DECIMAL CHECK)",
+        "G21 G17 G40 G49 G80 G90 G94",
+        "G52 X0. Y0. Z0.",
+        "G05.1 Q1",
+        "T02 M06",
+        "S1840 M03",
+        "G00 G43 H02 Z50.",
+        "G00 X-106. Y0.",
+        "G01 Z-12.4 F430.",
+        "G02 X-100. Y-6. I6. J0. F400.",
+        "G04 P500",
+        "G99 G84 Z-15. R2. F1.25 ,R1 S600 ,S600",
+        "G68 X0. Y0. R#189",
+        "G10 L2 P1 X#101 Y#102",
+        "G05.1 Q0",
+        "M30",
+    ], "\n")
+    assert audit_gcode_controller_compliance(valid_m80, .MitsubishiM80).is_empty()
+
+    let bad_m80 = std.text.join([
+        "O1001",
+        "G00 X0 Y-106",
+        "G01 Z-12 F400",
+        "G02 X10. Y20. I5 J0.",
+        "G98 G81 X10. Y20. Z-15. R2 F250.",
+    ], "\n")
+    let issues = audit_gcode_controller_compliance(bad_m80, .MitsubishiM80)
+    let missing_count: u64 = 0
+    for iss in issues {
+        if iss.kind == .MissingCoordinateDecimal {
+            missing_count += 1
+        }
+    }
+    assert missing_count == 6
+}

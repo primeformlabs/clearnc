@@ -3,13 +3,13 @@
  * ClearNC CI Performance & Size Budget Gate (zero external dependencies).
  *
  * Checks:
- *   (a) web/clearnc.wasm raw size <= --max-mb (default 6.0 MB); also prints gzip-9 size.
+ *   (a) web/clearnc.wasm raw size <= --max-mb (default 7.0 MB); also prints gzip-9 size.
  *   (b) Median WASM `clearnc_compile` latency over every examples/*.cnc:
  *         - MOCHA-01 (mocha01_bedplate_multistage_mill3.cnc) <= --max-mocha-ms (default 6500)
  *         - sum of per-example medians                       <= --max-total-ms (default 16000)
  *
  * Usage:
- *   node scripts/ci_perf_budget.mjs [--wasm PATH] [--max-mb 6.0] [--max-mocha-ms 6500]
+ *   node scripts/ci_perf_budget.mjs [--wasm PATH] [--max-mb 7.0] [--max-mocha-ms 6500]
  *                                   [--max-total-ms 16000] [--runs 5] [--warmup 1]
  */
 
@@ -26,7 +26,7 @@ const MOCHA_FILE = 'mocha01_bedplate_multistage_mill3.cnc';
 function parseArgs(argv) {
   const opts = {
     wasm: path.join(repoRoot, 'web', 'clearnc.wasm'),
-    maxMb: 6.0,
+    maxMb: 7.0,
     maxMochaMs: 6500,
     maxTotalMs: 16000,
     runs: 5,

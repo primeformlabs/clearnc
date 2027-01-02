@@ -827,11 +827,13 @@ pub fn optimize_inter_op_links_with_stock(
         let cur_z: f64 = top_z + 25.0
         let cur_tool: str = ""
         let cur_wp: str = ""
+        let has_cut = false
         let i: u64 = 0
 
         while i < n {
             let m0 = moves[i]
-            let is_z_ret0 = m0.kind == "rapid"
+            let is_z_ret0 = has_cut
+                && m0.kind == "rapid"
                 && m0.x.is_none() && m0.y.is_none() && m0.z.is_some()
                 && is_milling_link_op(m0.op_kind)
             if is_z_ret0 {
@@ -977,8 +979,18 @@ pub fn optimize_inter_op_links_with_stock(
             if mv.y is .Some(y) { cur_y = y }
             if mv.z is .Some(z) { cur_z = z }
             if mv.tool_name is .Some(tn) { cur_tool = tn.clone() }
-            if mv.kind == "tool_change" { cur_wp = "" }
-            else if mv.work_plane is .Some(wp) { cur_wp = wp.clone() }
+            if mv.kind == "tool_change" {
+                cur_wp = ""
+                has_cut = false
+            } else if mv.kind is "work_plane_on" | "work_plane" | "work_plane_off" | "work_plane_cancel" | "rtcp_on" | "rtcp_off" {
+                has_cut = false
+                if mv.work_plane is .Some(wp) { cur_wp = wp.clone() }
+            } else {
+                if mv.work_plane is .Some(wp) { cur_wp = wp.clone() }
+                if mv.kind is "linear" | "arc_cw" | "arc_ccw" | "cycle_drill" | "cycle_peck" | "cycle_tap" | "cycle_bore" | "cycle_ream" {
+                    has_cut = true
+                }
+            }
             i += 1
         }
     }

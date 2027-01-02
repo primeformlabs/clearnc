@@ -1505,6 +1505,28 @@ pub fn evaluate_lathe_beam_deflection(
     }
 }
 
+/// Returns `true` for ductile low-carbon (< 0.25% C) structural/mild steels
+/// (`E250`, `IS2062`, `1018`, `1020`, `A36`, `S235`, `S275`, `SS400`, `mild steel`)
+/// that form long stringy/gummy ribbons under thin-feed HSS drilling (unlike medium-carbon
+/// `EN8` / `1045` / `C45` which break chips cleanly).
+pub fn is_low_carbon_gummy_steel(material_str: str) -> bool {
+    let m = ascii_lower_str(material_str)
+    m.contains("e250")
+        || m.contains("is2062")
+        || m.contains("is 2062")
+        || m.contains("1018")
+        || m.contains("1020")
+        || m.contains("1010")
+        || m.contains("1015")
+        || m.contains("1022")
+        || m.contains("a36")
+        || m.contains("s235")
+        || m.contains("s275")
+        || m.contains("ss400")
+        || m.contains("st37")
+        || m.contains("mild")
+}
+
 /// Axial length (mm) of a twist drill's conical tip: `h = D / (2 tan(theta / 2))`.
 pub fn drill_point_cone_mm(dia_mm: f64, tip_angle_deg: f64) -> f64 {
     let d = dia_mm.max(0.0)

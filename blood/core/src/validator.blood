@@ -1317,6 +1317,23 @@ priv fn validate_mill3_setup(
 
             // Op-specific checks:
             if kind == "face_mill" {
+                // Validate boolean overrides (`gentle_skim`, `worn_insert`)
+                for bkey in ["gentle_skim", "worn_insert"] {
+                    if op.fields.get_view(bkey) is .Some(bv) {
+                        if bv.as_bool().is_none() {
+                            report.add_error(
+                                "CNC-U04",
+                                "invalid_boolean_param",
+                                "Operation 'face_mill' parameter `${bkey}` must be a boolean (`true` or `false`).",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Write `${bkey}: true` or `${bkey}: false`."),
+                            )
+                        }
+                    }
+                }
+
                 // CNC-M09: face_mill step_over <= max_step_over and <= 95%.
                 if field_f64(op.fields, "step_over") is .Some(so) {
                     let max_so = field_f64(tdef.fields, "max_step_over") ?? 95.0
@@ -1331,6 +1348,176 @@ priv fn validate_mill3_setup(
                             .Some(st_title.clone()),
                             .Some("Reduce `step_over` to <= ${cap}%."),
                         )
+                    }
+                }
+
+                // CNC-M14: work-hardening face_mill shallow DOC / final leftover Z-sliver plowing guard.
+                let mat_mech = clearnc_core.process_health.material_mechanics(prog.material)
+                let gentle_skim_override = field_bool(op.fields, "gentle_skim") == .Some(true)
+                    || field_bool(op.fields, "worn_insert") == .Some(true)
+                    || field_bool(tdef.fields, "worn_insert") == .Some(true)
+                if mat_mech.work_hardening && !gentle_skim_override {
+                    let cut_span_z_opt: Option<f64> = if z_top > z_bottom + 1e-6 {
+                        .Some(z_top - z_bottom)
+                    } else {
+                        .None
+                    }
+                    let ap_opt = field_f64(op.fields, "step_down")
+                    let eff_ap: Option<f64> = match ap_opt {
+                        .Some(sd) => match cut_span_z_opt {
+                            .Some(span) => .Some(sd.min(span)),
+                            .None => .Some(sd),
+                        },
+                        .None => .None,
+                    }
+                    if eff_ap is .Some(doc_mm) {
+                        let force_eq_z = field_bool(op.fields, "equal_z_steps") ?? false
+                        let leftover_sliver_mm: Option<f64> = match (cut_span_z_opt, ap_opt) {
+                            (.Some(total), .Some(sd)) => {
+                                if !force_eq_z && total > 1e-6 && sd > 0.05 {
+                                    let n_floor = ((total + 1e-6) / sd).floor().to_u64()
+                                    let rem = (total - n_floor.to_f64() * sd).max(0.0)
+                                    if n_floor >= 1 && rem > sd * 0.18 + 1e-4 {
+                                        .Some(rem)
+                                    } else {
+                                        .None
+                                    }
+                                } else {
+                                    .None
+                                }
+                            }
+                            _ => .None,
+                        }
+                        let min_pass_mm = match leftover_sliver_mm {
+                            .Some(rem) => doc_mm.min(rem),
+                            .None => doc_mm,
+                        }
+                        let explicit_corner_rad: Option<f64> = match field_f64(tdef.fields, "corner_rad") {
+                            .Some(v) => .Some(v),
+                            .None => match field_f64(tdef.fields, "corner_radius") {
+                                .Some(v) => .Some(v),
+                                .None => match field_f64(tdef.fields, "nose_rad") {
+                                    .Some(v) => .Some(v),
+                                    .None => field_f64(tdef.fields, "tip_rad"),
+                                },
+                            },
+                        }
+                        let lead_angle_deg: Option<f64> = match field_f64(tdef.fields, "lead_angle") {
+                            .Some(v) => .Some(v),
+                            .None => field_f64(tdef.fields, "approach"),
+                        }
+                        let is_solid_em = clearnc_core.process_health.tool_is_solid_endmill(tdef.fields)
+                        let sub_class = clearnc_core.process_health.tool_substrate_class(tdef.fields)
+                        let is_indexable_fm = tool_type == "face_mill" && !is_solid_em && sub_class != "hss"
+                        let mp_s = std.text.fmt_f64_fixed_ties_even(min_pass_mm, 2)
+                        let doc_s = std.text.fmt_f64_fixed_ties_even(doc_mm, 2)
+
+                        if is_solid_em {
+                            if explicit_corner_rad is .Some(cr) {
+                                if min_pass_mm < cr - 1e-6 {
+                                    let is_lo = doc_mm >= cr - 1e-6 && match leftover_sliver_mm {
+                                        .Some(rem) => rem < cr - 1e-6,
+                                        .None => false,
+                                    }
+                                    let cr_s = std.text.fmt_f64_fixed_ties_even(cr, 2)
+                                    let pass_desc = if is_lo {
+                                        "Final leftover facing pass (${mp_s}mm)"
+                                    } else {
+                                        "Shallow facing skim (${mp_s}mm)"
+                                    }
+                                    report.add_warning(
+                                        "CNC-M14",
+                                        "face_mill_min_doc_plowing",
+                                        "${pass_desc} with solid endmill '${tool_name}' is below its corner radius R${cr_s}mm in work-hardening ${mat_mech.name} and may rub instead of shearing cleanly.",
+                                        .Some(op.span),
+                                        .Some(s_title.clone()),
+                                        .Some(st_title.clone()),
+                                        .Some("Increase facing `step_down` to >= ${cr_s}mm (or set `equal_z_steps: true` to eliminate shallow final Z-slivers), switch to a sharp-cornered flat endmill, or set `gentle_skim: true` to acknowledge an intentional light skim."),
+                                    )
+                                }
+                            } else if min_pass_mm < 0.10 - 1e-6 {
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "face_mill_min_doc_plowing",
+                                    "Shallow facing skim (${mp_s}mm) with solid endmill '${tool_name}' in work-hardening ${mat_mech.name} may rub instead of shearing cleanly.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Increase facing `step_down` to >= 0.10mm (or set `equal_z_steps: true`), or set `gentle_skim: true` for an intentional light skim."),
+                                )
+                            }
+                        } else if explicit_corner_rad is .Some(cr) {
+                            if min_pass_mm < cr - 1e-6 {
+                                let is_lo = doc_mm >= cr - 1e-6 && match leftover_sliver_mm {
+                                    .Some(rem) => rem < cr - 1e-6,
+                                    .None => false,
+                                }
+                                let cr_s = std.text.fmt_f64_fixed_ties_even(cr, 2)
+                                let lead_ctx = match lead_angle_deg {
+                                    .Some(a) => " (${std.text.fmt_f64_fixed_ties_even(a, 0)}deg lead angle)",
+                                    .None => "",
+                                }
+                                let edge_ctx = match lead_angle_deg {
+                                    .Some(a) => " the ${std.text.fmt_f64_fixed_ties_even(a, 0)}deg straight cutting edge",
+                                    .None => " the straight cutting edge",
+                                }
+                                let msg = if is_lo {
+                                    "Face mill final leftover Z-pass (ap=${mp_s}mm after ${doc_s}mm steps) is below insert nose radius R${cr_s}mm${lead_ctx} on '${tool_name}' in work-hardening ${mat_mech.name} — insert tip will rub/plow on the final pass without engaging${edge_ctx}."
+                                } else {
+                                    "Face mill depth of cut (ap=${mp_s}mm) is below insert nose radius R${cr_s}mm${lead_ctx} on '${tool_name}' in work-hardening ${mat_mech.name} — insert tip will rub/plow below its nose radius without engaging${edge_ctx}."
+                                }
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "face_mill_min_doc_plowing",
+                                    msg,
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Keep every facing pass >= ${cr_s}mm (>= 1x insert `corner_rad`, or add `equal_z_steps: true` to absorb shallow leftover Z-slivers) so${edge_ctx} shears cleanly, or set `gentle_skim: true` / `worn_insert: true` when intentionally skimming gently."),
+                                )
+                            }
+                        } else if is_indexable_fm {
+                            let is_general_or_rough = match cut_span_z_opt {
+                                .Some(span) => span >= 0.80 - 1e-6,
+                                .None => true,
+                            }
+                            let min_doc_mm = if is_general_or_rough { 0.80 } else { 0.50 }
+                            if min_pass_mm < min_doc_mm - 1e-6 {
+                                let is_lo = doc_mm >= min_doc_mm - 1e-6 && match leftover_sliver_mm {
+                                    .Some(rem) => rem < min_doc_mm - 1e-6,
+                                    .None => false,
+                                }
+                                let md_s = std.text.fmt_f64_fixed_ties_even(min_doc_mm, 2)
+                                let lead_ctx = match lead_angle_deg {
+                                    .Some(a) => " (${std.text.fmt_f64_fixed_ties_even(a, 0)}deg lead angle)",
+                                    .None => "",
+                                }
+                                let msg = if is_lo {
+                                    "Face mill final leftover Z-pass (ap=${mp_s}mm after ${doc_s}mm steps) is shallow for indexable carbide '${tool_name}'${lead_ctx} in work-hardening ${mat_mech.name} (recommended >= ${md_s}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface on the final pass."
+                                } else {
+                                    "Face mill depth of cut (ap=${mp_s}mm) is shallow for indexable carbide '${tool_name}'${lead_ctx} in work-hardening ${mat_mech.name} (recommended >= ${md_s}mm for typical R0.8mm insert nose radius) — inserts may plow/rub and work-harden the surface instead of shearing cleanly."
+                                }
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "face_mill_min_doc_plowing",
+                                    msg,
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Keep facing passes >= ${md_s}mm (or add `equal_z_steps: true` to balance multi-pass depths), declare explicit `corner_rad` on '${tool_name}' if using a sharper R0.4mm/wiper insert, or set `gentle_skim: true` / `worn_insert: true` for a gentle/worn-insert override."),
+                                )
+                            }
+                        } else if min_pass_mm < 0.35 - 1e-6 {
+                            report.add_warning(
+                                "CNC-M14",
+                                "face_mill_min_doc_plowing",
+                                "Face mill depth of cut (${mp_s}mm) is very shallow for work-hardening ${mat_mech.name} — inserts may plow below their edge hone/nose radius instead of shearing cleanly.",
+                                .Some(op.span),
+                                .Some(s_title.clone()),
+                                .Some(st_title.clone()),
+                                .Some("Increase facing depth of cut to >= 0.35-0.50mm, add `equal_z_steps: true`, or set `gentle_skim: true` for an intentional light skim."),
+                            )
+                        }
                     }
                 }
             } else if kind == "pocket" || kind == "rest_pocket" {
@@ -1412,6 +1599,123 @@ priv fn validate_mill3_setup(
                 let bpoly_raw = clearnc_core.geom2d.contour_to_polygon(bcontour) ?? []
                 let bpoly = transform_polygon(bpoly_raw.view_of(), op.transform)
                 let leave_wall = field_f64(op.fields, "leave_wall") ?? 0.0
+
+                // Shop-floor safety guard (`CNC-M16`): when an open `pocket` operates on
+                // `stock { form: polygon }`, verify that at least one unblocked open side
+                // offers a valid open-air plunge point clearing the actual stock polygon by
+                // `>= tool_radius` (warn if walls/jaws force an entry plunge into polygon stock).
+                if kind == "pocket" && tool_dia > 0.0 {
+                    if clearnc_core.adaptive_mill.resolve_setup_stock_polygon_2d(prog) is .Some(spoly) {
+                        if clearnc_core.adaptive_mill.resolve_setup_stock_box_2d(prog) is .Some(st) {
+                            let open_edges = clearnc_core.adaptive_mill.resolve_open_pocket_edges_with_poly(
+                                op,
+                                bcontour,
+                                op.transform,
+                                st,
+                                .Some(spoly.view_of()),
+                                tool_dia,
+                                leave_wall,
+                            )
+                            if open_edges.any() {
+                                let eff_open = open_edges
+                                if jaw_top_z is .Some(jtz) {
+                                    if z_bottom <= jtz + 0.5 {
+                                        eff_open.pos_y = false
+                                        eff_open.neg_y = false
+                                    }
+                                }
+                                if eff_open.any() {
+                                    let keep_p = tool_rad + leave_wall
+                                    let open_ext = tool_rad + clearnc_core.adaptive_mill.OPEN_SIDE_EXTRA_MARGIN_MM
+                                    let has_clear_air_plunge = false
+                                    if clearnc_core.geom2d.polygon_bounds(bpoly.view_of()) is .Some(pb) {
+                                        let n_samples: u64 = 24
+                                        if eff_open.neg_x {
+                                            let x = st.x_min - open_ext
+                                            for i in 0..=n_samples {
+                                                let y = (pb.y_min - open_ext)
+                                                    + ((pb.y_max - pb.y_min + 2.0 * open_ext) * i.to_f64()) / n_samples.to_f64()
+                                                if clearnc_core.adaptive_mill.stock_polygon_outside_clearance((x, y), spoly.view_of()) >= tool_rad - 1e-3 {
+                                                    if clearnc_core.adaptive_mill.open_pocket_signed_dist_with_poly(
+                                                        (x, y), bcontour, op.transform, st, .Some(spoly.view_of()), eff_open, tool_dia,
+                                                    ) is .Some(sd) {
+                                                        if sd >= keep_p - 1e-3 {
+                                                            has_clear_air_plunge = true
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !has_clear_air_plunge && eff_open.pos_x {
+                                            let x = st.x_max + open_ext
+                                            for i in 0..=n_samples {
+                                                let y = (pb.y_min - open_ext)
+                                                    + ((pb.y_max - pb.y_min + 2.0 * open_ext) * i.to_f64()) / n_samples.to_f64()
+                                                if clearnc_core.adaptive_mill.stock_polygon_outside_clearance((x, y), spoly.view_of()) >= tool_rad - 1e-3 {
+                                                    if clearnc_core.adaptive_mill.open_pocket_signed_dist_with_poly(
+                                                        (x, y), bcontour, op.transform, st, .Some(spoly.view_of()), eff_open, tool_dia,
+                                                    ) is .Some(sd) {
+                                                        if sd >= keep_p - 1e-3 {
+                                                            has_clear_air_plunge = true
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !has_clear_air_plunge && eff_open.neg_y {
+                                            let y = st.y_min - open_ext
+                                            for i in 0..=n_samples {
+                                                let x = (pb.x_min - open_ext)
+                                                    + ((pb.x_max - pb.x_min + 2.0 * open_ext) * i.to_f64()) / n_samples.to_f64()
+                                                if clearnc_core.adaptive_mill.stock_polygon_outside_clearance((x, y), spoly.view_of()) >= tool_rad - 1e-3 {
+                                                    if clearnc_core.adaptive_mill.open_pocket_signed_dist_with_poly(
+                                                        (x, y), bcontour, op.transform, st, .Some(spoly.view_of()), eff_open, tool_dia,
+                                                    ) is .Some(sd) {
+                                                        if sd >= keep_p - 1e-3 {
+                                                            has_clear_air_plunge = true
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if !has_clear_air_plunge && eff_open.pos_y {
+                                            let y = st.y_max + open_ext
+                                            for i in 0..=n_samples {
+                                                let x = (pb.x_min - open_ext)
+                                                    + ((pb.x_max - pb.x_min + 2.0 * open_ext) * i.to_f64()) / n_samples.to_f64()
+                                                if clearnc_core.adaptive_mill.stock_polygon_outside_clearance((x, y), spoly.view_of()) >= tool_rad - 1e-3 {
+                                                    if clearnc_core.adaptive_mill.open_pocket_signed_dist_with_poly(
+                                                        (x, y), bcontour, op.transform, st, .Some(spoly.view_of()), eff_open, tool_dia,
+                                                    ) is .Some(sd) {
+                                                        if sd >= keep_p - 1e-3 {
+                                                            has_clear_air_plunge = true
+                                                            break
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !has_clear_air_plunge {
+                                        let tr_s = std.text.fmt_f64_fixed_ties_even(tool_rad, 2)
+                                        report.add_warning(
+                                            "CNC-M16",
+                                            "open_pocket_plunge_intersects_stock",
+                                            "Open pocket '${bname}' has no unobstructed open-air plunge position clearing the `stock` polygon by >= tool radius (${tr_s}mm); entry will fall back to helical ramping inside the pocket.",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .Some("Extend the open pocket boundary past the sloped/polygon stock edge by at least `tool_radius + 2mm` (or verify `open_sides` / `jaw_top_z` leave an unobstructed open stock edge)."),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
 
                 let draft_deg_val: f64 = 0.0
                 if op.fields.get_view("draft_angle") is .Some(dv) {
@@ -1852,6 +2156,13 @@ priv fn validate_mill3_setup(
                     .None
                 }
                 let lead_threads = field_f64(tdef.fields, "lead_threads") ?? 2.5
+                let warned_oversized_pilot = false
+                let warned_mill_scale_entry = false
+                let is_gummy_mild_m3 = clearnc_core.turning_geom.is_low_carbon_gummy_steel(prog.material)
+                let sub_m3 = clearnc_core.process_health.tool_substrate_class(tdef.fields)
+                let is_hss_sub = sub_m3 == "hss" || sub_m3 == "hss_oxide" || sub_m3 == "hss_co"
+                let is_udrill_m3 = clearnc_core.process_health.tool_is_udrill(tdef.fields)
+                let tip_angle_m3 = field_f64(tdef.fields, "angle") ?? 118.0
 
                 for pt in pts {
                     let px = pt.0
@@ -1898,6 +2209,95 @@ priv fn validate_mill3_setup(
                                 .Some(st_title.clone()),
                                 .None,
                             )
+                        }
+                        if !is_udrill_m3 {
+                            // CNC-M16: oversized-pilot counter-drill chatter guard
+                            if !warned_oversized_pilot && tool_dia > 0.5 {
+                                let max_pilot_d: f64 = 0.0
+                                for ph in prior_holes {
+                                    if ph.kind == "drill"
+                                        && (ph.x - px).hypot(ph.y - py) <= 0.15
+                                        && ph.depth_mm > 0.5
+                                        && ph.dia_mm < tool_dia - 0.05
+                                        && ph.dia_mm > 0.35 * tool_dia
+                                        && ph.dia_mm > max_pilot_d
+                                    {
+                                        max_pilot_d = ph.dia_mm
+                                    }
+                                }
+                                if max_pilot_d > 0.0 {
+                                    let is_auto_speed = field_bool(op.fields, "_auto_speed") == .Some(true)
+                                    let explicit_derated_rpm = false
+                                    if !is_auto_speed {
+                                        if field_qty(op.fields, "speed") is .Some(sp) {
+                                            let is_tsc_m3 = clearnc_core.process_health.is_tsc_coolant(op, .Some(tdef.fields))
+                                            let (_, vc_max) = clearnc_core.process_health.mill_vc_window_for(
+                                                prog.material,
+                                                "drill",
+                                                .Some(tdef.fields),
+                                                is_tsc_m3,
+                                            )
+                                            let max_rpm = (1000.0 * vc_max) / (std.f64.PI * tool_dia.max(0.5))
+                                            let prog_rpm = match sp.dimension {
+                                                .SpindleSpeed => sp.value,
+                                                .SurfaceSpeed => (1000.0 * sp.value) / (std.f64.PI * tool_dia.max(0.5)),
+                                                _ => max_rpm,
+                                            }
+                                            if prog_rpm <= max_rpm * 0.85 + 1e-3 {
+                                                explicit_derated_rpm = true
+                                            }
+                                        }
+                                    }
+                                    let gentle_peck = (match field_f64(op.fields, "peck") {
+                                        .Some(q) => q <= 0.30 * tool_dia + 1e-3,
+                                        .None => false,
+                                    }) || (field_str(op.fields, "peck_mode") == .Some("chip_break"))
+                                    if !(explicit_derated_rpm && gentle_peck) {
+                                        warned_oversized_pilot = true
+                                        let pct = (max_pilot_d / tool_dia) * 100.0
+                                        let rec_pilot = (tool_dia * 0.30 * 10.0).floor() / 10.0
+                                        let td_s = std.text.fmt_f64_fixed_ties_even(tool_dia, 1)
+                                        let pd_s = std.text.fmt_f64_fixed_ties_even(max_pilot_d, 1)
+                                        let pct_s = std.text.fmt_f64_fixed_ties_even(pct, 0)
+                                        let rec_s = std.text.fmt_f64_fixed_ties_even(rec_pilot, 1)
+                                        let px_s = std.text.fmt_f64_fixed_ties_even(px, 2)
+                                        let py_s = std.text.fmt_f64_fixed_ties_even(py, 2)
+                                        report.add_warning(
+                                            "CNC-M16",
+                                            "drill_oversized_pilot_chatter",
+                                            "Twist drill '${tool_name}' (D${td_s}mm) counter-drills over prior D${pd_s}mm pilot (${pct_s}% of D > 35% chisel web) at (${px_s}mm, ${py_s}mm) — chisel edge floats in air, causing severe outer-corner chatter and chipping.",
+                                            .Some(op.span),
+                                            .Some(s_title.clone()),
+                                            .Some(st_title.clone()),
+                                            .Some("Open the hole with `bore` using an end mill, or keep pilot drill <= D${rec_s}mm (<= 30% of D) with chip-break pecks (`peck_mode: chip_break`)."),
+                                        )
+                                    }
+                                }
+                            }
+                            // CNC-M14: unspotted 118deg HSS entry onto hot-rolled low-carbon steel mill scale
+                            if !warned_mill_scale_entry
+                                && is_gummy_mild_m3
+                                && is_hss_sub
+                                && tip_angle_m3 <= 125.0
+                                && z_top >= -0.05
+                                && find_prior_hole(prior_holes.view_of(), px, py, "spot_drill").is_none()
+                                && find_prior_hole(prior_holes.view_of(), px, py, "center_drill").is_none()
+                                && find_prior_hole(prior_holes.view_of(), px, py, "drill").is_none()
+                            {
+                                warned_mill_scale_entry = true
+                                let ang_s = std.text.fmt_f64_fixed_ties_even(tip_angle_m3, 0)
+                                let px_s = std.text.fmt_f64_fixed_ties_even(px, 2)
+                                let py_s = std.text.fmt_f64_fixed_ties_even(py, 2)
+                                report.add_warning(
+                                    "CNC-M14",
+                                    "unspotted_hss_mill_scale_entry",
+                                    "Unspotted ${ang_s}deg HSS drill '${tool_name}' enters raw hot-rolled ${prog.material} top surface directly at (${px_s}mm, ${py_s}mm) — black mill scale (~50 HRC) causes drill walk and premature outer-corner wear.",
+                                    .Some(op.span),
+                                    .Some(s_title.clone()),
+                                    .Some(st_title.clone()),
+                                    .Some("Add a `spot_drill` (or `face_mill` off the mill scale, or use a 135deg-140deg split-point drill / helical `bore`)."),
+                                )
+                            }
                         }
                         // CNC-M04 warning: drill tip breakthrough check against vise jaw_top_z.
                         if jaw_top_z is .Some(jtz) {

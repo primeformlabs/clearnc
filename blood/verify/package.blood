@@ -5,7 +5,7 @@ Package {
     src: "src"
     deps: [
         Dep { name: "clearnc_core" }
-        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood", tag: "v0.0.19", path: "pkg/verify" } }
+        Dep { name: "verify", source: .Git { url: "https://github.com/anomalyco/blood", tag: "v0.0.28", path: "pkg/verify" } }
     ]
     caps: []
     test_caps: []

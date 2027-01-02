@@ -49,6 +49,7 @@ pub struct FullCompileBundle {
     pub optimization: Option<clearnc_core.optimizer.OptimizationReport> = .None,
     pub process_health: Option<clearnc_core.process_health.ProcessHealthReport> = .None,
     pub process_health_summary: Option<str> = .None,
+    pub auto_defaults_audit: Option<clearnc_core.auto_params.AutoDefaultsAudit> = .None,
     pub envelope_summary: str = "",
     pub workholding_types: Map<u64, str> = Map.new(),
     pub total_replayed_moves: u64 = 0,
@@ -839,6 +840,7 @@ pub fn compile_program_bundle_with_tooling(
 
     // 3. Multi-tool planner + intent-only auto-params + multi-stage workholding distribution.
     let _ = clearnc_core.multi_tool_planner.plan_multi_tool_ops(mut prog, .Some(m_env.clone()), mut validation)
+    let auto_defaults_audit = clearnc_core.auto_params.audit_program_defaults(prog, .Some(m_env.clone()))
     let _ = clearnc_core.auto_params.apply_auto_params(mut prog, .Some(m_env.clone()))
     if flavor == "mill_3axis" {
         prog = clearnc_core.workholding_stages.distribute_multistage_program(prog)
@@ -1141,6 +1143,7 @@ pub fn compile_program_bundle_with_tooling(
         optimization: .Some(move opt_report),
         process_health: .Some(move health),
         process_health_summary: .Some(move health_summary),
+        auto_defaults_audit: .Some(move auto_defaults_audit),
         envelope_summary,
         workholding_types: move wh_types,
         total_replayed_moves,

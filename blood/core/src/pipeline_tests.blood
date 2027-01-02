@@ -678,3 +678,307 @@ setup "Op 1 - Main Turn + Live Mill" {
         assert mt.certify_verdicts.get("setup_1")?.certified
     }
 }
+
+test "E250/IS2062 HSS drilling uses short chip-break peck, firmer feed, pilot chatter & mill-scale guards" {
+    assert clearnc_core.turning_geom.is_low_carbon_gummy_steel("E250")
+    assert clearnc_core.turning_geom.is_low_carbon_gummy_steel("IS2062 E250B")
+    assert !clearnc_core.turning_geom.is_low_carbon_gummy_steel("EN8")
+    assert !clearnc_core.turning_geom.is_low_carbon_gummy_steel("AISI 1045")
+
+    let src_auto = """
+clearnc v1
+program "E250_HSS_Auto_Drill" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "E250"
+}
+stock { form: block, size: (120mm, 100mm, 32mm) }
+tools {
+  tool spot_10 { pocket: 1, type: spot_drill, dia: 10mm, angle: 120deg, reach: 35mm, material: carbide }
+  tool dr_8    { pocket: 2, type: twist_drill, dia: 8mm, angle: 118deg, max_depth: 40mm, material: hss }
+}
+points h1 { (0mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -20mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Spot and drill D8 x 24mm in E250" {
+    spot_drill { tool: spot_10, at: h1, z_top: 0mm, depth: 2.0mm }
+    drill      { tool: dr_8,    at: h1, z_top: 0mm, depth: 24mm }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let res = compile_program_bundle(
+            src_auto,
+            .Some("mitsubishi_m80"),
+            false,
+            .Standard,
+            1001,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+        assert res.validation.ok()
+        let saw_ms = false
+        for d in res.validation.diagnostics {
+            if d.rule == "unspotted_hss_mill_scale_entry" { saw_ms = true }
+        }
+        assert !saw_ms
+        let nc = res.setup_nc.get("setup_1")?
+        assert nc.contains("G73")
+
+        let .Some(mp) = res.motion_plan else { assert false; return }
+        let found_peck = false
+        let last_rpm: f64 = 0.0
+        for mv in mp.setups[0].moves {
+            if mv.spindle_rpm is .Some(r) { last_rpm = r }
+            if mv.op_kind == "drill" && mv.kind == "cycle_peck" {
+                found_peck = true
+                let peck_mm = mv.meta.peck_mm ?? 0.0
+                assert peck_mm >= 1.6 && peck_mm <= 3.6
+                assert mv.meta.peck_mode == .Some("chip_break")
+                let fd = mv.feed ?? 0.0
+                let fpr = fd / last_rpm.max(1.0)
+                assert fpr >= 0.115 && fpr <= 0.20
+            }
+        }
+        assert found_peck
+
+        // Counter-drilling D16 over D8 pilot (> 35% D) warns CNC-M16, derates RPM, and prefers G73
+        let src_pilot = """
+clearnc v1
+program "E250_Counter_Drill_Pilot" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "E250"
+}
+stock { form: block, size: (140mm, 100mm, 80mm) }
+tools {
+  tool spot_10 { pocket: 1, type: spot_drill, dia: 10mm, angle: 120deg, reach: 35mm, material: carbide }
+  tool dr_8    { pocket: 2, type: twist_drill, dia: 8mm,  angle: 118deg, max_depth: 50mm, material: hss }
+  tool dr_16   { pocket: 3, type: twist_drill, dia: 16mm, angle: 118deg, max_depth: 80mm, material: hss }
+}
+points h1 { (0mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 10mm, jaw_top_z: -50mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 40mm, clearance_z: 2mm, cut_direction: climb }
+  step "Drill D16" {
+    spot_drill { tool: spot_10, at: h1, z_top: 0mm, depth: 2.0mm }
+    drill      { tool: dr_8,  at: h1, z_top: 0mm, depth: 24mm }
+    drill      { tool: dr_16, at: h1, z_top: 0mm, depth: 68mm }
+  }
+}
+"""
+        let res_p = compile_program_full(src_pilot, .Some("mitsubishi_m80"), false)
+        assert res_p.validation.ok()
+        let saw_pilot_warn = false
+        for d in res_p.validation.diagnostics {
+            if d.code == "CNC-M16" && d.rule == "drill_oversized_pilot_chatter" {
+                saw_pilot_warn = true
+            }
+        }
+        assert saw_pilot_warn
+
+        // Unspotted 118deg HSS on raw E250 triggers CNC-M14 unspotted_hss_mill_scale_entry
+        let src_unspotted = """
+clearnc v1
+program "E250_Unspotted_MillScale" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "E250"
+}
+stock { form: block, size: (120mm, 100mm, 30mm) }
+tools {
+  tool dr_8 { pocket: 2, type: twist_drill, dia: 8mm, angle: 118deg, max_depth: 40mm, material: hss }
+}
+points h1 { (0mm, 0mm) }
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -20mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Direct drill without spot" {
+    drill { tool: dr_8, at: h1, z_top: 0mm, depth: 20mm }
+  }
+}
+"""
+        let res_u = compile_program_full(src_unspotted, .Some("mitsubishi_m80"), false)
+        assert res_u.validation.ok()
+        let saw_scale_warn = false
+        for d in res_u.validation.diagnostics {
+            if d.code == "CNC-M14" && d.rule == "unspotted_hss_mill_scale_entry" {
+                saw_scale_warn = true
+            }
+        }
+        assert saw_scale_warn
+    }
+}
+
+test "face_mill sliver guard, gentle_skim/worn_insert overrides, smart helix skip, and schema 0.31.0" {
+    let sch = clearnc_core.schema.build_schema()
+    assert sch.engine_version == "0.31.0"
+
+    let src_sliver = """
+clearnc v1
+program "FaceMill_Leftover_Sliver_Guard" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (140mm, 100mm, 25mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 45mm, corner_rad: 0.8mm, lead_angle: 90deg, material: indexable_carbide }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -14mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face 2.70mm" {
+    face_mill { tool: face_63, from_z: 2.70mm, to_z: 0mm, step_down: 1.20mm, speed: 430 rpm, feed: 220 mm/min, coolant: flood }
+  }
+}
+"""
+    let src_eq = """
+clearnc v1
+program "FaceMill_EqualZ" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (140mm, 100mm, 25mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 45mm, corner_rad: 0.8mm, lead_angle: 90deg, material: indexable_carbide }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -14mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face 2.70mm" {
+    face_mill { tool: face_63, from_z: 2.70mm, to_z: 0mm, step_down: 1.20mm, equal_z_steps: true, speed: 430 rpm, feed: 220 mm/min, coolant: flood }
+  }
+}
+"""
+    let src_gentle = """
+clearnc v1
+program "FaceMill_GentleSkim" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (140mm, 100mm, 25mm) }
+tools {
+  tool face_63 { pocket: 1, type: face_mill, dia: 63mm, flutes: 5, reach: 45mm, corner_rad: 0.8mm, lead_angle: 90deg, material: indexable_carbide, worn_insert: true }
+}
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 8mm, jaw_top_z: -14mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: finished_top_face }
+  safety { retract_z: 35mm, clearance_z: 2mm, cut_direction: climb }
+  step "Face 2.70mm" {
+    face_mill { tool: face_63, from_z: 2.70mm, to_z: 0mm, step_down: 1.20mm, speed: 430 rpm, coolant: flood }
+  }
+}
+"""
+    let src_helix = """
+clearnc v1
+program "Skip_Redundant_Helix_On_Roughed_Walls" {
+  flavor:   mill_3axis
+  units:    metric
+  material: "SUS304" (170 HB)
+}
+stock { form: block, size: (110mm, 80mm, 24mm) }
+tools {
+  tool em_10 { pocket: 2, type: flat_end_mill, dia: 10mm, flutes: 4, flute_len: 26mm, reach: 38mm, center_cutting: true, material: coated_carbide }
+  tool em_6  { pocket: 5, type: flat_end_mill, dia: 6mm,  flutes: 4, flute_len: 20mm, reach: 30mm, center_cutting: true, material: coated_carbide }
+}
+contour outer_wall { rect center: (0mm, 0mm), size: (96mm, 66mm), corner_rad: 6mm }
+contour inner_slot { rect center: (0mm, 0mm), size: (44mm, 20mm), corner_rad: 4mm }
+
+setup "Op 1" (axis: +Z) {
+  workholding { type: vise, grip_z: 6mm, jaw_top_z: -18mm }
+  datum { work_offset: "G54", x_zero: stock_center, y_zero: stock_center, z_zero: stock_top }
+  safety { retract_z: 30mm, clearance_z: 2mm, cut_direction: climb }
+
+  step "Rough pocket & outer profile" {
+    pocket          { tool: em_10, boundary: inner_slot, z_top: 0mm, z_bottom: -12mm, step_down: 4mm, leave_wall: 0.25mm }
+    profile_outside { tool: em_10, contour:  outer_wall, z_top: 0mm, z_bottom: -12mm, step_down: 6mm, leave_wall: 0.25mm }
+  }
+
+  step "Finish inner_slot (auto-skip helix)" {
+    profile_inside  { tool: em_6, contour: inner_slot, z_top: 0mm, z_bottom: -12mm, step_down: 4mm, lead_in: arc(rad: 2mm) }
+  }
+
+  step "Finish outer_wall (auto-skip helix)" {
+    profile_outside { tool: em_10, contour: outer_wall, z_top: 0mm, z_bottom: -12mm, step_down: 6mm, lead_in: arc(rad: 3mm) }
+  }
+
+  step "Explicit helix_ramp: true honors helical finish" {
+    profile_inside  { tool: em_6, contour: inner_slot, z_top: 0mm, z_bottom: -12mm, step_down: 4mm, helix_ramp: true, lead_in: arc(rad: 2mm) }
+  }
+}
+"""
+    provide { clearnc_core.machines.BuiltinMachines } {
+        let r_sliv = compile_program_full(src_sliver, .Some("mitsubishi_m80"), false)
+        assert r_sliv.validation.ok()
+        let saw_sliver = false
+        for d in r_sliv.validation.diagnostics {
+            if d.code == "CNC-M14" && d.rule == "face_mill_min_doc_plowing" && d.message.contains("0.30") && d.message.contains("final leftover") {
+                saw_sliver = true
+            }
+        }
+        assert saw_sliver
+
+        let r_eq = compile_program_full(src_eq, .Some("mitsubishi_m80"), false)
+        assert r_eq.validation.ok()
+        for d in r_eq.validation.diagnostics {
+            assert d.rule != "face_mill_min_doc_plowing"
+        }
+
+        let r_gen = compile_program_full(src_gentle, .Some("mitsubishi_m80"), false)
+        assert r_gen.validation.ok()
+        for d in r_gen.validation.diagnostics {
+            assert d.rule != "face_mill_min_doc_plowing"
+        }
+
+        let r_hx = compile_program_bundle(
+            src_helix,
+            .Some("mitsubishi_m80"),
+            false,
+            .Standard,
+            1002,
+            clearnc_core.ir.Mill3PostOptions {},
+            clearnc_core.ir.LathePostOptions {},
+            clearnc_core.ir.Mill5PostOptions {},
+            clearnc_core.ir.MillTurnPostOptions {},
+        )
+        assert r_hx.validation.ok()
+        let .Some(mp_hx) = r_hx.motion_plan else { assert false; return }
+        assert count_helical_moves_in_step(mp_hx.setups[0].moves.view_of(), 2) == 0
+        assert count_helical_moves_in_step(mp_hx.setups[0].moves.view_of(), 3) == 0
+        assert count_helical_moves_in_step(mp_hx.setups[0].moves.view_of(), 4) >= 4
+    }
+}
+
+priv fn count_helical_moves_in_step(moves: [clearnc_core.ir.Move], target_step: u64) -> u64 {
+    let cx: f64 = 0.0
+    let cy: f64 = 0.0
+    let cz: f64 = 30.0
+    let cnt: u64 = 0
+    for mv in moves {
+        let nx = mv.x ?? cx
+        let ny = mv.y ?? cy
+        let nz = mv.z ?? cz
+        if mv.step_index == target_step
+            && (mv.kind == "linear" || mv.kind == "arc_cw" || mv.kind == "arc_ccw")
+            && (cz - nz).abs() > 1e-4
+            && (nx - cx).hypot(ny - cy) > 1e-4
+        {
+            cnt += 1
+        }
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+    cnt
+}

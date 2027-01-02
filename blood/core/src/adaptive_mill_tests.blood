@@ -101,3 +101,100 @@ test "open pocket detects open stock faces and enters from open air with RCT fee
     // Entered cleanly past +X open stock boundary (+83mm >= 73mm + 5mm + 2mm)!
     assert max_x >= 80.0
 }
+
+test "sloped polygon stock open pocket keeps every plunge clear of sloped stock edge" {
+    let prog = clearnc_core.ir.ExpandedProgram.empty()
+    prog.stock.insert("form", .Ident("polygon"))
+    prog.stock.insert("points", .List([
+        xy_val(-127.0, 0.0),
+        xy_val(0.0, 0.0),
+        xy_val(0.0, -90.0),
+        xy_val(-36.0, -90.0),
+        xy_val(-127.0, -35.0),
+    ]))
+    prog.stock.insert("thickness", qty_mm(114.0))
+
+    let stock_poly: Vec<(f64, f64)> = [
+        (-127.0, 0.0),
+        (0.0, 0.0),
+        (0.0, -90.0),
+        (-36.0, -90.0),
+        (-127.0, -35.0),
+    ]
+    let .Some(sp_res) = resolve_setup_stock_polygon_2d(prog) else { assert false; return }
+    assert sp_res.len() == 5
+
+    // Verify outside clearance sign convention
+    assert stock_polygon_outside_clearance((-100.0, -80.0), stock_poly.view_of()) > 10.0
+    assert stock_polygon_outside_clearance((-50.0, -20.0), stock_poly.view_of()) < -10.0
+
+    // Sawed-edge L-cavity matching MOCHA-03
+    let cf: Map<str, clearnc_core.ir.EvalVal> = Map.new()
+    cf.insert("points", .List([
+        xy_val(-127.0, -15.0),
+        xy_val(-15.0, -15.0),
+        xy_val(-15.0, -90.0),
+        xy_val(-36.0, -90.0),
+        xy_val(-127.0, -35.0),
+    ]))
+    let cont = clearnc_core.ir.EvaluatedContour {
+        name: "left_cavity",
+        items: [clearnc_core.ir.EvaluatedContourItem { kind: "polygon", fields: cf }],
+    }
+
+    let .Some(sbox) = resolve_setup_stock_box_2d(prog) else { assert false; return }
+    let op = clearnc_core.ir.ExpandedOp { kind: "pocket", fields: Map.new() }
+    let open = resolve_open_pocket_edges_with_poly(
+        op,
+        cont,
+        clearnc_core.ir.Transform2D.identity(),
+        sbox,
+        .Some(sp_res.view_of()),
+        12.0,
+        0.25,
+    )
+    assert open.neg_x && open.neg_y
+
+    let base = clearnc_core.ir.Move { op_kind: "pocket" }
+    let moves: Vec<clearnc_core.ir.Move> = []
+    let handled = try_compile_adaptive_or_open_pocket(
+        mut moves,
+        base,
+        op,
+        prog,
+        cont,
+        12.0,
+        0.0,
+        -37.0,
+        12.4,
+        0.25,
+        0.0,
+        1200.0,
+        50.0,
+        2.0,
+    )
+    assert handled
+
+    let cx = 0.0
+    let cy = 0.0
+    let cz = 50.0
+    let plunge_count: u64 = 0
+    for mv in moves {
+        let nx = mv.x ?? cx
+        let ny = mv.y ?? cy
+        let nz = mv.z ?? cz
+        if (mv.kind == "linear" || mv.kind == "rapid")
+            && (nx - cx).hypot(ny - cy) < 1e-3
+            && nz < cz - 0.5
+            && nz < -0.5
+        {
+            plunge_count += 1
+            let out_clr = stock_polygon_outside_clearance((nx, ny), stock_poly.view_of())
+            assert out_clr >= 6.0 - 0.15
+        }
+        cx = nx
+        cy = ny
+        cz = nz
+    }
+    assert plunge_count >= 3
+}

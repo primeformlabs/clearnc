@@ -140,6 +140,8 @@ pub struct StudioMillSimData {
     pub step_snapshots: Vec<StudioMillStepSnapshot> = [],
     pub warnings: Vec<clearnc_core.simulate.SimCollision> = [],
     pub dimensional_audit: clearnc_core.simulate.MillDimensionalAudit = clearnc_core.simulate.MillDimensionalAudit {},
+    @std.Json(omit_empty: true)
+    pub volumetric_mesh: Option<clearnc_core.volumetric_mill3.MillVolumetricMesh> = .None,
 }
 
 @derive(Eq, Show, std.Json)
@@ -359,6 +361,7 @@ pub fn project_simulation(
                     step_snapshots: snaps,
                     warnings: m.warnings.clone(),
                     dimensional_audit: m.dimensional_audit.clone(),
+                    volumetric_mesh: m.volumetric_mesh.clone(),
                 })
             }
             .None => .None,
@@ -440,16 +443,7 @@ pub fn project_simulation(
                     },
                     work_planes: wps,
                     step_snapshots: m5.step_snapshots.clone(),
-                    cad: match m5.cad {
-                        .Some(cm) => {
-                            if cm.final_mesh.tri_count <= 12000 && cm.step_meshes.len() <= 10 {
-                                .Some(cm.clone())
-                            } else {
-                                .None
-                            }
-                        }
-                        .None => .None,
-                    },
+                    cad: m5.cad.clone(),
                 })
             }
             .None => .None,
@@ -690,7 +684,7 @@ pub struct StudioCertifyResponse {
     pub status: str = "failed",
     pub engine: str = "wasm_safety_gate",
     pub engine_label: str = "ClearNC Safety Gate (Blood WASM 1:1 Lean 4 Semantics)",
-    pub clearnc_version: str = "0.1.0",
+    pub clearnc_version: str = "0.31.0",
     pub program_name: Option<str> = .None,
     pub flavor: str = "",
     pub controller: str = "",
@@ -837,6 +831,9 @@ pub fn encode_studio_compile_json(b: clearnc_core.pipeline.FullCompileBundle) ->
     }
     if b.process_health is .Some(ph) {
         push_field(mut parts, "process_health", std.json.encode(ph))
+    }
+    if b.auto_defaults_audit is .Some(ada) {
+        push_field(mut parts, "auto_defaults_audit", std.json.encode(ada))
     }
     if b.setup_card is .Some(sc) {
         push_field(mut parts, "setup_card", std.json.encode(sc))

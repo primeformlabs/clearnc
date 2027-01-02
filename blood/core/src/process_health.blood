@@ -1173,6 +1173,7 @@ pub fn MaterialFamily.mill_hole_fpr_window(
     op_kind: str,
     tdia_mm: f64,
     substrate: str,
+    is_gummy_mild: bool,
 ) -> (f64, f64) {
     let d = tdia_mm.max(1.0)
     if f is .Stainless
@@ -1181,6 +1182,16 @@ pub fn MaterialFamily.mill_hole_fpr_window(
     {
         let (opt_min, opt_max, _, _, _) = plain_hss_stainless_drill_fpr_limits(d)
         return (opt_min, opt_max)
+    }
+    if f is .MildSteel
+        && is_gummy_mild
+        && (op_kind == "drill" || op_kind == "cross_drill" || op_kind == "axial_drill")
+        && (substrate == "hss" || substrate == "hss_oxide" || substrate == "hss_co")
+    {
+        return (
+            (0.015 * d).clamp(0.06, 0.22),
+            (0.024 * d).clamp(0.11, 0.36),
+        )
     }
     let key = if op_kind == "ream" { "ream" } else { "drill" }
     f.lathe_feed_window(key, d)
@@ -1191,6 +1202,7 @@ pub fn MaterialFamily.mill_peck_window(
     tdia_mm: f64,
     substrate: str,
     is_tsc: bool,
+    is_gummy_mild: bool,
 ) -> (f64, f64) {
     let d = tdia_mm.max(1.0)
     if f.work_hardening() {
@@ -1210,6 +1222,12 @@ pub fn MaterialFamily.mill_peck_window(
         } else {
             ((d * 0.30).max(0.8), (d * 1.0).max(2.0))
         }
+    } else if f is .MildSteel
+        && is_gummy_mild
+        && (substrate == "hss" || substrate == "hss_oxide" || substrate == "hss_co")
+        && !is_tsc
+    {
+        ((d * 0.20).max(0.8), (d * 0.45).max(1.5))
     } else {
         ((d * 0.4).max(1.0), (d * 2.5).max(4.0))
     }
@@ -1579,13 +1597,14 @@ pub fn mill_hole_fpr_window_for(
     tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
 ) -> (f64, f64) {
     let fam = material_mechanics(material).family
+    let is_gummy_mild = clearnc_core.turning_geom.is_low_carbon_gummy_steel(material)
     if tool is .Some(t) {
         if tool_is_udrill(t) && (op_kind == "drill" || op_kind == "cross_drill" || op_kind == "axial_drill") {
             return fam.udrill_fpr_window(tdia_mm, 2.0)
         }
-        return fam.mill_hole_fpr_window(op_kind, tdia_mm, tool_substrate_class(t))
+        return fam.mill_hole_fpr_window(op_kind, tdia_mm, tool_substrate_class(t), is_gummy_mild)
     }
-    fam.mill_hole_fpr_window(op_kind, tdia_mm, "carbide")
+    fam.mill_hole_fpr_window(op_kind, tdia_mm, "carbide", is_gummy_mild)
 }
 
 pub fn mill_peck_window_for(
@@ -1596,7 +1615,8 @@ pub fn mill_peck_window_for(
 ) -> (f64, f64) {
     let fam = material_mechanics(material).family
     let sub = if tool is .Some(t) { tool_substrate_class(t) } else { "carbide" }
-    fam.mill_peck_window(tdia_mm, sub, is_tsc)
+    let is_gummy_mild = clearnc_core.turning_geom.is_low_carbon_gummy_steel(material)
+    fam.mill_peck_window(tdia_mm, sub, is_tsc, is_gummy_mild)
 }
 
 pub fn udrill_vc_window_for(material: str, ld_ratio: f64) -> (f64, f64) {
@@ -2203,6 +2223,7 @@ priv fn build_milling_presets(
     cur_ap: f64,
     cur_fz: f64,
     cur_deflection_um: f64,
+    is_gummy_mild: bool,
 ) -> ParamPresets {
     let tiers: [f64; 3] = [0.22, 0.52, 0.85]
     let load_caps: [f64; 3] = [0.50, 0.72, 0.86]
@@ -2213,7 +2234,7 @@ priv fn build_milling_presets(
         0.0
     }
     let (fz_min, fz_max) = mill_fz_window_for(fam.mechanics_name(), op_kind, tool_type, tdia)
-    let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(op_kind, tdia, substrate)
+    let (fpr_min, fpr_max) = fam.mill_hole_fpr_window(op_kind, tdia, substrate, is_gummy_mild)
     let out: Vec<ParamPreset> = []
     for idx in 0..3u64 {
         let t = tiers[idx]
@@ -2311,6 +2332,7 @@ priv fn evaluate_lathe_op(
     tool_name: str,
     tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
     mech: MaterialMechanics,
+    is_gummy_mild: bool,
     spindle_curve: SpindleCurve,
     max_rpm: f64,
     plan_cycle_s: Option<f64>,
@@ -2630,6 +2652,7 @@ priv fn evaluate_milling_op(
     tool_name: str,
     tool: Option<view Map<str, clearnc_core.ir.EvalVal>>,
     mech: MaterialMechanics,
+    is_gummy_mild: bool,
     spindle_curve: SpindleCurve,
     max_rpm: f64,
     plan_cycle_s: Option<f64>,
@@ -2727,7 +2750,7 @@ priv fn evaluate_milling_op(
                     let (fpr_min, fpr_max) = if is_udrill {
                         fam.udrill_fpr_window(tdia, udrill_ld)
                     } else {
-                        fam.mill_hole_fpr_window(kind, tdia, substrate)
+                        fam.mill_hole_fpr_window(kind, tdia, substrate, is_gummy_mild)
                     }
                     let (fp_val, fp_unit, vf, fpr, opt_lo, opt_hi) = match fq.dimension {
                         .FeedPerRev => (fq.value, "mm/rev", fq.value * actual_rpm, fq.value, fpr_min, fpr_max),
@@ -2829,7 +2852,7 @@ priv fn evaluate_milling_op(
     let doc_gauge: Option<ParamGauge> = if doc_key is .Some(dk) {
         if q_len(op.fields, dk) is .Some(val) {
             let (ap_min, ap_max) = if dk == "peck" {
-                fam.mill_peck_window(tdia, substrate, is_tsc)
+                fam.mill_peck_window(tdia, substrate, is_tsc, is_gummy_mild)
             } else {
                 let (lo, hi) = fam.mill_ap_window(kind, tdia)
                 if ae_mm <= tdia * 0.25 + 1e-6 && is_solid_em {
@@ -3008,6 +3031,7 @@ priv fn evaluate_milling_op(
         ap_mm,
         cur_fz,
         deflection_um,
+        is_gummy_mild,
     )
 
     let (overall_status, summary_note) = synthesize_op_summary(
@@ -3392,6 +3416,7 @@ pub fn evaluate_process_health(
                         tool_name,
                         tool_view,
                         mech,
+                        clearnc_core.turning_geom.is_low_carbon_gummy_steel(prog.material),
                         spindle_curve,
                         setup_max_rpm,
                         cyc_opt,
@@ -3407,6 +3432,7 @@ pub fn evaluate_process_health(
                         tool_name,
                         tool_view,
                         mech,
+                        clearnc_core.turning_geom.is_low_carbon_gummy_steel(prog.material),
                         spindle_curve,
                         setup_max_rpm,
                         cyc_opt,

@@ -408,6 +408,7 @@ pub fn resolve_profile_helix_mode(
     z_top: f64,
     z_bot: f64,
     step_down: f64,
+    wall_already_roughed: bool,
 ) -> ProfileHelixMode {
     let dz = z_top - z_bot
     if dz <= 1e-6 {
@@ -449,7 +450,7 @@ pub fn resolve_profile_helix_mode(
         return ProfileHelixMode { enabled: false, max_ramp_deg: .None }
     }
     let is_multi = dz > step_down + 1e-6
-    let enabled = (explicit_flag ?? false) || explicit_ramp || is_multi
+    let enabled = (explicit_flag ?? false) || explicit_ramp || (!wall_already_roughed && is_multi)
     ProfileHelixMode { enabled, max_ramp_deg: explicit_angle }
 }
 
@@ -593,6 +594,136 @@ pub fn emit_continuous_zigzag_slot(
     let n_cs = if clean_rev { rev.segs.len() } else { path.segs.len() }
     for si in 0..n_cs {
         let seg = if clean_rev { rev.segs[si] } else { path.segs[si] }
+        match seg {
+            .Line { to_x, to_y } => {
+                moves.push(clearnc_core.ir.Move {
+                    kind: "linear",
+                    x: .Some(round3(to_x)),
+                    y: .Some(round3(to_y)),
+                    z: .Some(round3(z_bot)),
+                    feed: .Some(feed),
+                    feed_mode: .Some("mm_min"),
+                    ..base.clone()
+                })
+                cx0 = to_x
+                cy0 = to_y
+            }
+            .Arc { to_x, to_y, cx, cy, ccw } => {
+                moves.push(clearnc_core.ir.Move {
+                    kind: if ccw { "arc_ccw" } else { "arc_cw" },
+                    x: .Some(round3(to_x)),
+                    y: .Some(round3(to_y)),
+                    z: .Some(round3(z_bot)),
+                    i: .Some(round3(cx - cx0)),
+                    j: .Some(round3(cy - cy0)),
+                    feed: .Some(feed),
+                    feed_mode: .Some("mm_min"),
+                    ..base.clone()
+                })
+                cx0 = to_x
+                cy0 = to_y
+            }
+        }
+    }
+    moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(retract_z)), ..base.clone() })
+}
+
+/// Emits continuous helical ramping around a closed `profile_outside` / `profile_inside` path
+/// from `z_top` down to `z_bot`, followed by one flat floor cleanup lap at `z_bot` and retract.
+pub fn emit_continuous_helical_profile(
+    mut moves: Vec<clearnc_core.ir.Move>,
+    base: clearnc_core.ir.Move,
+    path: ContourPath2D,
+    z_top: f64,
+    z_bot: f64,
+    step_down: f64,
+    max_ramp_deg: Option<f64>,
+    clearance_z: f64,
+    retract_z: f64,
+    plunge_feed: f64,
+    feed: f64,
+) {
+    let total_len = path_total_length(path)
+    let dz = (z_top - z_bot).max(0.0)
+    if total_len < 0.25 || dz <= 1e-6 { return }
+
+    let ramp_deg = (max_ramp_deg ?? 3.0).clamp(0.5, 45.0)
+    let slope = (ramp_deg * std.f64.PI / 180.0).tan()
+    let max_drop_per_lap = (total_len * slope).min(step_down.max(0.05)).max(0.05)
+    let raw_laps = (dz / max_drop_per_lap).ceil().to_u64()
+    let n_laps = if raw_laps < 1 { 1 } else if raw_laps > 400 { 400 } else { raw_laps }
+    let dz_per_lap = dz / n_laps.to_f64()
+
+    let z_clear = (z_top + clearance_z).min(retract_z)
+    let z_start = z_top + clearance_z.min(0.5)
+    moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(retract_z)), ..base.clone() })
+    moves.push(clearnc_core.ir.Move { kind: "rapid", x: .Some(round3(path.start_x)), y: .Some(round3(path.start_y)), ..base.clone() })
+    moves.push(clearnc_core.ir.Move { kind: "rapid", z: .Some(round3(z_clear)), ..base.clone() })
+    if z_clear - z_start > 1e-3 {
+        moves.push(clearnc_core.ir.Move {
+            kind: "linear",
+            z: .Some(round3(z_start)),
+            feed: .Some(plunge_feed),
+            feed_mode: .Some("mm_min"),
+            ..base.clone()
+        })
+    }
+
+    let cur_z = z_top
+    for lap in 0..n_laps {
+        let target_z = if lap + 1 == n_laps { z_bot } else { round3(z_top - dz_per_lap * (lap + 1).to_f64()) }
+        let walked: f64 = 0.0
+        let sx = path.start_x
+        let sy = path.start_y
+        let n_s = path.segs.len()
+        for si in 0..n_s {
+            let seg = path.segs[si]
+            let slen = seg_length(sx, sy, seg)
+            walked += slen
+            let z_s = if si + 1 == n_s {
+                target_z
+            } else {
+                round3(cur_z - (cur_z - target_z) * (walked / total_len).clamp(0.0, 1.0))
+            }
+            match seg {
+                .Line { to_x, to_y } => {
+                    moves.push(clearnc_core.ir.Move {
+                        kind: "linear",
+                        x: .Some(round3(to_x)),
+                        y: .Some(round3(to_y)),
+                        z: .Some(z_s),
+                        feed: .Some(feed),
+                        feed_mode: .Some("mm_min"),
+                        ..base.clone()
+                    })
+                    sx = to_x
+                    sy = to_y
+                }
+                .Arc { to_x, to_y, cx, cy, ccw } => {
+                    moves.push(clearnc_core.ir.Move {
+                        kind: if ccw { "arc_ccw" } else { "arc_cw" },
+                        x: .Some(round3(to_x)),
+                        y: .Some(round3(to_y)),
+                        z: .Some(z_s),
+                        i: .Some(round3(cx - sx)),
+                        j: .Some(round3(cy - sy)),
+                        feed: .Some(feed),
+                        feed_mode: .Some("mm_min"),
+                        ..base.clone()
+                    })
+                    sx = to_x
+                    sy = to_y
+                }
+            }
+        }
+        cur_z = target_z
+    }
+
+    // Flat floor cleanup lap at z_bot.
+    let cx0 = path.start_x
+    let cy0 = path.start_y
+    for si in 0..path.segs.len() {
+        let seg = path.segs[si]
         match seg {
             .Line { to_x, to_y } => {
                 moves.push(clearnc_core.ir.Move {

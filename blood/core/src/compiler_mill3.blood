@@ -920,13 +920,13 @@ priv fn compute_z_levels(z_top: f64, z_bot: f64, step_down: f64) -> Vec<f64> {
     levels
 }
 
-priv fn compute_face_mill_z_levels(z_top: f64, z_bot: f64, step_down: f64) -> Vec<f64> {
+priv fn compute_face_mill_z_levels(z_top: f64, z_bot: f64, step_down: f64, equal_z_steps: bool) -> Vec<f64> {
     let total = z_top - z_bot
     if total <= 1e-6 { return [] }
     let sd = step_down.max(0.05)
     let n_floor = ((total + 1e-6) / sd).floor().to_u64()
     let rem = (total - n_floor.to_f64() * sd).max(0.0)
-    if n_floor >= 1 && rem > 1e-4 && rem <= sd * 0.18 {
+    if (equal_z_steps && total > sd + 1e-6) || (n_floor >= 1 && rem > 1e-4 && rem <= sd * 0.18) {
         let n_raw = ((total - 1e-6) / sd).ceil().to_u64()
         let n = if n_raw < 1 { 1 } else { n_raw }
         let eq = total / n.to_f64()
@@ -1006,6 +1006,19 @@ priv fn compile_face_mill(
         .None => raw_from_z,
     }
     let step_down = q_or(op.fields, "step_down", 1.0).max(0.1)
+    let force_eq_z = if op.fields.get_view("equal_z_steps") is .Some(v) {
+        v.as_bool() ?? false
+    } else {
+        false
+    }
+    let gentle_skim_mode = (if op.fields.get_view("gentle_skim") is .Some(v) { v.as_bool() == .Some(true) } else { false })
+        || (if op.fields.get_view("worn_insert") is .Some(v) { v.as_bool() == .Some(true) } else { false })
+        || (if tool_fields.get_view("worn_insert") is .Some(v) { v.as_bool() == .Some(true) } else { false })
+    let eff_feed = if gentle_skim_mode && !op.fields.contains("feed") {
+        ((feed * 0.80) * 10.0).round() / 10.0
+    } else {
+        feed
+    }
 
     let default_so_pct = if tool_fields.get_view("max_step_over") is .Some(mv) {
         if mv.as_qty() is .Some(q) {
@@ -1020,6 +1033,11 @@ priv fn compile_face_mill(
     } else {
         75.0
     }
+    let eff_default_so_pct = if gentle_skim_mode {
+        default_so_pct.min(55.0)
+    } else {
+        default_so_pct
+    }
     let max_ae = if op.fields.get_view("step_over") is .Some(sv) {
         if sv.as_qty() is .Some(q) {
             if q.dimension == .Percent {
@@ -1028,10 +1046,10 @@ priv fn compile_face_mill(
                 q.value.clamp(0.05, tdia * 0.95)
             }
         } else {
-            (tdia * default_so_pct / 100.0).max(0.05)
+            (tdia * eff_default_so_pct / 100.0).max(0.05)
         }
     } else {
-        (tdia * default_so_pct / 100.0).max(0.05)
+        (tdia * eff_default_so_pct / 100.0).max(0.05)
     }
 
     let passes_x = compute_face_mill_cross_positions(sy, tdia, max_ae, false, cut_dir)
@@ -1050,9 +1068,10 @@ priv fn compile_face_mill(
     let end_overhang = tr + 2.5
     let long_lo = -long_len * 0.5 - end_overhang
     let long_hi = long_len * 0.5 + end_overhang
-    let z_levels = compute_face_mill_z_levels(from_z, to_z, step_down)
+    let z_levels = compute_face_mill_z_levels(from_z, to_z, step_down, force_eq_z)
     if z_levels.is_empty() || pass_cross.is_empty() { return (from_z, to_z) }
 
+    let feed = eff_feed
     let plunge_feed = (feed * 4.0).round() / 10.0
     let approach_z = (from_z + clearance_z).max(clearance_z).min(retract_z)
     let pattern = str_opt(op.fields, "pattern") ?? "zigzag"
@@ -2183,6 +2202,9 @@ priv fn compile_profile_slot_or_chamfer(
     base: clearnc_core.ir.Move,
     op: clearnc_core.ir.ExpandedOp,
     prog: clearnc_core.ir.ExpandedProgram,
+    setup: clearnc_core.ir.ExpandedSetup,
+    cur_step_idx: u64,
+    cur_op_idx: u64,
     tool_fields: Map<str, clearnc_core.ir.EvalVal>,
     retract_z: f64,
     clearance_z: f64,
@@ -2465,6 +2487,111 @@ priv fn compile_profile_slot_or_chamfer(
         0.0
     }
     let draft_tan_p = if draft_deg_p > 1e-4 { (draft_deg_p * std.f64.PI / 180.0).tan() } else { 0.0 }
+
+    // Continuous helical profile ramping — auto-skipped on walls already roughed to depth
+    // by a preceding `pocket` / `rest_pocket` / roughing `profile_*`, unless explicitly requested!
+    if (op.kind == "profile_outside" || op.kind == "profile_inside")
+        && !stage_split_active
+        && draft_tan_p <= 1e-4
+        && paths.len() == 1
+        && clearnc_core.profile_opt.is_closed_path(paths[0])
+    {
+        let leave_w_here = q_or(op.fields, "leave_wall", 0.0).max(0.0)
+        let fin_wall_cap = (0.10 * tdia).clamp(0.40, 1.0)
+        let pocket_wall_cap = (0.20 * tdia).clamp(0.60, 2.0)
+        let wall_already_roughed = false
+        if str_opt(op.fields, "contour") is .Some(cname) {
+            let stop_scan = false
+            for st_i in 0..setup.steps.len() {
+                if stop_scan { break }
+                let st_prev = setup.steps[st_i]
+                for oi_p in 0..st_prev.ops.len() {
+                    if st_prev.index == cur_step_idx && oi_p == cur_op_idx {
+                        stop_scan = true
+                        break
+                    }
+                    let cand = st_prev.ops[oi_p]
+                    let czt = q_or(cand.fields, "z_top", 0.0) + cand.transform.dz
+                    let clf = q_or(cand.fields, "leave_floor", 0.0).max(0.0)
+                    let raw_czb: Option<f64> = match q_opt(cand.fields, "z_bottom") {
+                        .Some(z) => .Some(z + cand.transform.dz),
+                        .None => match q_opt(cand.fields, "depth") {
+                            .Some(d) => .Some(czt - d.abs()),
+                            .None => .None,
+                        },
+                    }
+                    let .Some(rzb) = raw_czb else { continue }
+                    let czb = if clf > 0.0 && rzb < czt { (rzb + clf).min(czt) } else { rzb }
+                    if czb > z_bot + 0.05 { continue }
+                    let clw = q_or(cand.fields, "leave_wall", 0.0).max(0.0)
+                    if op.kind == "profile_outside" {
+                        if cand.kind == "profile_outside"
+                            && str_opt(cand.fields, "contour") == .Some(cname.clone())
+                            && leave_w_here <= 0.35 + 1e-4
+                            && (clw - leave_w_here) <= fin_wall_cap + 1e-4
+                        {
+                            wall_already_roughed = true
+                            stop_scan = true
+                            break
+                        }
+                        if cand.kind == "pocket" || cand.kind == "rest_pocket" {
+                            let c_islands = extract_string_list(cand.fields, "islands")
+                            if c_islands.contains(cname) && (clw - leave_w_here) <= pocket_wall_cap + 1e-4 {
+                                wall_already_roughed = true
+                                stop_scan = true
+                                break
+                            }
+                        }
+                    } else {
+                        let cand_bname: Option<str> = match str_opt(cand.fields, "boundary") {
+                            .Some(bn) => .Some(bn),
+                            .None => str_opt(cand.fields, "contour"),
+                        }
+                        if (cand.kind == "pocket" || cand.kind == "rest_pocket")
+                            && cand_bname == .Some(cname.clone())
+                            && (clw - leave_w_here) <= pocket_wall_cap + 1e-4
+                        {
+                            wall_already_roughed = true
+                            stop_scan = true
+                            break
+                        }
+                        if cand.kind == "profile_inside"
+                            && str_opt(cand.fields, "contour") == .Some(cname.clone())
+                            && leave_w_here <= 0.35 + 1e-4
+                            && (clw - leave_w_here) <= fin_wall_cap + 1e-4
+                        {
+                            wall_already_roughed = true
+                            stop_scan = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        let helix_mode = clearnc_core.profile_opt.resolve_profile_helix_mode(
+            op,
+            z_top,
+            z_bot,
+            step_down,
+            wall_already_roughed,
+        )
+        if helix_mode.enabled {
+            clearnc_core.profile_opt.emit_continuous_helical_profile(
+                mut moves,
+                base,
+                paths[0],
+                z_top,
+                z_bot,
+                step_down,
+                helix_mode.max_ramp_deg,
+                clearance_z,
+                retract_z,
+                plunge_feed,
+                feed,
+            )
+            return
+        }
+    }
     let eff_link_z = if stage_split_active { retract_z } else { safe_link_z }
     let z_cur = z_top
     for lvl_idx in 0..z_levels.len() {
@@ -2595,6 +2722,7 @@ priv fn compile_hole_cycle(
     clearance_z: f64,
     resolved_rpm: Option<f64>,
     feed: f64,
+    drilled_pilots: [(f64, f64, f64)],
 ) {
     let raw_pts = resolve_op_points(op, prog)
     if raw_pts.is_empty() { return }
@@ -2648,7 +2776,26 @@ priv fn compile_hole_cycle(
     // Smart peck mode (`G73` chip_break vs `G83` full_retract).
     let peck_mode_opt: Option<clearnc_core.cycle_opt.PeckMode> = if ckind == "cycle_peck" {
         let exp_pm = clearnc_core.cycle_opt.parse_peck_mode_val(op.fields.get_view("peck_mode"))
-        .Some(clearnc_core.cycle_opt.resolve_peck_mode(exp_pm, prog.material, live_depth, hole_dia))
+        let is_oversized_counter_drill = false
+        if op.kind == "drill" {
+            for pt in pts {
+                for dp in drilled_pilots {
+                    if (dp.0 - pt.0).hypot(dp.1 - pt.1) <= 0.15
+                        && dp.2 < hole_dia - 0.05
+                        && dp.2 > 0.35 * hole_dia
+                    {
+                        is_oversized_counter_drill = true
+                        break
+                    }
+                }
+                if is_oversized_counter_drill { break }
+            }
+        }
+        if exp_pm.is_none() && is_oversized_counter_drill {
+            .Some(.ChipBreak)
+        } else {
+            .Some(clearnc_core.cycle_opt.resolve_peck_mode(exp_pm, prog.material, live_depth, hole_dia))
+        }
     } else {
         .None
     }
@@ -3004,6 +3151,7 @@ pub fn compile_mill3_with_smoothing(
         let at_z_home = true
         let last_spindle_rpm: Option<f64> = .None
         let last_coolant: Option<str> = .None
+        let drilled_pilots: Vec<(f64, f64, f64)> = []
 
         for step in setup.steps {
             let step_inside_polys: Vec<Vec<clearnc_core.geom2d.Vec2>> = []
@@ -3289,6 +3437,9 @@ pub fn compile_mill3_with_smoothing(
                             base,
                             op,
                             prog,
+                            setup,
+                            step.index,
+                            op_idx,
                             tool_fields,
                             retract_z,
                             clearance_z,
@@ -3339,7 +3490,14 @@ pub fn compile_mill3_with_smoothing(
                             clearance_z,
                             resolved_rpm,
                             feed,
+                            drilled_pilots.view_of(),
                         )
+                        if op.kind == "drill" {
+                            let d_pts = resolve_op_points(op, prog)
+                            for dpt in d_pts {
+                                drilled_pilots.push((dpt.0, dpt.1, tdia))
+                            }
+                        }
                     }
                     _ => {}
                 }

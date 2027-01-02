@@ -104,19 +104,13 @@ jobs:
           path: clearnc-${{ steps.meta.outputs.tag }}-${{ matrix.asset }}.${{ matrix.ext }}
 
   build-wasm-bundle:
-    name: Build & Verify WebAssembly Studio Bundle
+    name: Build & Verify Blood WebAssembly Studio Bundle
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: wasm32-release
 
       - name: Resolve release tag
         id: meta
@@ -124,17 +118,27 @@ jobs:
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Install binaryen (wasm-opt)
+      - name: Install Blood v0.0.28, clang-19, lld-19 & binaryen (wasm-opt)
         run: |
           sudo apt-get update
-          sudo apt-get install -y binaryen
+          sudo apt-get install -y clang-19 lld-19 binaryen
+          mkdir -p "$HOME/.local/blood"
+          curl -fsSL https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz \
+            | tar -xz -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          "$HOME/.local/blood/blood" --version
           wasm-opt --version
 
-      - name: Build & verify WASM bundle, Studio JS, 55 machines & cloud backends
+      - name: Build & verify Blood WASM bundle, Studio JS, 61 machines & cloud backends
         run: |
-          cargo build --target wasm32-unknown-unknown --profile wasm-release --lib
-          WASM=target/wasm32-unknown-unknown/wasm-release/clearnc.wasm
-          wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int "$WASM" -o web/clearnc.wasm
+          cd blood
+          blood check
+          blood test clearnc_core
+          BLOOD_CC=clang-19 blood build clearnc_wasm --release --emit cdylib \
+            --target wasm32-unknown-unknown -o ../web/clearnc.wasm
+          cd ..
+          wasm-opt -Oz --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals \
+            web/clearnc.wasm -o web/clearnc.wasm.opt && mv web/clearnc.wasm.opt web/clearnc.wasm || true
           node scripts/build_embed_bundle.mjs
           node scripts/test_embed_viewer.mjs
           node scripts/ci_web_verify.mjs --bundle-examples

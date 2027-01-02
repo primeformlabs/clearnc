@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * ClearNC v0.27.0 â€” Unified Physically Exact Single-View UI, Binary Frame Streaming,
+ * ClearNC v0.27.0 — Unified Physically Exact Single-View UI, Binary Frame Streaming,
  * Exact Measure Tool (Triangle-BVH + ExactFeatureIndex), and 3D STEP Deviation Tests.
  *
- * Zero external dependencies â€” runnable via `node scripts/test_exact_single_view.mjs`.
+ * Zero external dependencies — runnable via `node scripts/test_exact_single_view.mjs`.
  */
 
 import assert from 'node:assert/strict';
@@ -429,14 +429,14 @@ await runTest('Single-flight latest-frame coalescing drops stale scrub requests,
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(calls.length, 2, 'single-flight coalescer must dispatch only the latest pending request');
   assert.equal(calls[1].segIdx, 9);
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 50.00 cmÂ³'), `unexpected readout: ${hudHintEl.textContent}`);
-  assert.ok(mEngineTxtEl.textContent.includes('Exact 3D Â· 50.0 cmÂ³'), `unexpected mobile chip: ${mEngineTxtEl.textContent}`);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 50.00 cm³'), `unexpected readout: ${hudHintEl.textContent}`);
+  assert.ok(mEngineTxtEl.textContent.includes('Exact 3D · 50.0 cm³'), `unexpected mobile chip: ${mEngineTxtEl.textContent}`);
 
   // Resolve frame #2 (segIdx=9)
   resolvers.shift()(33.25);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(viz._exactFrame.segIdx, 9);
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 33.25 cmÂ³'));
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 33.25 cm³'));
 
   // Pause while playing with Measure OFF -> immediate redraw AND ZERO redundant includeFeatures=1 tax!
   const rendersBeforePause = getRenderCount();
@@ -486,11 +486,11 @@ await runTest('Single-flight latest-frame coalescing drops stale scrub requests,
 });
 
 // 4. Exact Measure Tool: Triangle-BVH raycaster + ExactFeatureIndex bore/chamfer/plane/edge/fixture snapping
-await runTest('Exact Measure Tool BVH raycast + bore Ã˜9.100mm snap + 45Â° chamfer Angle mode + fixture snap', () => {
+await runTest('Exact Measure Tool BVH raycast + bore Ø9.100mm snap + 45° chamfer Angle mode + fixture snap', () => {
   // Build a synthetic exact mesh:
   // - Top planar face at Z=0 on X:[0..40], Y:[0..40]
-  // - Camera-facing 45Â° front chamfer bevel along Y:[0..-2], Z:[0..-2] (normal [0, -1/sqrt(2), 1/sqrt(2)])
-  // - Cylindrical bore wall centered at (20, 20), R=4.55 (Ã˜9.100mm), Z:[-15..0]
+  // - Camera-facing 45° front chamfer bevel along Y:[0..-2], Z:[0..-2] (normal [0, -1/sqrt(2), 1/sqrt(2)])
+  // - Cylindrical bore wall centered at (20, 20), R=4.55 (Ø9.100mm), Z:[-15..0]
   const tris = [];
   pushTri(tris, [0, 0, 0], [40, 0, 0], [40, 40, 0], [0, 0, 1]);
   pushTri(tris, [0, 0, 0], [40, 40, 0], [0, 40, 0], [0, 0, 1]);
@@ -557,7 +557,7 @@ await runTest('Exact Measure Tool BVH raycast + bore Ã˜9.100mm snap + 45Â° c
   assert.equal(normAlias.planes.length, 1);
   assert.equal(normAlias.edges.length, 1);
 
-  // Bore centerline & diameter Ã˜9.100mm snap
+  // Bore centerline & diameter Ø9.100mm snap
   const spBore = proj(20, 20, 0);
   const boreSnap = snapToExactFeatures({
     mx: spBore[0] + 2,
@@ -570,10 +570,10 @@ await runTest('Exact Measure Tool BVH raycast + bore Ã˜9.100mm snap + 45Â° c
   });
   assert.ok(boreSnap, 'must snap to exact bore centerline');
   assert.equal(boreSnap.snapped, 'bore_center');
-  assert.ok(boreSnap.targetLabel.includes('Ã˜9.100 mm'), `expected Ã˜9.100 mm in label, got '${boreSnap.targetLabel}'`);
+  assert.ok(boreSnap.targetLabel.includes('Ø9.100 mm'), `expected Ø9.100 mm in label, got '${boreSnap.targetLabel}'`);
   assert.ok(Math.hypot(boreSnap.x - 20, boreSnap.y - 20, boreSnap.z - 0) < 1e-4);
 
-  // Chamfer 45Â° snap + Angle mode dihedral measurement via MeasureController!
+  // Chamfer 45° snap + Angle mode dihedral measurement via MeasureController!
   const mockViz = {
     canvas: { style: {} },
     hostEl: null,
@@ -613,20 +613,20 @@ await runTest('Exact Measure Tool BVH raycast + bore Ã˜9.100mm snap + 45Â° c
   mc.handleClick(spTopPick[0], spTopPick[1], 0);
   assert.equal(mc.angleLines.length, 1, 'planar top face must register as 1st angle plane/line');
 
-  // Click 2: 45Â° front chamfer bevel at (20, -1, -1)
+  // Click 2: 45° front chamfer bevel at (20, -1, -1)
   const spChamf = proj(20, -1, -1);
   const chamfHit = mc.pickAt(spChamf[0], spChamf[1]);
-  assert.ok(chamfHit, 'must hit 45Â° chamfer bevel');
+  assert.ok(chamfHit, 'must hit 45° chamfer bevel');
   assert.equal(chamfHit.snapped, 'chamfer');
-  assert.ok(chamfHit.targetLabel.includes('45.0Â°'), `expected Chamfer 45.0Â° label, got '${chamfHit.targetLabel}'`);
+  assert.ok(chamfHit.targetLabel.includes('45.0°'), `expected Chamfer 45.0° label, got '${chamfHit.targetLabel}'`);
 
   mc.handleClick(spChamf[0], spChamf[1], 0);
   const st = mc.getState();
-  assert.equal(mc.angleLines.length, 2, '2-plane click (top face + 45Â° chamfer) must complete angle measurement');
+  assert.equal(mc.angleLines.length, 2, '2-plane click (top face + 45° chamfer) must complete angle measurement');
   assert.ok(st.angle, 'state.angle must be populated');
   assert.ok(
     Math.abs(st.angle.angleDeg - 45.0) < 0.05,
-    `expected exact 45.0Â° chamfer angle, got ${st.angle.angleDeg}Â°`
+    `expected exact 45.0° chamfer angle, got ${st.angle.angleDeg}°`
   );
 
   // Fixture preservation check: clicking directly on front vise jaw picks fixture cleanly!
@@ -744,7 +744,7 @@ await runTest('3D STEP deviation extracts flat triangles, evaluates across Op 1.
   assert.ok(devCalls.some((c) => c.setupIdx === 2 && c.triFloatsLen === 18), 'Op 3 cross-axis setup must pass STEP triangles to WASM');
 });
 
-// 6. v0.25.1 A1: Dedicated exactWorker isolation â€” certify/compile NEVER starves Exact 3D RPCs
+// 6. v0.25.1 A1: Dedicated exactWorker isolation — certify/compile NEVER starves Exact 3D RPCs
 await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free RPCs from blocked certify/compile worker', async () => {
   const prevWorker = globalThis.Worker;
   const createdWorkers = [];
@@ -823,7 +823,7 @@ await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free
   }
 
   globalThis.Worker = MockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.30.3');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.31.0');
   try {
     wasmMod.terminateWorker();
     await wasmMod.initWasm();
@@ -860,7 +860,7 @@ await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free
 
     await wasmMod.freeExactSession(42);
 
-    // Certify is STILL blocked on compilerWorker â€” proving ZERO head-of-line starvation!
+    // Certify is STILL blocked on compilerWorker — proving ZERO head-of-line starvation!
     assert.equal(certifyDone, false, 'exact RPCs must complete while certify is still blocked on compilerWorker');
     assert.deepEqual(
       createdWorkers[0].messages.map((m) => m.type),
@@ -893,20 +893,20 @@ await runTest('Dedicated exactWorker isolates exact session/frame/deviation/free
 });
 
 // 7. v0.25.1 A2 + A5: Honest HUD loading/fallback/volume readout, instant setup switch, and stale session clear on setSimulation
-await runTest('HUD shows loadingâ€¦ before first exact frame, setup switch clears stale frame immediately, and setSimulation clears stale session', async () => {
+await runTest('HUD shows loading… before first exact frame, setup switch clears stale frame immediately, and setSimulation clears stale session', async () => {
   const { viz, hudHintEl, mEngineTxtEl } = createHarnessVisualizer();
 
-  // Before exact session is started/loading, HUD must NOT misleadingly say "Exact 3D Â· 1 Âµm"
+  // Before exact session is started/loading, HUD must NOT misleadingly say "Exact 3D · 1 µm"
   viz._syncExactReadoutBadge();
   viz._syncMobileEngineChip();
-  assert.equal(hudHintEl.textContent.includes('Exact 3D Â· 1 Âµm'), false, `fallback HUD must not claim Exact 3D Â· 1 Âµm: ${hudHintEl.textContent}`);
+  assert.equal(hudHintEl.textContent.includes('Exact 3D · 1 µm'), false, `fallback HUD must not claim Exact 3D · 1 µm: ${hudHintEl.textContent}`);
   assert.ok(hudHintEl.textContent.includes('Preview 3D'), `expected honest fallback label, got: ${hudHintEl.textContent}`);
   assert.equal(mEngineTxtEl.textContent, 'Preview 3D');
 
-  // When exact session starts initializing -> HUD shows "Exact 3D Â· loadingâ€¦"
+  // When exact session starts initializing -> HUD shows "Exact 3D · loading…"
   viz.setExactSessionLoading(true);
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· loadingâ€¦'), `expected loading HUD, got: ${hudHintEl.textContent}`);
-  assert.equal(mEngineTxtEl.textContent, 'Exact 3D Â· loadingâ€¦');
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `expected loading HUD, got: ${hudHintEl.textContent}`);
+  assert.equal(mEngineTxtEl.textContent, 'Exact 3D · loading…');
 
   const calls = [];
   const resolvers = [];
@@ -927,18 +927,18 @@ await runTest('HUD shows loadingâ€¦ before first exact frame, setup switch c
     },
   };
 
-  // Bind session -> first frame in-flight -> HUD stays "Exact 3D Â· loadingâ€¦" until frame arrives
+  // Bind session -> first frame in-flight -> HUD stays "Exact 3D · loading…" until frame arrives
   viz.setExactSession(mockClient, 101);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].setupIdx, 0);
   assert.equal(calls[0].includeFeatures, 0, 'initial paused frame with Measure OFF must pass includeFeatures=0');
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· loadingâ€¦'), `in-flight initial frame must show loadingâ€¦, got: ${hudHintEl.textContent}`);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `in-flight initial frame must show loading…, got: ${hudHintEl.textContent}`);
 
-  // Setup 1 exact frame arrives -> HUD updates to Exact 3D Â· 84.25 cmÂ³
+  // Setup 1 exact frame arrives -> HUD updates to Exact 3D · 84.25 cm³
   resolvers.shift()(84.25);
   await new Promise((r) => setTimeout(r, 0));
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 84.25 cmÂ³'), `expected volume HUD, got: ${hudHintEl.textContent}`);
-  assert.equal(mEngineTxtEl.textContent, 'Exact 3D Â· 84.3 cmÂ³');
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 84.25 cm³'), `expected volume HUD, got: ${hudHintEl.textContent}`);
+  assert.equal(mEngineTxtEl.textContent, 'Exact 3D · 84.3 cm³');
   assert.ok(viz._getActiveExactRenderFrame(0), 'Setup 1 exact frame must be active');
 
   // Switch Setup 1 -> Setup 2 -> prior Setup 1 exact frame MUST clear immediately & fetch Setup 2 frame!
@@ -951,13 +951,13 @@ await runTest('HUD shows loadingâ€¦ before first exact frame, setup switch c
   assert.equal(calls[1].setupIdx, 1);
   assert.equal(calls[1].segIdx, 15);
   assert.equal(calls[1].includeFeatures, 0);
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· loadingâ€¦'), `while Setup 2 frame is in-flight HUD must show loadingâ€¦, got: ${hudHintEl.textContent}`);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'), `while Setup 2 frame is in-flight HUD must show loading…, got: ${hudHintEl.textContent}`);
 
   // Setup 2 exact frame arrives -> renders Setup 2 exact mesh & HUD shows Setup 2 volume
   resolvers.shift()(61.5);
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(viz._getActiveExactRenderFrame(1), 'Setup 2 exact frame must be active once loaded');
-  assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 61.50 cmÂ³'), `expected Setup 2 volume, got: ${hudHintEl.textContent}`);
+  assert.ok(hudHintEl.textContent.includes('Exact 3D · 61.50 cm³'), `expected Setup 2 volume, got: ${hudHintEl.textContent}`);
 
   // Loading a different program via setSimulation() MUST immediately clear stale exact frame & free old session!
   const newProgramSim = {
@@ -1047,7 +1047,7 @@ await runTest('Studio starts exact session on Tier-1 interactive compile, forwar
   }
 
   globalThis.Worker = StudioMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.30.3');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.31.0');
   const { ClearNCStudioElement } = await import('../web/clearnc-studio.js');
   try {
     wasmMod.terminateWorker();
@@ -1272,7 +1272,7 @@ await runTest('exactWorker watchdog timeout rejects cleanly, terminates/respawns
   }
 
   globalThis.Worker = WatchdogMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.30.3');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.31.0');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts(null);
@@ -1445,7 +1445,7 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
   }
 
   globalThis.Worker = VizRecoveryMockWorker;
-  const wasmMod = await import('../web/clearnc-wasm.js?v=0.30.3');
+  const wasmMod = await import('../web/clearnc-wasm.js?v=0.31.0');
   try {
     wasmMod.terminateWorker();
     wasmMod.setExactWorkerTimeouts({ evalExactFrame: 35, createExactSession: 100 });
@@ -1458,20 +1458,20 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
 
     // Setup 1 active
     assert.equal(viz._exactFrameSetupIdx, 0);
-    assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 1727.28 cmÂ³'));
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1727.28 cm³'));
 
     // Switch to Setup 2 (which hangs) -> clears Setup 1 frame immediately, then watchdog times out
     warnings.length = 0;
     viz.selectSetup(2);
     assert.equal(viz._exactFrame, null, 'Setup 1 frame must be cleared immediately on switch to Setup 2');
     assert.equal(viz._exactInflight, true);
-    assert.ok(hudHintEl.textContent.includes('Exact 3D Â· loadingâ€¦'));
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · loading…'));
 
     await new Promise((r) => setTimeout(r, 75));
     assert.equal(viz._exactInflight, false, '_exactInflight must clear after watchdog timeout');
     assert.equal(viz._exactPendingReq, null);
-    assert.equal(hudHintEl.textContent.includes('loadingâ€¦'), false, `HUD must not stay stuck on loadingâ€¦: ${hudHintEl.textContent}`);
-    assert.equal(mEngineTxtEl.textContent.includes('loadingâ€¦'), false, `Mobile chip must not stay stuck on loadingâ€¦: ${mEngineTxtEl.textContent}`);
+    assert.equal(hudHintEl.textContent.includes('loading…'), false, `HUD must not stay stuck on loading…: ${hudHintEl.textContent}`);
+    assert.equal(mEngineTxtEl.textContent.includes('loading…'), false, `Mobile chip must not stay stuck on loading…: ${mEngineTxtEl.textContent}`);
     assert.equal(
       warnings.filter((w) => w.includes('[ClearNC Exact3D]')).length,
       1,
@@ -1486,19 +1486,19 @@ await runTest('Visualizer clears _exactInflight and loading HUD on watchdog time
     assert.equal(viz._exactInflight, false);
     assert.equal(viz._exactFrameSetupIdx, 2);
     assert.ok(viz._getActiveExactRenderFrame(2), 'Setup 3 exact mesh must display immediately once ready');
-    assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 1490.50 cmÂ³'), `unexpected Setup 3 HUD: ${hudHintEl.textContent}`);
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1490.50 cm³'), `unexpected Setup 3 HUD: ${hudHintEl.textContent}`);
 
     // Switch to Setup 4 -> 1st attempt times out transiently -> next render() recovers Setup 4 cleanly!
     viz.selectSetup(4);
     assert.equal(viz._exactFrame, null, 'Setup 3 frame must clear on switch to Setup 4');
     await new Promise((r) => setTimeout(r, 75));
     assert.equal(viz._exactInflight, false);
-    assert.equal(hudHintEl.textContent.includes('loadingâ€¦'), false);
+    assert.equal(hudHintEl.textContent.includes('loading…'), false);
 
     viz.render();
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(viz._exactFrameSetupIdx, 3, 'next render() must recover Setup 4 exact mesh cleanly');
-    assert.ok(hudHintEl.textContent.includes('Exact 3D Â· 1320.00 cmÂ³'), `unexpected Setup 4 HUD: ${hudHintEl.textContent}`);
+    assert.ok(hudHintEl.textContent.includes('Exact 3D · 1320.00 cm³'), `unexpected Setup 4 HUD: ${hudHintEl.textContent}`);
 
     // Rapid setup switch while an earlier setup's frame resolves late must NEVER display wrong setup's mesh
     const { viz: viz2 } = createHarnessVisualizer();

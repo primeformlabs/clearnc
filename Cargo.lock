@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "clearnc"
-version = "0.30.3"
+version = "0.31.0"
 dependencies = [
  "i_overlay",
  "i_triangle",
