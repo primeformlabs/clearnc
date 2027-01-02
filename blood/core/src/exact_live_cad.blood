@@ -5270,7 +5270,7 @@ priv fn eval_setup_initial_with_carry_base(
             prev_cur_map.view_of(),
             prev_prov.view_of(),
             empty_skip,
-            false,
+            true,
         )
         let (prev_clean, _) = clearnc_core.cad_csg3d.prune_detached_islands(prev_solid, .None)
         let carried_src = if prev_clean.polys.is_empty() { prev_solid } else { prev_clean }
